@@ -1,7 +1,7 @@
 """Two children add in parallel; the parent joins both, asks a person, then scales the sum.
 
     entelia engine install          # once: the engine binary (or build it: cargo build -p entelia-engine)
-    python examples/quickstart.py
+    python examples/python/quickstart.py
 
 The engine keeps the state in `.entelia/` (SQLite and files): stop this script at any point, run
 it again, and the run continues from its last committed step.

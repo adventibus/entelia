@@ -13,7 +13,7 @@
 A child's end is its spawn promise's resolution: `ok` with the result after `finish`, `fail` with
 the error after `fail`, `cancelled` after TERM (TERM reaches the child's own children too).
 
-    python examples/supervisor.py
+    python examples/python/supervisor.py
 """
 
 from __future__ import annotations

@@ -106,7 +106,8 @@ Worker::new(url).agent(research).effect(web).run().await?;
 
 ## Demos
 
-`examples/` holds runnable demos with end-to-end tests (`examples/tests`): the quickstart, a
+`examples/python/` holds runnable demos with end-to-end tests (`examples/python/tests`): a showcase of
+the whole SDK in one agent graph (`showcase.py`), the quickstart, a
 fan-out pipeline with a quorum, deadlines, retries, cancellation and late results, a supervisor of
 nested children with respawns and TERM, an agentic assistant with tools, a turn timer, late
 results and messages, recovery from faults, lost workers (Unknown, operator decisions, provider

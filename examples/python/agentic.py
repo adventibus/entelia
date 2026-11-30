@@ -14,7 +14,7 @@ conversation it is sent, as a real model would, so the demo needs no model key.
 
 If the model answered while a call still ran, the agent would cancel that call and finish.
 
-    python examples/agentic.py
+    python examples/python/agentic.py
 """
 
 from __future__ import annotations

@@ -4,6 +4,7 @@ test (or the demo's `main`) sets, and a slow call waits on a gate the test opens
     SCRIPT[("fetch", "b", 1)] = "fail"        # source b fails on its first attempt
     SCRIPT[("fetch", "c", 1)] = "gate:c"      # source c waits until open_gate("c"), then ok
     SCRIPT[("fetch", "d", 1)] = "gate:d:fail" # waits, then fails
+    SCRIPT[("score", "e", 1)] = "value:20"     # returns 20
 
 Gates are threading events, so they work for effects run on the worker's loop or in its threads.
 A gated call stops early when the agent cancels it (the engine says so on the next heartbeat).
@@ -12,6 +13,7 @@ A gated call stops early when the agent cancels it (the engine says so on the ne
 from __future__ import annotations
 
 import asyncio
+import json
 import threading
 from typing import Any
 
@@ -52,6 +54,8 @@ async def _play(ctx: EffectContext, kind: str, key: str, attempt: int, value: An
                 raise EffectError(f"{kind} {key} was cancelled", "cancelled")
             await asyncio.sleep(0.05)
         how = then[0] if then else "ok"
+    if how.startswith("value:"):  # a scripted result: "value:42"
+        return json.loads(how[6:])
     if how == "fail":
         raise EffectError(f"{kind} {key} failed (attempt {attempt})", "unavailable", {"key": key})
     return value
@@ -75,10 +79,16 @@ async def lookup(ctx: EffectContext, q: str) -> dict:
     return await _play(ctx, "lookup", q, 1, {"q": q, "answer": f"{q} is a test term"})
 
 
+@effect("demo:score", policy="read_only", version="1.0.0")
+async def score(ctx: EffectContext, item: str, round: int = 1) -> int:
+    """Score an item from 0 to 100 (scripted; the default is the item's length × 10)."""
+    return await _play(ctx, "score", item, round, min(100, len(item) * 10))
+
+
 @effect("demo:summarize", policy="read_only", version="1.0.0")
 async def summarize(ctx: EffectContext, text: str) -> str:
     """Summarize a text (its first five words)."""
     return " ".join(text.split()[:5])
 
 
-ALL = [fetch, job, lookup, summarize]
+ALL = [fetch, job, lookup, score, summarize]

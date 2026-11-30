@@ -32,7 +32,7 @@ effect's provider reconciles, or an operator decides. See [docs/guarantees.md](d
 ```bash
 pip install entelia          # the Python SDK and CLI
 entelia engine install       # the engine binary (or: cargo build -p entelia-engine)
-python examples/quickstart.py
+python examples/python/quickstart.py
 ```
 
 ```python
@@ -89,7 +89,7 @@ async with Runtime(".entelia", agents=[Add, Total], effects=[add]) as rt:  # eng
     ...
 ```
 
-More in [`examples/`](examples): a fan-out pipeline with a quorum, deadlines and retries; a
+More in [`examples/`](examples), by language (`python/`, `typescript/`, `rust/`): a showcase of the whole SDK in one graph, a fan-out pipeline with a quorum, deadlines and retries; a
 supervisor of nested children; an agentic assistant with tools, turn timers and late results;
 recovery from faults, lost workers and engine restarts; one run across three languages.
 
