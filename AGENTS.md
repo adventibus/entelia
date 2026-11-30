@@ -17,3 +17,13 @@ docs/protocol.md; the parts are docs/architecture.md; the promises are docs/guar
 - No application or domain names anywhere; samples use neutral examples.
 - Tests need no model key (the real-model test is opt-in); server and cluster tests are
   skipped without Docker or kind.
+
+## Branches and versions (the same in entelia and entelia-app)
+
+- `main` is release history only: one commit per release. Never merge a feature, fix or docs pull
+  request into `main`, never push to it. Work goes to `develop` through pull requests from
+  `feature/*`, `fix/*`, `docs/*` or `chore/*` branches.
+- A release squashes `develop` into one commit on `main`, tagged `vX.Y.Z`, only when the maintainer
+  asks for it. Never bump a version, tag, or publish a release otherwise.
+- A version change updates every component together (see CONTRIBUTING.md); the release workflow
+  refuses a tag whose versions disagree.

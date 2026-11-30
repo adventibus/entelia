@@ -2,22 +2,24 @@
 
 ## Branches
 
-The repository follows GitHub Flow, the same in adventibus/entelia and adventibus/entelia-app:
+The same in two repositories adventibus/entelia and adventibus/entelia-app:
 
 | Branch | What |
 |---|---|
-| `main` | the default branch: always builds and is releasable; every release is a tag `vX.Y.Z` on it |
-| `feature/<name>`, `fix/<name>`, `docs/<name>`, `chore/<name>` | one change, short-lived, merged into `main` by a pull request |
-| `release/X.Y` | only when an older line needs a patch: cut from its last tag, patched, tagged `vX.Y.Z+1` |
+| `main` | release history only: **one commit per release**, each tagged `vX.Y.Z`. Nothing else is merged or pushed to it. |
+| `develop` | the working branch: where changes land and CI runs. |
+| `feature/<name>`, `fix/<name>`, `docs/<name>`, `chore/<name>` | one change, short-lived, merged into `develop` by a pull request. |
+| `release/X.Y` | only when an older line needs a patch: cut from its last tag, patched, tagged `vX.Y.Z+1`. |
 
-`main` takes no direct pushes; changes go through pull requests that pass CI.
+Keep `main` clean: never open a pull request from a working branch to `main`.
 
 ## Releasing
 
-1. In a pull request to `main`: set X.Y.Z everywhere (`Cargo.toml` workspace, `sdk/python/pyproject.toml`,
+1. On `develop` (by a pull request): set X.Y.Z everywhere (`Cargo.toml` workspace, `sdk/python/pyproject.toml`,
    `sdk/python/entelia/__init__.py`, `sdk/typescript/package.json`, `deploy/helm/entelia/Chart.yaml`)
    and write `docs/releases/X.Y.Z.md`.
-2. After it is merged, tag `vX.Y.Z` on `main`: the release workflow checks that the versions agree, builds
+2. When the maintainer asks for the release: squash `develop` into one commit on `main` and tag it
+   `vX.Y.Z`: the release workflow checks that the versions agree, builds
    the engine binaries, images, Python packages, chart and Compose bundle, and publishes the
    GitHub release.
 
