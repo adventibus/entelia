@@ -17,7 +17,7 @@ A round counts every fetch not taken yet (`.unjoined()`): its own, and an earlie
 running, so no answer is counted twice and a slow one is still welcome. Its deadline is the timer
 created by its own emit (`.since(step)`).
 
-    python examples/pipeline.py
+    python examples/python/pipeline.py
 """
 
 from __future__ import annotations

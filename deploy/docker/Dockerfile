@@ -9,7 +9,7 @@ FROM python:3.12-slim
 WORKDIR /opt/entelia
 COPY sdk/python ./
 RUN pip install --no-cache-dir ".[all]" && rm -rf /root/.cache
-COPY examples/quickstart.py ./examples/quickstart.py
+COPY examples/python/quickstart.py ./examples/quickstart.py
 RUN useradd --uid 10001 --create-home entelia && mkdir -p /app && chown entelia /app
 USER entelia
 WORKDIR /app

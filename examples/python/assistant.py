@@ -1,7 +1,7 @@
 """A model that works with tools: `LlmAgent` adds numbers with `math:add` and writes its answer
 to the run's workspace with `workspace:write`. Every model turn and tool call is a durable step.
 
-    ENTELIA_LLM_API_KEY=... entelia worker --path examples --agents assistant \
+    ENTELIA_LLM_API_KEY=... entelia worker --path examples/python --agents assistant \
         --effects assistant --effects entelia.effects.llm --effects entelia.effects.workspace
     entelia run assistant:calc --input '{"task": "What is 1234 + 4321? Write it to answer.txt."}' --wait
 
