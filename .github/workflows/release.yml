@@ -1,0 +1,129 @@
+# A release from a tag `vX.Y.Z` on main (see CONTRIBUTING.md): the versions must agree with the
+# tag and docs/releases/X.Y.Z.md must exist; then the engine binaries (standalone for Linux,
+# macOS and Windows; server for Linux), the engine and worker images on GHCR (amd64), the Python
+# SDK's wheel and sdist, the Helm chart (OCI on GHCR) and the Compose bundle. The GitHub release
+# carries the files with the notes. PyPI and npm are not touched (0.0.x are GitHub releases only).
+name: release
+on:
+  push: {tags: ["v*"]}
+permissions: {contents: write, packages: write}
+env:
+  IMAGE: ghcr.io/adventibus/entelia
+  ENGINE_IMAGE: ghcr.io/adventibus/entelia-engine
+  CHARTS: oci://ghcr.io/adventibus/charts
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    outputs: {version: "${{ steps.v.outputs.version }}"}
+    steps:
+      - uses: actions/checkout@v5
+      - id: v
+        run: |
+          V="${GITHUB_REF_NAME#v}"
+          P=$(python3 -c "import tomllib; print(tomllib.load(open('sdk/python/pyproject.toml','rb'))['project']['version'])")
+          T=$(node -p "require('./sdk/typescript/package.json').version")
+          C=$(awk '/^version:/ {print $2}' deploy/helm/entelia/Chart.yaml)
+          A=$(awk -F'"' '/^appVersion:/ {print $2}' deploy/helm/entelia/Chart.yaml)
+          R=$(python3 -c "import tomllib; print(tomllib.load(open('Cargo.toml','rb'))['workspace']['package']['version'])")
+          for x in "$P" "$T" "$C" "$A" "$R"; do
+            [ "$x" = "$V" ] || { echo "tag $V; pyproject $P; typescript $T; chart $C (app $A); cargo $R: they must agree"; exit 1; }
+          done
+          test -f "docs/releases/$V.md" || { echo "no docs/releases/$V.md"; exit 1; }
+          echo "version=$V" >> "$GITHUB_OUTPUT"
+
+  engine-binaries:
+    needs: check
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {os: ubuntu-latest, build: standalone, name: linux-x64}
+          - {os: ubuntu-latest, build: server, name: linux-x64}
+          - {os: macos-latest, build: standalone, name: macos-arm64}
+          - {os: windows-latest, build: standalone, name: windows-x64}
+    runs-on: ${{ matrix.os }}
+    env: {V: "${{ needs.check.outputs.version }}"}
+    steps:
+      - uses: actions/checkout@v5
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo build --release --locked -p entelia-engine --no-default-features --features ${{ matrix.build }}
+      - shell: bash
+        run: |
+          mkdir out
+          ext=""; [ "${{ runner.os }}" = "Windows" ] && ext=".exe"
+          cp "target/release/entelia-engine$ext" "out/entelia-engine-${{ matrix.build }}-$V-${{ matrix.name }}$ext"
+      - uses: actions/upload-artifact@v5
+        with: {name: "engine-${{ matrix.name }}-${{ matrix.build }}", path: out/*}
+
+  packages:
+    needs: check
+    runs-on: ubuntu-latest
+    env: {V: "${{ needs.check.outputs.version }}"}
+    steps:
+      - uses: actions/checkout@v5
+      - uses: astral-sh/setup-uv@v6
+      - run: uv build sdk/python -o dist
+      - name: compose bundle (the stack pinned to this version's images)
+        run: |
+          B="bundle/entelia-compose-$V"
+          mkdir -p "$B"
+          cp deploy/compose/compose.yaml deploy/compose/engine.yaml "$B/"
+          sed -i "s#ghcr.io/adventibus/entelia-engine:latest#ghcr.io/adventibus/entelia-engine:$V#; s#ghcr.io/adventibus/entelia:latest#ghcr.io/adventibus/entelia:$V#" "$B/compose.yaml"
+          tar -czf "dist/entelia-compose-$V.tar.gz" -C bundle "entelia-compose-$V"
+      - uses: azure/setup-helm@v4
+      - name: chart (pushed to GHCR as an OCI chart)
+        run: |
+          helm package deploy/helm/entelia -d chart
+          echo "${{ secrets.GITHUB_TOKEN }}" | helm registry login ghcr.io -u "${{ github.actor }}" --password-stdin
+          helm push "chart/entelia-$V.tgz" "$CHARTS"
+          cp "chart/entelia-$V.tgz" "dist/entelia-chart-$V.tgz"
+      - uses: actions/upload-artifact@v5
+        with: {name: packages, path: dist/*}
+
+  images:
+    needs: check
+    runs-on: ubuntu-latest
+    env: {V: "${{ needs.check.outputs.version }}"}
+    steps:
+      - uses: actions/checkout@v5
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/login-action@v3
+        with: {registry: ghcr.io, username: "${{ github.actor }}", password: "${{ secrets.GITHUB_TOKEN }}"}
+      - uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: deploy/docker/Dockerfile.engine
+          push: true
+          tags: |
+            ${{ env.ENGINE_IMAGE }}:${{ env.V }}
+            ${{ env.ENGINE_IMAGE }}:latest
+          labels: |
+            org.opencontainers.image.source=https://github.com/${{ github.repository }}
+            org.opencontainers.image.version=${{ env.V }}
+            org.opencontainers.image.description=entelia-engine: the engine (server build)
+      - uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: deploy/docker/Dockerfile
+          push: true
+          tags: |
+            ${{ env.IMAGE }}:${{ env.V }}
+            ${{ env.IMAGE }}:latest
+          labels: |
+            org.opencontainers.image.source=https://github.com/${{ github.repository }}
+            org.opencontainers.image.version=${{ env.V }}
+            org.opencontainers.image.description=entelia: the Python SDK and standard extensions, for workers
+
+  release:
+    needs: [check, engine-binaries, packages, images]
+    runs-on: ubuntu-latest
+    env:
+      V: "${{ needs.check.outputs.version }}"
+      GH_TOKEN: "${{ github.token }}"
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/download-artifact@v5
+        with: {name: packages, path: assets}
+      - uses: actions/download-artifact@v5
+        with: {pattern: "engine-*", path: assets, merge-multiple: true}
+      - run: gh release create "$GITHUB_REF_NAME" --title "entelia $V" --notes-file "docs/releases/$V.md" assets/*

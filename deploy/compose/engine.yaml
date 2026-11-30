@@ -1,0 +1,12 @@
+# The engine's configuration in the Compose stack: PostgreSQL and S3 (SeaweedFS), from the
+# environment. `${NAME}` is the variable, `${NAME:-default}` with a default.
+store:
+  provider: postgres
+  dsn: ${ENTELIA_PG_DSN}
+  schema: ${ENTELIA_PG_SCHEMA:-entelia}
+workspace:
+  provider: s3
+  endpoint: ${ENTELIA_S3_ENDPOINT}
+  bucket: ${ENTELIA_S3_BUCKET:-entelia}
+runtime:
+  heartbeat: 2
