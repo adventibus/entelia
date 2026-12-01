@@ -25,4 +25,3 @@ public import Entelia.Model.Liveness
 public import Entelia.Model.EndValue
 public import Entelia.Model.Cancellation
 public import Entelia.Model.SendRefs
-public import Entelia.Core.Core
