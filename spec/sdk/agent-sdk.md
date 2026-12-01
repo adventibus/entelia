@@ -33,6 +33,7 @@ shared vector in `vectors/`.
 | `x.data` | a working copy of `D`; its final value is `data` | — |
 | `x.observe(id)` | — | `absent`, `live(value?)` or `ready(outcome, value?)` from `pout` |
 | `x.rights` | — | the SendRefs held (M4) |
+| `x.ready()`, `x.held()` | — | the ready EffectRefs (id order); the held EventRefs |
 | `x.defer()` (handler) | — | the handler result is `"defer"` |
 
 ## Rest
