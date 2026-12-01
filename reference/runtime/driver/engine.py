@@ -23,6 +23,10 @@ class Engine:
         self.users = {}                   # user n -> User
         self.log, self.refusals = [], []
         self.done_natives = set()
+        self.core_init()
+        for k, d in registry.items():                               # a default worker per native definition
+            if d["kind"] == "native":
+                self.core_register_worker("default:" + k, [d.get("implHash", k)])
 
     # ---------------------------------------------------------------- state
     def dump(self):
@@ -301,6 +305,8 @@ class Engine:
             if e["kind"] != "native" or e["life"] != "active" or xk not in self.env:
                 continue
             intent = json.loads(e["intent"])
+            if xk not in self.assign and not self.core_assign(e["id"]["exec"], "default:" + intent["def"]):
+                continue                                           # M2: a native acts only under an assignment
             prov = self.registry[intent["def"]]["provider"]
             acts = prov(intent["args"], self.view(e), self.env[xk])
             if acts is None:

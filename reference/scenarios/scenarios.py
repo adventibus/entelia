@@ -373,7 +373,6 @@ def scenario_core_operations():
     reg["shell:exec"]["data"] = [["/work", "rw"]]
     reg["agent:general"]["data"] = [["/work", "rw"]]
     eng = Engine(reg)
-    eng.core_init()
     user = User()
     eng.join(0, user)
     ag = eng.create(0, "agent:general", None)
