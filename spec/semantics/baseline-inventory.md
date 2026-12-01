@@ -1,0 +1,73 @@
+# Pre-D0 Baseline Inventory and Non-Destructive Preservation Record
+
+Status: **RECORDED (P0 — Non-Destructive Baseline Isolation)**  
+Base commit on `0.0.2-dev`: `6593c1d`  
+Local preservation snapshot branch: `chore/pre-d0-snapshot` → commit `29b4739708b2656ff9eb9b439d23a62e3d404f34` (local-only, not pushed, no tags created)
+
+---
+
+## 1. Purpose
+
+This document isolates the pre-D0 baseline **without deleting historical evidence**. Its purpose is to:
+
+1. Record the recoverable snapshot of all committed, uncommitted, and relevant untracked work prior to D0.
+2. Remove **normative authority** from historical, superseded, and legacy artifacts so no formalization, implementation, or review agent treats obsolete code, proofs, or plans as the definition of intended semantics.
+3. Preserve all existing Lean, TLA+, Rust, Python, paper, audit, and plan files unchanged pending future gated phases (`D1 → D2 → R → E → C → X`).
+
+---
+
+## 2. Preservation Snapshot Verification
+
+`chore/pre-d0-snapshot` (`29b4739708b2656ff9eb9b439d23a62e3d404f34`, parent `6593c1d`) was created via an isolated temporary index without modifying `0.0.2-dev`, `.git/index`, or the working tree. No credentials or secrets were included.
+
+| Preserved File | State at Snapshot | Verified SHA-256 |
+|---|---|---|
+| `reference/runtime/driver/engine.py` | Modified (uncommitted) | `4c277489f51134c141252ce734e92d953b4fc6a7e7d72896075c06905acd335c` |
+| `reference/runtime/kernel/CoreLib.lean` | Modified (uncommitted) | `58dcf21bbbd3c46b325f2a9c55427fbef13bd030ebcc328fbe78ece6380dfb19` |
+| `docs/plans/0.0.2-formal-v3.md` | Untracked | `1bd5eb3b4335386904bfc07f1890fdf1e422b34f5ce58311a437aa2ce51b1f22` |
+| `formal/core/definitional-audit.md` | Untracked | `e6dc9e2dcce11f239ecd9c72ddbb10b02592dc923bb18f4ad7c4014630ab9ba5` |
+| `formal/core/guarantees.md` | Untracked | `1e6290060d8f2c75089e37daf494f43388cd3a2358dbdb64126f4f420120035f` |
+
+**Inspected untracked directory — left untouched:**
+- `eng/` — contains 24 leftover 0.0.1 demo/supervisor runtime result JSON files (`eng/workspaces/objects/results/{job-1,sup-1}/.../{1..4}.json`, dated `2026-12-01 00:30`). Excluded from the preservation commit and left untouched in the working tree.
+
+---
+
+## 3. Artifact Classification
+
+| Classification | Normative Authority | Scope & Handling |
+|---|---|---|
+| **Normative (Proposed / Approved)** | **Sole source of truth once designer-approved** | Authoritative under `formal/AGENTS.md`. Frozen per designer gate. |
+| **Active Design Input** | **None (input material only)** | Product and requirements context for D0–D2 and Phase R. Contradictions are resolved explicitly by the designer, never silently. |
+| **Historical Baseline** | **None** | Substantial mathematical foundation (v2.4/v2.5 execution calculus, proofs, model checks, paper, reference runtime), **not** an immutable specification. Each existing Execution/Agent definition is reviewed individually in D1 under `KEEP` / `NORMALIZE` / `CORRECT` / `EXTEND` (preserving sound structures without carrying over accidental implementation details or defective rules merely because old theorems depend on them). |
+| **Superseded Attempt** | **None** | Earlier Core/oracle/Rust/plan attempts with known definitional or soundness gaps. Frozen from further patching; excluded from normative reference until replaced in Phases C and X. |
+| **Legacy (0.0.1 Residual)** | **None** | Artifacts referencing deleted 0.0.1 paths or runtimes. Must not be used to guide 0.0.2 specification, formalization, or implementation. |
+
+### 3.1 Inventory by Directory
+
+| Path | Classification | Notes |
+|---|---|---|
+| `spec/semantics/constitution.md` | **Normative (Approved — Gate D0)** | Approved minimal D0 Semantic Constitution (includes Mathematical Minimality). |
+| `spec/semantics/domains.md` | **Normative (Proposed — Gate D1.1)** | Proposed D1.1 Common Mathematical Domains (identities, equality, `Value`, `Schema`, retention root interface), awaiting designer approval of Gate D1.1 (`S4`, `S9`). |
+| `formal/AGENTS.md` | **Governance (Active)** | Formalization and implementation semantic authority rules (applies repository-wide). |
+| `spec/semantics/baseline-inventory.md` | **Governance / Record (Active)** | This non-destructive baseline classification record. |
+| `spec/semantics/open-decisions.md` | **Non-Normative Register (Active)** | Unresolved semantic decisions (`S1–S11`) and open formalization choices (`FC1–FC5`), kept strictly outside normative text. |
+| `docs/plans/0.0.2-formal-v4.md` | **Coordination Plan (Active, Non-Normative)** | Master formalization & verification coordination plan (`P0 → D0 → D1.1–D1.6 → D2 → R → E → C → X → Post-X`) and historical audit findings register (`AF1–AF17`). Not an independent normative semantic specification. |
+| `docs/plans/0.0.2-whitepaper.md` | **Active Design Input** | Platform design vision and requirements context (contains open items M7–M20, M23). |
+| `docs/plans/0.0.2-agent-general.md` | **Active Design Input** | Reference agent harness design requirements. |
+| `formal/core/guarantees.md` | **Active Design Input** | 177 extracted whitepaper/Core requirements; input to D0–D2 and Phase R reconciliation. |
+| `spec/types/types.md`, `spec/sdk/agent-sdk.md` | **Active Design Input** | Wire-encoding and SDK draft contracts; subordinate to `spec/semantics/` once D1–D2 are approved. |
+| `AGENTS.md`, `README.md`, `CONTRIBUTING.md`, `spec/README.md`, `runtime/README.md`, `docs/plans/0.0.2.md` | **Repository Navigation / Governance** | Top-level rules and entry points (`AGENTS.md` binds all agents to `formal/AGENTS.md`). |
+| `formal/execution/core.md`, `formal/execution/v2.5.md` | **Historical Baseline** | v2.4/v2.5 execution model text; preserved as baseline for D1 normalization and Phase E. |
+| `formal/lean/Entelia/Model/*`, `formal/lean/ModelChecks.lean`, `formal/lean/mutations-model.sh`, `formal/lean/Entelia.lean`, `formal/lean/lakefile.toml`, `formal/lean/lake-manifest.json`, `formal/lean/lean-toolchain` | **Historical Baseline** | Verified v2.4/v2.5 Lean execution/agent/concurrent/liveness baseline (unchanged in P0/D0; contains known findings `AF1–AF7`, `AF15` to address in D1/D2/R/E). |
+| `formal/tla/*` | **Historical Baseline** | v2.4 TLA+ models (`AbstractV24.tla`, `DurableV24.tla`, matrix, mutations; unchanged in P0/D0; `AF14` deferred to D1.6/D2/R/E). |
+| `formal/paper/*`, `formal/property-map.md`, `formal/README.md`, `formal/lean/README.md`, `formal/core/README.md` | **Historical Baseline** | Pre-v4 documentation/paper artifacts (contain v2.4 drift and stale counts; `AF16` preserved untouched, non-normative). |
+| `reference/runtime/kernel/{Main,KernelLib,KernelCodec}.lean`, `reference/runtime/driver/{engine,kernel,sdk}.py`, `reference/programs/agent-general/*`, `reference/providers/*`, `reference/scenarios/*`, `reference/runtime/README.md`, `reference/README.md` | **Historical Baseline** | Executable v2.5 reference runtime and `agent:general` harness (unchanged in P0/D0; `AF17` deferred to Phase X / Post-X). |
+| `formal/lean/Entelia/Core/Core.lean`, `formal/lean/mutations-core.py` | **Superseded Attempt** | Pre-v4 Core formalization (hash-as-identity `Def`, decoupled `holders`, missing effect policies/reconciliation; `AF8–AF9`). Preserved untouched; excluded from normative authority. |
+| `formal/core/semantics.md`, `formal/core/definitional-audit.md`, `formal/STATUS.md` | **Superseded Attempt** | Earlier Core drafts/audits/temporary status notes; preserved for audit trail only. |
+| `reference/runtime/kernel/CoreLib.lean`, `reference/runtime/kernel/CoreMain.lean` | **Superseded Attempt** | Pre-v4 Core oracle (lacks `→ CoreStep` proofs; working-tree edits preserved in `chore/pre-d0-snapshot`; `AF10`). |
+| `core/kernel/*`, `Cargo.toml`, `Cargo.lock` | **Superseded Attempt** | Premature Rust Core port (inherited Lean `Req.kill` auth bypass, lacks M2 epoch fencing & `AState`, out of sync with working-tree `CoreLib.lean`; `AF11–AF13`). Frozen from active development until Phase X. |
+| `docs/plans/0.0.2-formal.md`, `docs/plans/0.0.2-semantics.md`, `docs/plans/0.0.2-implement.md`, `docs/plans/0.0.2-formal-v3.md` | **Superseded Attempt** | Superseded v2.1/v2.4/v3 plans; preserved for traceability only. |
+| `spec/sdk/vectors/agent-general-trace.json`, `spec/operations/README.md`, `spec/protocol/README.md`, `spec/stdlib/README.md` | **Superseded Attempt** | Non-replayable pre-v4 vectors and empty 3-line stubs; non-normative. |
+| `.claude/agents/*`, `.claude/skills/*` | **Legacy (0.0.1 Residual)** | Reviewer prompts referencing deleted 0.0.1 files (`core/engine`, `sdk/`, `docs/protocol.md`). Do not use as active guidance. |
+| `eng/`, `.entelia/`, `.venv/`, `.ruff_cache/`, `.hypothesis/` | **Legacy / Local Tooling** | Untracked 0.0.1 demo output (`eng/`) and gitignored local caches; left untouched. |

@@ -1,11 +1,12 @@
 # Canonical specification
 
-Language-independent definitions every implementation and SDK follows ([semantics plan](../docs/plans/0.0.2-semantics.md)).
+Language-independent definitions every formalization, implementation, and SDK follows.
 
 | Directory | Holds |
 |---|---|
-| `types/` | identities, values, events, refs, requests |
-| `operations/` | every operation: guard, effect, atomic scope, failure |
-| `sdk/` | every SDK function → the operations it produces; shared vectors |
-| `protocol/` | wire protocol and management API |
-| `stdlib/` | standard agents and effects |
+| `semantics/` | **normative source of truth** (once designer-approved): D0 constitution, D1 canonical domains, D2 normative operations & traces, baseline inventory, and open-decisions register |
+| `types/` | wire JSON encodings of identities, values, events, refs, requests (subordinate to `semantics/`) |
+| `operations/` | (superseded pre-v4 stub; see `semantics/baseline-inventory.md`) |
+| `sdk/` | every SDK function → the operations it produces (subordinate to `semantics/`) |
+| `protocol/` | (superseded pre-v4 stub; see `semantics/baseline-inventory.md`) |
+| `stdlib/` | (superseded pre-v4 stub; see `semantics/baseline-inventory.md`) |
