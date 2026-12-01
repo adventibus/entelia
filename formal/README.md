@@ -28,7 +28,7 @@ This directory holds the execution model of entelia 0.0.2 and its verification.
 | T6 recovery (abstract store) | runtime traces refine agent traces; stale proposals never commit (`recovery_preserves_validity`, `stale_after_commit`) |
 | T7 progress | enabledness, the two idles; under weak fairness: completions reflected, intents dispatched, no starvation by alternation (`completion_eventually_reflected`, `alternation_no_starvation`) |
 | T8 expressiveness | message passing, dynamic creation, request/response from any state, waiting and joining (`request_response`, `awaitAll_resumes`) |
-| non-vacuity, mutations | runs firing all 23 rules, an asynchronous resume, a crash run; 39 / 39 planted weakenings caught by a theorem |
+| non-vacuity, mutations | runs firing all 23 rules, an asynchronous resume, a crash run; 41 / 41 planted weakenings caught by a theorem |
 
 ### TLA⁺ — `tla/`
 
@@ -48,7 +48,7 @@ Lean results hold for every program and every size (T1–T8). TLC results, for a
 
 ```sh
 export PATH=$HOME/.elan/bin:$PATH
-(cd lean && lake build && ./mutations-model.sh)                       # proofs, runs, 39 mutations
+(cd lean && lake build && ./mutations-model.sh)                       # proofs, runs, 41 mutations
 S=<skill-dir>   # the formal-verify skill of the agent-formal-verify plugin (pinned TLC v1.7.4)
 bash $S/scripts/lean-check.sh "$PWD/lean"                             # axiom and sorry audit
 bash $S/scripts/tlc-matrix.sh "$PWD/tla/DurableV24.matrix"           # 3 runs, 5 reach witnesses

@@ -165,6 +165,11 @@ For every agent-system step and every agent $x$:
         atomically with the event's intake (\lean{engine\_handling\_contract}).
   \item \emph{Defaults:} every resolution the engine's default records is Failed (\lean{default\_never\_invents\_success});
         its forward keeps the EventRef, body and origin (\lean{forwardQ\_keeps\_request}).
+  \item \emph{Engine handling's own failures:} it validates its requests (\lean{applyReqE}), resolves a failed forward
+        Failed and finishes a failed send's pair itself, so it never leaves a Ready result for the transition
+        (\lean{applyReqsE\_noNewReady}).
+  \item \emph{Retried calls:} a repeated consume, KILL or begin-end is rejected (\lean{consume\_not\_twice},
+        \lean{kill\_not\_twice}, \lean{beginEnd\_not\_twice}).
   \item \emph{Request identity:} once a request with id $n$ committed, no outside request with id $n$ is accepted again
         (\lean{retry\_creates\_nothing}).
   \item \emph{Intents:} an execution's intent is recorded when it is created (\lean{spawn\_records\_intent}) and never
@@ -176,7 +181,7 @@ For every agent-system step and every agent $x$:
 
 \lean{Concurrent.lean} models the store-backed, concurrent engine over the abstract store, for any number of engine
 workers, agents and interactions: a worker takes a lease with an epoch, evaluates an agent's transition on a snapshot
-(agent, view) and commits by compare-and-swap (\lean{CCommit}: it still holds the lease with its epoch and the agent's
+(agent, commit revision, view) under a per-execution lease and commits by compare-and-swap (\lean{CCommit}: it still holds the agent's lease with its epoch, and the agent's revision and
 view is still the snapshot's), or aborts---a message arriving meanwhile does not invalidate the evaluation; workers crash
 and leases expire; every other agent-system step is one store transaction; the provider executes a committed native
 intent at most once and may be asked again after a lost acknowledgement.
@@ -185,7 +190,7 @@ intent at most once and may be asked again after a lost acknowledgement.
 Every run of the concurrent engine is a run of the agent system on its store (\lean{concurrent\_refines}), so every
 state it reaches is valid and lies on a safe run (\lean{concurrent\_validity}). A commit applies exactly the proposal
 evaluated on the current view (\lean{commit\_is\_evaluated}); a stale evaluation never commits
-(\lean{stale\_view\_never\_commits}); a native intent is dispatched only after it was committed
+(\lean{stale\_view\_never\_commits}), nor after a later commit of the same agent, even if its view returns (\lean{concurrent\_no\_aba}); and a commit of another agent without KILL never changes an agent's view, so agents run in parallel without conflict (\lean{independent\_commit\_keeps\_view}); a native intent is dispatched only after it was committed
 (\lean{dispatch\_committed}) and at most once (\lean{dispatch\_at\_most\_once}).
 \end{theorem}
 
@@ -245,8 +250,8 @@ engine-handled, every declared one is deferred, and the agent has its context (\
 \begin{theorem}[Conditional progress, every size]
 Over infinite runs, under weak fairness of the action in question (\lean{WeakFair}; \lean{wf\_leads\_to}): a
 completion queued at a receiving principal does not stay queued for ever (\lean{completion\_eventually\_reflected}); a
-queued EventRef is settled (\lean{eventref\_eventually\_settled}); a committed native intent is dispatched
-(\lean{intent\_eventually\_dispatched}). The engine's alternation of transition and handler starves neither: whenever
+queued EventRef leaves its queue (resolved, forwarded or taken in; final resolution of every interaction is not claimed) (\lean{queued\_eventref\_leaves}); a committed native intent is dispatched
+(\lean{intent\_eventually\_dispatched}); on agent-system runs, an undeclared message leaves the agent's queue under the engine default (\lean{undeclared\_message\_leaves}); on agent-system runs, an undeclared message leaves the agent's queue under the engine default (\lean{undeclared\_message\_leaves}). The engine's alternation of transition and handler starves neither: whenever
 one is ready at two consecutive scheduling points, it runs at one of them, whatever arrives
 (\lean{alternation\_no\_starvation}, \lean{alternation\_no\_starvation\_handler}).
 \end{theorem}
@@ -274,7 +279,7 @@ Without any extra primitive:
         (\lean{request\_response});
   \item \emph{asynchronous waiting and joining}: waiting for one result or for several is an ordinary transition, which
         rests while a result is missing and resumes, consuming the results, once they are Ready (\lean{await\_rests},
-        \lean{await\_resumes}, \lean{awaitAll\_rests}, \lean{awaitAll\_resumes}).
+        \lean{await\_resumes}, \lean{awaitAll\_rests}, \lean{awaitAll\_resumes}); with distinct results, the consumes it proposes are valid together (\lean{consumes\_valid}).
 \end{itemize}
 \end{theorem}
 
@@ -302,7 +307,7 @@ another takes the lease, commits by compare-and-swap and the intent is dispatche
 (\lean{arrival\_keeps\_evaluation\_run}); the agent is killed in between and the evaluation aborts
 (\lean{stale\_abort\_run}).
 
-\paragraph{Mutations.} \lean{mutations-model.sh} plants 39 single-rule weakenings. In the execution model (23):
+\paragraph{Mutations.} \lean{mutations-model.sh} plants 41 single-rule weakenings. In the execution model (23):
 dropped EffectRefs, pairs left open, copied EventRefs, missing completions, wrong recorded outcomes, dropped values,
 removed authority checks (ask, send, forward, emit, grant, KILL), finishes with work open, arbitrary lifecycle moves,
 missing revocation, spawns by ended requesters. In the agent and runtime layers (11): an agent acting as an outside
@@ -312,7 +317,7 @@ and a pending proposal committed on another revision or view. In the concurrent 
 without compare-and-swap, a non-idempotent provider, dispatch of an uncommitted intent, a reflection that leaves the
 completion queued, a scheduler without alternation. A mutant counts as \emph{caught} only if its rules still
 build and a \emph{theorem} then fails; one caught only by a concrete run is reported separately, and one whose own
-definition no longer builds is invalid. All 39 are caught by a proof. The TLA$^+$ model has its own 13 planted engine
+definition no longer builds is invalid. All 41 are caught by a proof. The TLA$^+$ model has its own 13 planted engine
 bugs (no compare-and-swap, a non-idempotent provider, dispatch before commit, intents outside the commit, no
 transactional outbox, KILL without revocation, unfenced late reports, a handler taking a missing message, an unfair
 provider, unfair reflection, an end that keeps messages, no alternation, a reflection that does not move the view

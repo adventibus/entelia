@@ -142,9 +142,12 @@ mutate "commit: a resting transition commits" $A \
 mutate "default: invents a success" $A \
   $'EngineDefault P x a ⟨a.sys.doResolveQ (.exec x) e u .failed, a.ctx, a.rev⟩' \
   $'EngineDefault P x a ⟨a.sys.doResolveQ (.exec x) e u .ok, a.ctx, a.rev⟩'
-mutate "engine handling: a request that may wait" $A \
-  $'(∀ r ∈ (P.Phi e v).2, allowedH r = true) →\n      (a.sys.doAdmit' \
-  $'True →\n      (a.sys.doAdmit'
+mutate "engine handling leaves its failed send to the transition" $A \
+  $'            else (σ.doFail (.exec x)).doConsume (.exec x) (σ.fresh (.exec x)))' \
+  $'            else σ.doFail (.exec x))'
+mutate "engine handling leaves a failed forward to the transition" $A \
+  $'some (if σ.receives t = true then σ.doForward (.exec x) u t else σ.doResolve (.exec x) u .failed none)' \
+  $'some (if σ.receives t = true then σ.doForward (.exec x) u t else σ.doFail (.exec x))'
 mutate "engine handling: S not restored" $A \
   $'({ r.1 with s := v.ctx.s }, r.2.1)' \
   $'(r.1, r.2.1)'
@@ -155,9 +158,12 @@ mutate "pending: commits on another view" Durability.lean \
   $'pd.rev = a.rev pd.x ∧ a.view pd.x = some pd.view ∧ Commit P pd.x a a\'' \
   $'pd.rev = a.rev pd.x ∧ True ∧ Commit P pd.x a a\''
 # --- the concurrent engine (T5) and liveness (T7)
-mutate "concurrent commit without compare-and-swap" Concurrent.lean \
-  $'c.Holds i → (c.workers i).job = some (x, v) → c.store.view x = some v → Commit P x c.store a\' →' \
-  $'c.Holds i → (c.workers i).job = some (x, v) → True → Commit P x c.store a\' →'
+mutate "concurrent commit without the view check" Concurrent.lean \
+  $'c.Holds i x → (c.workers i).job = some (x, r, v) → r = c.store.rev x → c.store.view x = some v →' \
+  $'c.Holds i x → (c.workers i).job = some (x, r, v) → r = c.store.rev x → True →'
+mutate "concurrent commit without the revision check (ABA)" Concurrent.lean \
+  $'c.Holds i x → (c.workers i).job = some (x, r, v) → r = c.store.rev x → c.store.view x = some v →' \
+  $'c.Holds i x → (c.workers i).job = some (x, r, v) → True → c.store.view x = some v →'
 mutate "provider not idempotent" Concurrent.lean \
   $'i.life.isEnded = false → c.exec x = 0 →' \
   $'i.life.isEnded = false → True →'

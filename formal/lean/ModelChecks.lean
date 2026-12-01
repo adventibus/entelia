@@ -435,11 +435,11 @@ def cc0 : CS := CState.init
 def cc1 : CS := { cc0 with store := a1 }
 def cc2 : CS := { cc1 with store := a2 }
 def cc3 : CS := { cc2 with store := a3 }
-def cc4 : CS := { cc3 with lease := some (0, cc3.epoch + 1), epoch := cc3.epoch + 1, workers := upd cc3.workers 0 ⟨cc3.epoch + 1, none⟩ }
-def cc5 : CS := { cc4 with workers := upd cc4.workers 0 ⟨(cc4.workers 0).ep, some (ag, v3)⟩ }
-def cc6 : CS := { cc5 with workers := upd cc5.workers 0 ⟨(cc5.workers 0).ep, none⟩, lease := if (cc5.lease.map (·.1)) = some 0 then none else cc5.lease }
-def cc7 : CS := { cc6 with lease := some (1, cc6.epoch + 1), epoch := cc6.epoch + 1, workers := upd cc6.workers 1 ⟨cc6.epoch + 1, none⟩ }
-def cc8 : CS := { cc7 with workers := upd cc7.workers 1 ⟨(cc7.workers 1).ep, some (ag, v3)⟩ }
+def cc4 : CS := { cc3 with lease := upd cc3.lease ag (some (0, cc3.epoch + 1)), epoch := cc3.epoch + 1, workers := upd cc3.workers 0 ⟨cc3.epoch + 1, none⟩ }
+def cc5 : CS := { cc4 with workers := upd cc4.workers 0 ⟨(cc4.workers 0).ep, some (ag, cc4.store.rev ag, v3)⟩ }
+def cc6 : CS := { cc5 with workers := upd cc5.workers 0 ⟨(cc5.workers 0).ep, none⟩, lease := fun y => if ((cc5.lease y).map (·.1)) = some 0 then none else cc5.lease y }
+def cc7 : CS := { cc6 with lease := upd cc6.lease ag (some (1, cc6.epoch + 1)), epoch := cc6.epoch + 1, workers := upd cc6.workers 1 ⟨cc6.epoch + 1, none⟩ }
+def cc8 : CS := { cc7 with workers := upd cc7.workers 1 ⟨(cc7.workers 1).ep, some (ag, cc7.store.rev ag, v3)⟩ }
 def cc9 : CS := { cc8 with store := a4, workers := upd cc8.workers 1 ⟨(cc8.workers 1).ep, none⟩ }
 def cc10 : CS := { cc9 with exec := upd cc9.exec wk (cc9.exec wk + 1) }
 
@@ -450,14 +450,14 @@ theorem cc3_reach : CReach prog CState.init cc3 :=
     (CStep.store cc2 a3 (AgentStep.internal _ _ (Internal.start a2 ag ⟨_, rfl, rfl⟩ rfl)))
 
 theorem cc5_reach : CReach prog CState.init cc5 :=
-  CReach.tail (CReach.tail cc3_reach (CStep.acquire cc3 0 rfl)) (CStep.begin cc4 0 ag v3 rfl rfl a3_view)
+  CReach.tail (CReach.tail cc3_reach (CStep.acquire cc3 0 ag rfl)) (CStep.begin cc4 0 ag v3 rfl rfl a3_view)
 
 theorem conc_run : CReach prog CState.init cc10 := by
   have r6 : CReach prog CState.init cc6 := CReach.tail cc5_reach (CStep.crash cc5 0)           -- worker 0 crashes
-  have r7 : CReach prog CState.init cc7 := CReach.tail r6 (CStep.acquire cc6 1 rfl)
+  have r7 : CReach prog CState.init cc7 := CReach.tail r6 (CStep.acquire cc6 1 ag rfl)
   have r8 : CReach prog CState.init cc8 := CReach.tail r7 (CStep.begin cc7 1 ag v3 rfl rfl a3_view)
   have r9 : CReach prog CState.init cc9 := CReach.tail r8
-    (CStep.commit cc8 cc9 1 ag v3 (CCommit.mk a4 rfl rfl a3_view commit_a4))
+    (CStep.commit cc8 cc9 1 ag 0 v3 (CCommit.mk a4 rfl rfl rfl a3_view commit_a4))
   exact CReach.tail r9 (CStep.dispatch cc9 wk ⟨.native, .active, true⟩ rfl rfl rfl rfl)
 
 /-- The concurrent run is valid and safe, and the worker's intent ran once. -/
@@ -475,8 +475,8 @@ theorem mA_view : mA.view ag = some v3 := rfl
 theorem arrival_keeps_evaluation_run : CReach prog CState.init cm7 := by
   have r6 : CReach prog CState.init cm6 := CReach.tail cc5_reach (CStep.store cc5 _ (AgentStep.actor a3 usr 1 _
     ⟨notAgent_user _ 0, rfl, ActorStep.send s2 A .message (some 5) .msg (Or.inl ⟨rfl, rfl⟩) rfl rfl rfl⟩))
-  exact CReach.tail r6 (CStep.commit cm6 cm7 0 ag v3
-    (CCommit.mk a4' rfl rfl mA_view (Commit.mk mA v3 _ ⟨_, rfl, rfl⟩ rfl mA_view v3_not_rest (Or.inr rfl) rfl)))
+  exact CReach.tail r6 (CStep.commit cm6 cm7 0 ag 0 v3
+    (CCommit.mk a4' rfl rfl rfl mA_view (Commit.mk mA v3 _ ⟨_, rfl, rfl⟩ rfl mA_view v3_not_rest (Or.inr rfl) rfl)))
 
 /-- The agent is killed between evaluation and commit: its view changed, so the evaluation aborts. -/
 def mK : AS := ⟨s2.closeSubtree ag .cancelled, a3.ctx, a3.rev⟩
@@ -490,6 +490,6 @@ theorem mK_view_changed : mK.view ag ≠ some v3 := by
 theorem stale_abort_run : CReach prog CState.init ck7 := by
   have r6 : CReach prog CState.init ck6 := CReach.tail cc5_reach (CStep.store cc5 _ (AgentStep.actor a3 usr 1 _
     ⟨notAgent_user _ 0, rfl, ActorStep.kill s2 ag rfl rfl rfl⟩))
-  exact CReach.tail r6 (CStep.abort ck6 0 ag v3 rfl (Or.inr mK_view_changed))
+  exact CReach.tail r6 (CStep.abort ck6 0 ag 0 v3 rfl (Or.inr (Or.inr mK_view_changed)))
 
 end Entelia.ModelChecks

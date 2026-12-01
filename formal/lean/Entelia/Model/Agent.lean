@@ -290,6 +290,12 @@ theorem ready (h : Chain x σ σ') (hi : Inv σ) {q : Principal} (hq : q ≠ .ex
     · exact Or.inr (hc.ended (inv_step hi hs.step) h1)
     · exact absurd h1 hq
 
+theorem keepMsg (h : Chain x σ σ') (hi : Inv σ) {q : Principal} (hq : q ≠ .exec x) : KeepMsg σ σ' q := by
+  induction h with
+  | nil => exact KeepMsg.of_box rfl
+  | cons hs hc ih =>
+    exact (hs.keepMsg hi hq).trans (ih (inv_step hi hs.step)) (fun he => hc.ended (inv_step hi hs.step) he)
+
 end Chain
 
 /-- **Batch soundness.** An accepted batch is a run of execution steps. -/
@@ -395,6 +401,287 @@ theorem applyReqs_allowed_keep {σ σ' : Sys V} {x : ExecId} {rs : List (Req V)}
     obtain ⟨σ1, h1, h2⟩ := h
     exact (applyReq_allowed_keep (hr r (List.mem_cons_self ..)) h1).trans
       (ih (fun r' hr' => hr r' (List.mem_cons_of_mem _ hr')) h2)
+
+/-! ## Engine handling's own requests: the engine settles their failures -/
+
+namespace Sys
+
+/-- The engine validates a request made by engine handling for agent `x`. Engine handling may only send (while the agent
+    is Active), forward, resolve and notify, and it settles the failure of its own effects itself: a forward to a target
+    that no longer receives resolves the EventRef as Failed; a send that cannot be registered finishes its own Failed
+    pair at once; a notification to an owner that no longer receives is dropped. So engine handling never leaves a
+    Ready result for the transition to clean up. -/
+def applyReqE (σ : Sys V) (x : ExecId) : Req V → Option (Sys V)
+  | .send t k body r =>
+    if validKR k r = true ∧ σ.active (.exec x) = true ∧ σ.can (.exec x) t r = true then
+      some (if σ.receives t = true then σ.doSend (.exec x) t k body
+            else (σ.doFail (.exec x)).doConsume (.exec x) (σ.fresh (.exec x)))
+    else none
+  | .forward u t =>
+    match σ.box (.exec x) with
+    | some b =>
+      if σ.receives (.exec x) = true ∧ u ∈ b.pin ∧ σ.can (.exec x) t .msg = true then
+        some (if σ.receives t = true then σ.doForward (.exec x) u t else σ.doResolve (.exec x) u .failed none)
+      else none
+    | none => none
+  | .resolve u o body =>
+    match σ.box (.exec x) with
+    | some b => if σ.receives (.exec x) = true ∧ u ∈ b.pin then some (σ.doResolve (.exec x) u o body) else none
+    | none => none
+  | .emit u body =>
+    match σ.box (.exec x) with
+    | some b =>
+      if σ.receives (.exec x) = true ∧ (u ∈ b.pin ∨ σ.ownRef x u) then
+        some (if σ.receives u.owner = true then σ.doEmit (.exec x) u body else σ)
+      else none
+    | none => none
+  | _ => none
+
+def applyReqsE (σ : Sys V) (x : ExecId) : List (Req V) → Option (Sys V)
+  | [] => some σ
+  | r :: rs => (σ.applyReqE x r).bind (fun σ1 => σ1.applyReqsE x rs)
+
+end Sys
+
+theorem active_computing {σ : Sys V} {p : Principal} (h : σ.active p = true) : σ.computing p = true := by
+  unfold Sys.active at h; unfold Sys.computing
+  cases hn : σ.node p with
+  | none => rw [hn] at h; cases h
+  | some nd =>
+    rw [hn] at h; simp only at h ⊢
+    cases hx : nd.x with
+    | none => rfl
+    | some i => rw [hx] at h; simp only at h; cases hl : i.life <;> simp_all
+
+theorem doFail_ready (σ : Sys V) (p : Principal) {b : Box V} (hb : σ.box p = some b) :
+    ∃ b', (σ.doFail p).box p = some b' ∧ (σ.fresh p, EStat.ready .failed none) ∈ b'.pout :=
+  ⟨{ b with pout := b.pout ++ [(σ.fresh p, .ready .failed none)] }, by simp [Sys.doFail, Sys.addOut_eq, hb], by simp⟩
+
+theorem doFail_computing (σ : Sys V) (p q : Principal) : (σ.doFail p).computing q = σ.computing q := by
+  show (σ.addOut p (σ.fresh p) (.ready .failed none)).computing q = σ.computing q
+  rw [Sys.addOut_eq, Sys.computing_modBox]
+
+/-- Every request engine handling makes is a run of actor steps of the agent. -/
+theorem applyReqE_chain {σ σ' : Sys V} {x : ExecId} {r : Req V} (h : σ.applyReqE x r = some σ') : Chain x σ σ' := by
+  cases r with
+  | send t k body r =>
+    simp only [Sys.applyReqE] at h; split at h
+    · next hg =>
+      cases h; split
+      · exact Chain.cons (ActorStep.send σ t k body r (validKR_spec hg.1) hg.2.1 hg.2.2 (by assumption)) (Chain.nil _)
+      · obtain ⟨bp, hbp⟩ := Option.isSome_iff_exists.mp (box_isSome_of_active hg.2.1)
+        obtain ⟨b', hb', hx⟩ := doFail_ready σ (.exec x) hbp
+        exact Chain.cons (ActorStep.sendFail σ t r hg.2.1 hg.2.2 (by simpa using (by assumption : ¬ σ.receives t = true)))
+          (Chain.cons (ActorStep.consume _ _ .failed none b' (by rw [doFail_computing]; exact active_computing hg.2.1)
+            hb' hx) (Chain.nil _))
+    · cases h
+  | forward u t =>
+    simp only [Sys.applyReqE] at h; split at h
+    · next b hb =>
+      split at h
+      · next hg =>
+        cases h; split
+        · exact Chain.cons (ActorStep.forward σ u t b hg.1 hb hg.2.1 hg.2.2 (by assumption)) (Chain.nil _)
+        · exact Chain.cons (ActorStep.resolve σ u .failed none b hg.1 hb hg.2.1) (Chain.nil _)
+      · cases h
+    · cases h
+  | resolve u o body =>
+    simp only [Sys.applyReqE] at h; split at h
+    · next b hb =>
+      split at h
+      · next hg => cases h; exact Chain.cons (ActorStep.resolve σ u o body b hg.1 hb hg.2) (Chain.nil _)
+      · cases h
+    · cases h
+  | emit u body =>
+    simp only [Sys.applyReqE] at h; split at h
+    · next b hb =>
+      split at h
+      · next hg =>
+        cases h; split
+        · refine Chain.cons (ActorStep.emit σ u body b hg.1 hb ?_ (by assumption)) (Chain.nil _)
+          rcases hg.2 with hu | ⟨i, hi, ho, hc⟩
+          · exact Or.inl hu
+          · exact Or.inr ⟨x, i, rfl, hi, ho, hc⟩
+        · exact Chain.nil _
+      · cases h
+    · cases h
+  | _ => simp [Sys.applyReqE] at h
+
+theorem applyReqsE_chain {σ σ' : Sys V} {x : ExecId} {rs : List (Req V)} (h : σ.applyReqsE x rs = some σ') :
+    Chain x σ σ' := by
+  induction rs generalizing σ with
+  | nil => simp [Sys.applyReqsE] at h; subst h; exact Chain.nil _
+  | cons r rs ih =>
+    simp only [Sys.applyReqsE, Option.bind_eq_some_iff] at h
+    obtain ⟨σ1, h1, h2⟩ := h
+    have c1 := applyReqE_chain h1
+    clear h1
+    induction c1 with
+    | nil => exact ih h2
+    | cons hs _ ihc => exact Chain.cons hs (ihc h2)
+
+/-- No Ready result appears at `q` that was not there before. -/
+def NoNewReady (σ σ' : Sys V) (q : Principal) : Prop := ∀ w o v, HasReady σ' q w o v → HasReady σ q w o v
+
+theorem NoNewReady.trans {σ1 σ2 σ3 : Sys V} {q : Principal} (h1 : NoNewReady σ1 σ2 q) (h2 : NoNewReady σ2 σ3 q) :
+    NoNewReady σ1 σ3 q := fun w o v h => h1 w o v (h2 w o v h)
+
+theorem nnr_of_box {σ σ' : Sys V} {q : Principal} (hb : σ'.box = σ.box) : NoNewReady σ σ' q := by
+  intro w o v ⟨b, h, hx⟩; exact ⟨b, by rw [← hb]; exact h, hx⟩
+
+theorem nnr_modBox (σ : Sys V) (p q : Principal) (f : Box V → Box V)
+    (hf : ∀ b, ∀ y ∈ (f b).pout, y.2.isLive = false → y ∈ b.pout) : NoNewReady σ (σ.modBox p f) q := by
+  intro w o v ⟨b', hb', hx⟩
+  rw [Sys.box_modBox] at hb'; split at hb'
+  · next e => subst e; obtain ⟨b, h0, rfl⟩ := Option.map_eq_some_iff.mp hb'; exact ⟨b, h0, hf b _ hx rfl⟩
+  · exact ⟨b', hb', hx⟩
+
+theorem nnr_same (σ : Sys V) (p q : Principal) (f : Box V → Box V) (hf : ∀ b, (f b).pout = b.pout) :
+    NoNewReady σ (σ.modBox p f) q := nnr_modBox σ p q f (fun b y hy _ => by rw [hf b] at hy; exact hy)
+
+theorem nnr_complete (σ : Sys V) (u : IxId) (o : Outcome) (s : Principal) (b : Option V) (q : Principal) :
+    NoNewReady σ (σ.complete u o s b) q := by
+  unfold Sys.complete; split
+  · rw [Sys.enq_eq]; exact nnr_same σ _ q _ (fun _ => rfl)
+  · exact nnr_of_box rfl
+
+theorem nnr_addOutLive (σ : Sys V) (p q : Principal) (w : IxId) (d : Option V) :
+    NoNewReady σ (σ.addOut p w (.live d)) q := by
+  rw [Sys.addOut_eq]
+  refine nnr_modBox σ p q _ (fun b y hy hl => ?_)
+  rcases List.mem_append.mp hy with hy | hy
+  · exact hy
+  · simp at hy; subst hy; simp [EStat.isLive] at hl
+
+/-- **Engine handling leaves no Ready result for the transition.** Every request engine handling makes adds no Ready
+    result to the agent's references (a failed send's own pair is finished in the same commit). -/
+theorem applyReqE_noNewReady {σ σ' : Sys V} {x : ExecId} {r : Req V} (h : σ.applyReqE x r = some σ') :
+    NoNewReady σ σ' (.exec x) := by
+  cases r with
+  | send t k body r =>
+    simp only [Sys.applyReqE] at h; split at h
+    · cases h; split
+      · unfold Sys.doSend
+        exact ((nnr_same σ t _ (fun b => { b with inbox := b.inbox ++ [σ.msgEv k (.exec x) none none body] })
+          (fun _ => rfl)).trans (nnr_of_box rfl))
+      · intro w o v ⟨b', hb', hx⟩
+        unfold Sys.doConsume at hb'
+        simp only [Sys.box_markFin, Sys.box_modBox, if_pos rfl] at hb'
+        obtain ⟨b1, hb1, rfl⟩ := Option.map_eq_some_iff.mp hb'
+        obtain ⟨hx1, hne⟩ := List.mem_filter.mp hx
+        simp [Sys.doFail, Sys.addOut_eq] at hb1
+        obtain ⟨b0, hb0, rfl⟩ := hb1
+        rcases List.mem_append.mp hx1 with h0 | h0
+        · exact ⟨b0, hb0, h0⟩
+        · simp at h0; obtain ⟨rfl, -⟩ := h0; simp at hne
+    · cases h
+  | forward u t =>
+    simp only [Sys.applyReqE] at h; split at h
+    · split at h
+      · cases h; split
+        · unfold Sys.doForward
+          exact ((nnr_same σ _ _ (fun b => { b with pin := b.pin.erase u }) (fun _ => rfl)).trans
+            (nnr_same _ t _ (fun b => { b with inbox := b.inbox ++ [σ.msgEv .message (.exec x) none (some u) none] })
+              (fun _ => rfl))).trans (nnr_of_box rfl)
+        · unfold Sys.doResolve
+          exact ((nnr_same σ _ _ (fun b => { b with pin := b.pin.erase u }) (fun _ => rfl)).trans
+            (nnr_complete _ u .failed _ none _)).trans (nnr_of_box rfl)
+      · cases h
+    · cases h
+  | resolve u o body =>
+    simp only [Sys.applyReqE] at h; split at h
+    · split at h
+      · cases h; unfold Sys.doResolve
+        exact ((nnr_same σ _ _ (fun b => { b with pin := b.pin.erase u }) (fun _ => rfl)).trans
+          (nnr_complete _ u o _ body _)).trans (nnr_of_box rfl)
+      · cases h
+    · cases h
+  | emit u body =>
+    simp only [Sys.applyReqE] at h; split at h
+    · split at h
+      · cases h; split
+        · unfold Sys.doEmit
+          exact (nnr_same σ u.owner _ (fun b => { b with inbox := b.inbox ++ [σ.msgEv .observation (.exec x) (some u) none body] })
+            (fun _ => rfl)).trans (nnr_of_box rfl)
+        · exact nnr_of_box rfl
+      · cases h
+    · cases h
+  | _ => simp [Sys.applyReqE] at h
+
+theorem applyReqsE_noNewReady {σ σ' : Sys V} {x : ExecId} {rs : List (Req V)} (h : σ.applyReqsE x rs = some σ') :
+    NoNewReady σ σ' (.exec x) := by
+  induction rs generalizing σ with
+  | nil => simp [Sys.applyReqsE] at h; subst h; exact fun _ _ _ h => h
+  | cons r rs ih =>
+    simp only [Sys.applyReqsE, Option.bind_eq_some_iff] at h
+    obtain ⟨σ1, h1, h2⟩ := h
+    exact (applyReqE_noNewReady h1).trans (ih h2)
+
+/-- Engine handling keeps the agent's existing Ready results (the only one it removes is its own new Failed pair). -/
+theorem applyReqE_keep {σ σ' : Sys V} (hi : Inv σ) {x : ExecId} {r : Req V} (h : σ.applyReqE x r = some σ') :
+    KeepReady σ σ' := by
+  have viaChain : ∀ q w o v, HasReady σ q w o v → q ≠ .exec x → HasReady σ' q w o v ∨ EndedAt σ' q := fun q w o v hr hq =>
+    (applyReqE_chain h).ready hi hq hr
+  intro q w o v hr
+  cases r with
+  | send t k body r =>
+    simp only [Sys.applyReqE] at h; split at h
+    · cases h; split
+      · exact (KeepReady.sameOut σ t (fun b => { b with inbox := b.inbox ++ [σ.msgEv k (.exec x) none none body] })
+          (fun _ => rfl) |>.trans (KeepReady.of_box rfl)) q w o v hr
+      · obtain ⟨b, hb, hx⟩ := hr
+        have hborn := hi.pout_born hb hx
+        have hne : w ≠ σ.fresh (.exec x) := fun e => fresh_unborn (σ := σ) (.exec x) (by rw [← e]; exact hborn)
+        have h1 := keep_fail σ (.exec x) q w o v ⟨b, hb, hx⟩
+        obtain ⟨b1, hb1, hx1⟩ := h1
+        by_cases e : q = .exec x
+        · subst e
+          refine ⟨{ b1 with pout := b1.pout.filter (fun y => y.1 != σ.fresh (.exec x)) }, ?_,
+            List.mem_filter.mpr ⟨hx1, by simp only [bne_iff_ne, ne_eq]; exact hne⟩⟩
+          unfold Sys.doConsume; rw [Sys.box_markFin, Sys.box_modBox, if_pos rfl, hb1]; rfl
+        · exact ⟨b1, by unfold Sys.doConsume; rw [Sys.box_markFin, Sys.box_modBox, if_neg e]; exact hb1, hx1⟩
+    · cases h
+  | forward u t =>
+    simp only [Sys.applyReqE] at h; split at h
+    · split at h
+      · cases h; split
+        · unfold Sys.doForward
+          exact (((KeepReady.sameOut σ _ (fun b => { b with pin := b.pin.erase u }) (fun _ => rfl)).trans
+            (KeepReady.sameOut _ t (fun b => { b with inbox := b.inbox ++ [σ.msgEv .message (.exec x) none (some u) none] })
+              (fun _ => rfl))).trans (KeepReady.of_box rfl)) q w o v hr
+        · unfold Sys.doResolve
+          exact (((KeepReady.sameOut σ _ (fun b => { b with pin := b.pin.erase u }) (fun _ => rfl)).trans
+            (KeepReady.complete _ u .failed _ none)).trans (KeepReady.of_box rfl)) q w o v hr
+      · cases h
+    · cases h
+  | resolve u o' body =>
+    simp only [Sys.applyReqE] at h; split at h
+    · split at h
+      · cases h; unfold Sys.doResolve
+        exact (((KeepReady.sameOut σ _ (fun b => { b with pin := b.pin.erase u }) (fun _ => rfl)).trans
+          (KeepReady.complete _ u o' _ body)).trans (KeepReady.of_box rfl)) q w o v hr
+      · cases h
+    · cases h
+  | emit u body =>
+    simp only [Sys.applyReqE] at h; split at h
+    · split at h
+      · cases h; split
+        · unfold Sys.doEmit
+          exact ((KeepReady.sameOut σ u.owner (fun b => { b with inbox := b.inbox ++ [σ.msgEv .observation (.exec x) (some u) none body] })
+            (fun _ => rfl)).trans (KeepReady.of_box rfl)) q w o v hr
+        · exact hr
+      · cases h
+    · cases h
+  | _ => simp [Sys.applyReqE] at h
+
+theorem applyReqsE_keep {σ σ' : Sys V} (hi : Inv σ) {x : ExecId} {rs : List (Req V)} (h : σ.applyReqsE x rs = some σ') :
+    KeepReady σ σ' := by
+  induction rs generalizing σ with
+  | nil => simp [Sys.applyReqsE] at h; subst h; exact fun _ _ _ _ h => h
+  | cons r rs ih =>
+    simp only [Sys.applyReqsE, Option.bind_eq_some_iff] at h
+    obtain ⟨σ1, h1, h2⟩ := h
+    exact (applyReqE_keep hi h1).trans (ih (inv_reach (applyReqE_chain h1).reach hi) h2)
 
 /-! ## Agent programs -/
 
@@ -572,7 +859,7 @@ inductive EngineHandle (P : Program V S D) (x : ExecId) : AState V S D → AStat
       isAgent a.sys x → a.view x = some v → P.declared e = false → P.engineHandled e = true →
       a.sys.receives (.exec x) = true → a.sys.box (.exec x) = some b → e ∈ b.inbox → e.kind = .message →
       (∀ r ∈ (P.Phi e v).2, allowedH r = true) →
-      (a.sys.doAdmit (.exec x) e).applyReqs x (P.Phi e v).2 = some σ' →
+      (a.sys.doAdmit (.exec x) e).applyReqsE x (P.Phi e v).2 = some σ' →
       EngineHandle P x a ⟨σ', upd a.ctx x (some (P.Phi e v).1), a.rev⟩
 
 /-- **The engine's default** for a business message the agent neither declares nor gives to engine handling: one
@@ -647,7 +934,7 @@ theorem Internal.reach {P : Program V S D} {a a' : AState V S D} (h : Internal P
       exact Reach.tail (Reach.refl _) (Step.admit _ _ e b (receives_of_active hp) hb he hk)
   | engineHandle x _ _ hh =>
     cases hh with
-    | mk v e b σ' _ _ _ _ hr hb he hk _ h => exact Reach.head (Step.admit _ _ e b hr hb he hk) (applyReqs_reach h)
+    | mk v e b σ' _ _ _ _ hr hb he hk _ h => exact Reach.head (Step.admit _ _ e b hr hb he hk) (applyReqsE_chain h).reach
   | engineDefault x _ _ hd => exact hd.reach
 
 /-- **Refinement.** Every agent step is a run of execution steps on the projection. -/
@@ -805,7 +1092,7 @@ theorem agent_effect_requires_transition {P : Program V S D} {a a' : AState V S 
       · subst e; exact Or.inr (Or.inl hh)
       · exfalso; apply hc
         cases hh with
-        | mk v ev b σ' _ _ _ _ _ _ _ _ _ hr => rw [(applyReqs_chain hr).ctr_other (exec_ne e), doAdmit_ctr]
+        | mk v ev b σ' _ _ _ _ _ _ _ _ _ hr => rw [(applyReqsE_chain hr).ctr_other (exec_ne e), doAdmit_ctr]
     | engineDefault y _ _ hd =>
       by_cases e : y = x
       · subst e; exact Or.inr (Or.inr hd)
@@ -849,7 +1136,7 @@ theorem agent_input_requires_handler {P : Program V S D} {a a' : AState V S D} (
       · cases hh with
         | mk v ev b σ' _ _ _ _ _ _ _ _ _ hr =>
           obtain ⟨b', hb', h'⟩ := hu'
-          obtain ⟨b1, hb1, h1⟩ := (applyReqs_chain hr).pinSub _ b' hb' u h'
+          obtain ⟨b1, hb1, h1⟩ := (applyReqsE_chain hr).pinSub _ b' hb' u h'
           exact (hu ⟨b1, doAdmit_pin _ _ _ ev (exec_ne e) hb1, h1⟩).elim
     | engineDefault y _ _ hd =>
       exfalso; apply no
@@ -896,10 +1183,10 @@ theorem agent_consume_requires_transition {P : Program V S D} {a a' : AState V S
       cases hh with
       | mk v' ev b σ' _ _ _ _ hrc hb hev hk hall hrq =>
         have hr1 := keep_admit a.sys (.exec y) ev _ _ _ _ hr
+        have hi1 : Inv (a.sys.doAdmit (.exec y) ev) := inv_step hi (Step.admit _ _ ev b hrc hb hev hk)
         by_cases e : y = x
-        · subst e; exact hn (applyReqs_allowed_keep hall hrq _ _ _ _ hr1)
-        · have hi1 : Inv (a.sys.doAdmit (.exec y) ev) := inv_step hi (Step.admit _ _ ev b hrc hb hev hk)
-          rcases (applyReqs_chain hrq).ready hi1 (exec_ne e) hr1 with h1 | h1
+        · subst e; exact hn (applyReqsE_keep hi1 hrq _ _ _ _ hr1)
+        · rcases (applyReqsE_chain hrq).ready hi1 (exec_ne e) hr1 with h1 | h1
           · exact hn h1
           · exact he h1
     | engineDefault y _ _ hd =>
@@ -1019,7 +1306,7 @@ theorem agent_message_requires_handler {P : Program V S D} {a a' : AState V S D}
         | mk v e0 b0 σ' _ _ _ _ hrc hb0 he0 hk0 _ hr =>
           have hi1 : Inv (a.sys.doAdmit (.exec y) e0) := inv_step hi (Step.admit _ _ e0 b0 hrc hb0 he0 hk0)
           exact (no ((KeepMsg.other _ _ (fun b => { b with inbox := b.take e0, pin := b.pin ++ e0.ref.toList })
-            (exec_ne eq)).trans (applyReqs_keepMsg hi1 hr _) (fun he' => (applyReqs_chain hr).ended hi1 he'))).elim
+            (exec_ne eq)).trans ((applyReqsE_chain hr).keepMsg hi1 (exec_ne eq)) (fun he' => (applyReqsE_chain hr).ended hi1 he'))).elim
     | engineDefault y _ _ hd =>
       by_cases eq : y = x
       · subst eq; exact Or.inr (Or.inr hd)
@@ -1062,7 +1349,7 @@ theorem AgentStep.ctr_le {P : Program V S D} {a a' : AState V S D} (hs : AgentSt
     | engineHandle y _ _ hh =>
       cases hh with
       | mk v ev b σ' _ _ _ _ _ _ _ _ _ hr =>
-        have := (applyReqs_chain hr).ctr_le q; simp only [doAdmit_ctr] at this; exact this
+        have := (applyReqsE_chain hr).ctr_le q; simp only [doAdmit_ctr] at this; exact this
     | engineDefault y _ _ hd =>
       cases hd with
       | drop => simp [doIgnore_ctr]
@@ -1083,6 +1370,55 @@ theorem retry_creates_nothing {P : Program V S D} {a a' : AState V S D} (hr : AR
     {n : Nat} (hn : n < a.sys.ctr p) : ∀ σ'', ¬ OutsideRequest a'.sys p n σ'' := by
   rintro σ'' ⟨-, e, -⟩
   exact Nat.lt_irrefl n (Nat.lt_of_lt_of_le hn (e ▸ hr.ctr_le p))
+
+/-- **Retried non-creating requests are rejected.** A consume, a KILL or a begin-end that already took effect cannot take
+    effect again: after a consume of `u`, no Ready result of `u` is left to consume; after a KILL of `b`, `b` no longer
+    receives (the KILL guard); after a begin-end, the execution is no longer Active. -/
+theorem consume_not_twice (σ : Sys V) (p : Principal) (u : IxId) (o : Outcome) (v : Option V) :
+    ¬ HasReady (σ.doConsume p u) p u o v := by
+  rintro ⟨b', hb', hx⟩
+  unfold Sys.doConsume at hb'; rw [Sys.box_markFin, Sys.box_modBox, if_pos rfl] at hb'
+  obtain ⟨b, -, rfl⟩ := Option.map_eq_some_iff.mp hb'
+  simp at hx
+
+theorem kill_not_twice (σ : Sys V) (b : ExecId) {i : XInfo} (hi : σ.xi b = some i) :
+    (σ.closeSubtree b .cancelled).receives (.exec b) = false := by
+  obtain ⟨j, hj, he⟩ := close_ends_subtree b .cancelled hi ⟨rfl, List.prefix_refl _⟩
+  cases hr : (σ.closeSubtree b .cancelled).receives (.exec b) with
+  | false => rfl
+  | true =>
+    unfold Sys.xi at hj
+    cases hn : (σ.closeSubtree b .cancelled).node (.exec b) with
+    | none => rw [hn] at hj; cases hj
+    | some nd =>
+      rw [hn] at hj; simp only [Option.bind_some] at hj
+      rw [not_ended_of_receives hr hn hj] at he; cases he
+
+theorem beginEnd_not_twice (σ : Sys V) {x : ExecId} {nd : Node V} {i : XInfo} (o : Outcome) :
+    ∀ j, (σ.doBeginEnd x nd i o).xi x = some j → j.life ≠ .active := by
+  intro j hj; simp [Sys.doBeginEnd, Sys.xi, upd] at hj; subst hj; simp
+
+/-- **`awaitAll` commits.** When an agent computes and every one of `us` (distinct) has a Ready result in its references,
+    the consumes `awaitAll` proposes are all valid together. -/
+theorem consumes_valid {σ : Sys V} {x : ExecId} (hc : σ.computing (.exec x) = true) {b : Box V}
+    (hb : σ.box (.exec x) = some b) {us : List IxId} (hnd : us.Nodup)
+    (hr : ∀ u ∈ us, ∃ o w, (u, EStat.ready o w) ∈ b.pout) : ∃ σ', σ.applyReqs x (us.map .consume) = some σ' := by
+  induction us generalizing σ b with
+  | nil => exact ⟨σ, rfl⟩
+  | cons u us ih =>
+    obtain ⟨o, w, hu⟩ := hr u (List.mem_cons_self ..)
+    have h1 : σ.applyReq x (.consume u) = some (σ.doConsume (.exec x) u) := by
+      simp only [Sys.applyReq, hb]
+      rw [if_pos ⟨hc, (u, .ready o w), hu, rfl, rfl⟩]
+    have hb' : (σ.doConsume (.exec x) u).box (.exec x) = some { b with pout := b.pout.filter (fun y => y.1 != u) } := by
+      unfold Sys.doConsume; rw [Sys.box_markFin, Sys.box_modBox, if_pos rfl, hb]; rfl
+    have hc' : (σ.doConsume (.exec x) u).computing (.exec x) = true := by
+      show (σ.modBox (.exec x) _).computing (.exec x) = true; rw [Sys.computing_modBox]; exact hc
+    obtain ⟨σ', h2⟩ := ih hc' hb' (List.nodup_cons.mp hnd).2 (fun u' hu' => by
+      obtain ⟨o', w', h⟩ := hr u' (List.mem_cons_of_mem _ hu')
+      have hne : u' ≠ u := fun e => (List.nodup_cons.mp hnd).1 (e ▸ hu')
+      exact ⟨o', w', List.mem_filter.mpr ⟨h, by simp [hne]⟩⟩)
+    exact ⟨σ', by simp only [List.map_cons, Sys.applyReqs, h1, Option.bind_some]; exact h2⟩
 
 /-! ## Forwarding keeps the request; native intents are recorded -/
 

@@ -26,13 +26,15 @@ planted mutation of `lean/mutations-model.sh` that a theorem catches. Grades: `P
 | rest is a fixpoint (§10) | `rest_no_commit` | PROVED | commit: a resting transition commits |
 | agent contract (§8) | `transition_deterministic`, `state_follows_graph`, `commit_other`, `ended_no_commit` | PROVED | — |
 | engine handling (§9) | `runH_steps_le`, `Phi_restores`, `engine_handling_contract`; runs in any receiving state | PROVED | engine handling: a request that may wait; S not restored |
+| engine handling settles its own failures (§9) | `applyReqE`, `applyReqsE_noNewReady`, `applyReqsE_keep` | PROVED | engine handling leaves a failed send / forward to the transition |
+| retried SDK calls (§2) | `retry_creates_nothing`, `consume_not_twice`, `kill_not_twice`, `beginEnd_not_twice` | PROVED | outside request: id not checked |
 | engine defaults (§9) | `default_never_invents_success`, `forwardQ_keeps_request` | PROVED | default: invents a success |
 | idempotent request ids (§2) | `retry_creates_nothing` | PROVED | outside request: id not checked |
 | native intent recorded (§3) | `spawn_records_intent`, `intent_stable` | PROVED | — |
 | recovery over an abstract store (§7, T6) | `runtime_refines`, `recovery_preserves_validity`, `pending_commits_its_proposal`, `stale_after_commit`, `crash_transparent` | PROVED | commit: revision not moved; pending: commits on another revision / view |
 | waiting, conditional enabledness (§10, T7 Lean part) | `completion_reflectable`, `queued_resolvable`, `deferred_event_nonblocking`, `protocolIdle_no_pending`, `engine_idle_only_deferred` | PROVED | — |
-| durable concurrent refinement (T5), every size | `concurrent_refines`, `concurrent_validity`, `commit_is_evaluated`, `stale_view_never_commits`, `dispatch_committed`, `dispatch_at_most_once` | PROVED | concurrent commit without CAS; provider not idempotent; dispatch of an uncommitted intent |
+| durable concurrent refinement (T5), every size | `concurrent_refines`, `concurrent_validity`, `commit_is_evaluated`, `stale_view_never_commits`, `concurrent_no_aba`, `independent_commit_keeps_view`, `dispatch_committed`, `dispatch_at_most_once` | PROVED | concurrent commit without CAS; provider not idempotent; dispatch of an uncommitted intent |
 | durable concurrent refinement (T5), lower level | TLA⁺ `Refines`, `DispatchCommitted`, `OutboxCommitted`, `AtMostOnce`, `EndedClosed`, `FencedAfterEnd` | MODEL_CHECKED | no CAS; non-idempotent provider; dispatch before commit; intents outside the commit; KILL without revocation; unfenced late report; handler takes a missing message |
-| fair progress (T7), every size | `wf_leads_to`, `completion_eventually_reflected`, `eventref_eventually_settled`, `intent_eventually_dispatched`, `alternation_no_starvation` | PROVED (under weak fairness) | reflect leaves the completion queued; scheduler without alternation |
+| fair progress (T7), every size | `wf_leads_to`, `completion_eventually_reflected`, `queued_eventref_leaves`, `intent_eventually_dispatched`, `alternation_no_starvation` | PROVED (under weak fairness) | reflect leaves the completion queued; scheduler without alternation |
 | fair progress (T7), lower level | TLA⁺ `RequestsExecuted`, `Reflected`, `EventsHandled`, `Completes` | MODEL_CHECKED | unfair provider; unfair reflection; no transactional outbox; end keeps messages; no alternation |
 | expressiveness (T8) | `message_passing`, `dynamic_spawn`, `request_response`, `await_rests` / `await_resumes`, `awaitAll_rests` / `awaitAll_resumes` | PROVED | — |

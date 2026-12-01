@@ -8,7 +8,7 @@ module
   (and finitely many interruptions, which a run need not have at all), the theorems below show:
   * a completion queued at a receiving principal is eventually reflected (or its principal ends, or it is otherwise
     taken) — `completion_eventually_reflected`;
-  * an EventRef queued at a receiving principal is eventually settled — `eventref_eventually_settled`;
+  * an EventRef queued at a receiving principal eventually leaves that queue — `queued_eventref_leaves`;
   * a committed native intent is eventually dispatched (or its execution ends) — `intent_eventually_dispatched`;
   * the engine's alternation of transition and handler: whenever a transition is ready at two consecutive scheduling
     points, it runs at one of them, however many messages arrive — `alternation_no_starvation`.
@@ -100,10 +100,10 @@ theorem completion_eventually_reflected {r : Nat → Sys V} (hr : IsRun r) (h0 :
   · exact completion_reflectable (global_validity_full (run_reach hr h0 m)).inv hp hb he hk
   · rw [ht] at hq; exact not_queued_after_take _ p e _ (fun _ => rfl) hq
 
-/-- **EventRefs are settled.** Under weak fairness of the engine settling a queued message `e` carrying an EventRef at
-    `p` (resolving it from the queue — its default when nothing else takes it), such a message does not stay queued
-    for ever at a receiving principal. -/
-theorem eventref_eventually_settled {r : Nat → Sys V} (p : Principal) (e : Event V) (u : IxId)
+/-- **A queued EventRef leaves the queue.** Under weak fairness of the engine resolving a queued message `e` carrying an
+    EventRef at `p`, such a message does not stay queued at a receiving `p` for ever: it is resolved, forwarded or taken
+    in. (That every interaction is finally resolved is deliberately not claimed: a holder may keep an EventRef.) -/
+theorem queued_eventref_leaves {r : Nat → Sys V} (p : Principal) (e : Event V) (u : IxId)
     (hk : e.kind = .message) (hu : e.ref = some u) (o : Outcome)
     (hwf : WeakFair r (fun σ => Step σ (σ.doResolveQ p e u o)) (fun σ σ' => σ' = σ.doResolveQ p e u o)) (n : Nat) :
     ∃ m, n ≤ m ∧ ¬ (Queued (r m) p e ∧ (r m).receives p = true) := by
@@ -172,5 +172,45 @@ theorem alternation_no_starvation_handler (turn0 : Bool) (canT canH : Nat → Bo
       rw [h1] at h ⊢
       cases ht : turns turn0 canT canH n <;> cases hc : canT n <;> simp_all
     unfold schedule; rw [h2, hturn]; cases canT (n + 1) <;> simp
+
+/-! ## Runs of the agent system -/
+
+theorem parent_ne_self (x : ExecId) : x.parent ≠ .exec x := by
+  unfold ExecId.parent; split
+  · exact fun e => Principal.noConfusion e
+  · next h =>
+    intro e
+    have := congrArg (fun y => y.path.length) (Principal.exec.inj e)
+    simp only [List.length_dropLast] at this; omega
+
+def IsARun (P : Program V S D) (r : Nat → AState V S D) : Prop :=
+  ∀ n, AgentStep P (r n) (r (n + 1)) ∨ r (n + 1) = r n
+
+/-- **An agent's undeclared message leaves its queue** (T7 on agent-system runs). Under weak fairness of the engine's
+    default for agent `x` and message `e`, a business message `e` that `x` neither declares nor gives to engine handling
+    does not stay queued for ever at `x` while `x` is a receiving agent: the default drops it, forwards it to the
+    parent, or resolves its EventRef Failed. -/
+theorem undeclared_message_leaves {P : Program V S D} {r : Nat → AState V S D} (x : ExecId) (e : Event V)
+    (hk : e.kind = .message) (hd : P.declared e = false) (hE : P.engineHandled e = false)
+    (hwf : WeakFair r (fun a => ∃ a', EngineDefault P x a a')
+      (fun a a' => a'.sys = a.sys.doIgnore (.exec x) e ∨ a'.sys = a.sys.doForwardQ (.exec x) e x.parent ∨
+        ∃ u, a'.sys = a.sys.doResolveQ (.exec x) e u .failed)) (n : Nat) :
+    ∃ m, n ≤ m ∧ ¬ (Queued (r m).sys (.exec x) e ∧ (r m).sys.receives (.exec x) = true ∧ isAgent (r m).sys x) := by
+  refine wf_leads_to (pending := fun a => Queued a.sys (.exec x) e ∧ a.sys.receives (.exec x) = true ∧ isAgent a.sys x)
+    hwf (fun m ⟨⟨b, hb, he⟩, hrx, hx⟩ => ?_) (fun m _ ht ⟨hq, _⟩ => ?_) n
+  · cases hr : e.ref with
+    | none => exact ⟨_, EngineDefault.drop _ e b hx hd hE hrx hb he hk hr⟩
+    | some u =>
+      by_cases hp : (r m).sys.can (.exec x) x.parent .msg = true ∧ (r m).sys.receives x.parent = true
+      · exact ⟨_, EngineDefault.toParent _ e u b hx hd hE hrx hb he hk hr hp.1 hp.2⟩
+      · exact ⟨_, EngineDefault.fail _ e u b hx hd hE hrx hb he hk hr hp⟩
+  · rcases ht with ht | ht | ⟨u, ht⟩ <;> rw [ht] at hq
+    · exact not_queued_after_take _ _ e _ (fun _ => rfl) hq
+    · obtain ⟨b', hb', he'⟩ := hq
+      unfold Sys.doForwardQ at hb'
+      rw [Sys.box_markFin, Sys.box_tick, Sys.box_tickE, Sys.enq_eq, Sys.box_modBox,
+        if_neg (fun h => parent_ne_self x h.symm)] at hb'
+      exact not_queued_after_take _ _ e _ (fun _ => rfl) ⟨b', hb', he'⟩
+    · exact not_queued_resolveQ _ _ e u .failed hk hq
 
 end Entelia.Model
