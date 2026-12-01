@@ -1,6 +1,8 @@
 # entelia — the core model (v2.1)
 
-Status: **adopted for 0.0.2 (2026-12-01); not yet verified.** The top of the specification. Every other document — execution
+Status: **adopted for 0.0.2 and verified (2026-12-01)** — proved in Lean 4 and model-checked with TLC; see
+[`README.md`](README.md), the formal account [`paper/entelia-model.tex`](paper/entelia-model.tex) and
+[`property-map.md`](property-map.md). The top of the specification. Every other document — execution
 semantics, policies, the distributed implementation, the verification plan
 ([docs/plans/0.0.2-formal.md](../docs/plans/0.0.2-formal.md)) — elaborates this model and must **refine** it. Before adding a
 concept anywhere, first ask whether this model already expresses it. §15 lists what v2 and v2.1 changed.
@@ -180,7 +182,7 @@ handing on responsibility is an upward event. A parent manages its children's ex
 
 ## 9. Lifecycle
 
-\[ \boxed{L = \mathit{Active} + \mathit{Stopped} + \mathit{Ending} + \mathit{Ended}(\mathit{Outcome})} \]
+\[ \boxed{L = \mathit{Active} + \mathit{Stopped} + \mathit{Ending}(\mathit{Outcome}) + \mathit{Ended}(\mathit{Outcome})} \]
 
 | Lifecycle | Transition | Handler |
 |---|---|---|
@@ -221,6 +223,11 @@ but:
 
 \[ \mathit{Rest} \Rightarrow \mathit{Idle} \qquad\qquad \mathit{ContinuouslyEnabled} \Rightarrow \Diamond\,\mathit{Scheduled} \quad (\text{fair scheduling}) \]
 
+\(\mathit{Rest} \Rightarrow \mathit{Idle}\) concerns evaluation: an ending agent at rest that owns nothing open still takes one
+engine step, its end, and is then idle for ever. Fair scheduling alone does not keep a stream of events from starving
+\(t\) — evaluating \(t\) is possible only while the engine is idle, and an event may be waiting every time — so **the engine
+alternates \(t\) and \(h\) when both are runnable**; with alternation neither starves the other.
+
 ## 11. Axioms
 
 **Agent space:**
@@ -256,12 +263,12 @@ but:
 
 | Layer | Scope |
 |---|---|
-| K0 objects | agent, effect, event, promise, user, frame |
-| K1 single agent | \(t\), \(h\), enqueue, consumption, quiescence |
-| K2 interaction | creation, parenthood, callbacks, propagation, lifecycle |
-| K3 engine refinement | durability, failure recovery, concurrency, fencing, delivery |
+| objects | agent, effect, event, promise, user, frame |
+| one agent | \(t\), \(h\), enqueue, consumption, quiescence |
+| interaction | creation, parenthood, callbacks, propagation, lifecycle |
+| durable engine | durability, failure recovery, concurrency, fencing, delivery |
 
-First targets in K1: **context and queue isolation** (enqueue never changes \(x\); concurrent arrivals survive a handler's
+First targets for one agent: **context and queue isolation** (enqueue never changes \(x\); concurrent arrivals survive a handler's
 commit), **observation conservation** (a ready result stays until \(t\) consumes it; consumption is atomic with its use; an
 absent UUID never returns), **fixpoint quiescence** (rest ⇒ idle; no evaluation without a changed input), and **deterministic
 effect creation** (\(O_t\) and its UUIDs are functions of \(x\)).
@@ -278,16 +285,23 @@ effect creation** (\(O_t\) and its UUIDs are functions of \(x\)).
 | handler action authority | TransitionHandlerSeparation (\(\mathit{Valid}_T\), \(\mathit{Valid}_H\)) |
 | DispatchAlternation | SchedulingFairness |
 
-## 14. Open points
+## 14. Settled by the verification
 
-To settle in the verification, without new kernel primitives:
+1. **Frame scheduling.** Which frame (or the main flow) progresses is \(t\)'s own, pure choice. Between \(t\) and \(h\) the
+   engine alternates when both are runnable (§10).
+2. **Queue selection.** A handler takes the queue (or a prefix of it) as its snapshot, disposes only of the events its
+   lifecycle admits (§9's table) and keeps the rest in order — so a stopped agent still sees CONT behind a completion.
+3. **Events of native executions.** Native executions accept no events in 0.0.2; they only complete. A send to an absent
+   target fails its own promise; an event that reaches an ended agent stays in its queue and its duty is refused.
+4. **Forced ending.** KILL ends the agent and its whole subtree at once. Requests committed but not yet executed are never
+   executed; the duties the killed agents hold or have queued are refused with outcome `Cancelled`; native executions they
+   own are cancelled logically — their late completions change nothing.
 
-1. **Frame scheduling** — the runnable order among frames and the main flow, and whether a stream of interventions can starve
-   the flow.
-2. **Queue selection policy** — which events a handler's snapshot takes.
-3. **Effects' event contracts** — which event kinds native executions accept, and how refusals are reported.
-4. **Responsibilities on forced ending** — what becomes of owned executions and frames when an agent is killed (orderly ending
-   is §9).
+Formalising the model also fixed four details, stated in the sections above: a handler never changes a live handle, it
+only retires it on its completion (§4); `Ending` records the outcome the end will have — finish `Ok`, fail `Failed`, TERM
+`Cancelled` — and KILL ends `Cancelled` (§9); the duties an agent holds are engine-visible callback tokens in \(D\) or
+\(F\), and accepting an event with a callback is holding it (§7); event identities are unique, so the store keeps each
+delivered event once (§3).
 
 ## 15. What v2 and v2.1 changed
 

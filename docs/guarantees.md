@@ -1,49 +1,56 @@
 # Guarantees
 
-What entelia promises, and what it does not. Each row names the property of the specification
-(`formal/specs/Properties.tla`, checked by TLC: `formal/README.md`) and the tests that hold the
-implementation to it.
+What the entelia 0.0.2 execution model promises, and what it does not. The model is
+[`formal/core.md`](../formal/core.md); its formal account is
+[`formal/paper/entelia-model.tex`](../formal/paper/entelia-model.tex). Each guarantee below is proved in Lean 4 for every
+agent program, or model-checked with TLC; [`formal/property-map.md`](../formal/property-map.md) names the proof or check
+and the planted bug that breaks it.
 
-## The agents: one commit per step
+## One agent
 
-| What | Guarantee | Specification | Held by |
-|---|---|---|---|
-| a transition | commits at most once, with its context, its target and its one action; a step that did not commit runs again on the same snapshot | `LeaseFencing`, `ReceiptConsistency`, `SnapshotStability` | `core/engine/tests/exec_conformance.rs`, `core/bin/tests/service.rs`, `sdk/python/tests` (a killed worker) |
-| the declaration | a transition outside its state's declaration (target, one action, imports, maxima), a join whose condition does not hold, or a selection of another agent's promises is refused and faults the agent | `RejectInvalid`, `ConsumeOnlySeen` | `service.rs` (invalid then CONT), mutations in `formal/mutations.txt` |
-| launching | effects, children and timers start only after the commit that created their promises, with the committed arguments on every attempt | `CommitBeforeLaunch`, `ArgumentStability` | `exec_conformance.rs` |
-| activation | an agent runs again after every event (entry, a resolution, a message) and never again for an old one | `NoLostWake`, `NoSpuriousRun`, `HandledMonotonic` | `exec_conformance.rs`, `service.rs` (timers, messages) |
-| joins | a join takes only promises it did not take before, by the rule of its condition, evaluated on the snapshot | `JoinRule`, `NoDuplicateJoin`, `JoinSound` | `core/kernel/tests/exec_conformance.rs`, `sdk/python/tests` (context) |
-| children | a child's result is its end: `ok`, `fail`, or `cancelled` after TERM or KILL; one child per spawn promise | `ChildResult`, `ChildPerSpawn` | kernel conformance, `service.rs` (children and failures) |
-| ending | `finish` and `fail` wait for every owned promise except timers, which they cancel; TERM cancels every owned promise | `TimersEndWithAgent`, `EndedOwnsNothingOpen` | kernel conformance |
-| restarts | a restarted engine resumes every run: a worker that reconnects within one beat period keeps its leases; the leases of one that does not are released and their steps run again under a new epoch; overdue timers fire | `TimeoutLease`, `ExpireLease` (`formal/README.md` §9) | `service.rs` (restart, reconnect) |
-
-## The effects: as safe as their policy
-
-When a worker is lost while an effect runs, the engine's journal decides from the effect's declared
-policy:
-
-| Policy | Lost while running |
+| What | Guarantee |
 |---|---|
-| `read_only`, `idempotent`, `deduplicated` | retried under a new epoch, with the same key and arguments |
-| `non_repeatable` | **unknown**: never sent again; the provider reconciles it (`reconcile: true`) or an operator decides it |
+| a step | is atomic: the transition, a handler run, the engine's end, or KILL — each committed whole, or not at all |
+| validity | the engine commits only valid results: a transition never writes an outcome, never changes or drops a live execution, never forges a duty; a handler never starts an execution, never changes a live handle, never touches a ready result, never inserts or reorders an event |
+| arrivals | an arriving event never changes the context; events that arrive while a handler runs are kept |
+| results | a ready result stays, unchanged, until the transition consumes it; a live execution ends only by its own completion |
+| identities | requests are named from the agent's counter — exactly the range it advanced over, a function of the context; an identity once used and absent never returns |
+| lifecycle | active, stopped, ending, ended; STOP, CONT and TERM are applied by the handler at a commit boundary; only KILL pre-empts; neither the transition nor the handler ends an agent |
+| stopped | a stopped agent computes nothing and keeps every event that is not a control |
+| ending | an orderly end happens only when nothing is outstanding and no duty is held; an ended agent never changes |
+| duties | a callback with a duty to answer never disappears: it is held, queued, or answered or handed on by the agent's own request |
+| quiescence | at rest the engine evaluates nothing; it re-evaluates only after a change; an arrival wakes the handler |
 
-Specification: `AtMostOnce`, `NoAutoRerun`, `UnknownTraceable`, `UnknownSemantics`, `ReconcileTruth`,
-`LateResultRecorded`, checked by TLC on the models B, C1, C1f, C1n, C1o, C1t and C2. Held by
-`service.rs` (a lost effect worker per policy; reconcile and its credential).
+## The system
 
-Further rules:
+| What | Guarantee |
+|---|---|
+| each agent | evolves only by its own steps; a parent never changes a child's context |
+| hierarchy | every execution's chain of parents reaches a user; parenthood is fixed at creation |
+| settlement | a native execution settles once; an agent's end is reported to its parent once, as the completion of the request that created it, with its outcome |
+| ending | an orderly end owns nothing open: every child agent has ended, every native execution has settled |
+| callbacks | every open callback has a responsible holder (an agent, or a user it was handed to); it is answered at most once; the duties of an ended or KILLed agent are refused with `cancelled` |
+| authority | a control reaches an agent only from its parent chain or its user |
+| progress | a committed request can always be executed; an end can always be reported |
 
-- **Results by reference.** A result is an object written through a grant, one per invocation
-  epoch, reported with its SHA-256; the engine stores the reference, never the bytes. A report is
-  accepted only with the epoch's credential and its own object; an older epoch's report is stale.
-- **Repeats.** A repeated `complete`, `report` or poll gets the first answer.
+## The durable engine
+
+| What | Guarantee |
+|---|---|
+| refinement | with workers, crashes, lease expiries, lost acknowledgements and repeated deliveries, every committed step is a step of the model |
+| commits | a stale worker — after a crash, a lease expiry, a concurrent commit, the end or KILL — is fenced by compare-and-swap |
+| outbox | a transition's requests are recorded in its commit and executed after it, each once (providers are idempotent by request identity) |
+| delivery | each event is stored once, however often it is delivered |
+| fencing | after the end or KILL nothing is executed and nothing is committed |
+| liveness | every committed request is executed unless the agent ended; the agent completes its program or stays stopped by an operator |
+| scheduling | the engine alternates the transition and the handler when both are runnable, so a stream of events cannot starve the agent's own work, and its work cannot starve the events |
 
 ## What is not promised
 
-- That an outside system sees a request once. MCP servers and other tools promise nothing, so their
-  effects are `non_repeatable` unless configured otherwise.
-- Isolation of worker code. A worker runs what it is given. `sandbox:exec` has a local backend
-  (no isolation) and a Docker backend whose hardening is the deployment's.
-- High availability of the engine. One engine process serves a deployment. With PostgreSQL, a
-  restarted engine resumes every run.
-- Multi-tenancy. A token guards the API; it is not a tenant.
+- **The outside world.** A provider may never settle; the agent then waits and stays resumable, never stuck.
+- **Liveness without its assumptions.** Liveness needs finitely many crashes and lease expiries, fair workers and store,
+  and providers that settle what they executed.
+- **Sizes.** The durable engine is model-checked exhaustively at small sizes (stated in the property map); the agent
+  and system guarantees are proved for all sizes.
+- **Policies above the model.** Fault policies and retry budgets, priorities, deadlines and the data plane must refine
+  this model; they are verified with the implementation.

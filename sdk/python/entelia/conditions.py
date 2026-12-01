@@ -1,4 +1,4 @@
-"""Join conditions (docs/plans/0.0.1.md §1.1): a rule over a selection of promises, or `&` / `|` of
+"""Join conditions (the 0.0.1 design §1.1): a rule over a selection of promises, or `&` / `|` of
 rules, all evaluated on the run's frozen snapshot.
 
     All(sel)        every promise in sel resolved             takes all of sel

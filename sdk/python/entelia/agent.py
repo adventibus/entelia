@@ -1,4 +1,4 @@
-"""Declaring an agent (docs/plans/0.0.1.md §1, §3): a graph of states. A state's decorator declares
+"""Declaring an agent (the 0.0.1 design §1, §3): a graph of states. A state's decorator declares
 only what it MAY do — the states it may go to and the effects and agents it may start — and its body
 decides, returning exactly one transition (or pending):
 

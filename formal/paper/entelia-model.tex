@@ -1,0 +1,114 @@
+\documentclass[11pt,a4paper]{article}
+
+\usepackage[margin=2.2cm]{geometry}
+\usepackage{amsmath,amssymb,amsthm,mathtools,stmaryrd}
+\usepackage{mathpartir}
+\usepackage{booktabs,tabularx}
+\usepackage{enumitem}
+\usepackage[dvipsnames]{xcolor}
+\usepackage{microtype}
+\usepackage{pifont}
+\usepackage{float}
+\usepackage{tikz}
+\usetikzlibrary{arrows.meta,positioning,fit,backgrounds,calc,shapes.geometric,shapes.misc,decorations.pathreplacing}
+\usepackage[colorlinks=true,linkcolor=MidnightBlue,citecolor=MidnightBlue,urlcolor=MidnightBlue]{hyperref}
+\usepackage[nameinlink,capitalise]{cleveref}
+
+% ---------------------------------------------------------------- theorem styles
+\theoremstyle{definition}
+\newtheorem{definition}{Definition}[section]
+\newtheorem{rulebox}[definition]{Rules}
+\theoremstyle{plain}
+\newtheorem{theorem}[definition]{Theorem}
+\newtheorem{lemma}[definition]{Lemma}
+\newtheorem{corollary}[definition]{Corollary}
+\crefname{rulebox}{Rules}{Rules}
+
+% ---------------------------------------------------------------- notation
+\newcommand{\N}{\mathbb{N}}
+\newcommand{\pfun}{\rightharpoonup}
+\newcommand{\some}[1]{\mathsf{some}\,#1}
+\newcommand{\none}{\mathsf{none}}
+\newcommand{\isSome}[1]{#1\mathord{\downarrow}}
+\newcommand{\Live}{\mathit{Live}}
+\newcommand{\Ready}{\mathit{Ready}}
+\newcommand{\Absent}{\mathit{Absent}}
+\newcommand{\ValidT}{\mathit{Valid}_T}
+\newcommand{\ValidH}{\mathit{Valid}_H}
+\newcommand{\Removed}{\mathit{Removed}}
+\newcommand{\Adm}{\mathit{Adm}}
+\newcommand{\req}{\mathit{req}}
+\newcommand{\disch}{\delta}
+\newcommand{\life}{\ell}
+\newcommand{\lact}{\mathsf{active}}
+\newcommand{\lstop}{\mathsf{stopped}}
+\newcommand{\lending}[1]{\mathsf{ending}(#1)}
+\newcommand{\lended}[1]{\mathsf{ended}(#1)}
+\newcommand{\ok}{\mathsf{ok}}
+\newcommand{\failed}{\mathsf{failed}}
+\newcommand{\cancelled}{\mathsf{cancelled}}
+\newcommand{\unknown}{\mathsf{unknown}}
+\newcommand{\STOP}{\mathsf{STOP}}
+\newcommand{\CONT}{\mathsf{CONT}}
+\newcommand{\TERM}{\mathsf{TERM}}
+\newcommand{\KILL}{\mathsf{KILL}}
+\newcommand{\kctl}[1]{\mathsf{control}(#1)}
+\newcommand{\kcomp}{\mathsf{completion}}
+\newcommand{\kmsg}{\mathsf{message}}
+\newcommand{\sub}{\sqsubseteq}
+\newcommand{\lean}[1]{\texttt{\small #1}}
+\newcommand{\evid}[1]{\par\noindent{\normalfont\small\color{gray!70!black}[#1]}}
+\newcommand{\step}{\longrightarrow}
+\newcommand{\Duties}{\mathit{Duties}}
+\newcommand{\Resp}{\mathit{Resp}}
+\newcommand{\Located}{\mathit{Located}}
+\newcommand{\OpenX}{\mathit{Open}}
+\newcommand{\child}{\mathbin{\triangleleft}}
+\newcommand{\anc}{\prec}
+\newcommand{\cat}{\mathbin{+\!\!+}}
+
+% ---------------------------------------------------------------- figure styles
+\definecolor{agentc}{HTML}{2E6BB0}
+\definecolor{enginec}{HTML}{B5651D}
+\definecolor{worldc}{HTML}{5A8F3E}
+\definecolor{softgray}{HTML}{F2F2F2}
+\tikzset{
+  >={Stealth[length=2.4mm]},
+  box/.style={draw, rounded corners=2pt, minimum height=8mm, minimum width=18mm, align=center, font=\small},
+  agentbox/.style={box, draw=agentc, fill=agentc!8},
+  enginebox/.style={box, draw=enginec, fill=enginec!8},
+  worldbox/.style={box, draw=worldc, fill=worldc!8},
+  region/.style={draw, rounded corners=6pt, inner sep=8pt},
+  lbl/.style={font=\footnotesize, align=center},
+  st/.style={draw, rounded corners=8pt, minimum height=8mm, minimum width=16mm, font=\small, align=center},
+  ev/.style={draw, minimum width=6mm, minimum height=6mm, font=\scriptsize, inner sep=1pt},
+}
+
+\title{\textbf{The entelia execution model}\\[4pt]
+\large The conceptual model, its formal definitions, and its verified properties\\ (entelia 0.0.2, core model v2.1)}
+\author{entelia}
+\date{1 December 2026}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+\noindent
+entelia executes durable state machines---\emph{agents}---that interact asynchronously. This document first explains the
+system and its execution model in plain words, with a diagram for each idea: an agent is a pure computation over its context, the engine around it delivers
+events and executes effects, promises track requested executions, callbacks carry duties to answer, and executions form a
+hierarchy rooted at users. It then defines every object, validity condition and rule formally, each with an explanation
+and a diagram, for one agent, for a system of agents, and for the durable engine that implements it with workers, leases,
+crashes and an outbox. Finally it states the properties: those of one agent and of the system are proved in Lean~4 for
+every program and every size; those of the durable engine are model-checked with TLC, including refinement and liveness
+under fairness.
+\end{abstract}
+
+\tableofcontents
+\newpage
+
+\input{sections/overview}
+\input{sections/definitions}
+\input{sections/properties}
+
+\end{document}

@@ -1,0 +1,552 @@
+% #####################################################################################################################
+\part{The execution model}\label{part:overview}
+% #####################################################################################################################
+
+This part states the execution model exactly, in words, with a diagram for each concept. \Cref{part:defs} gives the same
+model in formal definitions, and \cref{part:props} its properties with their proofs.
+
+% ---------------------------------------------------------------------------------------------------------------------
+\section{Executions and effects}\label{sec:executions}
+
+Everything that runs is an \textbf{execution}. There are two kinds:
+\begin{itemize}[leftmargin=1.5em,itemsep=1pt]
+\item an \textbf{agent}---an execution the engine runs and manages: it has a context and a queue, and it steps;
+\item a \textbf{native execution}---any other work: a model call, a tool, a timer, a service. The engine does not see
+  inside it; it only starts it and receives its completion.
+\end{itemize}
+Every execution is created by an \textbf{effect}: an operation with arguments, requested by someone. A request of an
+effect is an \textbf{invocation}, and it has an identity. Creating an agent is an ordinary effect too, so creating,
+talking to, controlling and completing an agent all follow the same contract as any other work.
+
+\begin{figure}[H]
+\centering
+\begin{tikzpicture}
+  \tikzset{l/.style={font=\footnotesize, fill=white, inner sep=1.5pt, align=center}}
+  \node[agentbox, minimum width=28mm, minimum height=12mm] (req) at (0,0) {requester\\[-1pt]\scriptsize an agent or a user};
+  \node[enginebox, minimum width=34mm, minimum height=12mm] (inv) at (5.2,0) {invocation $u$\\[-1pt]\scriptsize operation + arguments};
+  \node[agentbox, minimum width=30mm, minimum height=10mm] (ag) at (10.6,0.8) {agent execution};
+  \node[worldbox, minimum width=30mm, minimum height=10mm] (na) at (10.6,-0.8) {native execution};
+  \draw[->, thick] (req) -- node[l,above=2pt]{requests an effect} (inv);
+  \draw[->, thick] (inv.east) -- (ag.west);
+  \draw[->, thick] (inv.east) -- (na.west);
+  \draw[->, thick, enginec] (10.6,-1.35) -- (10.6,-2.1) -| node[l,below=2pt,pos=0.25]{completion of $u$: its outcome, once} (req.south);
+\end{tikzpicture}
+\caption{An effect, requested, becomes an invocation; the invocation is carried out by an execution---an agent or a native
+execution. Whatever its kind, the execution ends in one final outcome, reported once to the requester as the completion
+of $u$.}
+\label{fig:effect}
+\end{figure}
+
+Every execution has the same contract:
+\begin{center}
+\begin{tabular}{@{}ll@{}}
+\toprule
+identity & a unique identity, never reused \\
+input & events, of the kinds its contract accepts \\
+output & the events it emits and its actions on the world \\
+completion & one final outcome---$\ok$, $\failed$, $\cancelled$ or $\unknown$---fixed once \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+% ---------------------------------------------------------------------------------------------------------------------
+\section{Events and the queue}\label{sec:events}
+
+An effect goes \emph{out} of an execution; an \textbf{event} comes \emph{in}. An event has an identity, a source, a target,
+a payload, and optionally a \textbf{callback}: a reference by which the receiver can answer.
+
+\begin{figure}[H]
+\centering
+\begin{tikzpicture}
+  \tikzset{f/.style={draw=enginec, fill=enginec!8, minimum height=9mm, text width=20mm, align=center, font=\scriptsize}}
+  \node[f] (f1) at (0,0) {\textbf{identity}\\unique};
+  \node[f, right=0mm of f1] (f2) {\textbf{source}\\who sent it};
+  \node[f, right=0mm of f2] (f3) {\textbf{target}\\who receives it};
+  \node[f, right=0mm of f3] (f4) {\textbf{payload}\\kind and content};
+  \node[f, right=0mm of f4, fill=worldc!10, draw=worldc] (f5) {\textbf{callback}\\(optional) answer by};
+  \node[font=\small\bfseries, enginec, anchor=south west] at (f1.north west) {an event};
+  \tikzset{chip/.style={draw, rounded corners=2pt, minimum width=24mm, minimum height=8mm, font=\scriptsize, align=center}}
+  \node[chip, fill=enginec!12] (k1) at (1.2,-1.9) {\textbf{completion}\\of invocation $u$};
+  \node[chip, fill=worldc!12] (k2) at (5.3,-1.9) {\textbf{message}\\(may carry a callback)};
+  \node[chip, fill=red!10] (k3) at (9.4,-1.9) {\textbf{control}\\STOP, CONT, TERM};
+  \node[font=\footnotesize, anchor=east] at (-0.2,-1.9) {kinds:};
+\end{tikzpicture}
+\caption{The structure of an event, and its three kinds. A completion carries the identity of the invocation it
+completes, so it can only complete that invocation.}
+\label{fig:event}
+\end{figure}
+
+Each agent has a \textbf{queue} of events. Two rules govern it:
+\begin{itemize}[leftmargin=1.5em,itemsep=1pt]
+\item \emph{An arrival is only an append.} It changes nothing else and interrupts nothing; a sender never waits for the
+  receiver.
+\item \emph{Handling works on a snapshot.} The engine hands the queue (or a prefix) to the agent's handler; the handler
+  disposes of some of those events and leaves the others in order; events that arrived meanwhile are kept after them.
+\end{itemize}
+
+\begin{figure}[H]
+\centering
+\begin{tikzpicture}[x=10mm,y=10mm]
+  \tikzset{ev/.style={draw, minimum width=7mm, minimum height=7mm, font=\scriptsize, inner sep=1pt}}
+  \foreach \i/\k in {0/C,1/M,2/S,3/M}{ \node[ev, fill=enginec!15] (s\i) at (\i,0) {\k}; }
+  \foreach \i/\k in {5/M,6/C}{ \node[ev, fill=gray!15] (r\i) at (\i,0) {\k}; }
+  \draw[decorate,decoration={brace,amplitude=4pt}] (-0.45,0.5) -- node[above=5pt,font=\footnotesize]{the snapshot handed to the handler} (3.45,0.5);
+  \draw[decorate,decoration={brace,amplitude=4pt}] (4.55,0.5) -- node[above=5pt,font=\footnotesize]{arrived meanwhile} (6.45,0.5);
+  \node[font=\footnotesize, red!70!black, fill=white, inner sep=1pt] at (-0.1,-0.7) {disposed};
+  \node[font=\footnotesize, red!70!black, fill=white, inner sep=1pt] at (2.2,-0.7) {disposed};
+  \node[ev, fill=enginec!15] (o1) at (0.5,-2.2) {M};
+  \node[ev, fill=enginec!15] (o2) at (1.5,-2.2) {M};
+  \node[ev, fill=gray!15] (o4) at (3.5,-2.2) {M};
+  \node[ev, fill=gray!15] (o5) at (4.5,-2.2) {C};
+  \draw[->] (s1) -- (o1); \draw[->] (s3) -- (o2); \draw[->] (r5) -- (o4); \draw[->] (r6) -- (o5);
+  \node[font=\footnotesize, anchor=west] at (-0.4,-3.0) {kept, in order};
+  \node[font=\footnotesize, anchor=west] at (3.1,-3.0) {kept};
+  \node[align=left, font=\footnotesize, anchor=west] at (7.4,-1.0) {C = completion, M = message,\\S = control (STOP)};
+\end{tikzpicture}
+\caption{The handler works on its snapshot: it can dispose of events, never insert or reorder them, and it never sees or
+loses what arrives while it runs.}
+\label{fig:queue}
+\end{figure}
+
+% ---------------------------------------------------------------------------------------------------------------------
+\section{The agent}\label{sec:agent-overview}
+
+An agent is four things: its \textbf{transition} $t$, its \textbf{handler} $h$, its \textbf{context} $x$ and its
+\textbf{queue} $q$. The transition and the handler are pure functions; the context and the queue are its state, kept by
+the engine.
+
+\begin{figure}[H]
+\centering
+\begin{tikzpicture}[cell/.style={draw=agentc, fill=agentc!8, minimum height=15mm, text width=19mm, align=center, font=\small}]
+  \node[cell] (I) {\textbf{I}\\\scriptsize identity,\\\scriptsize counter};
+  \node[cell, right=0mm of I] (L) {\textbf{L}\\\scriptsize lifecycle};
+  \node[cell, right=0mm of L] (S) {\textbf{S}\\\scriptsize business\\\scriptsize state};
+  \node[cell, right=0mm of S] (D) {\textbf{D}\\\scriptsize data, duties\\\scriptsize held};
+  \node[cell, right=0mm of D, text width=28mm] (P) {\textbf{P}\\\scriptsize live executions and\\\scriptsize unconsumed results};
+  \node[cell, right=0mm of P] (F) {\textbf{F}\\\scriptsize frames};
+  \draw[decorate, decoration={brace, amplitude=6pt, mirror}, thick] ([yshift=-1mm]I.south west) -- node[below=7pt, font=\small]{the context $x$} ([yshift=-1mm]F.south east);
+  \node[enginebox, minimum height=15mm, text width=16mm, align=center, right=6mm of F] (Q) {\textbf{Q}\\\scriptsize the queue,\\\scriptsize kept apart};
+\end{tikzpicture}
+\caption{The context of an agent and its queue. The queue is not part of the context: an arrival never changes the
+context.}
+\label{fig:ctx}
+\end{figure}
+
+\begin{itemize}[leftmargin=1.5em,itemsep=1pt]
+\item The \textbf{transition} $t$ maps the context to the next context. It computes, and it \emph{acts}: it requests
+  effects, consumes results, progresses frames, and may start the agent's end. It never sees the queue.
+\item The \textbf{handler} $h$ maps a snapshot of the queue and the context to the remaining queue and the next context. It
+  \emph{receives and observes}: it disposes of events, records results, applies controls, accepts callbacks, and creates
+  frames when an event needs more work. It never requests an effect.
+\end{itemize}
+
+\begin{center}
+\begin{tabular}{@{}lcc@{}}
+\toprule
+Operation & transition $t$ & handler $h$ \\
+\midrule
+read the context & \checkmark & \checkmark \\
+change the context (within its validity) & \checkmark & \checkmark \\
+see the queue (its snapshot) & & \checkmark \\
+request effects (create live promises) & \checkmark & \\
+record results of live executions & & \checkmark \\
+retire a live execution on its completion & & \checkmark \\
+consume a final result & \checkmark & \\
+create frames & \checkmark & \checkmark \\
+progress frames & \checkmark & \\
+apply STOP, CONT, TERM & & \checkmark \\
+start ending (finish, fail) & \checkmark & \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+% ---------------------------------------------------------------------------------------------------------------------
+\section{Promises}\label{sec:promises}
+
+A \textbf{promise} is the agent's reference to an execution it requested. It has three states, derived from the context:
+\emph{live} (the execution runs; the context holds its handle), \emph{ready} (it completed; the context holds its final
+result), and \emph{absent}.
+
+\begin{figure}[H]
+\centering
+\begin{tikzpicture}
+  \tikzset{stage/.style={box, minimum width=24mm, minimum height=11mm}, l/.style={font=\footnotesize, fill=white, inner sep=1pt, align=center}}
+  \node[stage, draw=gray, fill=softgray] (s0) at (0,0) {absent};
+  \node[stage, draw=agentc, fill=agentc!8] (s1) at (4.8,0) {\textbf{live}};
+  \node[stage, draw=enginec, fill=enginec!8] (s2) at (9.6,0) {\textbf{ready}};
+  \node[stage, draw=gray, fill=softgray] (s3) at (14.4,0) {absent\\[-1pt]\scriptsize for ever};
+  \draw[->, thick] (s0) -- node[l,above=2pt]{$t$ requests} (s1);
+  \draw[->, thick] (s1) -- node[l,above=2pt]{$h$ takes its own}  node[l,below=2pt]{completion} (s2);
+  \draw[->, thick] (s2) -- node[l,above=2pt]{$t$ consumes} (s3);
+  \draw[->, thick, gray] ([xshift=-4mm]s1.north) .. controls +(-0.3,1.0) and +(0.3,1.0) .. node[l,above]{$h$ records intermediate data} ([xshift=4mm]s1.north);
+\end{tikzpicture}
+\caption{The life of a promise. There is no other path: no read mark, no join, no drop, no garbage collection.}
+\label{fig:promise}
+\end{figure}
+
+Exactly:
+\begin{itemize}[leftmargin=1.5em,itemsep=1pt]
+\item \emph{Request.} $t$ creates a live promise by adding a handle that carries the effect to execute. Its identity is
+  taken from the agent's identifier counter, which advances by exactly the new requests; re-evaluating the same context
+  requests the same executions with the same identities.
+\item \emph{Execution.} The engine executes the request only after the step that created it is committed.
+\item \emph{Completion.} Only $h$, and only on the execution's own completion event, retires the live handle, recording
+  the final outcome. Until then the handle is never changed.
+\item \emph{Consumption.} Only $t$ removes a ready result, in the same commit as whatever it does with it. A ready result
+  is never changed before. Every outcome is consumed the same way; waiting for all, any, the first or a quorum of several
+  promises is ordinary computation of $t$.
+\item \emph{No resurrection.} Once absent, an identity is never live or ready again; a late or repeated event about it
+  changes nothing.
+\end{itemize}
+
+% ---------------------------------------------------------------------------------------------------------------------
+\section{Steps and validity}\label{sec:steps}
+
+An agent changes only by \textbf{steps}, each atomic:
+\begin{center}
+\begin{tabular}{@{}ll@{}}
+\toprule
+Step & what happens \\
+\midrule
+arrival & an event is appended to the queue \\
+transition & the engine evaluates $t$ on the context and commits the result if valid \\
+handling & the engine evaluates $h$ on a snapshot and commits the result if valid \\
+end & the engine ends an ending agent that has no live execution and holds no duty \\
+KILL & the engine ends the agent at once \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+\begin{figure}[H]
+\centering
+\begin{tikzpicture}
+  \tikzset{l/.style={font=\footnotesize, fill=white, inner sep=1pt, align=center}}
+  \node[agentbox, minimum width=26mm] (in) at (0,0) {context\\[-1pt]\scriptsize (and a snapshot)};
+  \node[box, draw=gray!70!black, fill=white, minimum width=28mm] (ev) at (4.6,0) {evaluate\\[-1pt]\scriptsize $t$ or $h$ (pure)};
+  \node[diamond, draw=enginec, fill=enginec!8, aspect=2, inner sep=1pt, font=\footnotesize] (vd) at (8.8,0) {valid?};
+  \node[agentbox, minimum width=26mm] (cm) at (13.0,0.9) {\textbf{commit}\\[-1pt]\scriptsize the whole result};
+  \node[box, draw=red!70!black, fill=red!5, minimum width=26mm] (rf) at (13.0,-0.9) {\textbf{refuse}\\[-1pt]\scriptsize nothing changes};
+  \draw[->, thick] (in) -- (ev);
+  \draw[->, thick] (ev) -- node[l,above=2pt]{result} (vd);
+  \draw[->, thick] (vd.north) |- node[l,above,pos=0.75]{yes} (cm.west);
+  \draw[->, thick] (vd.south) |- node[l,below,pos=0.75]{no} (rf.west);
+\end{tikzpicture}
+\caption{A step. Types do not make $t$ and $h$ safe---a pure function could still forge an identity or an outcome.
+Validity does: the engine commits only valid results.}
+\label{fig:step}
+\end{figure}
+
+\begin{center}
+\begin{tabularx}{\linewidth}{@{}lXX@{}}
+\toprule
+Part & a valid transition & a valid handling \\
+\midrule
+identity & unchanged; the counter advances by exactly the new requests & unchanged, counter included \\
+promises & may add live handles (requests) and remove ready results (consumption); never writes an outcome, never
+changes or removes a live handle & never adds a live handle; never changes one---only retires it on its own completion,
+recording the outcome; may record data for a live execution; never touches a ready result \\
+duties & keeps every duty, except one answered or handed on by a new request; takes on none & keeps every duty;
+takes on the callback of every event it disposes of; invents none \\
+queue & --- & only disposes of events of its snapshot; inserts and reorders nothing \\
+lifecycle & may only start ending (finish or fail) & may only apply a STOP, CONT or TERM it disposes of \\
+events & --- & disposes only of events its lifecycle admits (\cref{sec:concept-life}) \\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+% ---------------------------------------------------------------------------------------------------------------------
+\section{The lifecycle}\label{sec:concept-life}
+
+\begin{figure}[H]
+\centering
+\begin{tikzpicture}
+  \tikzset{l/.style={font=\footnotesize, fill=white, inner sep=1pt, align=center}}
+  \node[st, draw=agentc, fill=agentc!8, minimum width=24mm] (act) at (0,0) {active};
+  \node[st, draw=agentc, fill=agentc!3, minimum width=24mm] (stp) at (6,0) {stopped};
+  \node[st, draw=enginec, fill=enginec!8, minimum width=24mm] (end) at (0,-3) {ending$(o)$};
+  \node[st, draw=gray!70!black, fill=softgray, minimum width=24mm] (ed) at (6,-3) {ended$(o)$};
+  \draw[->, thick] ([yshift=1.5mm]act.east) -- node[l,above=2pt]{STOP} ([yshift=1.5mm]stp.west);
+  \draw[->, thick] ([yshift=-1.5mm]stp.west) -- node[l,below=2pt]{CONT} ([yshift=-1.5mm]act.east);
+  \draw[->, thick] (act.south) -- node[l,left=2pt]{$t$: finish ($\ok$)\\$t$: fail ($\failed$)\\TERM ($\cancelled$)} (end.north);
+  \draw[->, thick] (stp.south west) -- node[l,sloped,above=1pt]{TERM ($\cancelled$)} (end.north east);
+  \draw[->, thick] (end.east) -- node[l,above=2pt]{engine, when nothing} node[l,below=2pt]{is open} (ed.west);
+  \node[draw=red!70!black, dashed, rounded corners, font=\footnotesize, align=left, anchor=west, text width=46mm] at (8.2,-1.5) {\textcolor{red!70!black}{\textbf{KILL}}: from any state not ended, straight to ended($\cancelled$), at once, together with the whole subtree};
+\end{tikzpicture}
+\caption{The lifecycle. STOP, CONT and TERM are control events, applied by the handler at a commit boundary. The engine
+ends an ending agent once it owns nothing open; KILL is the engine's one pre-emptive operation.}
+\label{fig:life}
+\end{figure}
+
+\begin{center}
+\begin{tabular}{@{}lll@{}}
+\toprule
+Lifecycle & the transition runs & the handler may dispose of \\
+\midrule
+active & yes & every event \\
+stopped & no & controls only; other events stay queued \\
+ending$(o)$ & yes (ending work) & controls and completions \\
+ended$(o)$ & no & nothing; late events stay queued \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+\noindent An ending agent records the outcome its end will have. Ending \emph{resolves or transfers obligations}: before
+the engine ends it, it has no live execution and holds no duty. An ended agent never changes again.
+
+% ---------------------------------------------------------------------------------------------------------------------
+\section{The engine}\label{sec:engine-overview}
+
+The engine holds every agent's context and queue, and its own records: which requests it executed, which ends it
+reported, the open callbacks and where their answers go, and, for each agent, the inputs it last evaluated (the
+\emph{evaluation memo}). It is the only party that changes anything, and only by the steps of \cref{sec:steps}.
+
+\begin{figure}[H]
+\centering
+\begin{tikzpicture}
+  \tikzset{l/.style={font=\footnotesize, fill=white, inner sep=1pt, align=center}}
+  \node[enginebox, text width=150mm, minimum height=10mm, font=\footnotesize] (eng) at (0,0) {\textbf{engine}: commits steps $\cdot$ executes committed requests $\cdot$ delivers events $\cdot$ ends agents $\cdot$ KILL $\cdot$ refuses orphaned duties};
+  \node[agentbox, minimum width=30mm] (a1) at (-4.5,2.2) {agent $a$\\[-1pt]\scriptsize context + queue};
+  \node[agentbox, minimum width=30mm] (a2) at (0,2.2) {agent $b$\\[-1pt]\scriptsize context + queue};
+  \node[worldbox, minimum width=30mm] (n1) at (4.5,2.2) {native execution};
+  \node[worldbox, minimum width=30mm] (u) at (0,-2.2) {users};
+  \draw[<->, thick] (a1.south) -- node[l,left=2pt]{steps, events} (a1.south |- eng.north);
+  \draw[<->, thick] (a2.south) -- node[l,left=2pt]{steps, events} (a2.south |- eng.north);
+  \draw[<->, thick] (n1.south) -- node[l,right=2pt]{start, completion} (n1.south |- eng.north);
+  \draw[<->, thick] (u.north) -- node[l,right=2pt]{requests, events, answers, controls} (u.north |- eng.south);
+\end{tikzpicture}
+\caption{The engine between agents, native executions and users. Agents never touch each other: every interaction is an
+effect committed by one and an event delivered to another.}
+\label{fig:engine-overview}
+\end{figure}
+
+\paragraph{When the engine evaluates.} It evaluates $t$ only on a context it has not evaluated before, and $h$ only on a
+queue and context it has not evaluated before (and only if the queue is non-empty). An agent at \emph{rest}---where $t$
+and $h$ would change nothing---is therefore never evaluated again until something changes; an arrival makes the handler
+runnable again. A fixpoint need not exist: the model guarantees not termination but that rest is recognised.
+
+\paragraph{Scheduling.} When both $t$ and $h$ are runnable, the engine \emph{alternates} between them. Fairness alone does
+not suffice: a stream of events would otherwise starve the transition.
+
+% ---------------------------------------------------------------------------------------------------------------------
+\section{A run, end to end}\label{sec:run}
+
+\begin{figure}[H]
+\centering
+\begin{tikzpicture}[y=-1cm]
+  \foreach \x/\n/\c in {0/agent $a$/agentc, 4.6/engine/enginec, 9.2/execution $a\child u$/worldc}{
+    \node[box, draw=\c, fill=\c!8, minimum width=28mm] at (\x,0) {\n};
+    \draw[\c!70, thick, dashed] (\x,0.45) -- (\x,9.0);
+  }
+  \tikzset{msg/.style={->, thick}, ml/.style={font=\footnotesize, fill=white, inner sep=1pt}, note/.style={font=\scriptsize, align=left, anchor=west, fill=white, inner sep=1pt}}
+  \node[note] at (0.15,1.0) {$t$ adds a live handle $u$\\(the counter advances)};
+  \draw[msg] (0,1.8) -- node[ml,above]{commit} (4.6,1.8);
+  \draw[msg] (4.6,2.6) -- node[ml,above]{execute $u$ (after the commit)} (9.2,2.6);
+  \node[note] at (9.35,3.3) {runs; may emit\\intermediate events};
+  \draw[msg] (9.2,4.2) -- node[ml,above]{completion of $u$, outcome $o$} (4.6,4.2);
+  \draw[msg] (4.6,5.0) -- node[ml,above]{append to $a$'s queue} (0,5.0);
+  \node[note] at (0.15,5.8) {$h$ takes the completion:\\$u$ live $\to$ ready};
+  \draw[msg] (0,6.6) -- node[ml,above]{commit} (4.6,6.6);
+  \node[note] at (0.15,7.4) {$t$ consumes $u$'s result\\(ready $\to$ absent) and continues};
+  \draw[msg] (0,8.3) -- node[ml,above]{commit} (4.6,8.3);
+\end{tikzpicture}
+\caption{One request from start to end. The agent never waits inside $t$: it requests and its step ends; the result
+arrives later as an event, and a later step uses it. Between steps the agent is only its committed context and queue.}
+\label{fig:run}
+\end{figure}
+
+% ---------------------------------------------------------------------------------------------------------------------
+\section{The hierarchy}\label{sec:hierarchy}
+
+The execution an agent creates by its invocation $u$ is its \textbf{child}, and is named by its parent's identity
+followed by $u$. Executions therefore form a tree whose roots are created by users: the parent is fixed at creation,
+and every chain of parents reaches a user in finitely many steps.
+
+\begin{figure}[H]
+\centering
+\begin{tikzpicture}
+  \tikzset{ag/.style={agentbox, minimum width=22mm}, nat/.style={worldbox, minimum width=22mm, rounded corners=8pt},
+           l/.style={font=\footnotesize, fill=white, inner sep=1pt}}
+  \node[worldbox, minimum width=22mm] (u) at (0,0) {user $n$};
+  \node[ag] (r) at (0,-1.7) {$(n, \langle k\rangle)$};
+  \node[ag] (b) at (-3.3,-3.4) {$(n, \langle k, 0\rangle)$};
+  \node[ag] (d) at (3.3,-3.4) {$(n, \langle k, 1\rangle)$};
+  \node[nat] (c1) at (-5.0,-5.1) {$(n, \langle k, 0, 0\rangle)$};
+  \node[nat] (c2) at (-1.6,-5.1) {$(n, \langle k, 0, 1\rangle)$};
+  \draw[->, thick] (u) -- node[l,right=2pt]{root} (r);
+  \draw[->, thick] (r) -- node[l,above left]{invocation 0} (b);
+  \draw[->, thick] (r) -- node[l,above right]{invocation 1} (d);
+  \draw[->, thick] (b) -- (c1); \draw[->, thick] (b) -- (c2);
+  \node[font=\footnotesize, align=left, anchor=west, text width=52mm] at (5.6,-1.4) {an identity is the path from the user:\\[2pt]
+    \textbullet\ a child's identity is determined by its parent and the invocation;\\
+    \textbullet\ the parent never changes;\\
+    \textbullet\ agents in blue, native executions in green.};
+\end{tikzpicture}
+\caption{The hierarchy of executions.}
+\label{fig:tree}
+\end{figure}
+
+\begin{itemize}[leftmargin=1.5em,itemsep=1pt]
+\item \emph{Ownership.} An agent owns the executions it requested: they are its live promises.
+\item \emph{End reports.} When an agent ends with outcome $o$, the invocation that created it completes with $o$: its
+  parent receives the completion, once.
+\item \emph{Ordinary end.} Since an agent ends normally only with no live promise, every child it created has ended and
+  every native execution it started has settled.
+\item \emph{Authority.} Controls reach an agent only from a strict ancestor or its user. A parent manages its children's
+  executions; it never changes their context.
+\end{itemize}
+
+% ---------------------------------------------------------------------------------------------------------------------
+\section{Callbacks and duties to answer}\label{sec:callbacks}
+
+An event may carry a \textbf{callback}: a restricted reference for answering the interaction it belongs to. Whoever
+accepts such an event takes on a \textbf{duty to answer}.
+
+\begin{figure}[H]
+\centering
+\begin{tikzpicture}
+  \tikzset{l/.style={font=\footnotesize, fill=white, inner sep=1.5pt, align=center}}
+  \node[agentbox, minimum width=24mm] (A) at (0,0) {asker $a$};
+  \node[agentbox, minimum width=24mm] (B) at (7.5,0) {agent $b$};
+  \node[agentbox, minimum width=24mm] (P) at (7.5,-3.0) {parent of $b$};
+  \node[worldbox, minimum width=24mm] (U) at (13.0,-3.0) {user};
+  \draw[->, thick] (A.east) -- node[l,above=2pt]{1.\ message with callback $c$} (B.west);
+  \draw[->, thick, dashed] (B.south) -- node[l,right=2pt]{2.\ $b$ hands $c$ on\\(same callback)} (P.north);
+  \draw[->, thick, dashed] (P.east) -- node[l,above=2pt]{3.\ handed on again} (U.west);
+  \draw[->, thick, worldc] (U.south) -- ++(0,-1.0) -| node[l,below=2pt,pos=0.25]{4.\ the answer closes $c$ and goes to $a$, who asked} (A.south);
+\end{tikzpicture}
+\caption{A callback travels up the hierarchy until someone answers it; the answer always goes back to whoever asked.}
+\label{fig:callbacks}
+\end{figure}
+
+Exactly:
+\begin{itemize}[leftmargin=1.5em,itemsep=1pt]
+\item \emph{Accepting is holding.} When the handler disposes of an event with a callback, the agent holds the duty.
+\item \emph{A duty never disappears.} It leaves an agent only by a request that \emph{answers} it, or that \emph{hands it
+  on} to the parent as a new event with the same callback. Nothing else can drop it, and no agent can answer a callback
+  it does not hold.
+\item \emph{Answered once.} Answering closes the callback; a closed callback never reopens.
+\item \emph{Ending.} An agent ends normally only holding no duty. When an agent is ended by KILL, or a callback reaches an
+  agent that has already ended, the engine answers it: $\cancelled$. No asker waits for ever on an agent that will never
+  answer.
+\end{itemize}
+
+% ---------------------------------------------------------------------------------------------------------------------
+\section{Durable execution}\label{sec:durable-overview}
+
+The engine is implemented with a store, workers and providers, any of which may fail. The implementation must behave
+exactly like the engine above: every change it commits is one step of the model, and failures only delay.
+
+\begin{figure}[H]
+\centering
+\begin{tikzpicture}
+  \tikzset{l/.style={font=\footnotesize, fill=white, inner sep=1.5pt, align=center}}
+  \node[enginebox, minimum width=42mm, minimum height=36mm, align=center, font=\scriptsize] (store) at (0,0) {\textbf{\small store}\\[4pt]committed context and queue\\of every agent, with a version\\[3pt]outbox of committed requests\\[3pt]identities of delivered events};
+  \node[agentbox, minimum width=26mm] (w1) at (-6.6,1.1) {worker 1};
+  \node[font=\large, red!70!black] at (-5.0,1.55) {\ding{55}};
+  \node[agentbox, minimum width=26mm] (w2) at (-6.6,-1.1) {worker 2};
+  \draw[->, thick, red!70!black, dashed] (w1.east) -- node[l,above=2pt]{stale commit: refused} (store.west |- w1.east);
+  \draw[->, thick, agentc] (w2.east) -- node[l,below=2pt]{evaluates the step again} (store.west |- w2.east);
+  \node[worldbox, minimum width=26mm] (prov) at (6.6,1.1) {provider};
+  \node[worldbox, minimum width=26mm] (snd) at (6.6,-1.1) {sender};
+  \draw[->, thick] (store.east |- prov.west) -- node[l,above=2pt]{request (may repeat)} (prov.west);
+  \draw[->, thick] (snd.west) -- node[l,below=2pt]{event (may repeat)} (store.east |- snd.west);
+  \node[font=\scriptsize, below=1mm of prov] {executes each identity once};
+  \node[font=\scriptsize, below=1mm of snd] {stored once};
+\end{tikzpicture}
+\caption{Durable execution.}
+\label{fig:durable}
+\end{figure}
+
+\begin{itemize}[leftmargin=1.5em,itemsep=1pt]
+\item \emph{Commits.} A worker evaluates a step on a snapshot under a lease, and commits by compare-and-swap: only if the
+  agent is unchanged since its snapshot and its lease is still current. A crashed, slow or superseded worker is refused,
+  and the step is evaluated again.
+\item \emph{Requests.} A transition's requests are written to the outbox in the same commit; the provider executes each
+  request identity at most once, however often it is dispatched.
+\item \emph{Deliveries.} Each event identity is stored once, however often it is delivered.
+\item \emph{Fencing.} The end and KILL change the version, so no stale worker commits after them, and no request of an
+  ended agent is executed.
+\end{itemize}
+
+% ---------------------------------------------------------------------------------------------------------------------
+\section{What is guaranteed}\label{sec:rely}
+
+\begin{center}
+\begin{tabularx}{\linewidth}{@{}lX@{}}
+\toprule
+About & Guarantee \\
+\midrule
+steps & atomic; committed only if valid; an arrival changes only the queue \\
+requests & made only by the transition; named exactly from the counter; executed only after commit, once \\
+results & completed only by the execution's own completion; kept unchanged until consumed; never resurrected \\
+the queue & handling inserts, reorders and loses nothing; arrivals during handling are kept \\
+the lifecycle & follows \cref{fig:life}; STOP, CONT, TERM at commit boundaries; KILL at once; ended agents never change \\
+the hierarchy & every chain reaches a user; an ordinary end leaves nothing open; each end is reported once \\
+callbacks & a duty is never dropped or forged; each callback is answered once; ended agents' duties are refused \\
+authority & controls only from ancestors or the user; no agent changes another's context \\
+durability & every committed change is a step of the model; stale workers are fenced; each request and event takes
+effect once \\
+progress & under fair scheduling with alternation, every committed request is executed, and neither events nor the
+agent's own work starve \\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+\noindent \Cref{part:props} states each precisely with its evidence: a Lean~4 proof for every program and every size, or
+an exhaustive model check.
+
+% ---------------------------------------------------------------------------------------------------------------------
+\section{The developer's view: agent space and engine space}\label{sec:spaces}
+
+For someone writing an agent, the model divides into two spaces. In \emph{agent space} lives the program: the transition
+$t$, a pure computation over the context. In \emph{engine space} lives everything asynchronous: the queue, deliveries,
+execution of effects, the lifecycle, durability---reaching the context only through the handler $h$, which a developer
+may extend but only within its validity, never with the engine's authority.
+
+\begin{figure}[H]
+\centering
+\begin{tikzpicture}
+  \tikzset{l/.style={font=\footnotesize, fill=white, inner sep=1pt, align=center}}
+  \node[agentbox, minimum width=34mm, minimum height=13mm] (x) at (0,0) {context $x$};
+  \node[agentbox, minimum width=30mm] (t) at (0,2.3) {transition $t$\\[-1pt]\footnotesize compute and act};
+  \node[enginebox, minimum width=30mm] (h) at (-5.2,0) {handler $h$\\[-1pt]\footnotesize receive and observe};
+  \node[enginebox, minimum width=30mm] (q) at (-5.2,-2.2) {queue $q$};
+  \node[worldbox, minimum width=30mm, minimum height=13mm] (w) at (5.6,0) {executions};
+  \draw[->, thick, agentc] ([xshift=-6mm]x.north) -- ([xshift=-6mm]t.south);
+  \draw[->, thick, agentc] ([xshift=6mm]t.south) -- node[l,right=2pt]{commit if valid} ([xshift=6mm]x.north);
+  \draw[->, thick, enginec] (q) -- node[l,left=2pt]{snapshot} (h);
+  \draw[->, thick, enginec] (h) -- node[l,above=2pt]{commit if valid} (x);
+  \draw[->, very thick, agentc] (t.east) -| node[l,above,pos=0.25]{effects} (w.north);
+  \draw[->, very thick, enginec] (w.south) |- node[l,below,pos=0.75]{events} (q.east);
+  \begin{scope}[on background layer]
+    \node[region, draw=agentc, fill=agentc!3, fit=(t)(x), label={[agentc,font=\small\bfseries]above:agent space}] {};
+    \node[region, draw=enginec, fill=enginec!3, fit=(h)(q), label={[enginec,font=\small\bfseries]above:engine space}] {};
+  \end{scope}
+\end{tikzpicture}
+\caption{The developer's view. A developer writes $t$ (and may extend $h$); the engine does the rest.}
+\label{fig:spaces}
+\end{figure}
+
+% #####################################################################################################################
+\part{The formal definitions}\label{part:defs}
+% #####################################################################################################################
+
+\section{From the execution model to the definitions}\label{sec:bridge}
+
+\begin{center}
+\begin{tabularx}{\linewidth}{@{}llX@{}}
+\toprule
+Concept (\cref{part:overview}) & Symbol & Defined in \\
+\midrule
+context, queue & $x \in X$, $q \in Q$ & \cref{def:ctx,def:event} \\
+transition, handler & $t : X \to X$, $h : Q \times X \to Q \times X$ & \cref{rules:step} \\
+validity & $\ValidT$, $\ValidH$ & \cref{def:validT,def:validH} \\
+promise states & $\Live$, $\Ready$, $\Absent$ & \cref{def:promise} \\
+lifecycle & $L$, $\mathit{apply}$, $\Adm$ & \cref{def:life,def:controls,def:adm} \\
+the engine's evaluation & $\mathit{RunT}$, $\mathit{RunH}$, $\mathit{Idle}$, $\mathit{Rest}$ & \cref{def:engine} \\
+executions, effects, hierarchy & $a \child u$, $\mathit{Eff}$, the system state & \cref{sec:system} \\
+callbacks and duties & $\mathit{held}$, $\Resp$, $\mathit{cbs}$ & \cref{def:validT,def:validH,sec:system} \\
+durable execution & store, workers, outbox & \cref{def:durable} \\
+\bottomrule
+\end{tabularx}
+\end{center}

@@ -1,0 +1,11 @@
+# Durable-engine runs (tlc-matrix.sh). Two workers; one crash and one lease expiry; two requests.
+spec DurableEngine.tla
+check INVARIANTS TypeOK OutboxRequested NoDuplicateEvent
+check PROPERTIES Refines FencedAfterEnd RequestsExecuted Settles
+reach ArrivalDuringHandler | ops=stop,cont
+reach StaleCommitFenced | kill
+reach DispatchRepeatable | ops=none
+run ops=none | MaxN=2 W={w1,w2} Ops={} CanKill=FALSE MaxCrash=1 MaxExpire=1
+run ops=stop,cont | MaxN=2 W={w1,w2} Ops={"stop","cont"} CanKill=FALSE MaxCrash=1 MaxExpire=1
+run ops=term | MaxN=2 W={w1,w2} Ops={"term"} CanKill=FALSE MaxCrash=1 MaxExpire=1
+run kill | MaxN=2 W={w1,w2} Ops={"stop"} CanKill=TRUE MaxCrash=1 MaxExpire=1

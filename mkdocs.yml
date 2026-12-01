@@ -9,5 +9,4 @@ nav:
   - Extensions: extensions.md
   - App: console.md
   - Providers: providers.md
-  - Plan for 0.0.1: plans/0.0.1.md
   - Stability and versions: stability.md

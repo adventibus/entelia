@@ -5,7 +5,7 @@ and its code decides, one transition at a time. Every transition commits atomica
 survives crashes, restarts and deploys: committed work is never lost, and a state that did not
 commit runs again on the same snapshot. Agents start effects, timers and child agents as
 **promises**, join them by rule (all, any, first, quorum), receive messages and signals. The
-execution model is specified in TLA+ and checked by TLC ([formal/](formal/README.md)).
+execution model of 0.0.2 is specified formally and verified in Lean 4 and TLA+ ([formal/](formal/README.md)).
 
 **One engine, one app, one protocol.**
 
@@ -125,7 +125,7 @@ killed in the middle of a state and the step moves to a restarted one.
 [Protocol](docs/protocol.md) · [Architecture](docs/architecture.md) ·
 [Guarantees](docs/guarantees.md) · [SDKs](docs/sdk.md) · [Extensions](docs/extensions.md) ·
 [App](docs/console.md) · [Providers](docs/providers.md) · [Deploying](deploy/README.md) ·
-[Execution semantics](formal/README.md) · [Plan for 0.0.1](docs/plans/0.0.1.md) · [Stability](docs/stability.md)
+[Execution model](formal/README.md) · [Plan for 0.0.2](docs/plans/0.0.2.md) · [Stability](docs/stability.md)
 
 ## Development
 

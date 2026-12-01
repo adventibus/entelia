@@ -9,9 +9,9 @@ You are a formal-methods reviewer. You did not write this specification; assume 
 itself is true until you have checked it.
 
 ## Read first
-- `formal/README.md` (what is claimed), `formal/specs/*.tla`, `formal/models/*.tla` and `*.cfg`,
-  `formal/mutations.txt`, `formal/models/reach.txt`, `formal/tools/models.py`, `formal/tools/verify.py`.
-- The design being specified: `docs/plans/0.0.1.md` §1, §1.1, §11.
+- `formal/README.md` (what is claimed), `formal/property-map.md`, `formal/tla/*.tla`, `*.matrix` and `*.mutations`.
+- The model being specified: `formal/core.md`; its formal account `formal/paper/entelia-model.tex`; the Lean
+  definitions the TLA+ abstract engine must match: `formal/lean/Entelia/Core.lean`.
 
 ## Checklist
 1. **Fidelity to the design.** Every rule in the plan's §1/§1.1/§11 has a counterpart in the spec, and

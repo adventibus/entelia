@@ -1,4 +1,4 @@
-//! The kernel: what a correct agent execution is (`formal/specs/Kernel.tla`).
+//! The kernel: what a correct agent execution is (0.0.1 semantics; 0.0.2 replaces it with the model of `formal/core.md`).
 //!
 //! A pure function: `reduce(defs, env, view, event)` reads the current state through [`KView`] and
 //! returns the [`Delta`] the event makes, or refuses it. No store, no clock, no workers. The six

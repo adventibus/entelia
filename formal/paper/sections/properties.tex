@@ -1,0 +1,198 @@
+% #####################################################################################################################
+\part{Properties}\label{part:props}
+% #####################################################################################################################
+
+\section{Properties of one agent}\label{sec:props-agent}
+
+Every theorem holds for \emph{every} transition $t$ and handler $h$, because the engine commits only valid results.
+$\mathit{Fresh}(x) \iff \forall u \ge x.\mathit{counter}.\ \Absent_x(u)$ holds initially and is invariant
+(\lean{fresh\_reach}).
+
+\begin{theorem}[Isolation]
+An arrival never changes the context; events that arrive while a handler runs survive its commit; a valid handler
+never inserts an event.
+\evid{Proved: \lean{enqueue\_isolation}, \lean{arrivals\_preserved}, \lean{handler\_no\_insert}}
+\end{theorem}
+
+\begin{theorem}[Observation]
+If $\mathit{Fresh}(x)$, $\Ready_x(u)$ and $(q, x) \step (q', x')$, then $u$ is still ready with the same result, or it is
+absent---and only a transition makes it absent. A handler never changes a ready result.
+\evid{Proved: \lean{ready\_retained}, \lean{t\_consumes\_only\_nonlive}, \lean{h\_keeps\_ready}}
+\end{theorem}
+
+\begin{theorem}[Completion]
+A live execution keeps its handle until a step retires it, leaving it ready; a step retires $u$ only if a completion
+with identity $u$ was queued.
+\evid{Proved: \lean{live\_until\_completed}, \lean{retired\_by\_own\_completion}}
+\end{theorem}
+
+\begin{theorem}[No resurrection]
+If $\Absent_x(u)$, $u < x.\mathit{counter}$ and $(q, x) \step^* (q', x')$, then $\Absent_{x'}(u)$.
+\evid{Proved: \lean{absent\_stays}, \lean{absent\_stays\_reach}}
+\end{theorem}
+
+\begin{theorem}[Deterministic requests]
+$\req(x, t(x))$ is a function of $x$; if $\ValidT(x, x')$ and $\mathit{Fresh}(x)$, the requested identities are exactly
+$[x.\mathit{counter}, x'.\mathit{counter})$; identities never change and counters never go back.
+\evid{Proved: \lean{effects\_deterministic}, \lean{requested\_exact}, \lean{new\_live\_from\_counter}, \lean{ident\_stable}, \lean{counter\_monotone}}
+\end{theorem}
+
+\begin{theorem}[Lifecycle]
+Every step follows \cref{fig:life}; neither $t$ nor $h$ ends an agent; an agent ends either by the orderly end, owning
+nothing and holding no duty, or by KILL; an ended agent never changes and is idle for ever; only $t$ progresses an
+existing frame.
+\evid{Proved: \lean{life\_step}, \lean{only\_engine\_ends}, \lean{orderly\_end\_resolved}, \lean{ended\_stable},
+\lean{ended\_idle}, \lean{frames\_progressed\_only\_by\_t}}
+\end{theorem}
+
+\begin{theorem}[Controls]
+KILL is enabled in every state of an agent not ended and leaves the queue unchanged; a stopped agent computes nothing and
+keeps every non-control event.
+\evid{Proved: \lean{kill\_enabled}, \lean{kill\_preempts}, \lean{stopped\_keeps\_events}}
+\end{theorem}
+
+\begin{theorem}[Duties]
+After any step, a duty is still the agent's or the step's own new request answers or forwards it; a duty after a step
+was one before or arrived with the enqueued event; only a held callback can be discharged.
+\evid{Proved: \lean{duty\_conserved}, \lean{duty\_not\_forged}, \lean{discharge\_needs\_duty}}
+\end{theorem}
+
+\begin{theorem}[Quiescence]
+$\mathit{Idle}$ holds exactly when $t$ was evaluated on the current context (or the agent does not compute) and $h$ on
+the current queue and context (or there is nothing to handle, or the agent ended); at rest with current memos the engine
+is idle and evaluation changes nothing; an arrival wakes the handler of a live agent.
+\evid{Proved: \lean{idle\_iff}, \lean{fixpoint\_no\_rerun}, \lean{rest\_idle}, \lean{rest\_stable}, \lean{enqueue\_wakes}}
+\end{theorem}
+
+\section{Properties of the system}\label{sec:props-system}
+
+\begin{theorem}[Each agent of the system is an agent of the model]\label{thm:local}
+If $\sigma \step^* \sigma'$ and $\sigma(b) = r$, then $\sigma'(b) = r'$, $r'.\mathit{prog} = r.\mathit{prog}$ and
+$(r.q, r.x) \step^* (r'.q, r'.x)$ by \cref{rules:step}. In one system step an agent either takes exactly one step of its
+own, or keeps its context while the engine extends its queue, executes one of its live requests, or records its report.
+Hence every theorem of \cref{sec:props-agent} holds for every agent of every system run.
+\evid{Proved: \lean{sstep\_grows}, \lean{local\_reach}, \lean{rec\_step}}
+\end{theorem}
+
+\begin{definition}[Invariant]\label{def:inv}
+$\OpenX_\sigma(b)$ iff $b$ is an agent whose end is unreported or a running native execution.
+$\Located_\sigma(c)$ iff some agent is responsible for $c$ or a user holds it. $\mathit{Inv}(\sigma)$ holds iff for all
+agents $\sigma(a) = r$:
+\begin{enumerate}[label=(I\arabic*),leftmargin=3em,itemsep=1pt]
+\item $a.p \ne \langle\rangle$, and $a$'s parent, if an execution, exists; every native execution is a child of an agent
+  that executed it; no identity names both an agent and a native execution;
+\item a child $a \child u$ exists only if $u \in r.\mathit{started}$, and $u \in r.\mathit{started} \Rightarrow u < r.x.\mathit{counter}$;
+  $\mathit{Fresh}(r.x)$; roots $(n, \langle k\rangle)$ have $k < \sigma.\mathit{uc}(n)$;
+\item every queued completion's identity is in $r.\mathit{started}$;
+\item $\OpenX_\sigma(a \child u) \Rightarrow \Live_{r.x}(u)$, and no queued completion has identity $u$;
+\item every queued control comes from a strict ancestor or the user;
+\item every open callback is below $\sigma.\mathit{cbNext}$ and located.
+\end{enumerate}
+\evid{Lean: \lean{Inv} (13 fields)}
+\end{definition}
+
+\begin{theorem}[Invariance]
+$\mathit{Inv}(\sigma_\emptyset)$, and $\mathit{Inv}(\sigma) \land \sigma \step \sigma' \Rightarrow \mathit{Inv}(\sigma')$ for every
+program family; so $\mathit{Inv}$ holds in every reachable state.
+\evid{Proved: \lean{inv\_empty}, \lean{inv\_step}, \lean{inv\_reachable}}
+\end{theorem}
+
+In what follows $\mathit{Inv}(\sigma)$ is assumed.
+
+\begin{theorem}[Hierarchy]
+Every agent's chain of parents passes through existing agents and reaches a user; agents are never removed and never
+change program; identities are never reused.
+\evid{Proved: \lean{chain\_to\_user}, \lean{agent\_kept}, \lean{root\_enabled}}
+\end{theorem}
+
+\begin{theorem}[Single settlement]
+A native execution's outcome, once fixed, never changes; an end is reported at most once and only after it happened; a
+queued completion is for one of the agent's own executed requests and never for a child still open.
+\evid{Proved: \lean{native\_settles\_once}, \lean{reported\_stays}, \lean{completion\_identity}}
+\end{theorem}
+
+\begin{theorem}[Ending resolves owned executions]
+If $\sigma(a) = r$ and $\mathit{NoLive}(r.x)$, no child of $a$ is open: every agent it created has ended and been
+reported, and every native execution it started has settled.
+\evid{Proved: \lean{orderly\_end\_children}}
+\end{theorem}
+
+\begin{theorem}[Callbacks]
+Every open callback is located; a closed callback never reopens, so each is answered at most once.
+\evid{Proved: \lean{callback\_located}, \lean{callback\_closed\_stays}}
+\end{theorem}
+
+\begin{theorem}[Authority and isolation]
+Every control an agent can receive comes from a strict ancestor or its user; an agent's context changes only by a step of
+its own, so a parent never changes a child's context.
+\evid{Proved: \lean{control\_from\_ancestor}, \lean{ctx\_isolation}}
+\end{theorem}
+
+\begin{theorem}[No stuck engine step]
+A committed, unexecuted request of an agent not ended can always be executed; an ended, unreported child's report is
+enabled until taken; an ended agent's duty can always be refused; a user can always create a root.
+\evid{Proved: \lean{exec\_enabled}, \lean{report\_enabled}, \lean{refuse\_enabled}, \lean{root\_enabled}}
+\end{theorem}
+
+\begin{corollary}
+Under weak fairness of the engine, every child that ends has its end delivered to its parent as the completion of the
+request that created it, with its outcome, and every duty of an ended agent is answered.
+\end{corollary}
+
+\section{Properties of the durable engine}\label{sec:props-durable}
+
+\begin{theorem}[Refinement, safety, liveness]\label{thm:durable}
+Under the refinement mapping of \cref{sec:durable}:
+\begin{enumerate}[label=(\alph*),leftmargin=2em,itemsep=1pt]
+\item every durable step is a step of the abstract engine or a stuttering step (\lean{Refines});
+\item the outbox holds only committed requests; each event is stored once; after the end or KILL nothing is executed or
+  committed (\lean{OutboxRequested}, \lean{NoDuplicateEvent}, \lean{FencedAfterEnd});
+\item every committed request is executed unless the agent ended; the agent completes its program or stays stopped by an
+  operator (\lean{RequestsExecuted}, \lean{Settles}).
+\end{enumerate}
+\evid{Model-checked with TLC: $N = 2$, two workers, one crash, one lease expiry; operator inputs none, STOP and CONT,
+TERM, STOP and KILL; 10\,137\,713 distinct states}
+\end{theorem}
+
+\begin{theorem}[Scheduling]\label{thm:sched}
+With events arriving for ever, a scheduler with weak fairness only can starve $t$; with alternation, the agent's own work
+completes and every event is handled.
+\evid{Model-checked with TLC (\lean{Scheduling}, $K \in \{1, 3\}$); the starving schedule is the counterexample found when
+alternation is removed}
+\end{theorem}
+
+\section{Verification}\label{sec:verification}
+
+\begin{center}
+\begin{tabularx}{\linewidth}{@{}lXr@{}}
+\toprule
+Check & Establishes & Result \\
+\midrule
+Lean build & objects, one agent, the system: 12 + 38 theorems, the invariant, 17 system theorems & proved \\
+Axiom audit & no \texttt{sorry}; axioms $\subseteq \{\mathsf{propext}, \mathsf{Classical.choice}, \mathsf{Quot.sound}\}$ & 912 declarations \\
+Scenario checks & concrete requests, completions, consumption, lifecycle and duties, decided by the model's validity & 37 pass \\
+Planted bugs, one agent & each validity condition or engine guard replaced by $\mathsf{True}$ & 29 / 29 caught \\
+Planted bugs, system & each engine rule weakened & 17 / 17 caught \\
+Veil & model checks running the Lean kernel itself; counterexamples when a needed clause is removed & 10 pinned \\
+TLC, durable engine & refinement, safety, liveness & 4 / 4 runs \\
+Planted bugs, durable engine & lost CAS, lost dedup, lost arrivals, non-transactional outbox, \dots & 15 / 15 detected \\
+TLC, scheduling & starvation and alternation & 2 / 2 runs, 4 / 4 \\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+\paragraph{What the evidence means.} \emph{Proved}: Lean checked a proof for every input, every program and every size.
+\emph{Model-checked}: TLC or Veil explored every ordering of the modelled steps at the stated sizes and found no
+violation; the state count is the size of that search. A \emph{planted bug} is a deliberate error in a copy of a model;
+that every one is caught shows the checks can fail.
+
+\paragraph{Assumptions.} The liveness of the durable engine assumes finitely many crashes and lease expiries, fair
+workers and store, and providers that settle what they executed. Without them nothing is promised and nothing else
+breaks: an agent waiting on a provider that never settles stays resumable. The durable engine is exhaustive only at its
+sizes. Fault policies and retry budgets, priorities, deadlines and the data plane are engine policies above this model;
+they must refine it. Memory ordering below the store's transactions is not modelled.
+
+\paragraph{Sources.} The model: \texttt{formal/core.md}. Proofs: \texttt{formal/lean} (Lean \texttt{v4.35.0}). Models:
+\texttt{formal/tla} (TLC \texttt{v1.7.4}) and \texttt{formal/veil}. Every property with its evidence and the planted bug
+that breaks it: \texttt{formal/property-map.md}.
+

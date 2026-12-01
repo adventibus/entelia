@@ -1,5 +1,5 @@
-//! The protocol 1 engine service (docs/plans/0.0.1.md §5, §6): runs, the scheduler, worker sessions
-//! and tasks, over the engine logic of `crate::exec` (formal/specs/Engine.tla).
+//! The protocol 1 engine service (the 0.0.1 design §5, §6): runs, the scheduler, worker sessions
+//! and tasks, over the engine logic of `crate::exec` (0.0.1 semantics).
 //!
 //! A run is one document (its definitions, the engine state K + D, timer deadlines, leases and the
 //! credentials issued for them); every engine action is one store write transaction that loads it,

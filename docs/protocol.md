@@ -6,10 +6,8 @@ invocation and grants storage. Agent code and effect code run in workers, which 
 (results, large values, files) moves between workers and storage by reference, never through the
 engine.
 
-The execution model is specified in TLA+ (`formal/specs/Kernel.tla`, `Engine.tla`) and checked by
-TLC; `formal/README.md` maps each part below to the specification. The Rust kernel
-(`core/kernel/src/exec.rs`) and engine (`core/engine/src/exec.rs`) are checked against the same
-models state by state.
+The execution model of 0.0.2 is `formal/core.md`, verified as described in `formal/README.md`; the protocol
+`"2"` that implements it is specified by the 0.0.2 plans (`docs/plans/`).
 
 ## 1. Roles
 

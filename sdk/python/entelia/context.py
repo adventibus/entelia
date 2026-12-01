@@ -1,4 +1,4 @@
-"""What a handler sees and returns (docs/plans/0.0.1.md §1.1, §3.2).
+"""What a handler sees and returns (the 0.0.1 design §1.1, §3.2).
 
 Reads never end the handler: `ctx.input`, `ctx.data`, `ctx.promises(...)`, `ctx.joinable(...)`,
 `ctx.results(...)`, `ctx.messages`. Every change IS the end of the handler: it returns exactly one

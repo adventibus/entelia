@@ -1,4 +1,4 @@
-//! Definitions (docs/plans/0.0.1.md §2): publishing, compiling, and linking at run start.
+//! Definitions (the 0.0.1 design §2): publishing, compiling, and linking at run start.
 //!
 //! An agent definition declares, per state, the states it may go to and the imports it may start
 //! (`to`, `uses`); the engine compiles it to the kernel's `Def` and refuses it with every problem at

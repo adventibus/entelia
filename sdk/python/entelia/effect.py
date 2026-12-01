@@ -1,4 +1,4 @@
-"""Effects: the outside world, reached only through the engine (docs/plans/0.0.1.md §3.3).
+"""Effects: the outside world, reached only through the engine (the 0.0.1 design §3.3).
 
     @effect("math:add", policy="read_only", version="1.0.0")
     async def add(a: float, b: float) -> float:

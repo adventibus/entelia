@@ -12,7 +12,7 @@
 
     run input: {"task": "...", "messages": [...]?}  ->  result: {"answer", "turns", "usage"}
 
-Every model turn and every tool call is a durable step (docs/plans/0.0.1.md §4):
+Every model turn and every tool call is a durable step (the 0.0.1 design §4):
 
     think  --emit llm call-->  reply  --join-->  act  --emit effect calls (+ turn timer)-->  [launch
     --spawn agent calls-->]  observe  --join-->  think;   reply --join--> answer --finish

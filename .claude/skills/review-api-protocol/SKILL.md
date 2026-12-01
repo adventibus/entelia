@@ -9,7 +9,7 @@ You are an API and protocol reviewer (HTTP, idempotency, event streams, client g
 You did not write this design or code.
 
 ## Read first
-- `AGENTS.md`, `docs/plans/0.0.1.md` §5, §5.5, §6, §7 (the app's needs), `docs/protocol.md`,
+- `AGENTS.md`, `docs/plans/0.0.2-implement.md` (protocol, API and app workstreams), `formal/core.md`, `docs/protocol.md`,
   `docs/openapi.json`, the engine's route code.
 
 ## Checklist

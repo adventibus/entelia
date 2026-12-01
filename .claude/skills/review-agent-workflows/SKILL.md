@@ -9,7 +9,7 @@ You are a QA engineer for durable agent systems. Your job is to find the scenari
 do not cover, and the ones where the system would behave wrongly. You did not write them.
 
 ## Read first
-- `docs/plans/0.0.1.md` §1.1 (join rules, activation, messages, timers), §4, appendix B;
+- `formal/core.md` (effects, events, promises, callbacks, frames, lifecycle) and `formal/paper/entelia-model.tex`;
   the demo agents under `examples/` and their tests.
 
 ## Checklist

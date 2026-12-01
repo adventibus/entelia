@@ -1,4 +1,4 @@
-//! The engine logic (`formal/specs/Engine.tla`): how the kernel's executions stay correct with
+//! The engine logic (0.0.1 semantics; 0.0.2 replaces it with the model of `formal/core.md`): how the kernel's executions stay correct with
 //! workers, leases, activation, an invocation journal and failures.
 //!
 //! Every function here is one engine action of the specification and, in the engine, one store
@@ -551,7 +551,7 @@ pub fn finish(defs: &impl Defs, env: &impl Env, st: &mut impl State, a: &str) ->
 }
 
 /// The specification's CrashEngine: no lease is held after it. (The service instead keeps leases
-/// across a restart and times out unreturned ones per agent; formal/README.md §9.)
+/// across a restart and times out unreturned ones per agent; the 0.0.1 engine.)
 pub fn recover(st: &mut impl State, agents: &[String]) {
     for a in agents {
         let mut l = st.lease(a);

@@ -1,5 +1,5 @@
 //! Routes: the worker protocol (`/v1`) and the management API (`/api`, api_version 1); docs/protocol.md.
-//! docs/plans/0.0.1.md §5 and §6.
+//! the 0.0.1 design §5 and §6.
 
 use super::{fail, now, Fail, Session, Svc};
 use axum::body::Bytes;
