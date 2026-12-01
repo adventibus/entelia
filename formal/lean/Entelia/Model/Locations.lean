@@ -230,6 +230,62 @@ theorem At_take (p : Principal) (e : Event V) (w : IxId) (L : Loc) :
 theorem Live_take (p : Principal) (e : Event V) (w : IxId) : Live (σ.modBox p (takeF e)) w ↔ Live σ w := by
   simp only [Live, Sys.box_modBox]; by_cases h : w.owner = p <;> cases hb : σ.box p <;> simp_all [takeF]
 
+/-! ### Stripping an EventRef from queued events (withdraw, M21) -/
+
+
+@[simp] theorem stripE_id (u : IxId) (e : Event V) : (stripE u e).id = e.id := by unfold stripE; split <;> rfl
+@[simp] theorem stripE_kind (u : IxId) (e : Event V) : (stripE u e).kind = e.kind := by unfold stripE; split <;> rfl
+@[simp] theorem stripE_body (u : IxId) (e : Event V) : (stripE u e).body = e.body := by unfold stripE; split <;> rfl
+@[simp] theorem stripE_about (u : IxId) (e : Event V) : (stripE u e).about = e.about := by
+  unfold stripE; split <;> rfl
+theorem stripE_ref (u w : IxId) (e : Event V) : (stripE u e).ref = some w ↔ e.ref = some w ∧ w ≠ u := by
+  unfold stripE
+  by_cases h : e.ref = some u
+  · rw [if_pos h]; simp only [reduceCtorEq, false_iff, not_and]
+    intro h1 h2; rw [h1] at h; exact h2 (Option.some.inj h)
+  · rw [if_neg h]
+    exact ⟨fun h1 => ⟨h1, fun e' => h (e' ▸ h1)⟩, fun h1 => h1.1⟩
+theorem stripE_ref_none (u : IxId) (e : Event V) (h : e.ref = none) : stripE u e = e := by
+  unfold stripE; rw [h]; simp
+
+theorem At_stripF (q : Principal) (u w : IxId) (L : Loc) :
+    At (σ.modBox q (stripF u)) w L ↔ At σ w L ∧ ¬ (w = u ∧ ∃ i, L = .queued q i) := by
+  cases L with
+  | pin p => simp only [At, Sys.box_modBox]; by_cases h : p = q <;> cases hb : σ.box q <;> simp_all [stripF]
+  | own x => simp [At, stripF]
+  | queued p i =>
+    simp only [At, Sys.box_modBox]
+    by_cases h : p = q
+    · subst h
+      rw [if_pos rfl]
+      cases hb : σ.box p with
+      | none => simp
+      | some b =>
+        simp only [Option.map_some]
+        constructor
+        · rintro ⟨b', hb', e', he', hi, hr⟩
+          cases hb'
+          obtain ⟨e, he, rfl⟩ := List.mem_map.mp he'
+          rw [stripE_ref] at hr; rw [stripE_id] at hi
+          exact ⟨⟨b, rfl, e, he, hi, hr.1⟩, fun ⟨h1, _⟩ => hr.2 h1⟩
+        · rintro ⟨⟨b', hb', e, he, hi, hr⟩, hn⟩
+          cases hb'
+          exact ⟨_, rfl, stripE u e, List.mem_map.mpr ⟨e, he, rfl⟩, by rw [stripE_id]; exact hi,
+            (stripE_ref u w e).mpr ⟨hr, fun e' => hn ⟨e', i, rfl⟩⟩⟩
+    · simp [h]
+  | comp =>
+    simp only [At, Sys.box_modBox]
+    by_cases h : w.owner = q
+    · subst h; cases hb : σ.box w.owner <;> simp [stripF]
+      exact ⟨fun ⟨_, ⟨a, ha, rfl⟩, hi⟩ => ⟨a, ha, by simpa using hi⟩,
+        fun ⟨a, ha, hi⟩ => ⟨_, ⟨a, ha, rfl⟩, by simpa using hi⟩⟩
+    · simp [h]
+  | ready => simp only [At, Sys.box_modBox]; by_cases h : w.owner = q <;> cases hb : σ.box q <;> simp_all [stripF]
+  | fin => simp [At, stripF]
+
+theorem Live_stripF (q : Principal) (u w : IxId) : Live (σ.modBox q (stripF u)) w ↔ Live σ w := by
+  simp only [Live, Sys.box_modBox]; by_cases h : w.owner = q <;> cases hb : σ.box q <;> simp_all [stripF]
+
 theorem At_pinAdd (p : Principal) (l : List IxId) (w : IxId) (L : Loc) :
     At (σ.modBox p (pinAddF l)) w L ↔ At σ w L ∨ ((σ.box p).isSome ∧ L = .pin p ∧ w ∈ l) := by
   cases L with

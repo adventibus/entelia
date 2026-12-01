@@ -70,9 +70,11 @@ def s7 : S := s6.doReflect W (firstEv s6 W) q .ok                      -- the wo
 def s8 : S := s7.doConsume W q                                         -- and consumes it
 #guard poutOf s8 W == []
 #guard s8.fin.contains q
-def s9 : S := s8.closeSubtree wk .ok                                   -- the worker ends with Ok
+def s9 : S := s8.closeSubtree wk .ok (some 7)                             -- the worker ends with Ok and value 7 (M1)
 #guard lifeOf s9 wk == some (.ended .ok)
 #guard (inboxOf s9 A).map (·.id) == [.comp ⟨A, 0⟩]                     -- the agent gets its creation completion
+#guard (inboxOf s9 A).map (·.body) == [some 7]                          -- carrying the end value
+#guard s9.res ⟨A, 0⟩ == some (.ok, some 7)
 def s10 : S := s9.doReflect A (firstEv s9 A) ⟨A, 0⟩ .ok
 def s11 : S := s10.doConsume A ⟨A, 0⟩
 #guard poutOf s11 A == []
@@ -81,9 +83,10 @@ def iA : XInfo := (s11.xi ag).getD ⟨.agent, .active, false⟩
 def s12 : S := s11.doBeginEnd ag nA iA .ok
 def iA' : XInfo := (s12.xi ag).getD ⟨.agent, .active, false⟩
 #guard iA'.life == .ending .ok && poutOf s12 A == [] && pinOf s12 A == []
-def s13 : S := s12.doFinish ag iA' .ok                                 -- the orderly end
+def s13 : S := s12.doFinish ag iA' .ok (some 99)                       -- the orderly end, with value 99 (M1)
 #guard lifeOf s13 ag == some (.ended .ok)
 #guard (inboxOf s13 usr).map (·.id) == [.comp ⟨usr, 0⟩]
+#guard (inboxOf s13 usr).map (·.body) == [some 99]                      -- the creator receives (Ok, 99)
 def s14 : S := (s13.doReflect usr (firstEv s13 usr) ⟨usr, 0⟩ .ok).doConsume usr ⟨usr, 0⟩
 #guard poutOf s14 usr == []
 #guard [⟨usr, 0⟩, ⟨A, 0⟩, q].all (s14.fin.contains ·)
@@ -97,7 +100,7 @@ def t1 : S := s3.doSend A W (.control .stop) none                      -- STOP t
 /-! KILL: the user kills the agent while the worker's question is open. -/
 def k0 : S := s4                                                       -- the question is queued at the agent
 #guard s4.can usr A .ctl
-def k1 : S := k0.closeSubtree ag .cancelled
+def k1 : S := k0.closeSubtree ag .cancelled none
 #guard lifeOf k1 ag == some (.ended .cancelled)
 #guard lifeOf k1 wk == some (.ended .cancelled)
 #guard (inboxOf k1 usr).map (·.id) == [.comp ⟨usr, 0⟩]                 -- the user learns the agent was cancelled
@@ -119,16 +122,16 @@ theorem run_reachable : Reach Sys.init s14 := by
     Reach.tail r6 (Step.reflect s6 W (firstEv s6 W) q .ok (bx s6 W) rfl rfl (by decide) rfl rfl rfl)
   have r8 : Reach Sys.init s8 := Reach.tail r7 (Step.consume s7 W q .ok (some 42) (bx s7 W) rfl rfl (by decide))
   have r9 : Reach Sys.init s9 :=
-    Reach.tail r8 (Step.nativeEnd s8 wk ⟨.native, .active, true⟩ .ok rfl rfl rfl)
+    Reach.tail r8 (Step.nativeEnd s8 wk ⟨.native, .active, true⟩ .ok (some 7) rfl rfl rfl)
   have r10 : Reach Sys.init s10 :=
     Reach.tail r9 (Step.reflect s9 A (firstEv s9 A) ⟨A, 0⟩ .ok (bx s9 A) rfl rfl (by decide) rfl rfl rfl)
-  have r11 : Reach Sys.init s11 := Reach.tail r10 (Step.consume s10 A ⟨A, 0⟩ .ok none (bx s10 A) rfl rfl (by decide))
+  have r11 : Reach Sys.init s11 := Reach.tail r10 (Step.consume s10 A ⟨A, 0⟩ .ok (some 7) (bx s10 A) rfl rfl (by decide))
   have r12 : Reach Sys.init s12 := Reach.tail r11 (Step.beginEnd s11 ag nA iA .ok rfl rfl rfl)
   have r13 : Reach Sys.init s13 :=
-    Reach.tail r12 (Step.finish s12 ag ((s12.node A).getD ⟨Box.empty, none⟩) iA' .ok rfl rfl rfl rfl rfl (by decide))
+    Reach.tail r12 (Step.finish s12 ag ((s12.node A).getD ⟨Box.empty, none⟩) iA' .ok (some 99) rfl rfl rfl rfl rfl (by decide))
   have r14a : Reach Sys.init s14a :=
     Reach.tail r13 (Step.reflect s13 usr (firstEv s13 usr) ⟨usr, 0⟩ .ok (bx s13 usr) rfl rfl (by decide) rfl rfl rfl)
-  exact Reach.tail r14a (Step.consume s14a usr ⟨usr, 0⟩ .ok none (bx s14a usr) rfl rfl (by decide))
+  exact Reach.tail r14a (Step.consume s14a usr ⟨usr, 0⟩ .ok (some 99) (bx s14a usr) rfl rfl (by decide))
 
 /-- The global invariant holds at the end of the normal run (an instance of T1, so the invariant is not vacuous on
     the states the rules reach). -/
@@ -165,7 +168,7 @@ def W2 : Principal := .exec w2
 
 def h1 : S := s3.doSpawn A .native none                                     -- a second worker
 #guard h1.execs == [ag, wk, w2]
-def h2 : S := h1.closeSubtree w2 .ok                                   -- which ends at once
+def h2 : S := h1.closeSubtree w2 .ok none                                   -- which ends at once
 #guard !h2.receives W2 && h2.can A W2 .msg                             -- the agent may still address it
 def g1 : S := h2.doGrant A W usr .msg                                  -- the agent delegates "message the user" to W
 #guard g1.can W usr .msg
@@ -202,7 +205,7 @@ theorem run2_reachable : Reach Sys.init g13 := by
   have r2 : Reach Sys.init s2 := Reach.tail r1 (Step.spawn s1 usr .agent none rfl)
   have r3 : Reach Sys.init s3 := Reach.tail r2 (Step.spawn s2 A .native none rfl)
   have r4 : Reach Sys.init h1 := Reach.tail r3 (Step.spawn s3 A .native none rfl)
-  have r5 : Reach Sys.init h2 := Reach.tail r4 (Step.nativeEnd h1 w2 ⟨.native, .active, true⟩ .ok rfl rfl rfl)
+  have r5 : Reach Sys.init h2 := Reach.tail r4 (Step.nativeEnd h1 w2 ⟨.native, .active, true⟩ .ok none rfl rfl rfl)
   have r6 : Reach Sys.init g1 := Reach.tail r5 (Step.grant h2 A W usr .msg rfl rfl)
   have r7 : Reach Sys.init g2 := Reach.tail r6 (Step.send g1 W A .message (some 1) .msg (Or.inl ⟨rfl, rfl⟩) rfl rfl rfl)
   have r8 : Reach Sys.init g3 :=
@@ -276,10 +279,10 @@ def a0 : AS := AState.init
 def a1 : AS := ⟨s1, a0.ctx, a0.rev⟩                                     -- the user joins (a protocol step)
 def a2 : AS := ⟨s2, a0.ctx, a0.rev⟩                                     -- and creates the agent (its own request)
 def a3 : AS := ⟨s2, upd a0.ctx ag (some prog.init), a0.rev⟩             -- which gets its initial context
-def v3 : View Nat Nat Nat := ⟨ag, .active, prog.init, [], [], 0⟩        -- what its transition sees
+def v3 : View Nat Nat Nat := ⟨ag, .active, prog.init, [], [], 0, [(usr, .msg)]⟩        -- what its transition sees
 def a4 : AS := ⟨s3, upd a3.ctx ag (some (prog.t v3).1), upd a3.rev ag (a3.rev ag + 1)⟩   -- it commits
 def a5 : AS := ⟨s4, a4.ctx, a4.rev⟩                                     -- the worker asks the agent
-def v5 : View Nat Nat Nat := ⟨ag, .active, ⟨1, 0⟩, [], [(⟨A, 0⟩, .live none)], 1⟩
+def v5 : View Nat Nat Nat := ⟨ag, .active, ⟨1, 0⟩, [], [(⟨A, 0⟩, .live none)], 1, [(usr, .msg)]⟩
 def a6 : AS := ⟨s5, upd a5.ctx ag (some (prog.Phi e4 v5).1), a5.rev⟩    -- the engine handles the question
 #guard (prog.Phi e4 v5).1.s == 1 && (prog.Phi e4 v5).1.d == 0 && (prog.Phi e4 v5).2.isEmpty
 #guard (prog.runH (prog.hE e4 v5)).2.2 == 2                             -- two handling steps, then Return
@@ -342,17 +345,17 @@ def prog2 : Program Nat Nat (Option Nat) where
 abbrev BS := AState Nat Nat (Option Nat)
 def u0 : IxId := ⟨A, 0⟩                                                  -- the agent's question
 def b3 : BS := ⟨s2, upd (fun _ => none) ag (some prog2.init), fun _ => 0⟩  -- the agent has its initial context
-def w3 : View Nat Nat (Option Nat) := ⟨ag, .active, prog2.init, [], [], 0⟩
+def w3 : View Nat Nat (Option Nat) := ⟨ag, .active, prog2.init, [], [], 0, [(usr, .msg)]⟩
 def c4 : S := s2.doAsk A usr (some 7)
 def b4 : BS := ⟨c4, upd b3.ctx ag (some (prog2.t w3).1), upd b3.rev ag (b3.rev ag + 1)⟩  -- it asks the user
-def w4 : View Nat Nat (Option Nat) := ⟨ag, .active, ⟨1, none⟩, [], [(u0, .live none)], 1⟩
+def w4 : View Nat Nat (Option Nat) := ⟨ag, .active, ⟨1, none⟩, [], [(u0, .live none)], 1, [(usr, .msg)]⟩
 def eq4 : Event Nat := pick c4 usr isMsg
 def c5 : S := c4.doAdmit usr eq4                                         -- the user takes the question in
 def c6 : S := c5.doResolve usr u0 .ok (some 42)                          -- and answers 42
 def ec6 : Event Nat := pick c6 A isComp
 def c7 : S := c6.doReflect A ec6 u0 .ok                                  -- the engine reflects the completion
 def b7 : BS := ⟨c7, b4.ctx, b4.rev⟩
-def w7 : View Nat Nat (Option Nat) := ⟨ag, .active, ⟨1, none⟩, [], [(u0, .ready .ok (some 42))], 1⟩
+def w7 : View Nat Nat (Option Nat) := ⟨ag, .active, ⟨1, none⟩, [], [(u0, .ready .ok (some 42))], 1, [(usr, .msg)]⟩
 def c8 : S := c7.doConsume A u0
 def b8 : BS := ⟨c8, upd b7.ctx ag (some (prog2.t w7).1), upd b7.rev ag (b7.rev ag + 1)⟩  -- it resumes and consumes
 #guard (inboxOf c6 A).map (·.id) == [.comp u0]
@@ -479,7 +482,7 @@ theorem arrival_keeps_evaluation_run : CReach prog CState.init cm7 := by
     (CCommit.mk a4' rfl rfl rfl mA_view (Commit.mk mA v3 _ ⟨_, rfl, rfl⟩ rfl mA_view v3_not_rest (Or.inr rfl) rfl)))
 
 /-- The agent is killed between evaluation and commit: its view changed, so the evaluation aborts. -/
-def mK : AS := ⟨s2.closeSubtree ag .cancelled, a3.ctx, a3.rev⟩
+def mK : AS := ⟨s2.closeSubtree ag .cancelled none, a3.ctx, a3.rev⟩
 def ck6 : CS := { cc5 with store := mK }
 def ck7 : CS := { ck6 with workers := upd ck6.workers 0 ⟨(ck6.workers 0).ep, none⟩ }
 
@@ -491,5 +494,27 @@ theorem stale_abort_run : CReach prog CState.init ck7 := by
   have r6 : CReach prog CState.init ck6 := CReach.tail cc5_reach (CStep.store cc5 _ (AgentStep.actor a3 usr 1 _
     ⟨notAgent_user _ 0, rfl, ActorStep.kill s2 ag rfl rfl rfl⟩))
   exact CReach.tail r6 (CStep.abort ck6 0 ag 0 v3 rfl (Or.inr (Or.inr mK_view_changed)))
+
+/-! ## M21: withdrawing a question, and killing an ended target -/
+
+-- The user holds the agent's question u0 in P_in (c5). The agent withdraws it: the engine finds the holder.
+#guard (c5.holderOf u0).map (·.1) == some usr
+def cw6 : S := (c5.applyReq ag (.withdraw u0)).getD c5
+#guard (c5.applyReq ag (.withdraw u0)).isSome
+#guard pinOf cw6 usr == []                                              -- the user no longer holds it
+#guard cw6.res u0 == some (.cancelled, none)                            -- it resolved Cancelled
+#guard (inboxOf cw6 A).any (fun e => e.id == .comp u0)                 -- the agent gets the completion
+def cw7 : S := (cw6.doReflect A (pick cw6 A isComp) u0 .cancelled).doConsume A u0
+#guard poutOf cw7 A == []                                               -- and consumes it: nothing is left open
+-- Withdrawn while still queued (c4): the question stays in the user's queue, without its EventRef.
+def cq5 : S := (c4.applyReq ag (.withdraw u0)).getD c4
+#guard (c4.applyReq ag (.withdraw u0)).isSome
+#guard (inboxOf cq5 usr).any (fun e => isMsg e && e.ref == none)
+#guard (inboxOf cq5 usr).all (fun e => e.ref != some u0)
+-- Only the requester may withdraw.
+#guard (c5.applyReq wk (.withdraw u0)).isNone
+-- KILL of a target that has already ended is a no-op (the worker wk has ended in s9).
+#guard (s9.applyReq ag (.kill wk)).isSome
+#guard ((s9.applyReq ag (.kill wk)).map (fun σ => poutOf σ A)) == some (poutOf s9 A)
 
 end Entelia.ModelChecks

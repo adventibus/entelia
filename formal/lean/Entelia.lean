@@ -22,3 +22,7 @@ public import Entelia.Model.Uniformity
 public import Entelia.Model.Expressiveness
 public import Entelia.Model.Concurrent
 public import Entelia.Model.Liveness
+public import Entelia.Model.EndValue
+public import Entelia.Model.Cancellation
+public import Entelia.Model.SendRefs
+public import Entelia.Core.Core

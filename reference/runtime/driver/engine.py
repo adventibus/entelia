@@ -1,0 +1,228 @@
+"""The reference engine: a deterministic scheduler over the kernel oracle.
+
+It decides which enabled step happens next; the kernel applies it with the verified guards. Agent contexts (S, D) and
+environments (Core 𝓑: definition, config, bindings) live here and are journaled with the kernel commands, so a
+simulated crash restores both from the journal. Agent-level discipline (core.md §8–10) is enforced here: only declared
+handlers take events in at agents; undeclared events get the engine default; Ending agents take nothing new in.
+"""
+import copy, json
+from kernel import Kernel, canon
+from sdk import parent_of, ix_key, ProgramError
+
+
+def key(x):
+    return canon(x)
+
+
+class Engine:
+    def __init__(self, registry):
+        self.k = Kernel()
+        self.registry = registry          # def key -> {"kind", "program"|"provider", "links", "config"}
+        self.ctx, self.env = {}, {}       # exec key -> (state, data) / env
+        self.cjournal = []                # (exec key, state, data, env|None) commits, journaled with the kernel's
+        self.users = {}                   # user n -> User
+        self.log, self.refusals = [], []
+        self.done_natives = set()
+
+    # ---------------------------------------------------------------- state
+    def dump(self):
+        return self.k.dump()
+
+    def execs(self):
+        return {key(e["id"]["exec"]): e for e in self.dump()["execs"]}
+
+    def _commit_ctx(self, xk, state, data, env=None):
+        self.ctx[xk] = (state, copy.deepcopy(data))
+        if env is not None:
+            self.env[xk] = env
+        self.cjournal.append((xk, state, copy.deepcopy(data), env))
+
+    def crash(self):
+        """Engine crash: the kernel and the contexts are rebuilt from the journal; nothing in flight survives."""
+        self.k.crash()
+        self.ctx, self.env = {}, {}
+        for xk, s, d, env in self.cjournal:
+            self.ctx[xk] = (s, copy.deepcopy(d))
+            if env is not None:
+                self.env[xk] = env
+        self.log.append(("crash",))
+
+    # ---------------------------------------------------------------- outside principals
+    def join(self, n, user):
+        assert self.k.call({"cmd": "join", "user": n})
+        self.users[n] = user
+
+    def user_req(self, n, req):
+        ok = self.k.call({"cmd": "req", "actor": {"user": n}, "req": req})
+        self.log.append(("user", n, req["op"], ok))
+        return ok
+
+    def create(self, n, defkey, args, config=None):
+        """Core `create` by a user: spawn with its environment, atomically."""
+        before = set(self.execs())
+        intent = canon({"def": defkey, "args": args, "config": config or {}})
+        assert self.user_req(n, {"op": "spawn", "kind": self.registry[defkey]["kind"], "intent": intent})
+        self._init_children(before)
+        return [json.loads(k) for k in set(self.execs()) - before][0]
+
+    def _init_children(self, before):
+        for xk, e in self.execs().items():
+            if xk in before or xk in self.env:
+                continue
+            intent = json.loads(e["intent"])
+            d = self.registry[intent["def"]]
+            config = {**d.get("config", {}), **intent.get("config", {})}
+            env = {"def": intent["def"], "config": config, "bindings": dict(d.get("links", {})),
+                   "registry": {k: {"kind": v["kind"]} for k, v in self.registry.items()}}
+            if e["kind"] == "agent":
+                prog = d["program"]
+                self._commit_ctx(xk, prog.initial_state, prog.init(env, intent.get("args")), env)
+            else:
+                self.env[xk] = env
+                self.cjournal.append((xk, None, None, env))
+
+    # ---------------------------------------------------------------- views
+    def view(self, e):
+        b = e["box"]
+        return {"id": e["id"]["exec"], "life": e["life"], "next": e["next"], "pin": b["pin"], "pout": b["pout"],
+                "rights": e["rights"]}
+
+    # ---------------------------------------------------------------- one scheduling round
+    def step(self):
+        return (self._engine_events() or self._agent_intake() or self._agent_transitions() or self._finish()
+                or self._natives() or self._users())
+
+    def run(self, limit=2000):
+        n = 0
+        while self.step():
+            n += 1
+            assert n < limit, "no quiescence"
+        return n
+
+    def _principals(self, st):
+        for e in st["execs"]:
+            yield {"exec": e["id"]["exec"]}, e["box"], e
+        for u in st["users"]:
+            yield {"user": u["user"]}, u["box"], None
+
+    def _engine_events(self):
+        st = self.dump()
+        for p, box, e in self._principals(st):
+            if box is None:
+                continue
+            for ev in box["inbox"]:
+                k = ev["kind"]
+                if isinstance(k, dict) and "completion" in k:
+                    if self.k.call({"cmd": "reflect", "at": p, "event": ev["id"]}):
+                        self.log.append(("reflect", p, ev["about"]))
+                        return True
+                if k == "observation":
+                    if self.k.call({"cmd": "observe", "at": p, "event": ev["id"]}) or \
+                       self.k.call({"cmd": "ignore", "at": p, "event": ev["id"]}):
+                        return True
+                if isinstance(k, dict) and "control" in k and "exec" in p:
+                    if self.k.call({"cmd": "control", "exec": p["exec"], "event": ev["id"]}) or \
+                       self.k.call({"cmd": "ignore", "at": p, "event": ev["id"]}):
+                        self.log.append(("control", p, k["control"]))
+                        return True
+        return False
+
+    def _default(self, p, ev):
+        """The engine default for an event an agent does not take in (core.md §9)."""
+        if ev["ref"] is not None:
+            par = parent_of(p["exec"])
+            if self.k.call({"cmd": "forwardQ", "at": p, "event": ev["id"], "to": par}):
+                self.log.append(("default-forward", p, par))
+                return True
+            return self.k.call({"cmd": "resolveQ", "at": p, "event": ev["id"], "outcome": "failed"})
+        return self.k.call({"cmd": "ignore", "at": p, "event": ev["id"]})
+
+    def _agent_intake(self):
+        st = self.dump()
+        for e in st["execs"]:
+            xk = key(e["id"]["exec"])
+            if e["kind"] != "agent" or xk not in self.ctx or e["box"] is None:
+                continue
+            p = {"exec": e["id"]["exec"]}
+            prog = self.registry[self.env[xk]["def"]]["program"]
+            for ev in e["box"]["inbox"]:
+                if ev["kind"] != "message":
+                    continue
+                body = json.loads(ev["body"]) if ev["body"] else None
+                if e["life"] == "active" and prog.declares(body):
+                    s, d = self.ctx[xk]
+                    r = prog.handle(self.view(e), self.env[xk], s, d, ev, body)
+                    if r == "defer":
+                        continue
+                    _, to, data = r
+                    if self.k.call({"cmd": "admit", "at": p, "event": ev["id"]}):
+                        self._commit_ctx(xk, to, data)
+                        self.log.append(("handle", e["id"]["exec"]["path"], body.get("type"), to))
+                        return True
+                elif e["life"] != "stopped":
+                    if self._default(p, ev):
+                        return True
+        return False
+
+    def _agent_transitions(self):
+        for xk, e in self.execs().items():
+            if e["kind"] != "agent" or xk not in self.ctx:
+                continue
+            if not (e["life"] == "active" or (isinstance(e["life"], dict) and "ending" in e["life"])):
+                continue
+            prog = self.registry[self.env[xk]["def"]]["program"]
+            s, d = self.ctx[xk]
+            r = prog.evaluate(self.view(e), self.env[xk], s, d)
+            if r is None:
+                continue
+            to, data, reqs = r
+            before = set(self.execs())
+            if self.k.call({"cmd": "batch", "exec": e["id"]["exec"], "reqs": reqs}):
+                self._commit_ctx(xk, to, data)
+                self.log.append(("commit", e["id"]["exec"]["path"], s, to, [q["op"] for q in reqs]))
+                self._init_children(before)
+                return True
+            self.refusals.append((e["id"]["exec"]["path"], s, reqs))
+        return False
+
+    def _finish(self):
+        for xk, e in self.execs().items():
+            if isinstance(e["life"], dict) and "ending" in e["life"] and e["kind"] == "agent":
+                prog = self.registry[self.env[xk]["def"]]["program"]
+                v = prog.result(self.ctx[xk][1])
+                cmd = {"cmd": "finish", "exec": e["id"]["exec"]}
+                if v is not None:
+                    cmd["value"] = canon(v)
+                if self.k.call(cmd):
+                    self.log.append(("finish", e["id"]["exec"]["path"], e["life"]["ending"]))
+                    return True
+        return False
+
+    def _natives(self):
+        for xk, e in self.execs().items():
+            if e["kind"] != "native" or e["life"] != "active" or xk not in self.env:
+                continue
+            intent = json.loads(e["intent"])
+            prov = self.registry[intent["def"]]["provider"]
+            acts = prov(intent["args"], self.view(e), self.env[xk])
+            if acts is None:
+                continue
+            for a in acts:
+                if a[0] == "end":
+                    cmd = {"cmd": "nativeEnd", "exec": e["id"]["exec"], "outcome": a[1]}
+                    if a[2] is not None:
+                        cmd["value"] = canon(a[2])
+                    assert self.k.call(cmd)
+                    self.log.append(("native-end", intent["def"], a[1]))
+                else:
+                    assert self.k.call({"cmd": "req", "actor": {"exec": e["id"]["exec"]}, "req": a[1]})
+            return True
+        return False
+
+    def _users(self):
+        st = self.dump()
+        for u in st["users"]:
+            n = u["user"]
+            if n in self.users and self.users[n].step(self, n, u):
+                return True
+        return False

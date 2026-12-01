@@ -564,10 +564,42 @@ theorem causal_resolveQ (h : Inv σ) (hc : Causal σ) {p : Principal} {e : Event
   rw [At_take] at hw
   exact ⟨hw.1, fun ⟨_, e2⟩ => hw.2.1 e2⟩
 
-theorem causal_finish (h : Inv σ) (hc : Causal σ) {x : ExecId} {nd : Node V} {i : XInfo} {o : Outcome}
+theorem causal_withdraw (h : Inv σ) (hc : Causal σ) {p q : Principal} {u : IxId}
+    {b : Box V} (hb : σ.box q = some b) (hu : u ∈ b.pin) : Causal (σ.doWithdraw p q u) := by
+  unfold Sys.doWithdraw
+  have hnd : ∀ b', σ.box q = some b' → b'.pin.Nodup := fun b' hb' => (h.wf q b' hb').pin
+  have hL0 : At σ u (.pin q) := ⟨b, hb, hu⟩
+  refine causal_resolveTk h hc (σ0 := σ.modBox q (pinEraseF u)) (.pin q) hL0 (Or.inl ⟨q, hL0⟩)
+    (CompAt_shrink q _ (fun _ => List.Subset.refl _)) (ReadyAt_shrink q _ (fun _ => List.Subset.refl _))
+    (held0_of_At (fun w L hw => ?_)) (modBox_res _ _ _) (fun w hb => by simpa using hb) p _
+  rw [At_pinErase q u hnd] at hw
+  exact ⟨hw.1, fun ⟨e1, e2⟩ => hw.2 ⟨e2, e1⟩⟩
+
+theorem CompAt_strip (q : Principal) (u w : IxId) (o : Outcome) (v : Option V) :
+    CompAt (σ.modBox q (stripF u)) w o v → CompAt σ w o v := by
+  intro h1; rw [CompAt_modBox] at h1
+  split at h1
+  · next he =>
+    obtain ⟨b, hb, e', he', rest⟩ := h1
+    obtain ⟨e, hm, rfl⟩ := List.mem_map.mp he'
+    exact ⟨b, by rw [he]; exact hb, e, hm, by simpa using rest⟩
+  · exact h1
+
+theorem causal_withdrawQ (h : Inv σ) (hc : Causal σ) {p q : Principal} {e : Event V} {u : IxId}
+    {b : Box V} (hb : σ.box q = some b) (he : e ∈ b.inbox) (hr : e.ref = some u) :
+    Causal (σ.doWithdrawQ p q u) := by
+  unfold Sys.doWithdrawQ
+  have hL0 : At σ u (.queued q e.id) := ⟨b, hb, e, he, rfl, hr⟩
+  refine causal_resolveTk h hc (σ0 := σ.modBox q (stripF u)) (.queued q e.id) hL0 (Or.inr (Or.inr ⟨q, e.id, hL0⟩))
+    (CompAt_strip q u) (ReadyAt_shrink q _ (fun _ => List.Subset.refl _))
+    (held0_of_At (fun w L hw => ?_)) (modBox_res _ _ _) (fun w hb => by simpa using hb) p _
+  rw [At_stripF] at hw
+  refine ⟨hw.1, fun ⟨e1, e2⟩ => hw.2 ⟨e1, e.id, e2⟩⟩
+
+theorem causal_finish (h : Inv σ) (hc : Causal σ) {x : ExecId} {nd : Node V} {i : XInfo} {o : Outcome} (v : Option V)
     (hn : σ.node (.exec x) = some nd) (hi : nd.x = some i) (hl : i.life = .ending o)
     (hpo : nd.box.pout = []) (hpi : nd.box.pin = []) (hq : ∀ e ∈ nd.box.inbox, e.ref = none) :
-    Causal (σ.doFinish x i o) := by
+    Causal (σ.doFinish x i o v) := by
   unfold Sys.doFinish
   dsimp only
   have hxi : σ.xi x = some i := by simp [Sys.xi, hn, hi]
@@ -698,12 +730,12 @@ theorem strip_kind_body (c : Bool) (e : Event V) :
     ((if c = true then { e with ref := none } else e) : Event V).body = e.body := by
   cases c <;> simp
 
-theorem causal_close (h : Inv σ) (hc : Causal σ) (b : ExecId) (o : Outcome) : Causal (σ.closeSubtree b o) := by
-  have hres : ∀ u, (σ.closeSubtree b o).res u =
-      if (σ.heldSub b).contains u && !σ.pSub b u.owner then some (Sys.closeOut b o u, none) else σ.res u :=
+theorem causal_close (h : Inv σ) (hc : Causal σ) (b : ExecId) (o : Outcome) : Causal (σ.closeSubtree b o vb) := by
+  have hres : ∀ u, (σ.closeSubtree b o vb).res u =
+      if (σ.heldSub b).contains u && !σ.pSub b u.owner then some (Sys.closeOut b o u, Sys.closeVal b vb u) else σ.res u :=
     fun u => rfl
   -- a resolved interaction is not held, so the close leaves its record alone
-  have keep : ∀ u, (σ.res u).isSome → (σ.closeSubtree b o).res u = σ.res u := by
+  have keep : ∀ u, (σ.res u).isSome → (σ.closeSubtree b o vb).res u = σ.res u := by
     intro u hs
     rw [hres]
     split
@@ -738,7 +770,7 @@ theorem causal_close (h : Inv σ) (hc : Causal σ) (b : ExecId) (o : Outcome) : 
       rw [keep u (by rw [this]; rfl), this]
   · have out : ∀ L, At σ u L → (∀ q, L = .pin q → σ.pSub b q = false) →
         (∀ q i, L = .queued q i → σ.pSub b q = false) → (∀ y, L = .own y → σ.inSub b y = false) →
-        Held σ u → (σ.closeSubtree b o).res u = none := by
+        Held σ u → (σ.closeSubtree b o vb).res u = none := by
       intro L hL c1 c2 c3 hh
       rw [hres, if_neg (by simp [h.not_heldSub hL c1 c2 c3])]
       exact hc.held u hh

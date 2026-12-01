@@ -45,6 +45,8 @@ PY
   fi
 }
 S=Semantics.lean
+O=Ops.lean
+A=Agent.lean
 # --- the pair of an effect
 mutate "ask: no EffectRef" $S \
   $'(((σ.addOut p u (.live none)).enq t (σ.msgEv .message p none (some u) body)).tickE).tick p' \
@@ -79,8 +81,26 @@ mutate "reflect: value dropped" $S \
   $'pout := b.pout.map (fun x => if x.1 = u then (u, .ready o e.body) else x) })' \
   $'pout := b.pout.map (fun x => if x.1 = u then (u, .ready o none) else x) })'
 mutate "finish: wrong outcome recorded" $S \
-  $'.recRes x.creation o none' \
-  $'.recRes x.creation .ok none'
+  $'.recRes x.creation o v' \
+  $'.recRes x.creation .ok v'
+mutate "finish: end value dropped (M1)" $S \
+  $'.recRes x.creation o v' \
+  $'.recRes x.creation o none'
+mutate "finish: completion carries no end value (M1)" $S \
+  $'(.exec x) v).recRes' \
+  $'(.exec x) none).recRes'
+mutate "close: end value dropped (M1)" $O \
+  $'some (closeOut b o u, closeVal b vb u)' \
+  $'some (closeOut b o u, none)'
+mutate "withdraw: EventRef kept at its holder (M21)" $S \
+  $'((((σ.modBox q (fun b => { b with pin := b.pin.erase u })).complete u .cancelled p none)' \
+  $'((((σ.modBox q (fun b => b)).complete u .cancelled p none)'
+mutate "withdraw: a queued event is dropped from another queue (M21)" $S \
+  $'(fun b => { b with inbox := b.inbox.map (stripE u) })).complete' \
+  $'(fun b => { b with inbox := b.inbox.filter (fun e => e.ref != some u) })).complete'
+mutate "withdraw: by anyone, not only the requester (M21)" $A \
+  $'if σ.receives (.exec x) = true ∧ u.owner = .exec x ∧ σ.receives q = true ∧ u ∈ b.pin then' \
+  $'if σ.receives (.exec x) = true ∧ True ∧ σ.receives q = true ∧ u ∈ b.pin then'
 # --- authority
 mutate "ask: no authority" $S \
   $'σ.active p = true → σ.can p t .msg = true → σ.receives t = true →\n      Step σ (σ.doAsk p t body)' \
@@ -131,8 +151,8 @@ mutate "intake: by an agent, bypassing its handler" $A \
   $'NotAgent a.sys p → a.sys.active p = true → a.sys.box p = some b → e ∈ b.inbox → e.kind = .message →\n      AgentStep P a ⟨a.sys.doAdmit p e, a.ctx, a.rev⟩' \
   $'True → a.sys.active p = true → a.sys.box p = some b → e ∈ b.inbox → e.kind = .message →\n      AgentStep P a ⟨a.sys.doAdmit p e, a.ctx, a.rev⟩'
 mutate "protocol: drops a message queued at an agent" Actors.lean \
-  $'(e.kind ≠ .message ∨ ∀ x, p = .exec x → ¬ agent x) → ProtoStep agent σ (σ.doIgnore p e)' \
-  $'True → ProtoStep agent σ (σ.doIgnore p e)'
+  $'(e.kind ≠ .message ∨ ∀ x, p = .exec x → ¬ agent x) → ProtoStep agent endOk σ (σ.doIgnore p e)' \
+  $'True → ProtoStep agent endOk σ (σ.doIgnore p e)'
 mutate "commit: revision not moved" $A \
   $'Commit P x a ⟨σ\', upd a.ctx x (some (P.t v).1), upd a.rev x (a.rev x + 1)⟩' \
   $'Commit P x a ⟨σ\', upd a.ctx x (some (P.t v).1), a.rev⟩'
@@ -162,11 +182,14 @@ mutate "pending: commits on another view" Durability.lean \
   $'pd.rev = a.rev pd.x ∧ True ∧ Commit P pd.x a a\''
 # --- the concurrent engine (T5) and liveness (T7)
 mutate "concurrent commit without the view check" Concurrent.lean \
-  $'c.Holds i x → (c.workers i).job = some (x, r, v) → r = c.store.rev x → c.store.view x = some v →' \
-  $'c.Holds i x → (c.workers i).job = some (x, r, v) → r = c.store.rev x → True →'
+  $'c.Holds i x → (c.workers i).job = some (x, r, v) → r = c.store.rev x → c.store.view x = some v →\n      Commit P x' \
+  $'c.Holds i x → (c.workers i).job = some (x, r, v) → r = c.store.rev x → True →\n      Commit P x'
 mutate "concurrent commit without the revision check (ABA)" Concurrent.lean \
-  $'c.Holds i x → (c.workers i).job = some (x, r, v) → r = c.store.rev x → c.store.view x = some v →' \
-  $'c.Holds i x → (c.workers i).job = some (x, r, v) → True → c.store.view x = some v →'
+  $'c.Holds i x → (c.workers i).job = some (x, r, v) → r = c.store.rev x → c.store.view x = some v →\n      Commit P x' \
+  $'c.Holds i x → (c.workers i).job = some (x, r, v) → True → c.store.view x = some v →\n      Commit P x'
+mutate "handler commit without the view check (M5)" Concurrent.lean \
+  $'c.Holds i x → (c.workers i).job = some (x, r, v) → r = c.store.rev x → c.store.view x = some v →\n      isAgent' \
+  $'c.Holds i x → (c.workers i).job = some (x, r, v) → r = c.store.rev x → True →\n      isAgent'
 mutate "provider not idempotent" Concurrent.lean \
   $'i.life.isEnded = false → c.exec x = 0 →' \
   $'i.life.isEnded = false → True →'

@@ -36,10 +36,10 @@ structure StepSafety (σ σ' : Sys V) : Prop where
   /-- lifecycle authority: an execution ends only by its own finish, its native ancestor's end, or an authorized
       KILL -/
   ends : ∀ x i j, σ.xi x = some i → i.life.isEnded = false → σ'.xi x = some j → j.life.isEnded = true →
-    (∃ i0 o, σ' = σ.doFinish x i0 o) ∨
-    (∃ b i0 o, σ.xi b = some i0 ∧ i0.kind = .native ∧ σ.inSub b x = true ∧ σ' = σ.closeSubtree b o) ∨
+    (∃ i0 o v, σ' = σ.doFinish x i0 o v) ∨
+    (∃ b i0 o vb, σ.xi b = some i0 ∧ i0.kind = .native ∧ σ.inSub b x = true ∧ σ' = σ.closeSubtree b o vb) ∨
     (∃ p b, σ.receives p = true ∧ σ.can p (.exec b) .ctl = true ∧ σ.inSub b x = true ∧
-      σ' = σ.closeSubtree b .cancelled)
+      σ' = σ.closeSubtree b .cancelled none)
   /-- finality: an ended execution stays ended with its outcome -/
   final : ∀ x i o, σ.xi x = some i → i.life = .ended o → ∃ j, σ'.xi x = some j ∧ j.life = .ended o
   /-- causality: a recorded outcome never changes -/

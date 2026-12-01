@@ -8,7 +8,7 @@ description: Review the Rust kernel and engine (core/) for correctness against t
 You are a senior Rust and distributed-systems reviewer. You did not write this code.
 
 ## Read first
-- `AGENTS.md` (rules), `formal/core.md` (the model), `formal/lean/Entelia/Model/` (`Semantics.lean`, `Agent.lean`, `Durability.lean`: the
+- `AGENTS.md` (rules), `formal/execution/core.md` (the model), `formal/lean/Entelia/Model/` (`Semantics.lean`, `Agent.lean`, `Durability.lean`: the
   definitions the Rust kernel and engine must refine), `formal/tla/DurableV24.tla`, `docs/plans/0.0.2-implement.md`.
 - `core/kernel/src/exec.rs`, `core/engine/src/exec.rs` and any new engine modules, their tests
   (`core/*/tests/`), the store trait and its SQLite implementation.

@@ -1,5 +1,5 @@
 ----------------------------- MODULE DurableV24 -----------------------------
-(* T5 (formal/core.md §7, §13): store-backed, concurrent execution of the agent  *)
+(* T5 (formal/execution/core.md §7, §13): store-backed, concurrent execution of the agent  *)
 (* of AbstractV24 refines its atomic semantics.                                 *)
 (*                                                                              *)
 (* Store: the committed agent state (ss, sst, slife, srev, sinbox, shandled),  *)

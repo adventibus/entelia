@@ -43,6 +43,8 @@ inductive Req (V : Type) where
   | emit (u : IxId) (body : Option V)
   | consume (u : IxId)
   | kill (b : ExecId)
+  /-- withdraw a live request (M21); the engine locates the EventRef's holder -/
+  | withdraw (u : IxId)
   | beginEnd (o : Outcome)
 
 /-- The right a send needs: a message needs `msg`, a control needs `ctl`. -/
@@ -66,6 +68,14 @@ instance (σ : Sys V) (x : ExecId) (u : IxId) : Decidable (σ.ownRef x u) :=
     if hh : i.holdsOwn = true ∧ x.creation = u then isTrue ⟨i, h, hh.1, hh.2⟩
     else isFalse (fun ⟨j, hj, h1, h2⟩ => by rw [h] at hj; cases hj; exact hh ⟨h1, h2⟩)
   | none => isFalse (fun ⟨j, hj, _⟩ => by rw [h] at hj; cases hj)
+
+/-- Where `u`'s EventRef is (M21): the principal holding it in `P_in` (`none`), or with the queued event carrying it.
+    Every principal that can hold one is an execution or the target of a grant. -/
+def holderOf (σ : Sys V) (u : IxId) : Option (Principal × Option (Event V)) :=
+  ((σ.execs.map Principal.exec) ++ σ.grants.map (·.2.1)).findSome? (fun q =>
+    match σ.box q with
+    | some b => if u ∈ b.pin then some (q, none) else (b.inbox.find? (·.ref == some u)).map (fun e => (q, some e))
+    | none => none)
 
 /-- The engine validates one request of execution `x` with exactly the guard of its execution rule, and applies it.
     A request to a target that cannot receive gets its Failed pair at once. `none`: the request is invalid. -/
@@ -107,8 +117,30 @@ def applyReq (σ : Sys V) (x : ExecId) : Req V → Option (Sys V)
     | none => none
   | .kill b =>
     if σ.receives (.exec x) = true ∧ σ.can (.exec x) (.exec b) .ctl = true ∧ σ.receives (.exec b) = true then
-      some (σ.closeSubtree b .cancelled)
+      some (σ.closeSubtree b .cancelled none)
+    -- M21: killing a target that has already ended is a no-op, so a race with an unreflected end refuses nothing
+    else if σ.receives (.exec x) = true ∧ (σ.xi b).isSome = true ∧ σ.receives (.exec b) = false then some σ
     else none
+  | .withdraw u =>
+    match σ.holderOf u with
+    | some (q, none) =>
+      match σ.box q with
+      | some b =>
+        if σ.receives (.exec x) = true ∧ u.owner = .exec x ∧ σ.receives q = true ∧ u ∈ b.pin then
+          some (σ.doWithdraw (.exec x) q u)
+        else none
+      | none => none
+    | some (q, some _) =>
+      match σ.box q with
+      | some b =>
+        match b.inbox.find? (fun e => e.ref == some u) with
+        | some e =>
+          if σ.receives (.exec x) = true ∧ u.owner = .exec x ∧ σ.receives q = true ∧ e.kind = .message then
+            some (σ.doWithdrawQ (.exec x) q u)
+          else none
+        | none => none
+      | none => none
+    | none => none
   | .beginEnd o =>
     match σ.node (.exec x) with
     | some nd =>
@@ -138,7 +170,7 @@ theorem Reach.trans {σ σ1 σ' : Sys V} (h1 : Reach σ σ1) (h2 : Reach σ1 σ'
 
 /-- **Validation is sound.** An accepted request of `x` is an actor step of `x`. -/
 theorem applyReq_actor {σ σ' : Sys V} {x : ExecId} {r : Req V} (h : σ.applyReq x r = some σ') :
-    ActorStep (.exec x) σ σ' := by
+    ActorStep (.exec x) σ σ' ∨ σ' = σ := by
   cases r with
   | ask t body =>
     simp only [Sys.applyReq] at h
@@ -146,13 +178,13 @@ theorem applyReq_actor {σ σ' : Sys V} {x : ExecId} {r : Req V} (h : σ.applyRe
     · next hg =>
       cases h
       split
-      · exact ActorStep.ask σ t body hg.1 hg.2 (by assumption)
-      · exact ActorStep.askFail σ t hg.1 hg.2 (by simpa using (by assumption : ¬ σ.receives t = true))
+      · exact Or.inl <| ActorStep.ask σ t body hg.1 hg.2 (by assumption)
+      · exact Or.inl <| ActorStep.askFail σ t hg.1 hg.2 (by simpa using (by assumption : ¬ σ.receives t = true))
     · cases h
   | spawn k a =>
     simp only [Sys.applyReq] at h
     split at h
-    · cases h; exact ActorStep.spawn σ k a (by assumption)
+    · cases h; exact Or.inl <| ActorStep.spawn σ k a (by assumption)
     · cases h
   | send t k body r =>
     simp only [Sys.applyReq] at h
@@ -160,13 +192,13 @@ theorem applyReq_actor {σ σ' : Sys V} {x : ExecId} {r : Req V} (h : σ.applyRe
     · next hg =>
       cases h
       split
-      · exact ActorStep.send σ t k body r (validKR_spec hg.1) hg.2.1 hg.2.2 (by assumption)
-      · exact ActorStep.sendFail σ t r hg.2.1 hg.2.2 (by simpa using (by assumption : ¬ σ.receives t = true))
+      · exact Or.inl <| ActorStep.send σ t k body r (validKR_spec hg.1) hg.2.1 hg.2.2 (by assumption)
+      · exact Or.inl <| ActorStep.sendFail σ t r hg.2.1 hg.2.2 (by simpa using (by assumption : ¬ σ.receives t = true))
     · cases h
   | grant q t r =>
     simp only [Sys.applyReq] at h
     split at h
-    · next hg => cases h; exact ActorStep.grant σ q t r hg.1 hg.2
+    · next hg => cases h; exact Or.inl <| ActorStep.grant σ q t r hg.1 hg.2
     · cases h
   | forward u t =>
     simp only [Sys.applyReq] at h
@@ -176,8 +208,8 @@ theorem applyReq_actor {σ σ' : Sys V} {x : ExecId} {r : Req V} (h : σ.applyRe
       · next hg =>
         cases h
         split
-        · exact ActorStep.forward σ u t b hg.1 hb hg.2.1 hg.2.2 (by assumption)
-        · exact ActorStep.forwardFail σ u t b hg.1 hb hg.2.1 hg.2.2
+        · exact Or.inl <| ActorStep.forward σ u t b hg.1 hb hg.2.1 hg.2.2 (by assumption)
+        · exact Or.inl <| ActorStep.forwardFail σ u t b hg.1 hb hg.2.1 hg.2.2
             (by simpa using (by assumption : ¬ σ.receives t = true))
       · cases h
     · cases h
@@ -186,7 +218,7 @@ theorem applyReq_actor {σ σ' : Sys V} {x : ExecId} {r : Req V} (h : σ.applyRe
     split at h
     · next b hb =>
       split at h
-      · next hg => cases h; exact ActorStep.resolve σ u o body b hg.1 hb hg.2
+      · next hg => cases h; exact Or.inl <| ActorStep.resolve σ u o body b hg.1 hb hg.2
       · cases h
     · cases h
   | emit u body =>
@@ -196,7 +228,7 @@ theorem applyReq_actor {σ σ' : Sys V} {x : ExecId} {r : Req V} (h : σ.applyRe
       split at h
       · next hg =>
         cases h
-        refine ActorStep.emit σ u body b hg.1 hb ?_ hg.2.2
+        refine Or.inl (ActorStep.emit σ u body b hg.1 hb ?_ hg.2.2)
         rcases hg.2.1 with hu | ⟨i, hi, ho, hc⟩
         · exact Or.inl hu
         · exact Or.inr ⟨x, i, rfl, hi, ho, hc⟩
@@ -213,13 +245,36 @@ theorem applyReq_actor {σ σ' : Sys V} {x : ExecId} {r : Req V} (h : σ.applyRe
         simp only at hw hl; subst hw
         cases st with
         | live d => simp [EStat.isLive] at hl
-        | ready o v => exact ActorStep.consume σ w o v b hg.1 hb hy
+        | ready o v => exact Or.inl <| ActorStep.consume σ w o v b hg.1 hb hy
       · cases h
     · cases h
   | kill b =>
     simp only [Sys.applyReq] at h
     split at h
-    · next hg => cases h; exact ActorStep.kill σ b hg.1 hg.2.1 hg.2.2
+    · next hg => cases h; exact Or.inl (ActorStep.kill σ b hg.1 hg.2.1 hg.2.2)
+    · split at h
+      · cases h; exact Or.inr rfl
+      · cases h
+  | withdraw u =>
+    simp only [Sys.applyReq] at h
+    split at h
+    · split at h
+      · split at h
+        · next hg => cases h; exact Or.inl (ActorStep.withdraw σ _ u _ hg.1 hg.2.1 hg.2.2.1 (by assumption) hg.2.2.2)
+        · cases h
+      · cases h
+    · split at h
+      · split at h
+        · next e hf =>
+          split at h
+          · next hg =>
+            cases h
+            have hm := List.mem_of_find?_eq_some hf
+            have hr : e.ref = some u := by simpa using List.find?_some hf
+            exact Or.inl (ActorStep.withdrawQ σ _ e u _ hg.1 hg.2.1 hg.2.2.1 (by assumption) hm hg.2.2.2 hr)
+          · cases h
+        · cases h
+      · cases h
     · cases h
   | beginEnd o =>
     simp only [Sys.applyReq] at h
@@ -228,7 +283,7 @@ theorem applyReq_actor {σ σ' : Sys V} {x : ExecId} {r : Req V} (h : σ.applyRe
       split at h
       · next i hi =>
         split at h
-        · next hl => cases h; exact ActorStep.beginEnd σ x nd i o rfl hn hi hl
+        · next hl => cases h; exact Or.inl <| ActorStep.beginEnd σ x nd i o rfl hn hi hl
         · cases h
       · cases h
     · cases h
@@ -247,7 +302,9 @@ theorem applyReqs_chain {σ σ' : Sys V} {x : ExecId} {rs : List (Req V)} (h : �
   | cons r rs ih =>
     simp only [Sys.applyReqs, Option.bind_eq_some_iff] at h
     obtain ⟨σ1, h1, h2⟩ := h
-    exact Chain.cons (applyReq_actor h1) (ih h2)
+    rcases applyReq_actor h1 with hs | e
+    · exact Chain.cons hs (ih h2)
+    · subst e; exact ih h2
 
 namespace Chain
 variable {x : ExecId} {σ σ' : Sys V}
@@ -700,21 +757,28 @@ structure View (V S D : Type) where
   pin : List IxId
   pout : List (IxId × EStat V)
   next : Nat
+  /-- the SendRefs the execution holds (M4): the principals it may message or control by delegation, read-only -/
+  rights : List (Principal × Right)
 
 variable {S D : Type}
+
+/-- The SendRefs execution `x` holds (M4): the delegated rights granted to it. -/
+def Sys.rightsOf (σ : Sys V) (x : ExecId) : List (Principal × Right) :=
+  σ.grants.filterMap (fun g => if g.1 = .exec x then some (g.2.1, g.2.2) else none)
 
 /-- The view of execution `x` with business context `c`. -/
 def Sys.view (σ : Sys V) (x : ExecId) (c : Ctx S D) : Option (View V S D) :=
   match σ.xi x, σ.box (.exec x) with
-  | some i, some b => some ⟨x, i.life, c, b.pin, b.pout, σ.ctr (.exec x)⟩
+  | some i, some b => some ⟨x, i.life, c, b.pin, b.pout, σ.ctr (.exec x), σ.rightsOf x⟩
   | _, _ => none
 
-/-- **The view does not read the queue.** Two states that agree on `x`'s execution info, references and counter give
+/-- **The view does not read the queue.** Two states that agree on `x`'s execution info, references, counter and
+    SendRefs give
     the same view, whatever their queues. -/
 theorem view_queue_independent {σ τ : Sys V} {x : ExecId} (c : Ctx S D) (hx : σ.xi x = τ.xi x)
     (hb : (σ.box (.exec x)).map (fun b => (b.pin, b.pout)) = (τ.box (.exec x)).map (fun b => (b.pin, b.pout)))
-    (hc : σ.ctr (.exec x) = τ.ctr (.exec x)) : σ.view x c = τ.view x c := by
-  unfold Sys.view; rw [hx, hc]
+    (hc : σ.ctr (.exec x) = τ.ctr (.exec x)) (hg : σ.rightsOf x = τ.rightsOf x) : σ.view x c = τ.view x c := by
+  unfold Sys.view; rw [hx, hc, hg]
   cases h1 : σ.box (.exec x) with
   | none =>
     cases h2 : τ.box (.exec x) with
@@ -734,6 +798,8 @@ structure Program (V S D : Type) where
   init : Ctx S D
   /-- The transition: on the whole context, the proposed business context and the explicit list of requests. -/
   t : View V S D → Ctx S D × List (Req V)
+  /-- The value the agent ends with (M1), read from its context when the engine finishes it. -/
+  result : Ctx S D → Option V := fun _ => none
   /-- The state graph: moves by `t`, and moves by a declared handler. -/
   Rt : S → S → Prop
   Rh : S → S → Prop
@@ -885,9 +951,13 @@ inductive EngineDefault (P : Program V S D) (x : ExecId) : AState V S D → ASta
       ¬ (a.sys.can (.exec x) x.parent .msg = true ∧ a.sys.receives x.parent = true) →
       EngineDefault P x a ⟨a.sys.doResolveQ (.exec x) e u .failed, a.ctx, a.rev⟩
 
+/-- M1: when the engine finishes an agent, the end value is the one its program reads from the agent's context. -/
+def AgentEnd (P : Program V S D) (a : AState V S D) (x : ExecId) (v : Option V) : Prop :=
+  ∀ c, a.ctx x = some c → v = P.result c
+
 /-- The engine's internal steps: what happens without outside input. -/
 inductive Internal (P : Program V S D) : AState V S D → AState V S D → Prop where
-  | proto (a : AState V S D) (σ' : Sys V) : ProtoStep (isAgent a.sys) a.sys σ' → Internal P a ⟨σ', a.ctx, a.rev⟩
+  | proto (a : AState V S D) (σ' : Sys V) : ProtoStep (isAgent a.sys) (AgentEnd P a) a.sys σ' → Internal P a ⟨σ', a.ctx, a.rev⟩
   | start (a : AState V S D) (x : ExecId) : isAgent a.sys x → a.ctx x = none →
       Internal P a ⟨a.sys, upd a.ctx x (some P.init), a.rev⟩
   | commit (x : ExecId) (a a' : AState V S D) : Commit P x a a' → Internal P a a'
@@ -1254,6 +1324,29 @@ theorem applyReq_keepMsg {σ σ' : Sys V} (h : Inv σ) {x : ExecId} {r : Req V} 
   | kill b =>
     simp only [Sys.applyReq] at hr; split at hr
     · cases hr; exact KeepMsg.close σ b _
+    · split at hr
+      · cases hr; exact fun i hm => Or.inl hm
+      · cases hr
+  | withdraw u =>
+    simp only [Sys.applyReq] at hr
+    split at hr
+    · split at hr
+      · split at hr
+        · cases hr
+          exact ((KeepMsg.sup σ _ (fun b => { b with pin := b.pin.erase u }) (fun _ _ h => h)).trans'
+            (KeepMsg.complete _ u .cancelled _ none) (xi_complete' _ _ _ _ _)).trans' (KeepMsg.of_box rfl) rfl
+        · cases hr
+      · cases hr
+    · split at hr
+      · split at hr
+        · split at hr
+          · cases hr
+            exact ((KeepMsg.modBox σ _ (fun b => { b with inbox := b.inbox.map (stripE u) })
+              (fun _ b e1 he1 => ⟨stripE u e1, List.mem_map_of_mem he1, stripE_id u e1⟩)).trans'
+              (KeepMsg.complete _ u .cancelled _ none) (xi_complete' _ _ _ _ _)).trans' (KeepMsg.of_box rfl) rfl
+          · cases hr
+        · cases hr
+      · cases hr
     · cases hr
   | beginEnd o =>
     simp only [Sys.applyReq] at hr; split at hr
@@ -1272,7 +1365,7 @@ theorem applyReqs_keepMsg {σ σ' : Sys V} (h : Inv σ) {x : ExecId} {rs : List 
   | cons r rs ih =>
     simp only [Sys.applyReqs, Option.bind_eq_some_iff] at hr
     obtain ⟨σ1, h1, h2⟩ := hr
-    have hi1 := inv_step h (applyReq_actor h1).step
+    have hi1 : Inv σ1 := (applyReq_actor h1).elim (fun hs => inv_step h hs.step) (fun e => e ▸ h)
     exact (applyReq_keepMsg h h1 q).trans (ih hi1 h2) (fun he => (applyReqs_chain h2).ended hi1 he)
 
 /-- **Input isolation for every event.** If a business message queued at agent `x` disappears from its queue (and `x`
@@ -1386,13 +1479,13 @@ theorem consume_not_twice (σ : Sys V) (p : Principal) (u : IxId) (o : Outcome) 
   simp at hx
 
 theorem kill_not_twice (σ : Sys V) (b : ExecId) {i : XInfo} (hi : σ.xi b = some i) :
-    (σ.closeSubtree b .cancelled).receives (.exec b) = false := by
+    (σ.closeSubtree b .cancelled none).receives (.exec b) = false := by
   obtain ⟨j, hj, he⟩ := close_ends_subtree b .cancelled hi ⟨rfl, List.prefix_refl _⟩
-  cases hr : (σ.closeSubtree b .cancelled).receives (.exec b) with
+  cases hr : (σ.closeSubtree b .cancelled none).receives (.exec b) with
   | false => rfl
   | true =>
     unfold Sys.xi at hj
-    cases hn : (σ.closeSubtree b .cancelled).node (.exec b) with
+    cases hn : (σ.closeSubtree b .cancelled none).node (.exec b) with
     | none => rw [hn] at hj; cases hj
     | some nd =>
       rw [hn] at hj; simp only [Option.bind_some] at hj
@@ -1483,7 +1576,7 @@ theorem intent_stable (h : Inv σ) (hs : Step σ σ') {x : ExecId} (hx : (σ.xi 
   | nativeEnd => rfl
   | _ =>
     simp [Sys.doAsk, Sys.doFail, Sys.doSend, Sys.doGrant, Sys.doForward, Sys.doForwardQ, Sys.doResolve,
-      Sys.doResolveQ, Sys.doEmit, Sys.doAdmit, Sys.doIgnore, Sys.doReflect, Sys.doObserve, Sys.doConsume,
+      Sys.doResolveQ, Sys.doWithdraw, Sys.doWithdrawQ, Sys.doEmit, Sys.doAdmit, Sys.doIgnore, Sys.doReflect, Sys.doObserve, Sys.doConsume,
       Sys.doControl, Sys.doBeginEnd, Sys.enq_eq, Sys.addOut_eq]
 
 /-! ## Every step follows the state graph -/

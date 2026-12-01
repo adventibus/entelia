@@ -153,6 +153,7 @@ Resolve  ⇒ resource consumption   the EventRef disappears; its completion appe
 | send | the event's registration; the send's own pair created and resolved |
 | forward | the EventRef's revocation at its holder and registration at the target; the forward's own pair created and resolved |
 | resolve (answer, reject) | the EventRef's destruction; the completion's registration; the resolve's own pair created and resolved |
+| withdraw (M21) | by the requester only: the EventRef revoked at its holder (removed from `P_in`, or stripped from the queued event, which stays); the interaction resolved `Cancelled` to the requester; the withdrawal's own pair created and resolved |
 | reflect a completion | the completion's consumption; Live → Ready (a result-free success goes straight to finished) |
 | consume a result | the Ready result's removal; the use of it in the context |
 | end, KILL | the end of the executions; the resolution, cancellation or revocation of every interaction involved (§6) |
@@ -239,6 +240,7 @@ identifier, not an authority.
 | new work (ask, create, send) | ✓ | ✗ | ✗ |
 | answer, forward | ✓ | ✓ | ✓ |
 | cancel existing executions | ✓ | by authority | ✓ |
+| withdraw own requests (M21) | ✓ | ✗ | ✓ |
 
 - **STOP** halts business computation, not the engine's interaction management.
 - **Controls:** STOP: Active → Stopped; CONT: Stopped → Active; TERM: Active or Stopped → Ending(Cancelled). Each
@@ -247,13 +249,15 @@ identifier, not an authority.
   `CanEnd(v) ⟺ P_out(v) = ∅ ∧ P_in^other(v) = ∅ ∧ Outstanding(v) = ∅`.
   - `P_in^other` excludes the creation ref.
   - `Outstanding` is the EventRefs still queued for `v`.
-  - In the same commit, `v` becomes `Ended(o)` and its creation ref resolves with `o`.
+  - In the same commit, `v` becomes `Ended(o)` and its creation ref resolves with `(o, val)`, where `val` is the end
+    value its program reads from its context (`Program.result`; M1).
   - The check is atomic with refusing new requests.
 - **A physical failure is not a logical end:** `WorkerFailure ⇏ ExecutionEnd`. A crashed or disconnected worker
   stays open and can be recovered or retried.
 - **A logical end always closes resources:** `ExecutionEnd(v, o) ⇒ CloseResources(v)`. For every ended execution
   (KILL, a worker's final end, or an orderly end where it is already empty):
-  - its creation ref resolves with `o`;
+  - its creation ref resolves with `o` and the end value: a native worker's own end carries its value; KILL carries
+    none (M1);
   - every other EventRef it holds or has queued resolves as Cancelled;
   - every interaction it requested that is still open finishes, and its EventRef is revoked wherever it is.
 - **KILL** of `b` closes `b`'s subtree at once, with Cancelled. It does not delete anything: it ends every interaction
@@ -346,7 +350,7 @@ Valid_Global(Σ) = IdentityIntegrity ∧ ContextIntegrity ∧ ResourceConservati
 t : X → X × Req*   single execution head; the only computation that spans time
 G_A = (S, R_t, R_h)    the state graph: R_t moves by t, R_h moves by an agent handler
 ℰ = H × Q × 𝒜      h : Q × X → Q × X   consumes events and reflects them
-Req = ask | create | native(intent) | send | forward | resolve | emit | consume | grant | kill | beginEnd
+Req = ask | create | native(intent) | send | forward | resolve | emit | consume | grant | kill | withdraw | beginEnd
 ```
 
 **A transition returns its requests explicitly.**

@@ -54,6 +54,12 @@ inductive ActorStep (p : Principal) : Sys V → Sys V → Prop where
   | resolveQ (σ : Sys V) (e : Event V) (u : IxId) (o : Outcome) (b : Box V) :
       σ.receives p = true → σ.box p = some b → e ∈ b.inbox → e.kind = .message → e.ref = some u →
       ActorStep p σ (σ.doResolveQ p e u o)
+  | withdraw (σ : Sys V) (q : Principal) (u : IxId) (b : Box V) :
+      σ.receives p = true → u.owner = p → σ.receives q = true → σ.box q = some b → u ∈ b.pin →
+      ActorStep p σ (σ.doWithdraw p q u)
+  | withdrawQ (σ : Sys V) (q : Principal) (e : Event V) (u : IxId) (b : Box V) :
+      σ.receives p = true → u.owner = p → σ.receives q = true → σ.box q = some b → e ∈ b.inbox →
+      e.kind = .message → e.ref = some u → ActorStep p σ (σ.doWithdrawQ p q u)
   | emit (σ : Sys V) (u : IxId) (body : Option V) (b : Box V) :
       σ.receives p = true → σ.box p = some b →
       (u ∈ b.pin ∨ ∃ x i, p = .exec x ∧ σ.xi x = some i ∧ i.holdsOwn = true ∧ x.creation = u) →
@@ -65,30 +71,30 @@ inductive ActorStep (p : Principal) : Sys V → Sys V → Prop where
       ActorStep p σ (σ.doBeginEnd x nd i o)
   | kill (σ : Sys V) (b : ExecId) :
       σ.receives p = true → σ.can p (.exec b) .ctl = true → σ.receives (.exec b) = true →
-      ActorStep p σ (σ.closeSubtree b .cancelled)
+      ActorStep p σ (σ.closeSubtree b .cancelled none)
 
 /-- The engine's fixed protocol rules. A business message is dropped here only at a principal that is not an agent; an
     agent's messages go through its handler or the engine's default (Agent.lean). -/
-inductive ProtoStep (agent : ExecId → Prop) : Sys V → Sys V → Prop where
+inductive ProtoStep (agent : ExecId → Prop) (endOk : ExecId → Option V → Prop) : Sys V → Sys V → Prop where
   | join (σ : Sys V) (n : Nat) :
-      σ.node (.user n) = none → ProtoStep agent σ { σ with node := upd σ.node (.user n) (some ⟨Box.empty, none⟩) }
+      σ.node (.user n) = none → ProtoStep agent endOk σ { σ with node := upd σ.node (.user n) (some ⟨Box.empty, none⟩) }
   | reflect (σ : Sys V) (p : Principal) (e : Event V) (u : IxId) (o : Outcome) (b : Box V) :
       σ.receives p = true → σ.box p = some b → e ∈ b.inbox → e.kind = .completion o → e.about = some u →
-      σ.liveAt p u = true → ProtoStep agent σ (σ.doReflect p e u o)
+      σ.liveAt p u = true → ProtoStep agent endOk σ (σ.doReflect p e u o)
   | observe (σ : Sys V) (p : Principal) (e : Event V) (u : IxId) (b : Box V) :
       σ.receives p = true → σ.box p = some b → e ∈ b.inbox → e.kind = .observation → e.about = some u →
-      σ.liveAt p u = true → ProtoStep agent σ (σ.doObserve p e u)
+      σ.liveAt p u = true → ProtoStep agent endOk σ (σ.doObserve p e u)
   | ignore (σ : Sys V) (p : Principal) (e : Event V) (b : Box V) :
       σ.receives p = true → σ.box p = some b → e ∈ b.inbox → Droppable σ p e →
-      (e.kind ≠ .message ∨ ∀ x, p = .exec x → ¬ agent x) → ProtoStep agent σ (σ.doIgnore p e)
+      (e.kind ≠ .message ∨ ∀ x, p = .exec x → ¬ agent x) → ProtoStep agent endOk σ (σ.doIgnore p e)
   | control (σ : Sys V) (x : ExecId) (nd : Node V) (i : XInfo) (e : Event V) (c : Control) (l : Life) :
       σ.node (.exec x) = some nd → nd.x = some i → e ∈ nd.box.inbox → e.kind = .control c →
-      c.apply i.life = some l → ProtoStep agent σ (σ.doControl x nd i e l)
-  | finish (σ : Sys V) (x : ExecId) (nd : Node V) (i : XInfo) (o : Outcome) :
+      c.apply i.life = some l → ProtoStep agent endOk σ (σ.doControl x nd i e l)
+  | finish (σ : Sys V) (x : ExecId) (nd : Node V) (i : XInfo) (o : Outcome) (v : Option V) :
       σ.node (.exec x) = some nd → nd.x = some i → i.life = .ending o → nd.box.pout = [] → nd.box.pin = [] →
-      (∀ e ∈ nd.box.inbox, e.ref = none) → ProtoStep agent σ (σ.doFinish x i o)
-  | nativeEnd (σ : Sys V) (x : ExecId) (i : XInfo) (o : Outcome) :
-      σ.xi x = some i → i.kind = .native → i.life.isEnded = false → ProtoStep agent σ (σ.closeSubtree x o)
+      (∀ e ∈ nd.box.inbox, e.ref = none) → endOk x v → ProtoStep agent endOk σ (σ.doFinish x i o v)
+  | nativeEnd (σ : Sys V) (x : ExecId) (i : XInfo) (o : Outcome) (v : Option V) :
+      σ.xi x = some i → i.kind = .native → i.life.isEnded = false → ProtoStep agent endOk σ (σ.closeSubtree x o v)
 
 theorem ActorStep.step {p : Principal} (h : ActorStep p σ σ') : Step σ σ' := by
   cases h with
@@ -103,20 +109,22 @@ theorem ActorStep.step {p : Principal} (h : ActorStep p σ σ') : Step σ σ' :=
   | forwardQ e u t b h1 h2 h3 h4 h5 h6 h7 => exact Step.forwardQ σ p e u t b h1 h2 h3 h4 h5 h6 h7
   | resolve u o body b h1 h2 h3 => exact Step.resolve σ p u o body b h1 h2 h3
   | resolveQ e u o b h1 h2 h3 h4 h5 => exact Step.resolveQ σ p e u o b h1 h2 h3 h4 h5
+  | withdraw q u b h1 h2 h3 h4 h5 => exact Step.withdraw σ p q u b h1 h2 h3 h4 h5
+  | withdrawQ q e u b h1 h2 h3 h4 h5 h6 h7 => exact Step.withdrawQ σ p q e u b h1 h2 h3 h4 h5 h6 h7
   | emit u body b h1 h2 h3 h4 => exact Step.emit σ p u body b h1 h2 h3 h4
   | consume u o v b h1 h2 h3 => exact Step.consume σ p u o v b h1 h2 h3
   | beginEnd x nd i o _ h2 h3 h4 => exact Step.beginEnd σ x nd i o h2 h3 h4
   | kill b h1 h2 h3 => exact Step.kill σ p b h1 h2 h3
 
-theorem ProtoStep.step {ag : ExecId → Prop} (h : ProtoStep ag σ σ') : Step σ σ' := by
+theorem ProtoStep.step {ag : ExecId → Prop} (h : ProtoStep ag endOk σ σ') : Step σ σ' := by
   cases h with
   | join n h1 => exact Step.join σ n h1
   | reflect p e u o b h1 h2 h3 h4 h5 h6 => exact Step.reflect σ p e u o b h1 h2 h3 h4 h5 h6
   | observe p e u b h1 h2 h3 h4 h5 h6 => exact Step.observe σ p e u b h1 h2 h3 h4 h5 h6
   | ignore p e b h1 h2 h3 h4 _ => exact Step.ignore σ p e b h1 h2 h3 h4
   | control x nd i e c l h1 h2 h3 h4 h5 => exact Step.control σ x nd i e c l h1 h2 h3 h4 h5
-  | finish x nd i o h1 h2 h3 h4 h5 h6 => exact Step.finish σ x nd i o h1 h2 h3 h4 h5 h6
-  | nativeEnd x i o h1 h2 h3 => exact Step.nativeEnd σ x i o h1 h2 h3
+  | finish x nd i o vF h1 h2 h3 h4 h5 h6 => exact Step.finish σ x nd i o vF h1 h2 h3 h4 h5 h6
+  | nativeEnd x i o vF h1 h2 h3 => exact Step.nativeEnd σ x i o vF h1 h2 h3
 
 /-! ## Counters: only the actor's moves -/
 
@@ -128,17 +136,17 @@ theorem ActorStep.ctr_other {p : Principal} (h : ActorStep p σ σ') {q : Princi
     σ'.ctr q = σ.ctr q := by
   cases h <;>
     simp [Sys.doSpawn, Sys.doAsk, Sys.doFail, Sys.doSend, Sys.doGrant, Sys.doForward, Sys.doForwardQ,
-      Sys.doResolve, Sys.doResolveQ, Sys.doEmit, Sys.doConsume, Sys.doBeginEnd, Sys.enq_eq, Sys.addOut_eq, upd, hq]
+      Sys.doResolve, Sys.doResolveQ, Sys.doWithdraw, Sys.doWithdrawQ, Sys.doEmit, Sys.doConsume, Sys.doBeginEnd, Sys.enq_eq, Sys.addOut_eq, upd, hq]
 
 theorem ActorStep.ctr_le {p : Principal} (h : ActorStep p σ σ') (q : Principal) : σ.ctr q ≤ σ'.ctr q := by
   by_cases hq : q = p
   · subst hq
     cases h <;>
       simp [Sys.doSpawn, Sys.doAsk, Sys.doFail, Sys.doSend, Sys.doGrant, Sys.doForward, Sys.doForwardQ,
-        Sys.doResolve, Sys.doResolveQ, Sys.doEmit, Sys.doConsume, Sys.doBeginEnd, Sys.enq_eq, Sys.addOut_eq, upd]
+        Sys.doResolve, Sys.doResolveQ, Sys.doWithdraw, Sys.doWithdrawQ, Sys.doEmit, Sys.doConsume, Sys.doBeginEnd, Sys.enq_eq, Sys.addOut_eq, upd]
   · rw [h.ctr_other hq]; exact Nat.le_refl _
 
-theorem ProtoStep.ctr_eq {ag : ExecId → Prop} (h : ProtoStep ag σ σ') : σ'.ctr = σ.ctr := by
+theorem ProtoStep.ctr_eq {ag : ExecId → Prop} (h : ProtoStep ag endOk σ σ') : σ'.ctr = σ.ctr := by
   cases h <;> simp [Sys.doReflect, Sys.doObserve, Sys.doIgnore, Sys.doControl, Sys.doFinish]
 
 theorem doAdmit_ctr (σ : Sys V) (p : Principal) (e : Event V) : (σ.doAdmit p e).ctr = σ.ctr := by
@@ -191,7 +199,7 @@ theorem complete (σ : Sys V) (u : IxId) (o : Outcome) (s : Principal) (body : O
   · rw [Sys.enq_eq]; exact same σ _ _ (fun _ => rfl)
   · exact of_box rfl
 
-theorem close (σ : Sys V) (b : ExecId) (o : Outcome) : PinSub σ (σ.closeSubtree b o) := by
+theorem close (σ : Sys V) (b : ExecId) (o : Outcome) : PinSub σ (σ.closeSubtree b o vb) := by
   intro q b' hb u hu
   rw [close_box] at hb
   split at hb
@@ -231,6 +239,12 @@ theorem ActorStep.pinSub {p : Principal} (h : ActorStep p σ σ') : PinSub σ σ
   | resolveQ e u o b _ _ _ _ _ =>
     exact ((PinSub.same σ p (fun b => { b with inbox := b.take e }) (fun _ => rfl)).trans
       (PinSub.complete _ u o p none)).trans (PinSub.of_box rfl)
+  | withdraw q u b _ _ _ _ _ =>
+    exact ((PinSub.modBox σ q (fun b => { b with pin := b.pin.erase u }) (fun b => (List.erase_sublist).subset)).trans
+      (PinSub.complete _ u .cancelled p none)).trans (PinSub.of_box rfl)
+  | withdrawQ q e u b _ _ _ _ _ _ _ =>
+    exact ((PinSub.same σ q (fun b => { b with inbox := b.inbox.map (stripE u) }) (fun _ => rfl)).trans
+      (PinSub.complete _ u .cancelled p none)).trans (PinSub.of_box rfl)
   | emit u body b _ _ _ _ =>
     exact (PinSub.same σ u.owner (fun b => { b with inbox := b.inbox ++ [σ.msgEv .observation p (some u) none body] })
       (fun _ => rfl)).trans (PinSub.of_box rfl)
@@ -246,7 +260,7 @@ theorem ActorStep.pinSub {p : Principal} (h : ActorStep p σ σ') : PinSub σ σ
       rw [this] at hb; exact ⟨b', hb, hu⟩
   | kill b _ _ _ => exact PinSub.close σ b _
 
-theorem ProtoStep.pinSub {ag : ExecId → Prop} (h : ProtoStep ag σ σ') : PinSub σ σ' := by
+theorem ProtoStep.pinSub {ag : ExecId → Prop} (h : ProtoStep ag endOk σ σ') : PinSub σ σ' := by
   cases h with
   | join n _ => exact PinSub.setEmpty σ _ _
   | reflect p e u o b _ _ _ _ _ _ => exact PinSub.same σ p _ (fun _ => rfl)
@@ -259,10 +273,10 @@ theorem ProtoStep.pinSub {ag : ExecId → Prop} (h : ProtoStep ag σ σ') : PinS
       exact ⟨nd.box, by simp [Sys.box, hn], hu⟩
     · have : (σ.doControl x nd i e l).box q = σ.box q := by simp [Sys.doControl, Sys.box, upd, eq]
       rw [this] at hb; exact ⟨b', hb, hu⟩
-  | finish x nd i o _ _ _ _ _ _ =>
+  | finish x nd i o vF _ _ _ _ _ _ =>
     unfold Sys.doFinish; dsimp only
     exact ((PinSub.setEmpty σ _ _).trans (PinSub.complete _ _ _ _ _)).trans (PinSub.of_box rfl)
-  | nativeEnd x i o _ _ _ => exact PinSub.close σ x o
+  | nativeEnd x i o vF _ _ _ => exact PinSub.close σ x o
 
 theorem doAdmit_pin (σ : Sys V) (p q : Principal) (e : Event V) (hq : q ≠ p) {b' : Box V}
     (hb : (σ.doAdmit p e).box q = some b') : σ.box q = some b' := by
@@ -312,7 +326,7 @@ theorem complete (σ : Sys V) (u : IxId) (o : Outcome) (s : Principal) (body : O
 end KeepReady
 
 theorem ready_close (σ : Sys V) (b : ExecId) (o : Outcome) {q : Principal} {u : IxId} {o' : Outcome} {v : Option V}
-    (hr : HasReady σ q u o' v) : HasReady (σ.closeSubtree b o) q u o' v ∨ EndedAt (σ.closeSubtree b o) q := by
+    (hr : HasReady σ q u o' v) : HasReady (σ.closeSubtree b o vb) q u o' v ∨ EndedAt (σ.closeSubtree b o vb) q := by
   obtain ⟨bx, hb, hx⟩ := hr
   by_cases hs : σ.pSub b q = true
   · right
@@ -326,7 +340,7 @@ theorem ready_close (σ : Sys V) (b : ExecId) (o : Outcome) {q : Principal} {u :
       refine ⟨x, _, (if x = b then o else .cancelled), rfl, by rw [close_xi, hi]; rfl, ?_⟩
       simp [hs]
   · left
-    refine ⟨σ.fixBox b o bx, ?_, hx⟩
+    refine ⟨σ.fixBox b o vb bx, ?_, hx⟩
     rw [close_box, if_neg hs, hb]; rfl
 
 theorem EndedAt.step {σ σ' : Sys V} (h : Inv σ) (hs : Step σ σ') {q : Principal} (he : EndedAt σ q) : EndedAt σ' q := by
@@ -388,6 +402,12 @@ theorem ActorStep.ready (h : Inv σ) {p : Principal} (hs : ActorStep p σ σ') {
   | resolveQ e u' o' b _ _ _ _ _ =>
     exact keep (((KeepReady.sameOut σ p (fun b => { b with inbox := b.take e }) (fun _ => rfl)).trans
       (KeepReady.complete _ u' o' p none)).trans (KeepReady.of_box rfl))
+  | withdraw q u' b _ _ _ _ _ =>
+    exact keep (((KeepReady.sameOut σ q (fun b => { b with pin := b.pin.erase u' }) (fun _ => rfl)).trans
+      (KeepReady.complete _ u' .cancelled p none)).trans (KeepReady.of_box rfl))
+  | withdrawQ q e u' b _ _ _ _ _ _ _ =>
+    exact keep (((KeepReady.sameOut σ q (fun b => { b with inbox := b.inbox.map (stripE u') }) (fun _ => rfl)).trans
+      (KeepReady.complete _ u' .cancelled p none)).trans (KeepReady.of_box rfl))
   | emit u' body b _ _ _ _ =>
     exact keep ((KeepReady.sameOut σ u'.owner
       (fun b => { b with inbox := b.inbox ++ [σ.msgEv .observation p (some u') none body] }) (fun _ => rfl)).trans
@@ -412,7 +432,7 @@ theorem ActorStep.ready (h : Inv σ) {p : Principal} (hs : ActorStep p σ σ') {
     · exact Or.inr (Or.inl h1)
 
 /-- A protocol step keeps every Ready result, except those of the executions it ends. -/
-theorem ProtoStep.ready (h : Inv σ) {ag : ExecId → Prop} (hs : ProtoStep ag σ σ') {q : Principal} {u : IxId}
+theorem ProtoStep.ready (h : Inv σ) {ag : ExecId → Prop} (hs : ProtoStep ag endOk σ σ') {q : Principal} {u : IxId}
     {o : Outcome} {v : Option V} (hr : HasReady σ q u o v) : HasReady σ' q u o v ∨ EndedAt σ' q := by
   -- reflecting or observing `w` rewrites only `w`'s entry, which is live, never a Ready one
   have relive : ∀ (p : Principal) (w : IxId) (st : EStat V) (b : Box V), σ.box p = some b → σ.liveAt p w = true →
@@ -452,7 +472,7 @@ theorem ProtoStep.ready (h : Inv σ) {ag : ExecId → Prop} (hs : ProtoStep ag �
       exact ⟨{ nd.box with inbox := nd.box.take e }, by simp [Sys.doControl, Sys.box, upd], hx⟩
     · refine ⟨bx, ?_, hx⟩
       simp [Sys.doControl, Sys.box, upd, eq] at hb ⊢; exact hb
-  | finish x nd i o' hn hi _ _ _ _ =>
+  | finish x nd i o' vF hn hi _ _ _ _ =>
     unfold Sys.doFinish; dsimp only
     by_cases eq : q = .exec x
     · subst eq
@@ -464,7 +484,7 @@ theorem ProtoStep.ready (h : Inv σ) {ag : ExecId → Prop} (hs : ProtoStep ag �
       have h1 : HasReady ({ σ with node := upd σ.node (.exec x) (some ⟨Box.empty, some { i with life := .ended o', holdsOwn := false }⟩) } : Sys V) q u o v :=
         ⟨bx, by simp [Sys.box, upd, eq] at hb ⊢; exact hb, hx⟩
       exact ((KeepReady.complete _ _ _ _ _).trans (KeepReady.of_box rfl)) q u o v h1
-  | nativeEnd x i o' _ _ _ => exact ready_close σ x o' hr
+  | nativeEnd x i o' vF _ _ _ => exact ready_close σ x o' hr
 
 /-! ## Queued events: kept (by identity), except those their own principal takes -/
 
@@ -509,7 +529,7 @@ theorem complete (σ : Sys V) (u : IxId) (o : Outcome) (s : Principal) (body : O
   · rw [Sys.enq_eq]; exact sup σ _ _ (fun _ _ h => List.mem_append_left _ h)
   · exact of_box rfl
 
-theorem close (σ : Sys V) (b : ExecId) (o : Outcome) : KeepMsg σ (σ.closeSubtree b o) q := by
+theorem close (σ : Sys V) (b : ExecId) (o : Outcome) : KeepMsg σ (σ.closeSubtree b o vb) q := by
   intro i ⟨bx, hb, e, he, hi⟩
   by_cases hs : σ.pSub b q = true
   · right
@@ -523,7 +543,7 @@ theorem close (σ : Sys V) (b : ExecId) (o : Outcome) : KeepMsg σ (σ.closeSubt
       refine ⟨x, _, (if x = b then o else .cancelled), rfl, by rw [close_xi, hj]; rfl, ?_⟩
       simp [hs]
   · left
-    refine ⟨σ.fixBox b o bx, by rw [close_box, if_neg hs, hb]; rfl, _, ?_, (strip_id (σ.outSub b) e).trans hi⟩
+    refine ⟨σ.fixBox b o vb bx, by rw [close_box, if_neg hs, hb]; rfl, _, ?_, (strip_id (σ.outSub b) e).trans hi⟩
     unfold Sys.fixBox; exact List.mem_append_left _ (List.mem_map_of_mem he)
 
 end KeepMsg
@@ -617,6 +637,13 @@ theorem ActorStep.keepMsg (h : Inv σ) {p : Principal} (hs : ActorStep p σ σ')
   | resolveQ e u o =>
     exact ((KeepMsg.other σ p (fun b => { b with inbox := b.take e }) hq).trans'
       (KeepMsg.complete _ u o p none) (xi_complete' _ _ _ _ _)).trans' (KeepMsg.of_box rfl) rfl
+  | withdraw q' u =>
+    exact ((KeepMsg.sup σ q' (fun b => { b with pin := b.pin.erase u }) (fun _ _ h => h)).trans'
+      (KeepMsg.complete _ u .cancelled p none) (xi_complete' _ _ _ _ _)).trans' (KeepMsg.of_box rfl) rfl
+  | withdrawQ q' e u =>
+    exact ((KeepMsg.modBox σ q' (fun b => { b with inbox := b.inbox.map (stripE u) })
+      (fun _ b e1 he1 => ⟨stripE u e1, List.mem_map_of_mem he1, stripE_id u e1⟩)).trans'
+      (KeepMsg.complete _ u .cancelled p none) (xi_complete' _ _ _ _ _)).trans' (KeepMsg.of_box rfl) rfl
   | emit u body => exact keepMsg_emit σ p u body q
   | consume u => exact keepMsg_consume σ p u q
   | beginEnd x nd i o _ hn => exact keepMsg_beginEnd σ hn i o q
@@ -634,7 +661,7 @@ theorem keepMsg_take (h : Inv σ) {q : Principal} {b : Box V} (hb : σ.box q = s
 
 /-- A protocol step keeps every message queued at an agent (or ends it): the engine takes an agent's messages only
     through its handler, its engine handling or its default (Agent.lean). -/
-theorem ProtoStep.keepMsg (h : Inv σ) {ag : ExecId → Prop} (hs : ProtoStep ag σ σ') {x : ExecId} (hx : ag x)
+theorem ProtoStep.keepMsg (h : Inv σ) {ag : ExecId → Prop} (hs : ProtoStep ag endOk σ σ') {x : ExecId} (hx : ag x)
     {b : Box V} (hb : σ.box (.exec x) = some b) {e : Event V} (he : e ∈ b.inbox) (hk : e.kind = .message) :
     HasMsg σ' (.exec x) e.id ∨ EndedAt σ' (.exec x) := by
   have hm : HasMsg σ (.exec x) e.id := ⟨b, hb, e, he, rfl⟩
@@ -672,7 +699,7 @@ theorem ProtoStep.keepMsg (h : Inv σ) {ag : ExecId → Prop} (hs : ProtoStep ag
       exact keepMsg_take h (show σ.box (.exec x) = some nd.box by simp [Sys.box, hn]) he0
         (by rw [hk0]; intro c; cases c) he hk
     · exact ⟨b, by simp [Sys.doControl, Sys.box, upd, eq] at hb ⊢; exact hb, e, he, rfl⟩
-  | finish y nd i o hn hi _ _ _ _ =>
+  | finish y nd i o vF hn hi _ _ _ _ =>
     unfold Sys.doFinish; dsimp only
     by_cases eq : x = y
     · subst eq
@@ -684,6 +711,6 @@ theorem ProtoStep.keepMsg (h : Inv σ) {ag : ExecId → Prop} (hs : ProtoStep ag
       rcases (KeepMsg.complete _ _ _ _ _) _ h1 with h2 | h2
       · exact Or.inl h2
       · exact Or.inr h2
-  | nativeEnd y i o _ _ _ => exact KeepMsg.close σ y o _ hm
+  | nativeEnd y i o vF _ _ _ => exact KeepMsg.close σ y o _ hm
 
 end Entelia.Model

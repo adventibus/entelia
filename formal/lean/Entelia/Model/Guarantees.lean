@@ -60,6 +60,12 @@ theorem fin_mono (hs : Step σ σ') {u : IxId} (hu : u ∈ σ.fin) : u ∈ σ'.f
   | resolveQ =>
     unfold Sys.doResolveQ; simp only [Sys.fin_markFin, Sys.fin_tick]
     exact List.mem_append_left _ (complete_fin_mono (by simpa using hu) _ _ _ _)
+  | withdraw =>
+    unfold Sys.doWithdraw; simp only [Sys.fin_markFin, Sys.fin_tick]
+    exact List.mem_append_left _ (complete_fin_mono (by simpa using hu) _ _ _ _)
+  | withdrawQ =>
+    unfold Sys.doWithdrawQ; simp only [Sys.fin_markFin, Sys.fin_tick]
+    exact List.mem_append_left _ (complete_fin_mono (by simpa using hu) _ _ _ _)
   | emit => unfold Sys.doEmit; simp [Sys.enq_eq]; exact Or.inl hu
   | admit => unfold Sys.doAdmit; simp; exact hu
   | ignore => unfold Sys.doIgnore; simp; exact hu
@@ -111,7 +117,7 @@ theorem parent_open (h : Inv σ) {x y : ExecId} {i : XInfo} (hx : σ.xi x = some
 /-- **KILL closes the subtree.** After closing `b`'s subtree, every execution of it is ended. -/
 theorem close_ends_subtree (b : ExecId) (o : Outcome) {x : ExecId} {i : XInfo} (hx : σ.xi x = some i)
     (hsub : x.user = b.user ∧ b.path <+: x.path) :
-    ∃ j, (σ.closeSubtree b o).xi x = some j ∧ j.life.isEnded = true := by
+    ∃ j, (σ.closeSubtree b o vb).xi x = some j ∧ j.life.isEnded = true := by
   rw [close_xi, hx]
   simp only [Option.map_some, Option.some.injEq, exists_eq_left']
   by_cases hs : σ.inSub b x = true
@@ -165,6 +171,8 @@ theorem ended_final (h : Inv σ) (hs : Step σ σ') {x : ExecId} {i : XInfo} (hx
   | forwardQ => exact same (by unfold Sys.doForwardQ; simp [Sys.enq_eq])
   | resolve => exact same (by unfold Sys.doResolve; simp)
   | resolveQ => exact same (by unfold Sys.doResolveQ; simp)
+  | withdraw => exact same (by unfold Sys.doWithdraw; simp)
+  | withdrawQ => exact same (by unfold Sys.doWithdrawQ; simp)
   | emit => exact same (by unfold Sys.doEmit; simp [Sys.enq_eq])
   | admit => exact same (by unfold Sys.doAdmit; simp)
   | ignore => exact same (by unfold Sys.doIgnore; simp)
@@ -183,7 +191,7 @@ theorem ended_final (h : Inv σ) (hs : Step σ σ') {x : ExecId} {i : XInfo} (hx
       have : j = i := by simp [Sys.xi, hn, hj] at hx; exact hx
       subst this; rw [he] at hl; cases hl
     · exact same (by simp [Sys.doBeginEnd, Sys.xi, upd, hxy])
-  | finish y nd j o' hn hj hl =>
+  | finish y nd j o' vF hn hj hl =>
     by_cases hxy : x = y
     · subst hxy
       have : j = i := by simp [Sys.xi, hn, hj] at hx; exact hx
@@ -195,7 +203,7 @@ theorem ended_final (h : Inv σ) (hs : Step σ σ') {x : ExecId} {i : XInfo} (hx
     refine ⟨_, by rw [close_xi, hx]; rfl, ?_⟩
     have : σ.inSub b x = false := by simp [Sys.inSub, hx, hend]
     simp [this, he]
-  | nativeEnd y j o' _ _ _ =>
+  | nativeEnd y j o' vF _ _ _ =>
     refine ⟨_, by rw [close_xi, hx]; rfl, ?_⟩
     have : σ.inSub y x = false := by simp [Sys.inSub, hx, hend]
     simp [this, he]
@@ -231,6 +239,10 @@ theorem ended_requests_nothing (h : Inv σ) (hs : Step σ σ') {x : ExecId} {i :
     unfold Sys.doResolve; simp [upd, Ne.symm (ne_of_recv p hp)]
   | resolveQ p e u o b hp =>
     unfold Sys.doResolveQ; simp [upd, Ne.symm (ne_of_recv p hp)]
+  | withdraw p q u b hp =>
+    unfold Sys.doWithdraw; simp [upd, Ne.symm (ne_of_recv p hp)]
+  | withdrawQ p q e u b hp =>
+    unfold Sys.doWithdrawQ; simp [upd, Ne.symm (ne_of_recv p hp)]
   | emit p u body b hp => unfold Sys.doEmit; simp [Sys.enq_eq, upd, Ne.symm (ne_of_recv p hp)]
   | admit => unfold Sys.doAdmit; simp
   | ignore => unfold Sys.doIgnore; simp
@@ -271,6 +283,8 @@ theorem grants_authorized (hs : Step σ σ') {g : Principal × Principal × Righ
   | forwardQ => unfold Sys.doForwardQ at hg; simp [Sys.enq_eq] at hg; exact Or.inl hg
   | resolve => unfold Sys.doResolve at hg; simp at hg; exact Or.inl hg
   | resolveQ => unfold Sys.doResolveQ at hg; simp at hg; exact Or.inl hg
+  | withdraw => unfold Sys.doWithdraw at hg; simp at hg; exact Or.inl hg
+  | withdrawQ => unfold Sys.doWithdrawQ at hg; simp at hg; exact Or.inl hg
   | emit => unfold Sys.doEmit at hg; simp [Sys.enq_eq] at hg; exact Or.inl hg
   | admit => unfold Sys.doAdmit at hg; simp at hg; exact Or.inl hg
   | ignore => unfold Sys.doIgnore at hg; simp at hg; exact Or.inl hg

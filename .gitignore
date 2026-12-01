@@ -9,3 +9,4 @@ desktop/node_modules/
 desktop/dist/
 target/
 sdk/typescript/node_modules/
+reference/runtime/kernel/.lake/

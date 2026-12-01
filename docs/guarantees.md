@@ -1,7 +1,7 @@
 # Guarantees
 
 What the entelia 0.0.2 execution model promises, and what it does not. The model is
-[`formal/core.md`](../formal/core.md); its formal account is
+[`formal/execution/core.md`](../formal/execution/core.md); its formal account is
 [`formal/paper/entelia-model.tex`](../formal/paper/entelia-model.tex). Each guarantee below is proved in Lean 4 for every
 agent program, or model-checked with TLC; [`formal/property-map.md`](../formal/property-map.md) names the proof or check
 and the planted bug that breaks it.

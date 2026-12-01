@@ -464,6 +464,34 @@ theorem BoxWF.sub {σ' : Sys V} {p : Principal} {b b' : Box V} (h : BoxWF σ p b
 
 theorem take_sublist (b : Box V) (e : Event V) : (b.take e).Sublist b.inbox := List.filter_sublist
 
+/-- Stripping an EventRef from queued events keeps every box well-formed. -/
+theorem wf_strip {q : Principal} {u : IxId} (hw : ∀ p b, σ.box p = some b → BoxWF σ p b) :
+    ∀ p b, (σ.modBox q (stripF u)).box p = some b → BoxWF (σ.modBox q (stripF u)) p b := by
+  refine wf_modBox hw (fun b hb => ?_)
+  have h := hw q b hb
+  have hid : (b.inbox.map (stripE u)).map (·.id) = b.inbox.map (·.id) := by
+    rw [List.map_map]; congr 1; funext e; simp
+  exact {
+    pin := h.pin, pout := h.pout
+    inbox := by show ((b.inbox.map (stripE u)).map (·.id)).Nodup; rw [hid]; exact h.inbox
+    owner := h.owner
+    comp := fun e' he' w hw' => by
+      obtain ⟨e, he, rfl⟩ := List.mem_map.mp he'
+      have c := h.comp e he w (by simpa using hw')
+      rw [stripE_ref_none u e c.2.1]; exact c
+    msg := fun e' he' n hn => by
+      obtain ⟨e, he, rfl⟩ := List.mem_map.mp he'
+      rw [Sys.evN_modBox]; exact h.msg e he n (by simpa using hn)
+    cid := fun e' he' => by
+      obtain ⟨e, he, rfl⟩ := List.mem_map.mp he'
+      simpa using h.cid e he
+    refm := fun e' he' hs => by
+      obtain ⟨e, he, rfl⟩ := List.mem_map.mp he'
+      rw [stripE_kind]; apply h.refm e he
+      unfold stripE at hs; split at hs
+      · simp at hs
+      · exact hs }
+
 theorem inv_admit (h : Inv σ) {p : Principal} {e : Event V} {b : Box V} (hrp : σ.receives p = true)
     (hb : σ.box p = some b) (he : e ∈ b.inbox) (hk : e.kind = .message) : Inv (σ.doAdmit p e) := by
   have heq : σ.doAdmit p e = (σ.modBox p (takeF e)).modBox p (pinAddF e.ref.toList) := by
@@ -985,6 +1013,37 @@ theorem inv_resolveQ (h : Inv σ) {p : Principal} {e : Event V} {u : IxId} (o : 
     (fun x => Live_take p e x) (fun x => by simp) (by simp [Sys.fresh]) (fun q => by simp)
     (wf_take h.wf) (h.shape.modBox hp _)
 
+/-- Withdraw from `P_in` (M21): as a resolution of `u` by the requester, with the EventRef removed at its holder. -/
+theorem inv_withdraw (h : Inv σ) {p q : Principal} {u : IxId} {b : Box V}
+    (hp : σ.receives p = true) (hq : σ.receives q = true) (hb : σ.box q = some b) (hu : u ∈ b.pin) :
+    Inv (σ.doWithdraw p q u) := by
+  unfold Sys.doWithdraw
+  apply inv_recRes
+  have hnd : ∀ b', σ.box q = some b' → b'.pin.Nodup := fun b' hb' => (h.wf q b' hb').pin
+  exact inv_resolveGen h (σ0 := σ.modBox q (pinEraseF u)) (.pin q) ⟨b, hb, hu⟩ trivial hp
+    (fun x L => by rw [At_pinErase q u hnd]; exact ⟨fun ⟨a, c⟩ => ⟨a, fun ⟨d, e⟩ => c ⟨e, d⟩⟩,
+      fun ⟨a, c⟩ => ⟨a, fun ⟨d, e⟩ => c ⟨e, d⟩⟩⟩)
+    (fun x => Live_pinErase q u x) (fun x => by simp) (by simp [Sys.fresh]) (fun q => by simp)
+    (wf_pinErase h.wf) (h.shape.modBox hq _)
+
+/-- Withdraw while queued (M21). -/
+theorem inv_withdrawQ (h : Inv σ) {p q : Principal} {e : Event V} {u : IxId} {b : Box V}
+    (hp : σ.receives p = true) (hq : σ.receives q = true) (hb : σ.box q = some b) (he : e ∈ b.inbox)
+    (hk : e.kind = .message) (hr : e.ref = some u) : Inv (σ.doWithdrawQ p q u) := by
+  unfold Sys.doWithdrawQ
+  apply inv_recRes
+  have hL0 : At σ u (.queued q e.id) := ⟨b, hb, e, he, rfl, hr⟩
+  exact inv_resolveGen h (σ0 := σ.modBox q (stripF u)) (.queued q e.id) hL0 trivial hp
+    (fun x L => by
+      rw [At_stripF]
+      constructor
+      · rintro ⟨h1, h2⟩; exact ⟨h1, fun ⟨e1, e2⟩ => h2 ⟨e1, e.id, e2⟩⟩
+      · rintro ⟨h1, h2⟩
+        refine ⟨h1, fun ⟨e1, i, e2⟩ => h2 ⟨e1, ?_⟩⟩
+        subst e1 e2; exact h.cons.uniq _ _ _ h1 hL0)
+    (fun x => Live_stripF q u x) (fun x => by simp) (by simp [Sys.fresh]) (fun q => by simp)
+    (wf_strip h.wf) (h.shape.modBox hq _)
+
 /-- Moving: the EventRef `u` leaves its location `L0` (described for `σ0`) for a fresh message at `t`; the mover's own
     pair finishes. Covers `forward` (from `P_in`) and `forwardQ` (from a queued event). -/
 theorem inv_moveGen (h : Inv σ) {p t : Principal} {u : IxId} {body : Option V} {σ0 : Sys V}
@@ -1469,10 +1528,10 @@ theorem At_finishNode (h : Inv σ) {x : ExecId} {nd : Node V} {i : XInfo} {o : O
     | fin => rw [← hσ1]; simp [At]
   exact hAt1 w L
 
-theorem inv_finish (h : Inv σ) {x : ExecId} {nd : Node V} {i : XInfo} {o : Outcome}
+theorem inv_finish (h : Inv σ) {x : ExecId} {nd : Node V} {i : XInfo} {o : Outcome} (v : Option V)
     (hn : σ.node (.exec x) = some nd) (hi : nd.x = some i) (hl : i.life = .ending o)
     (hpo : nd.box.pout = []) (hpi : nd.box.pin = []) (hq : ∀ e ∈ nd.box.inbox, e.ref = none) :
-    Inv (σ.doFinish x i o) := by
+    Inv (σ.doFinish x i o v) := by
   unfold Sys.doFinish
   dsimp only
   apply inv_recRes
@@ -1516,7 +1575,7 @@ theorem inv_finish (h : Inv σ) {x : ExecId} {nd : Node V} {i : XInfo} {o : Outc
   have hrecv1 : σ1.receives x.creation.owner = σ.receives x.creation.owner := by
     rw [← hσ1]; unfold Sys.receives; simp [upd, hpx]
   have hrecvU : σ.receives x.creation.owner = true := h.live_receives ((h.cons.live _).mpr ⟨_, hcre, trivial⟩)
-  have hAt : ∀ w L, At (σ1.complete x.creation o (.exec x) none) w L ↔
+  have hAt : ∀ w L, At (σ1.complete x.creation o (.exec x) v) w L ↔
       (At σ w L ∧ ¬ (w = x.creation ∧ L = .own x)) ∨ (w = x.creation ∧ L = .comp) := by
     intro w L
     rw [At_complete, hAt1, hrecv1, hrecvU]

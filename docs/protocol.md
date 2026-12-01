@@ -6,7 +6,7 @@ invocation and grants storage. Agent code and effect code run in workers, which 
 (results, large values, files) moves between workers and storage by reference, never through the
 engine.
 
-The execution model of 0.0.2 is `formal/core.md`, verified as described in `formal/README.md`; the protocol
+The execution model of 0.0.2 is `formal/execution/core.md`, verified as described in `formal/README.md`; the protocol
 `"2"` that implements it is specified by the 0.0.2 plans (`docs/plans/`).
 
 ## 1. Roles

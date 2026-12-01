@@ -1,5 +1,5 @@
 ---------------------------- MODULE AbstractV24 ----------------------------
-(* The atomic semantics of formal/core.md v2.4 for one agent, as in the Lean      *)
+(* The atomic semantics of formal/execution/core.md v2.4 for one agent, as in the Lean      *)
 (* agent model (formal/lean/Entelia/Model/Agent.lean), at a size TLC can check.  *)
 (*                                                                              *)
 (* The agent's program: for k = 0 .. MaxN-1 it requests a native worker (its    *)

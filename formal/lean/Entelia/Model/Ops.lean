@@ -111,6 +111,10 @@ def compEv (u : IxId) (o : Outcome) (s : Principal) (body : Option V) : Event V 
 /-- Remove an event from a queue, by identity. -/
 def Box.take (b : Box V) (e : Event V) : List (Event V) := b.inbox.filter (fun e' => e'.id != e.id)
 
+/-- Withdraw (M21): the event without the EventRef `u` (other events unchanged). -/
+def stripE (u : IxId) (e : Event V) : Event V := if e.ref = some u then { e with ref := none } else e
+def stripF (u : IxId) (b : Box V) : Box V := { b with inbox := b.inbox.map (stripE u) }
+
 namespace Sys
 
 /-- Resolve `u` with `o`: deliver its completion to the owner, or finish it if the owner can't receive. -/
@@ -152,31 +156,35 @@ def outSub (σ : Sys V) (b : ExecId) : List IxId :=
 /-- The outcome a held EventRef resolves with: the root's creation ref gets `o`, every other one is cancelled. -/
 def closeOut (b : ExecId) (o : Outcome) (u : IxId) : Outcome := if u = b.creation then o else .cancelled
 
+/-- The value a held EventRef resolves with at the close (M1): the root's creation ref gets the end value `vb`, every
+    other one none. -/
+def closeVal (b : ExecId) (vb : Option V) (u : IxId) : Option V := if u = b.creation then vb else none
+
 /-- A surviving principal's box after the close: EventRefs requested by the subtree are revoked (removed from `pin`,
     stripped from queued events), and each of its live requests whose EventRef the subtree held is completed. -/
-def fixBox (σ : Sys V) (b : ExecId) (o : Outcome) (bx : Box V) : Box V :=
+def fixBox (σ : Sys V) (b : ExecId) (o : Outcome) (vb : Option V) (bx : Box V) : Box V :=
   { inbox := bx.inbox.map (fun e => if (e.ref.map (fun u => (σ.outSub b).contains u)).getD false
                                     then { e with ref := none } else e) ++
              (bx.pout.filter (fun x => x.2.isLive && (σ.heldSub b).contains x.1)).map
-               (fun x => compEv x.1 (closeOut b o x.1) (.exec b) none),
+               (fun x => compEv x.1 (closeOut b o x.1) (.exec b) (closeVal b vb x.1)),
     pin := bx.pin.filter (fun u => !(σ.outSub b).contains u),
     pout := bx.pout }
 
 /-- The node of a principal after the close of `b`'s subtree. -/
-def closeNode (σ : Sys V) (b : ExecId) (o : Outcome) (p : Principal) (nd : Node V) : Node V :=
+def closeNode (σ : Sys V) (b : ExecId) (o : Outcome) (vb : Option V) (p : Principal) (nd : Node V) : Node V :=
   match p, nd.x with
   | .exec x, some i =>
     if σ.inSub b x then
       { box := Box.empty, x := some { i with life := .ended (if x = b then o else .cancelled), holdsOwn := false } }
-    else { nd with box := σ.fixBox b o nd.box }
-  | _, _ => { nd with box := σ.fixBox b o nd.box }
+    else { nd with box := σ.fixBox b o vb nd.box }
+  | _, _ => { nd with box := σ.fixBox b o vb nd.box }
 
 /-- Close `b`'s subtree with outcome `o` for `b` (core.md §6: `ExecutionEnd ⇒ CloseResources`). -/
-def closeSubtree (σ : Sys V) (b : ExecId) (o : Outcome) : Sys V :=
+def closeSubtree (σ : Sys V) (b : ExecId) (o : Outcome) (vb : Option V) : Sys V :=
   { σ with
-    node := fun p => (σ.node p).map (σ.closeNode b o p),
+    node := fun p => (σ.node p).map (σ.closeNode b o vb p),
     fin := σ.fin ++ σ.outSub b,
-    res := fun u => if (σ.heldSub b).contains u && !σ.pSub b u.owner then some (closeOut b o u, none) else σ.res u }
+    res := fun u => if (σ.heldSub b).contains u && !σ.pSub b u.owner then some (closeOut b o u, closeVal b vb u) else σ.res u }
 
 end Sys
 

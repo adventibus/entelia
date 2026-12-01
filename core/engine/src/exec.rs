@@ -1,4 +1,4 @@
-//! The engine logic (0.0.1 semantics; 0.0.2 replaces it with the model of `formal/core.md`): how the kernel's executions stay correct with
+//! The engine logic (0.0.1 semantics; 0.0.2 replaces it with the model of `formal/execution/core.md`): how the kernel's executions stay correct with
 //! workers, leases, activation, an invocation journal and failures.
 //!
 //! Every function here is one engine action of the specification and, in the engine, one store

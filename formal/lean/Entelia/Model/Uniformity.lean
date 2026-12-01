@@ -119,13 +119,13 @@ theorem mapK_outSub (f : XKind → XKind) (σ : Sys V) (b : ExecId) : (σ.mapK f
   simp only [Sys.outSub, mapK_sub]; congr 1; funext e
   rw [Sys.mapK_node]; cases σ.node (.exec e) <;> rfl
 
-theorem mapK_fixBox (f : XKind → XKind) (σ : Sys V) (b : ExecId) (o : Outcome) :
-    (σ.mapK f).fixBox b o = σ.fixBox b o := by
+theorem mapK_fixBox (f : XKind → XKind) (σ : Sys V) (b : ExecId) (o : Outcome) (vb : Option V) :
+    (σ.mapK f).fixBox b o vb = σ.fixBox b o vb := by
   funext bx; simp only [Sys.fixBox, mapK_outSub, mapK_heldSub]
 
-theorem mapK_close (f : XKind → XKind) (σ : Sys V) (b : ExecId) (o : Outcome) :
-    (σ.closeSubtree b o).mapK f = (σ.mapK f).closeSubtree b o := by
-  have hf := mapK_fixBox f σ b o
+theorem mapK_close (f : XKind → XKind) (σ : Sys V) (b : ExecId) (o : Outcome) (vb : Option V) :
+    (σ.closeSubtree b o vb).mapK f = (σ.mapK f).closeSubtree b o vb := by
+  have hf := mapK_fixBox f σ b o vb
   have ho := mapK_outSub f σ b
   have hh := mapK_heldSub f σ b
   have hp := mapK_pSub f σ b
@@ -187,6 +187,12 @@ theorem mapK_doResolve (p : Principal) (u : IxId) (o : Outcome) (b : Option V) :
 theorem mapK_doResolveQ (p : Principal) (e : Event V) (u : IxId) (o : Outcome) :
     (σ.doResolveQ p e u o).mapK f = (σ.mapK f).doResolveQ p e u o := by
   unfold Sys.doResolveQ; rw [mapK_recRes, mapK_markFin, mapK_tick, mapK_complete, mapK_modBox]; rfl
+theorem mapK_doWithdraw (p q : Principal) (u : IxId) :
+    (σ.doWithdraw p q u).mapK f = (σ.mapK f).doWithdraw p q u := by
+  unfold Sys.doWithdraw; rw [mapK_recRes, mapK_markFin, mapK_tick, mapK_complete, mapK_modBox]; rfl
+theorem mapK_doWithdrawQ (p q : Principal) (u : IxId) :
+    (σ.doWithdrawQ p q u).mapK f = (σ.mapK f).doWithdrawQ p q u := by
+  unfold Sys.doWithdrawQ; rw [mapK_recRes, mapK_markFin, mapK_tick, mapK_complete, mapK_modBox]; rfl
 theorem mapK_doEmit (p : Principal) (u : IxId) (b : Option V) : (σ.doEmit p u b).mapK f = (σ.mapK f).doEmit p u b := by
   unfold Sys.doEmit; rw [mapK_markFin, mapK_tick, mapK_tickE, mapK_enq]; rfl
 theorem mapK_doAdmit (p : Principal) (e : Event V) : (σ.doAdmit p e).mapK f = (σ.mapK f).doAdmit p e :=
@@ -208,8 +214,8 @@ theorem mapK_doBeginEnd (x : ExecId) (nd : Node V) (i : XInfo) (o : Outcome) :
     (σ.doBeginEnd x nd i o).mapK f = (σ.mapK f).doBeginEnd x (nd.mapK f) (i.mapK f) o := by
   unfold Sys.doBeginEnd; rw [mapK_setNode]; rfl
 
-theorem mapK_doFinish (x : ExecId) (i : XInfo) (o : Outcome) :
-    (σ.doFinish x i o).mapK f = (σ.mapK f).doFinish x (i.mapK f) o := by
+theorem mapK_doFinish (x : ExecId) (i : XInfo) (o : Outcome) (v : Option V) :
+    (σ.doFinish x i o v).mapK f = (σ.mapK f).doFinish x (i.mapK f) o v := by
   unfold Sys.doFinish; dsimp only; rw [mapK_recRes, mapK_complete, mapK_setNode]; rfl
 
 theorem mapK_doSpawn (p : Principal) (k : XKind) (a : Option V) :
@@ -228,7 +234,7 @@ end Sys
     worker's own end, which maps whenever natives stay native. No interaction rule reads an execution's kind. -/
 theorem step_uniform (f : XKind → XKind) {σ σ' : Sys V} (hs : Step σ σ') :
     Step (σ.mapK f) (σ'.mapK f) ∨
-      ((∃ x i o, σ.xi x = some i ∧ i.kind = .native ∧ i.life.isEnded = false ∧ σ' = σ.closeSubtree x o) ∧
+      ((∃ x i o vb, σ.xi x = some i ∧ i.kind = .native ∧ i.life.isEnded = false ∧ σ' = σ.closeSubtree x o vb) ∧
         (f .native = .native → Step (σ.mapK f) (σ'.mapK f))) := by
   have nd_map : ∀ {x : ExecId} {nd : Node V}, σ.node (.exec x) = some nd → (σ.mapK f).node (.exec x) = some (nd.mapK f) :=
     fun h => by rw [Sys.mapK_node, h]; rfl
@@ -256,6 +262,10 @@ theorem step_uniform (f : XKind → XKind) {σ σ' : Sys V} (hs : Step σ σ') :
   | resolve p u o b' b hp hb hu => left; rw [Sys.mapK_doResolve]; exact Step.resolve _ p u o b' b (by simpa) (by simpa) hu
   | resolveQ p e u o b hp hb he hk hr =>
     left; rw [Sys.mapK_doResolveQ]; exact Step.resolveQ _ p e u o b (by simpa) (by simpa) he hk hr
+  | withdraw p q u b hp ho hq hb hu =>
+    left; rw [Sys.mapK_doWithdraw]; exact Step.withdraw _ p q u b (by simpa) ho (by simpa) (by simpa) hu
+  | withdrawQ p q e u b hp ho hq hb he hk hr =>
+    left; rw [Sys.mapK_doWithdrawQ]; exact Step.withdrawQ _ p q e u b (by simpa) ho (by simpa) (by simpa) he hk hr
   | emit p u b' b hp hb hu ht =>
     left; rw [Sys.mapK_doEmit]
     refine Step.emit _ p u b' b (by simpa) (by simpa) ?_ (by simpa)
@@ -274,14 +284,14 @@ theorem step_uniform (f : XKind → XKind) {σ σ' : Sys V} (hs : Step σ σ') :
     left; rw [Sys.mapK_doControl]; exact Step.control _ x _ _ e c l (nd_map hn) (nx_map hi) he hk hl
   | beginEnd x nd i o hn hi hl =>
     left; rw [Sys.mapK_doBeginEnd]; exact Step.beginEnd _ x _ _ o (nd_map hn) (nx_map hi) hl
-  | finish x nd i o hn hi hl hpo hpi hq =>
-    left; rw [Sys.mapK_doFinish]; exact Step.finish _ x _ _ o (nd_map hn) (nx_map hi) hl hpo hpi hq
+  | finish x nd i o vF hn hi hl hpo hpi hq =>
+    left; rw [Sys.mapK_doFinish]; exact Step.finish _ x _ _ o vF (nd_map hn) (nx_map hi) hl hpo hpi hq
   | kill p b hp hc hb => left; rw [mapK_close]; exact Step.kill _ p b (by simpa) (by simpa) (by simpa)
-  | nativeEnd x i o hx hk he =>
+  | nativeEnd x i o vF hx hk he =>
     right
-    refine ⟨⟨x, i, o, hx, hk, he, rfl⟩, fun hf => ?_⟩
+    refine ⟨⟨x, i, o, vF, hx, hk, he, rfl⟩, fun hf => ?_⟩
     rw [mapK_close]
-    exact Step.nativeEnd _ x (i.mapK f) o (by simp [hx]) (by simp [XInfo.mapK, hk, hf]) he
+    exact Step.nativeEnd _ x (i.mapK f) o vF (by simp [hx]) (by simp [XInfo.mapK, hk, hf]) he
 
 /-- Every rule except a native's own end is kind-blind: relabelling kinds keeps the step. -/
 theorem reach_uniform (f : XKind → XKind) (hf : f .native = .native) {σ σ' : Sys V} (hr : Reach σ σ') :

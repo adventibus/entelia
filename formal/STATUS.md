@@ -39,6 +39,11 @@ Branch `0.0.2-dev`. Only v2.4 is in the tree; earlier specs are in the git histo
 | review of `e9747fb` | Ending agents: declared messages get the engine default (`IsEnding`, `ending_not_blocked`); paper counts and scope limits fixed | done |
 | TLA⁺ (T5, T7) | `tla/AbstractV24.tla`, `tla/DurableV24.tla`: leases + epochs + CAS on the view version, crashes, expiries, transactional outbox, idempotent provider, fenced worker reports, endless messages with alternation; **`Refines`**, `DispatchCommitted`, `OutboxCommitted`, `AtMostOnce`, `EndedClosed`, `FencedAfterEnd`; liveness `RequestsExecuted`, `Reflected`, `EventsHandled`, `Completes` — 3 runs, 1.26 M states, 5 reach witnesses, **13 / 13 mutations detected** | done (model-checked at the stated sizes) |
 | mutation audit | `lean/mutations-model.sh`: 42 single-rule weakenings (23 execution, 13 agent/runtime, 6 concurrent/liveness); caught only if the mutated definition still builds and a *theorem* fails — **42 / 42 caught by proof** | done |
+| v2.5 (semantics step 01) | M1 end value (`EndValue.lean`), M21 withdraw and KILL of an ended target (`Cancellation.lean`), M4 SendRefs in the view (`SendRefs.lean`), M5 concurrent handler commit (`CHCommit`, `handler_commit_is_evaluated`); every earlier theorem re-checked; `formal/execution/v2.5.md` | done |
+| Core (semantics step 02) | `Entelia/Core/Core.lean`: Σ_Core, `CoreStep`, C1, C3–C9, M2 | done |
+| mutation audit (v2.5) | **49 / 49 caught by proof** (7 new: end value ×3, withdraw ×3, handler commit) | done |
+| TLA⁺ re-check (v2.5) | 3 / 3 runs, 5 / 5 reach witnesses, 13 / 13 mutations; models unchanged (no asks, values abstracted) | done |
+| reference model (steps 04–05) | `reference/runtime/kernel` (the Lean definitions compiled; every operation proved to be a `Step`), driver, `agent:general` reference program, five scenario groups passing (`reference/scenarios`) | done |
 | paper | `paper/entelia-model.tex` rewritten for v2.4: Part I the model, Part II the definitions as in Lean, Part III the theorems with Lean names, non-vacuity and mutation audit; updated for the review of `d307633` (14 pages, clean build). | done |
 | retire earlier specs | the v2.1/v2.2 Lean files, their mutation scripts, `Checks.lean`, the v2.1 TLA⁺ models, `veil/` and the v2.1 paper sections are removed (git history keeps them) | done |
 
@@ -81,7 +86,7 @@ agent's EffectRefs and EventRefs, read from the engine).
 
 ## 2. Design — now in `core.md` v2.4
 
-The design reviewed in this note is written up as [`core.md`](core.md) v2.4, which is the reference from now on. Its
+The design reviewed in this note is written up as [`core.md`](execution/core.md) v2.4, which is the reference from now on. Its
 sections:
 - §1 two worlds and five layers;
 - §2 executions and identity;

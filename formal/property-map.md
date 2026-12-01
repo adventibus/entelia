@@ -1,6 +1,6 @@
 # Property map — core model v2.4
 
-One row per property of [`core.md`](core.md) v2.4: the Lean theorem that proves it (every program, every run) and a
+One row per property of [`core.md`](execution/core.md) v2.4: the Lean theorem that proves it (every program, every run) and a
 planted mutation of `lean/mutations-model.sh` that a theorem catches. Grades: `PROVED` (Lean, every program and size) ·
 `MODEL_CHECKED` (TLC, at the sizes in `tla/DurableV24.matrix`) · `OPEN`.
 

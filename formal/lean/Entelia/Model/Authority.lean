@@ -92,7 +92,7 @@ theorem setNode (σ : Sys V) (q : Principal) (nd' : Node V)
   · have : ({ σ with node := upd σ.node q (some nd') } : Sys V).box r = σ.box r := by simp [Sys.box, upd, eq]
     rw [this] at hb; exact Or.inr ⟨b', hb, e, he, rfl⟩
 
-theorem close (σ : Sys V) (b : ExecId) (o : Outcome) : InboxFrom σ (σ.closeSubtree b o) := by
+theorem close (σ : Sys V) (b : ExecId) (o : Outcome) : InboxFrom σ (σ.closeSubtree b o vb) := by
   intro q b' e hb he
   rw [close_box] at hb
   split at hb
@@ -211,6 +211,13 @@ theorem sent_authorized (hs : Step σ σ') {q : Principal} {b' : Box V} {e : Eve
   | resolveQ p e0 u o b _ _ _ _ _ =>
     exact noNew (((InboxFrom.take σ p (fun b => { b with inbox := b.take e0 }) (fun b => take_subset b e0)).trans
       (InboxFrom.complete _ u o p none)).trans (InboxFrom.of_box rfl))
+  | withdraw p q u b _ _ _ _ _ =>
+    exact noNew (((InboxFrom.sameInbox σ q (fun b => { b with pin := b.pin.erase u }) (fun _ => rfl)).trans
+      (InboxFrom.complete _ u .cancelled p none)).trans (InboxFrom.of_box rfl))
+  | withdrawQ p q e0 u b _ _ _ _ _ _ _ =>
+    exact noNew (((InboxFrom.modBox σ q (fun b => { b with inbox := b.inbox.map (stripE u) })
+      (fun b e he => by obtain ⟨e1, h1, rfl⟩ := List.mem_map.mp he; exact ⟨e1, h1, by simp⟩)).trans
+      (InboxFrom.complete _ u .cancelled p none)).trans (InboxFrom.of_box rfl))
   | emit p u body b hp hb0 hu _ =>
     have hb : InboxFromBut σ (σ.doEmit p u body) u.owner (σ.msgEv .observation p (some u) none body) :=
       InboxFromBut.wrap (InboxFrom.refl σ) (InboxFromBut.enq σ u.owner _) rfl
@@ -232,11 +239,11 @@ theorem sent_authorized (hs : Step σ σ') {q : Principal} {b' : Box V} {e : Eve
   | beginEnd x nd i o hn _ _ =>
     have hb : σ.box (.exec x) = some nd.box := by simp [Sys.box, hn]
     exact noNew (InboxFrom.setNode σ _ _ (fun e' he' => ⟨nd.box, hb, e', he', rfl⟩))
-  | finish x nd i o _ _ _ _ _ _ =>
+  | finish x nd i o vF _ _ _ _ _ _ =>
     exact noNew (((InboxFrom.setNode σ _ _ (by simp [Box.empty])).trans (InboxFrom.complete _ _ _ _ _)).trans
       (InboxFrom.of_box rfl))
   | kill p b _ _ _ => exact noNew (InboxFrom.close σ b _)
-  | nativeEnd x i o _ _ _ => exact noNew (InboxFrom.close σ x o)
+  | nativeEnd x i o vF _ _ _ => exact noNew (InboxFrom.close σ x o)
 
 /-- **No step acts without authority** (reachable form): in any reachable state, an event newly sent by a step was
     sent by a principal that may still send, with a valid ref for its target. -/
@@ -255,10 +262,10 @@ theorem Control.apply_not_ended {c : Control} {l l' : Life} (h : c.apply l = som
     over the root of a subtree containing `x` killed it. -/
 theorem end_authorized (h : Inv σ) (hs : Step σ σ') {x : ExecId} {i j : XInfo} (hx : σ.xi x = some i)
     (hne : i.life.isEnded = false) (hx' : σ'.xi x = some j) (he : j.life.isEnded = true) :
-    (∃ i0 o, σ' = σ.doFinish x i0 o) ∨
-    (∃ b i0 o, σ.xi b = some i0 ∧ i0.kind = .native ∧ σ.inSub b x = true ∧ σ' = σ.closeSubtree b o) ∨
+    (∃ i0 o v, σ' = σ.doFinish x i0 o v) ∨
+    (∃ b i0 o vb, σ.xi b = some i0 ∧ i0.kind = .native ∧ σ.inSub b x = true ∧ σ' = σ.closeSubtree b o vb) ∨
     (∃ p b, σ.receives p = true ∧ σ.can p (.exec b) .ctl = true ∧ σ.inSub b x = true ∧
-      σ' = σ.closeSubtree b .cancelled) := by
+      σ' = σ.closeSubtree b .cancelled none) := by
   have same : σ'.xi x = σ.xi x → False := by
     intro e; rw [e, hx] at hx'; cases hx'; rw [hne] at he; cases he
   cases hs with
@@ -278,6 +285,8 @@ theorem end_authorized (h : Inv σ) (hs : Step σ σ') {x : ExecId} {i j : XInfo
   | forwardQ => exact (same (by unfold Sys.doForwardQ; simp [Sys.enq_eq])).elim
   | resolve => exact (same (by unfold Sys.doResolve; simp)).elim
   | resolveQ => exact (same (by unfold Sys.doResolveQ; simp)).elim
+  | withdraw => exact (same (by unfold Sys.doWithdraw; simp)).elim
+  | withdrawQ => exact (same (by unfold Sys.doWithdrawQ; simp)).elim
   | emit => exact (same (by unfold Sys.doEmit; simp [Sys.enq_eq])).elim
   | admit => exact (same (by unfold Sys.doAdmit; simp)).elim
   | ignore => exact (same (by unfold Sys.doIgnore; simp)).elim
@@ -297,9 +306,9 @@ theorem end_authorized (h : Inv σ) (hs : Step σ σ') {x : ExecId} {i j : XInfo
       simp [Sys.doBeginEnd, Sys.xi, upd] at hx'
       subst hx'; simp [Life.isEnded] at he
     · exact (same (by simp [Sys.doBeginEnd, Sys.xi, upd, hxy])).elim
-  | finish y nd j0 o' hn hj hl =>
+  | finish y nd j0 o' vF hn hj hl =>
     by_cases hxy : x = y
-    · subst hxy; exact Or.inl ⟨j0, o', rfl⟩
+    · subst hxy; exact Or.inl ⟨j0, o', vF, rfl⟩
     · refine (same ?_).elim
       unfold Sys.doFinish; dsimp only
       rw [Sys.xi_recRes, xi_complete]; simp [Sys.xi, upd, hxy]
@@ -308,9 +317,9 @@ theorem end_authorized (h : Inv σ) (hs : Step σ σ') {x : ExecId} {i j : XInfo
     · exact Or.inr (Or.inr ⟨p, b, hp, hcan, hin, rfl⟩)
     · refine (same ?_).elim
       rw [close_xi, hx]; simp [hin]
-  | nativeEnd y j0 o' hy hk _ =>
+  | nativeEnd y j0 o' vF hy hk _ =>
     by_cases hin : σ.inSub y x = true
-    · exact Or.inr (Or.inl ⟨y, j0, o', hy, hk, hin, rfl⟩)
+    · exact Or.inr (Or.inl ⟨y, j0, o', vF, hy, hk, hin, rfl⟩)
     · refine (same ?_).elim
       rw [close_xi, hx]; simp [hin]
 

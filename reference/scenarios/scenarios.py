@@ -1,0 +1,303 @@
+"""Reference scenarios (semantics plan step 05): agent:general on the reference runtime, with scripted providers.
+
+Run: python3 reference/scenarios/scenarios.py   (after building reference/runtime/kernel with `lake build`)
+"""
+import json, os, sys
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path[:0] = [os.path.join(HERE, "..", "runtime", "driver"), os.path.join(HERE, "..", "providers"),
+                os.path.join(HERE, "..", "programs", "agent-general")]
+
+from engine import Engine                     # noqa: E402
+from providers import ScriptedLLM, Workspace, Shell   # noqa: E402
+from agent_general import agent               # noqa: E402
+
+FILES = {"AGENTS.md": "Use cargo for tests.",
+         ".agents/skills/code-review/SKILL.md": "# Review code carefully\nCheck tests first.",
+         ".agents/skills/docs/SKILL.md": "# Write docs\nKeep it short."}
+
+
+def last_user(msgs):
+    us = [m["content"] for m in msgs if m["role"] == "user" and not m["content"].startswith("[steer]")]
+    return us[-1] if us else ""
+
+
+def tool_results_since_last_user(msgs):
+    out = []
+    for m in reversed(msgs):
+        if m["role"] == "user" and not m["content"].startswith("[steer]"):
+            break
+        if m["role"] == "tool":
+            out.append(m)
+    return out
+
+
+def llm_script(args, i):
+    if "compact" in args:
+        return {"summary": "earlier work"}
+    if "goal_eval" in args:
+        return {"satisfied": args["last"] == "step 3"}
+    msgs = args["messages"]
+    if msgs and msgs[0]["content"] == "Review the implementation":          # the subagent
+        if tool_results_since_last_user(msgs):
+            return {"content": "Review: LGTM"}
+        return {"tool_calls": [{"id": "s1", "name": "shell", "arguments": {"command": "git diff"}}]}
+    lu = last_user(msgs)
+    if lu == "Fix the failing test":
+        if not tool_results_since_last_user(msgs):
+            return {"tool_calls": [
+                {"id": "c1", "name": "load_skill", "arguments": {"name": "code-review"}},
+                {"id": "c2", "name": "shell", "arguments": {"command": "cargo test"}},
+                {"id": "c3", "name": "delegate", "arguments": {"task": "Review the implementation"}}]}
+        steer = [m["content"] for m in msgs if m["content"] and str(m["content"]).startswith("[steer]")]
+        return {"content": f"Fixed. loaded={args['loaded']} steer={steer}"}
+    if lu == "Also update docs":
+        return {"content": "Docs updated"}
+    if lu == "Delete the build cache":
+        if not tool_results_since_last_user(msgs):
+            return {"tool_calls": [{"id": "d1", "name": "shell", "arguments": {"command": "rm -rf target"}}]}
+        return {"content": "deleted"}
+    if lu == "continue the goal" or lu == "Reach the goal":
+        return {"content": f"step {args['turn']}"}
+    if lu.startswith("long chat"):
+        return {"content": "noted"}
+    if lu == "Run the long job":
+        if not tool_results_since_last_user(msgs):
+            return {"tool_calls": [{"id": "l1", "name": "shell", "arguments": {"command": "long job"}}]}
+        return {"content": "long job result seen"}
+    return {"content": f"ok: {lu}"}
+
+
+def registry(llm, ws, shell):
+    links = {"llm": "llm:generate", "workspace_read": "workspace:read", "workspace_list": "workspace:list",
+             "shell": "shell:exec", "subagent": "agent:general.sub"}
+    return {
+        "agent:general": {"kind": "agent", "program": agent, "links": links, "config": {"mode": "conversational"}},
+        "agent:general.sub": {"kind": "agent", "program": agent, "links": links, "config": {"mode": "one_shot"}},
+        "llm:generate": {"kind": "native", "provider": llm},
+        "workspace:read": {"kind": "native", "provider": ws.read},
+        "workspace:list": {"kind": "native", "provider": ws.list},
+        "shell:exec": {"kind": "native", "provider": shell},
+    }
+
+
+class User:
+    """A scripted user: approves approval requests (by their digest), reads replies, consumes its results. With
+    `hold_approvals`, it leaves approval requests unanswered (queued or held)."""
+    def __init__(self, approve=True, hold_approvals=False):
+        self.approve, self.seen, self.results, self.approvals = approve, [], [], []
+        self.hold = hold_approvals
+
+    def step(self, eng, n, u):
+        box = u["box"]
+        for ev in box["inbox"]:
+            if ev["kind"] == "message" and self.hold and ev["ref"] is not None:
+                continue
+            if ev["kind"] == "message":
+                assert eng.k.call({"cmd": "admit", "at": {"user": n}, "event": ev["id"]})
+                body = json.loads(ev["body"]) if ev["body"] else {}
+                self.seen.append(body)
+                if ev["ref"] is not None and body.get("type") == "approval.request":
+                    self.approvals.append(body)
+                    eng.user_req(n, {"op": "resolve", "ref": ev["ref"], "outcome": "ok",
+                                     "value": json.dumps({"approved": self.approve, "digest": body["digest"]},
+                                                         sort_keys=True, separators=(",", ":"))})
+                return True
+        for ref, st in box["pout"]:
+            if "ready" in st:
+                self.results.append((ref["n"], st["ready"]["outcome"], st["ready"]["value"]))
+                assert eng.user_req(n, {"op": "consume", "ref": ref})
+                return True
+        return False
+
+
+def ask(eng, n, agent_id, body):
+    assert eng.user_req(n, {"op": "ask", "to": {"exec": agent_id}, "body": json.dumps(body)})
+
+
+def send(eng, n, agent_id, body):
+    assert eng.user_req(n, {"op": "send", "to": {"exec": agent_id}, "body": json.dumps(body)})
+
+
+def all_closed(eng):
+    st = eng.dump()
+    open_ = [(e["id"], e["box"]) for e in st["execs"] if e["box"] and (e["box"]["pout"] or e["box"]["pin"])]
+    open_ += [(u["user"], u["box"]) for u in st["users"] if u["box"]["pout"] or u["box"]["pin"]]
+    return open_
+
+
+# ------------------------------------------------------------------ scenario A: the reference trace (§18)
+def scenario_trace(crash_at=None):
+    llm, ws, shell = ScriptedLLM(llm_script), Workspace(FILES), Shell("sandbox", {"cargo test": {"stdout": "ok"}})
+    eng = Engine(registry(llm, ws, shell))
+    user = User()
+    eng.join(0, user)
+    ag = eng.create(0, "agent:general", None)
+    eng.run()                                                        # 1–3: bootstrap, context, idle
+    st, d = eng.ctx[json.dumps(ag, sort_keys=True, separators=(",", ":"))]
+    assert st == "idle" and [s["name"] for s in d["context"]["skills"]] == ["code-review", "docs"]
+    ask(eng, 0, ag, {"type": "user.message", "text": "Fix the failing test"})   # 4
+    steps = 0
+    steered = queued = False
+    while eng.step():                                                # 5–16, with a steer and a new message
+        steps += 1
+        xk = json.dumps(ag, sort_keys=True, separators=(",", ":"))
+        s = eng.ctx[xk][0]
+        if s == "tools" and not steered:
+            send(eng, 0, ag, {"type": "user.steer", "text": "prefer small changes"}); steered = True
+        if steered and not queued and any(l[0] == "native-end" and l[1] == "shell:exec" for l in eng.log):
+            ask(eng, 0, ag, {"type": "user.message", "text": "Also update docs"}); queued = True
+        if crash_at is not None and steps == crash_at:
+            eng.crash()                                              # 9–10: crash and recovery
+    send(eng, 0, ag, {"type": "user.command", "command": {"kind": "exit"}})
+    eng.run()
+    eng.trace_steps = steps
+    return eng, user, llm, shell, ag
+
+
+def check_trace(eng, user, llm, shell, ag):
+    replies = [v for _, o, v in user.results if o == "ok" and v and "reply" in v]
+    assert any("Fixed." in json.loads(r)["reply"] for r in replies), user.results
+    assert any(json.loads(r)["reply"] == "Docs updated" for r in replies), user.results
+    final = [json.loads(r)["reply"] for r in replies if "Fixed." in json.loads(r)["reply"]][0]
+    assert "code-review" in final and "prefer small changes" in final, final        # skill and steer injected
+    assert len(user.approvals) == 2                                  # cargo test (root) and git diff (subagent)
+    assert any(l[0] == "default-forward" for l in eng.log)           # the child's approval went up by default
+    assert shell.ran.count("cargo test") == 1 and shell.ran.count("git diff") == 1
+    sub = [l for l in eng.log if l[0] == "finish" and len(l[1]) == 2]
+    assert sub and sub[0][2] == "ok"                                 # the subagent ended Ok (one_shot)
+    assert not eng.refusals, eng.refusals
+    assert all_closed(eng) == [], all_closed(eng)                    # every interaction resource closed
+    root = [e for e in eng.dump()["execs"] if e["id"]["exec"] == ag][0]
+    assert root["life"] == {"ended": "ok"}
+    return final
+
+
+# ------------------------------------------------------------------ scenario B: interrupt during a running tool
+def scenario_interrupt():
+    llm, ws = ScriptedLLM(llm_script), Workspace(FILES)
+    shell = Shell("local", {}, hold=["long job"])
+    eng = Engine(registry(llm, ws, shell))
+    user = User()
+    eng.join(0, user)
+    ag = eng.create(0, "agent:general", None)
+    eng.run()
+    ask(eng, 0, ag, {"type": "user.message", "text": "Run the long job"})
+    eng.run()                                                        # approved, the shell runs, nothing completes
+    xk = json.dumps(ag, sort_keys=True, separators=(",", ":"))
+    assert eng.ctx[xk][0] == "tools"
+    ask(eng, 0, ag, {"type": "user.message", "text": "Also update docs"})
+    send(eng, 0, ag, {"type": "user.interrupt"})
+    send(eng, 0, ag, {"type": "user.interrupt"})                     # repeated: merges
+    eng.run()
+    shells = [e for e in eng.dump()["execs"] if e["kind"] == "native" and e["life"] != "active"]
+    assert any(e["life"] == {"ended": "cancelled"} for e in shells)  # the running shell was killed
+    cancelled = [x for x in user.results if x[1] == "cancelled"]
+    assert cancelled, user.results                                    # the interrupted turn resolved Cancelled
+    replies = [json.loads(v)["reply"] for _, o, v in user.results if o == "ok" and v and "reply" in v]
+    assert replies == ["Docs updated"], replies                       # the pending message ran next
+    conv = eng.ctx[xk][1]["conversation"]
+    calls = [c["id"] for m in conv if m["role"] == "assistant" and m.get("tool_calls") for c in m["tool_calls"]]
+    answered = [m["id"] for m in conv if m["role"] == "tool"]
+    assert sorted(calls) == sorted(answered)                         # history stays well-formed
+    assert not eng.refusals, eng.refusals
+    send(eng, 0, ag, {"type": "user.command", "command": {"kind": "exit"}})
+    eng.run()
+    assert all_closed(eng) == [], all_closed(eng)
+
+
+# ------------------------------------------------------------------ scenario C: interrupt while an approval is pending
+def scenario_withdraw():
+    llm, ws, shell = ScriptedLLM(llm_script), Workspace(FILES), Shell("sandbox", {})
+    eng = Engine(registry(llm, ws, shell))
+    user = User(hold_approvals=True)                                 # the user never answers
+    eng.join(0, user)
+    ag = eng.create(0, "agent:general", None)
+    eng.run()
+    ask(eng, 0, ag, {"type": "user.message", "text": "Delete the build cache"})
+    eng.run()
+    xk = json.dumps(ag, sort_keys=True, separators=(",", ":"))
+    assert eng.ctx[xk][0] == "tools"
+    ubox = eng.dump()["users"][0]["box"]
+    assert any(ev["ref"] for ev in ubox["inbox"])                    # the approval question waits at the user
+    send(eng, 0, ag, {"type": "user.interrupt"})
+    eng.run()
+    ubox = eng.dump()["users"][0]["box"]
+    assert all(ev["ref"] is None for ev in ubox["inbox"])            # withdrawn: its EventRef stripped (M21)
+    assert shell.ran == []                                           # nothing ran
+    assert [x[1] for x in user.results] == ["cancelled"]             # the turn resolved Cancelled
+    send(eng, 0, ag, {"type": "user.command", "command": {"kind": "exit"}})
+    eng.run()
+    assert all_closed(eng) == [] and not eng.refusals
+
+
+# ------------------------------------------------------------------ scenario D: goal continuation, compaction, commands
+def scenario_goal_and_compaction():
+    llm, ws, shell = ScriptedLLM(llm_script), Workspace(FILES), Shell("sandbox", {})
+    reg = registry(llm, ws, shell)
+    reg["agent:general"]["config"] = {"mode": "conversational", "compact_at": 2, "max_continuations": 5,
+                                      "command_senders": {"clear": ["user"]}}
+    eng = Engine(reg)
+    user = User()
+    eng.join(0, user)
+    ag = eng.create(0, "agent:general", None)
+    eng.run()
+    send(eng, 0, ag, {"type": "user.command", "command": {"kind": "set_goal", "objective": "three steps"}})
+    ask(eng, 0, ag, {"type": "user.message", "text": "Reach the goal"})
+    eng.run()
+    xk = json.dumps(ag, sort_keys=True, separators=(",", ":"))
+    d = eng.ctx[xk][1]
+    g = d["goal"]
+    assert g["active"] is False and d["last_result"] == "step 3"    # stopped because satisfied ...
+    assert g["continuations"] < 5                                     # ... before the budget ran out
+    assert d["usage"]["turns"] == 1 and d["turn_seq"] == g["continuations"]   # one user turn, then goal turns
+    assert any("compact" in c for c in llm.calls)                    # the history was compacted through the LLM
+    assert d["conversation"][0]["content"].startswith("[summary]")
+    send(eng, 0, ag, {"type": "user.command", "command": {"kind": "exit"}})
+    eng.run()
+    assert all_closed(eng) == [] and not eng.refusals
+
+
+def record_vectors(path, limit=40):
+    """Canonical SDK vectors (spec/sdk/agent-sdk.md): every state-function evaluation of the trace, view in and exact
+    result out. Another SDK conforms when it reproduces every `expect`."""
+    from sdk import Agent
+    vecs, orig = [], Agent.evaluate
+
+    def rec(self, view, env, state, data):
+        r = orig(self, view, env, state, data)
+        if len(vecs) < limit:
+            vecs.append({"program": self.name, "config": env.get("config", {}), "view": view, "state": state,
+                         "data": data, "expect": None if r is None else {"to": r[0], "data": r[1], "requests": r[2]}})
+        return r
+    Agent.evaluate = rec
+    try:
+        scenario_trace()
+    finally:
+        Agent.evaluate = orig
+    with open(path, "w") as f:
+        json.dump(vecs, f, indent=1, sort_keys=True)
+    return len(vecs)
+
+
+if __name__ == "__main__":
+    first = scenario_trace()
+    base = check_trace(*first)
+    n = first[0].trace_steps
+    print("trace: ok —", base, f"({n} scheduling steps)")
+    points = sorted({3, n // 4, n // 2, 3 * n // 4, n - 2})
+    for k in points:
+        run = scenario_trace(crash_at=k)
+        assert ("crash",) in run[0].log, k                           # the crash really happened
+        r = check_trace(*run)
+        assert r == base, (k, r, base)
+    print(f"trace with a crash at steps {points}: ok, same result")
+    scenario_interrupt()
+    print("interrupt: ok")
+    scenario_withdraw()
+    print("interrupt while an approval is pending (withdraw): ok")
+    scenario_goal_and_compaction()
+    print("goal continuation and compaction: ok")
+    out = os.path.join(HERE, "..", "..", "spec", "sdk", "vectors", "agent-general-trace.json")
+    os.makedirs(os.path.dirname(out), exist_ok=True)
+    print("SDK vectors recorded:", record_vectors(out))

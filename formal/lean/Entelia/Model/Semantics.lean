@@ -68,6 +68,20 @@ def doResolveQ (σ : Sys V) (p : Principal) (e : Event V) (u : IxId) (o : Outcom
   let w := σ.fresh p
   ((((σ.modBox p (fun b => { b with inbox := b.take e })).complete u o p none).tick p).markFin w).recRes u o none
 
+/-- Withdraw (M21): requester `p` withdraws its live request `u`, whose EventRef `q` holds in `P_in`. The EventRef is
+    revoked and `u` resolves as Cancelled to `p`; `p`'s own pair for the withdrawal finishes. -/
+def doWithdraw (σ : Sys V) (p q : Principal) (u : IxId) : Sys V :=
+  let w := σ.fresh p
+  ((((σ.modBox q (fun b => { b with pin := b.pin.erase u })).complete u .cancelled p none).tick p).markFin w).recRes u
+    .cancelled none
+
+/-- Withdraw (M21) while the EventRef is still queued at `q`: the EventRef is stripped from the queued event, which
+    stays (as KILL does), so no actor takes events from another principal's queue. -/
+def doWithdrawQ (σ : Sys V) (p q : Principal) (u : IxId) : Sys V :=
+  let w := σ.fresh p
+  ((((σ.modBox q (fun b => { b with inbox := b.inbox.map (stripE u) })).complete u .cancelled p none).tick p).markFin
+    w).recRes u .cancelled none
+
 /-- Emit an observation about `u` to its owner. -/
 def doEmit (σ : Sys V) (p : Principal) (u : IxId) (body : Option V) : Sys V :=
   let w := σ.fresh p
@@ -105,9 +119,9 @@ def doBeginEnd (σ : Sys V) (x : ExecId) (nd : Node V) (i : XInfo) (o : Outcome)
   { σ with node := upd σ.node (.exec x) (some { nd with x := some { i with life := .ending o } }) }
 
 /-- The orderly end: Ended, the box emptied, and the creation EventRef resolved with the outcome, in one commit. -/
-def doFinish (σ : Sys V) (x : ExecId) (i : XInfo) (o : Outcome) : Sys V :=
+def doFinish (σ : Sys V) (x : ExecId) (i : XInfo) (o : Outcome) (v : Option V) : Sys V :=
   let nd' : Node V := { box := Box.empty, x := some { i with life := .ended o, holdsOwn := false } }
-  (({ σ with node := upd σ.node (.exec x) (some nd') }).complete x.creation o (.exec x) none).recRes x.creation o none
+  (({ σ with node := upd σ.node (.exec x) (some nd') }).complete x.creation o (.exec x) v).recRes x.creation o v
 
 end Sys
 
@@ -158,6 +172,12 @@ inductive Step : Sys V → Sys V → Prop where
   | resolveQ (σ : Sys V) (p : Principal) (e : Event V) (u : IxId) (o : Outcome) (b : Box V) :
       σ.receives p = true → σ.box p = some b → e ∈ b.inbox → e.kind = .message → e.ref = some u →
       Step σ (σ.doResolveQ p e u o)
+  | withdraw (σ : Sys V) (p q : Principal) (u : IxId) (b : Box V) :
+      σ.receives p = true → u.owner = p → σ.receives q = true → σ.box q = some b → u ∈ b.pin →
+      Step σ (σ.doWithdraw p q u)
+  | withdrawQ (σ : Sys V) (p q : Principal) (e : Event V) (u : IxId) (b : Box V) :
+      σ.receives p = true → u.owner = p → σ.receives q = true → σ.box q = some b → e ∈ b.inbox →
+      e.kind = .message → e.ref = some u → Step σ (σ.doWithdrawQ p q u)
   | emit (σ : Sys V) (p : Principal) (u : IxId) (body : Option V) (b : Box V) :
       σ.receives p = true → σ.box p = some b →
       (u ∈ b.pin ∨ ∃ x i, p = .exec x ∧ σ.xi x = some i ∧ i.holdsOwn = true ∧ x.creation = u) →
@@ -187,16 +207,16 @@ inductive Step : Sys V → Sys V → Prop where
   | beginEnd (σ : Sys V) (x : ExecId) (nd : Node V) (i : XInfo) (o : Outcome) :
       σ.node (.exec x) = some nd → nd.x = some i → i.life = .active →
       Step σ (σ.doBeginEnd x nd i o)
-  | finish (σ : Sys V) (x : ExecId) (nd : Node V) (i : XInfo) (o : Outcome) :
+  | finish (σ : Sys V) (x : ExecId) (nd : Node V) (i : XInfo) (o : Outcome) (v : Option V) :
       σ.node (.exec x) = some nd → nd.x = some i → i.life = .ending o → nd.box.pout = [] → nd.box.pin = [] →
       (∀ e ∈ nd.box.inbox, e.ref = none) →
-      Step σ (σ.doFinish x i o)
+      Step σ (σ.doFinish x i o v)
   | kill (σ : Sys V) (p : Principal) (b : ExecId) :
       σ.receives p = true → σ.can p (.exec b) .ctl = true → σ.receives (.exec b) = true →
-      Step σ (σ.closeSubtree b .cancelled)
-  | nativeEnd (σ : Sys V) (x : ExecId) (i : XInfo) (o : Outcome) :
+      Step σ (σ.closeSubtree b .cancelled none)
+  | nativeEnd (σ : Sys V) (x : ExecId) (i : XInfo) (o : Outcome) (v : Option V) :
       σ.xi x = some i → i.kind = .native → i.life.isEnded = false →
-      Step σ (σ.closeSubtree x o)
+      Step σ (σ.closeSubtree x o v)
 
 /-- Reachability. -/
 inductive Reach : Sys V → Sys V → Prop where

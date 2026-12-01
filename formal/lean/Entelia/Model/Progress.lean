@@ -70,8 +70,8 @@ theorem ready_consumable {p : Principal} {b : Box V} {u : IxId} {o : Outcome} {v
 /-- **An ending execution with nothing open can finish.** -/
 theorem ending_finishable {x : ExecId} {nd : Node V} {i : XInfo} {o : Outcome} (hn : σ.node (.exec x) = some nd)
     (hi : nd.x = some i) (hl : i.life = .ending o) (hpo : nd.box.pout = []) (hpi : nd.box.pin = [])
-    (hq : ∀ e ∈ nd.box.inbox, e.ref = none) : Step σ (σ.doFinish x i o) :=
-  Step.finish σ x nd i o hn hi hl hpo hpi hq
+    (hq : ∀ e ∈ nd.box.inbox, e.ref = none) (v : Option V) : Step σ (σ.doFinish x i o v) :=
+  Step.finish σ x nd i o v hn hi hl hpo hpi hq
 
 /-- **A deferred event blocks nothing.** Any queued business message, wherever it is in the queue, can be taken in:
     the rules never require the head. -/
@@ -102,7 +102,7 @@ theorem new_input_enables_handling {P : Program V S D} {a : AState V S D} {x : E
 def EngineEnabled (σ : Sys V) : Prop :=
   (∃ p e u o, Step σ (σ.doReflect p e u o)) ∨ (∃ p e u, Step σ (σ.doObserve p e u)) ∨
   (∃ p e, Step σ (σ.doIgnore p e)) ∨ (∃ p e u o, Step σ (σ.doResolveQ p e u o)) ∨
-  (∃ x nd i e l, Step σ (σ.doControl x nd i e l)) ∨ (∃ x i o, Step σ (σ.doFinish x i o))
+  (∃ x nd i e l, Step σ (σ.doControl x nd i e l)) ∨ (∃ x i o v, Step σ (σ.doFinish x i o v))
 
 /-- `ProtocolIdle(Σ)`: no protocol rule of the execution model is enabled (outside input not counted). This is a
     property of the execution model alone; it ignores agent programs and their deferrals. -/

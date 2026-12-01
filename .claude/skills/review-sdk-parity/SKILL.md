@@ -10,7 +10,7 @@ write these SDKs.
 
 ## Read first
 - `AGENTS.md` (one model, same canonical JSON in all three SDKs; no decision in an SDK),
-  `formal/core.md`, `docs/plans/0.0.2-implement.md` (SDK workstream), the SDK sources under `sdk/`, shared fixtures, examples.
+  `formal/execution/core.md`, `docs/plans/0.0.2-implement.md` (SDK workstream), the SDK sources under `sdk/`, shared fixtures, examples.
 
 ## Checklist
 1. **Model fidelity.** Reads never end a handler; every change returns exactly one transition with one

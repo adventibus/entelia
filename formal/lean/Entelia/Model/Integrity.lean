@@ -35,6 +35,8 @@ theorem causal_step (h : Inv σ) (hc : Causal σ) (hs : Step σ σ') : Causal σ
   | forwardQ p e u t b _ hb he _ _ _ _ => exact causal_forwardQ hc hb he
   | resolve p u o body b _ hb hu => exact causal_resolve h hc o body hb hu
   | resolveQ p e u o b _ hb he _ hr => exact causal_resolveQ h hc o hb he hr
+  | withdraw p q u b _ _ _ hb hu => exact causal_withdraw h hc hb hu
+  | withdrawQ p q e u b _ _ _ hb he _ hr => exact causal_withdrawQ h hc hb he hr
   | emit p u body b _ _ _ _ =>
     unfold Sys.doEmit; exact causal_sendLike hc _ (fun u e => by cases e) rfl
   | admit p e b _ hb he _ => exact causal_admit hc hb he
@@ -44,9 +46,9 @@ theorem causal_step (h : Inv σ) (hc : Causal σ) (hs : Step σ σ') : Causal σ
   | consume p u o v b _ _ _ => exact causal_consume hc p u
   | control x nd i e c l hn hi _ _ _ => exact causal_control hc hn hi
   | beginEnd x nd i o hn hi _ => exact causal_beginEnd hc o hn hi
-  | finish x nd i o hn hi hl hpo hpi hq => exact causal_finish h hc hn hi hl hpo hpi hq
+  | finish x nd i o vF hn hi hl hpo hpi hq => exact causal_finish h hc vF hn hi hl hpo hpi hq
   | kill p b _ _ _ => exact causal_close h hc b .cancelled
-  | nativeEnd x i o _ _ _ => exact causal_close h hc x o
+  | nativeEnd x i o vF _ _ _ => exact causal_close h hc x o
 
 /-- The global invariant: structural validity and causal integrity. -/
 structure GlobalInv (σ : Sys V) : Prop where
@@ -109,6 +111,14 @@ theorem res_step (h : Inv σ) (hc : Causal σ) (hs : Step σ σ') {u : IxId} (hu
     unfold Sys.doResolveQ
     have := away _ (hc.held_none hb (Or.inr ⟨e, he, hr⟩))
     simp [modBox_res, res_complete, upd, Ne.symm this]
+  | withdraw p q w b _ _ _ hb hw =>
+    unfold Sys.doWithdraw
+    have := away _ (hc.held_none hb (Or.inl hw))
+    simp [modBox_res, res_complete, upd, Ne.symm this]
+  | withdrawQ p q e w b _ _ _ hb he _ hr =>
+    unfold Sys.doWithdrawQ
+    have := away _ (hc.held_none hb (Or.inr ⟨e, he, hr⟩))
+    simp [modBox_res, res_complete, upd, Ne.symm this]
   | emit p w body b _ _ _ _ => unfold Sys.doEmit; simp [Sys.enq_eq, modBox_res]
   | admit p e b _ _ _ _ => exact congrFun (modBox_res _ _ _) u
   | ignore p e b _ _ _ _ => exact congrFun (modBox_res _ _ _) u
@@ -117,13 +127,13 @@ theorem res_step (h : Inv σ) (hc : Causal σ) (hs : Step σ σ') {u : IxId} (hu
   | consume p w o v b _ _ _ => unfold Sys.doConsume; simp [modBox_res]
   | control x nd i e c l _ _ _ _ _ => rfl
   | beginEnd x nd i o _ _ _ => rfl
-  | finish x nd i o hn hi hl _ _ _ =>
+  | finish x nd i o vF hn hi hl _ _ _ =>
     unfold Sys.doFinish
     have hxi : σ.xi x = some i := by simp [Sys.xi, hn, hi]
     have hown : i.holdsOwn = true := h.shape.open_ x i hxi (by rw [hl]; rfl)
     have := away _ (hc.held _ (Or.inr (Or.inl ⟨x, i, hxi, hown, rfl⟩)))
     simp [res_complete, upd, Ne.symm this]
-  | kill p b _ _ _ | nativeEnd b _ _ _ _ _ =>
+  | kill p b _ _ _ | nativeEnd b _ _ vF _ _ _ =>
     show (if (σ.heldSub b).contains u && !σ.pSub b u.owner then _ else σ.res u) = σ.res u
     split
     · next hcnd =>

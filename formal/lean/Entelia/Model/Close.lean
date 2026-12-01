@@ -20,8 +20,8 @@ variable {V : Type} {σ : Sys V}
 /-! ## The closed state -/
 
 theorem close_box (σ : Sys V) (b : ExecId) (o : Outcome) (p : Principal) :
-    (σ.closeSubtree b o).box p =
-      if σ.pSub b p then (σ.box p).map (fun _ => Box.empty) else (σ.box p).map (σ.fixBox b o) := by
+    (σ.closeSubtree b o vb).box p =
+      if σ.pSub b p then (σ.box p).map (fun _ => Box.empty) else (σ.box p).map (σ.fixBox b o vb) := by
   unfold Sys.closeSubtree Sys.box
   simp only
   cases hn : σ.node p with
@@ -40,7 +40,7 @@ theorem close_box (σ : Sys V) (b : ExecId) (o : Outcome) (p : Principal) :
         split <;> simp_all
 
 theorem close_xi (σ : Sys V) (b : ExecId) (o : Outcome) (x : ExecId) :
-    (σ.closeSubtree b o).xi x = (σ.xi x).map (fun i =>
+    (σ.closeSubtree b o vb).xi x = (σ.xi x).map (fun i =>
       if σ.inSub b x then { i with life := .ended (if x = b then o else .cancelled), holdsOwn := false } else i) := by
   unfold Sys.closeSubtree Sys.xi
   simp only
@@ -54,14 +54,14 @@ theorem close_xi (σ : Sys V) (b : ExecId) (o : Outcome) (x : ExecId) :
       simp only [Sys.closeNode, hx]
       split <;> simp
 
-@[simp] theorem close_ctr (σ : Sys V) (b : ExecId) (o : Outcome) : (σ.closeSubtree b o).ctr = σ.ctr := rfl
-@[simp] theorem close_evN (σ : Sys V) (b : ExecId) (o : Outcome) : (σ.closeSubtree b o).evN = σ.evN := rfl
+@[simp] theorem close_ctr (σ : Sys V) (b : ExecId) (o : Outcome) : (σ.closeSubtree b o vb).ctr = σ.ctr := rfl
+@[simp] theorem close_evN (σ : Sys V) (b : ExecId) (o : Outcome) : (σ.closeSubtree b o vb).evN = σ.evN := rfl
 @[simp] theorem close_fin (σ : Sys V) (b : ExecId) (o : Outcome) :
-    (σ.closeSubtree b o).fin = σ.fin ++ σ.outSub b := rfl
-@[simp] theorem close_execs (σ : Sys V) (b : ExecId) (o : Outcome) : (σ.closeSubtree b o).execs = σ.execs := rfl
+    (σ.closeSubtree b o vb).fin = σ.fin ++ σ.outSub b := rfl
+@[simp] theorem close_execs (σ : Sys V) (b : ExecId) (o : Outcome) : (σ.closeSubtree b o vb).execs = σ.execs := rfl
 
 theorem close_node_isSome (σ : Sys V) (b : ExecId) (o : Outcome) (p : Principal) :
-    ((σ.closeSubtree b o).node p).isSome = (σ.node p).isSome := by
+    ((σ.closeSubtree b o vb).node p).isSome = (σ.node p).isSome := by
   unfold Sys.closeSubtree; simp
 
 /-! ## Membership in the subtree's resources -/
@@ -205,7 +205,7 @@ theorem strip_ref (l : List IxId) (e : Event V) (u : IxId) :
     · simp [hw, hr]; intro e; subst e; exact hw
 
 theorem fixBox_queued {b : ExecId} {o : Outcome} {bx : Box V} {i : EvId} {u : IxId} :
-    (∃ e ∈ (σ.fixBox b o bx).inbox, e.id = i ∧ e.ref = some u) ↔
+    (∃ e ∈ (σ.fixBox b o vb bx).inbox, e.id = i ∧ e.ref = some u) ↔
       (∃ e ∈ bx.inbox, e.id = i ∧ e.ref = some u) ∧ u ∉ σ.outSub b := by
   unfold Sys.fixBox
   simp only [List.mem_append, List.mem_map]
@@ -218,7 +218,7 @@ theorem fixBox_queued {b : ExecId} {o : Outcome} {bx : Box V} {i : EvId} {u : Ix
     exact ⟨_, Or.inl ⟨e, he, rfl⟩, by rw [strip_id]; exact hid, by rw [strip_ref]; exact ⟨hr, hno⟩⟩
 
 theorem fixBox_comp {b : ExecId} {o : Outcome} {bx : Box V} {u : IxId} :
-    (∃ e ∈ (σ.fixBox b o bx).inbox, e.id = .comp u) ↔
+    (∃ e ∈ (σ.fixBox b o vb bx).inbox, e.id = .comp u) ↔
       (∃ e ∈ bx.inbox, e.id = .comp u) ∨ ((∃ d, (u, EStat.live d) ∈ bx.pout) ∧ u ∈ σ.heldSub b) := by
   unfold Sys.fixBox
   simp only [List.mem_append, List.mem_map, List.mem_filter]
@@ -240,7 +240,7 @@ theorem fixBox_comp {b : ExecId} {o : Outcome} {bx : Box V} {u : IxId} :
 /-! ## Locations in the closed state -/
 
 theorem At_close (b : ExecId) (o : Outcome) (u : IxId) (L : Loc) :
-    At (σ.closeSubtree b o) u L ↔
+    At (σ.closeSubtree b o vb) u L ↔
       match L with
       | .pin q => σ.pSub b q = false ∧ At σ u (.pin q) ∧ u ∉ σ.outSub b
       | .own y => σ.inSub b y = false ∧ At σ u (.own y)
@@ -293,7 +293,7 @@ theorem At_close (b : ExecId) (o : Outcome) (u : IxId) (L : Loc) :
   | fin => simp [At]
 
 theorem Live_close (b : ExecId) (o : Outcome) (u : IxId) :
-    Live (σ.closeSubtree b o) u ↔ σ.pSub b u.owner = false ∧ Live σ u := by
+    Live (σ.closeSubtree b o vb) u ↔ σ.pSub b u.owner = false ∧ Live σ u := by
   simp only [Live, close_box]
   split
   · next hs => simp [Box.empty, hs]
@@ -326,7 +326,7 @@ theorem Inv.held_loc (h : Inv σ) {b : ExecId} {u : IxId} (hu : u ∈ σ.heldSub
     · intro q j hq; cases hq; exact hs
     · intro y hy; cases hy
 
-theorem Conserved.close (h : Inv σ) (b : ExecId) (o : Outcome) : Conserved (σ.closeSubtree b o) := by
+theorem Conserved.close (h : Inv σ) (b : ExecId) (o : Outcome) : Conserved (σ.closeSubtree b o vb) := by
   have liveOut : ∀ u, Live σ u → σ.pSub b u.owner = true → u ∈ σ.outSub b :=
     fun u hl hs => h.outSub_iff.mpr ⟨hs, Or.inl hl⟩
   have readyOut : ∀ u, At σ u .ready → σ.pSub b u.owner = true → u ∈ σ.outSub b :=
@@ -500,7 +500,7 @@ theorem nodup_map_of_inj {α β γ : Type} {f : α → β} {g : β → γ} (hg :
     exact ⟨fun ⟨y, hy, he⟩ => h.1 ⟨y, hy, hg _ _ he⟩, ih h.2⟩
 
 theorem wf_fixBox (h : Inv σ) {b : ExecId} {o : Outcome} {q : Principal} {bx : Box V} (hb : σ.box q = some bx) :
-    BoxWF (σ.closeSubtree b o) q (σ.fixBox b o bx) := by
+    BoxWF (σ.closeSubtree b o vb) q (σ.fixBox b o vb bx) := by
   have w := h.wf q bx hb
   have hstrip : ∀ e ∈ bx.inbox.map (fun e => if (e.ref.map (fun u => (σ.outSub b).contains u)).getD false
       then { e with ref := none } else e), ∃ e0 ∈ bx.inbox, e.id = e0.id ∧ e.kind = e0.kind ∧ e.about = e0.about ∧
@@ -509,8 +509,8 @@ theorem wf_fixBox (h : Inv σ) {b : ExecId} {o : Outcome} {q : Principal} {bx : 
     obtain ⟨e0, he0, rfl⟩ := List.mem_map.mp he
     refine ⟨e0, he0, strip_id _ _, ?_, ?_, ?_⟩ <;> split <;> simp
   have hcomps : ∀ e ∈ (bx.pout.filter (fun x => x.2.isLive && (σ.heldSub b).contains x.1)).map
-      (fun x => (compEv x.1 (Sys.closeOut b o x.1) (.exec b) none : Event V)), ∃ x ∈ bx.pout, x.2.isLive = true ∧
-        x.1 ∈ σ.heldSub b ∧ e = (compEv x.1 (Sys.closeOut b o x.1) (.exec b) none : Event V) := by
+      (fun x => (compEv x.1 (Sys.closeOut b o x.1) (.exec b) (Sys.closeVal b vb x.1) : Event V)), ∃ x ∈ bx.pout, x.2.isLive = true ∧
+        x.1 ∈ σ.heldSub b ∧ e = (compEv x.1 (Sys.closeOut b o x.1) (.exec b) (Sys.closeVal b vb x.1) : Event V) := by
     intro e he
     obtain ⟨x, hx, rfl⟩ := List.mem_map.mp he
     have := List.mem_filter.mp hx
@@ -526,7 +526,7 @@ theorem wf_fixBox (h : Inv σ) {b : ExecId} {o : Outcome} {q : Principal} {bx : 
         rw [List.map_map]; congr 1; funext e; exact strip_id _ e
       rw [this]; exact w.inbox
     · rw [List.map_map]
-      have : ((fun e : Event V => e.id) ∘ fun x : IxId × EStat V => (compEv x.1 (Sys.closeOut b o x.1) (.exec b) none : Event V)) =
+      have : ((fun e : Event V => e.id) ∘ fun x : IxId × EStat V => (compEv x.1 (Sys.closeOut b o x.1) (.exec b) (Sys.closeVal b vb x.1) : Event V)) =
           (fun x => EvId.comp x.1) := rfl
       rw [this]
       exact nodup_map_of_inj (f := fun x : IxId × EStat V => x.1) (g := EvId.comp) (fun a c hac => by cases hac; rfl)
@@ -581,14 +581,14 @@ theorem BoxWF.empty' (σ : Sys V) (q : Principal) : BoxWF σ q (Box.empty : Box 
     owner := by simp [Box.empty], comp := by simp [Box.empty], msg := by simp [Box.empty],
     cid := by simp [Box.empty], refm := by simp [Box.empty] }
 
-theorem fixBox_empty (b : ExecId) (o : Outcome) : σ.fixBox b o (Box.empty : Box V) = Box.empty := by
+theorem fixBox_empty (b : ExecId) (o : Outcome) : σ.fixBox b o vb (Box.empty : Box V) = Box.empty := by
   simp [Sys.fixBox, Box.empty]
 
 theorem close_node (σ : Sys V) (b : ExecId) (o : Outcome) (p : Principal) :
-    (σ.closeSubtree b o).node p = (σ.node p).map (σ.closeNode b o p) := rfl
+    (σ.closeSubtree b o vb).node p = (σ.node p).map (σ.closeNode b o vb p) := rfl
 
 /-- Closing a subtree preserves the invariant. -/
-theorem inv_close (h : Inv σ) (b : ExecId) (o : Outcome) : Inv (σ.closeSubtree b o) := by
+theorem inv_close (h : Inv σ) (b : ExecId) (o : Outcome) : Inv (σ.closeSubtree b o vb) := by
   refine ⟨Conserved.close h b o, fun q bx hb => ?_, ?_⟩
   · rw [close_box] at hb
     split at hb

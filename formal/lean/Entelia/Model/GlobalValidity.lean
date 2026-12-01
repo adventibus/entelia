@@ -44,6 +44,8 @@ theorem inv_step {σ σ' : Sys V} (h : Inv σ) (hs : Step σ σ') : Inv σ' := b
   | forwardQ p e u t b hp hb he hk hr _ ht => exact inv_forwardQ h hp hb he hk hr ht
   | resolve p u o body b hp hb hu => exact inv_resolve h o body hp hb hu
   | resolveQ p e u o b hp hb he hk hr => exact inv_resolveQ h o hp hb he hk hr
+  | withdraw p q u b hp _ hq hb hu => exact inv_withdraw h hp hq hb hu
+  | withdrawQ p q e u b hp _ hq hb he hk hr => exact inv_withdrawQ h hp hq hb he hk hr
   | emit p u body b hp _ _ ht => exact inv_emit h body hp ht
   | admit p e b hp hb he hk => exact inv_admit h hp hb he hk
   | ignore p e b hp hb he hd => exact inv_ignore h hp hb he hd
@@ -52,9 +54,9 @@ theorem inv_step {σ σ' : Sys V} (h : Inv σ) (hs : Step σ σ') : Inv σ' := b
   | consume p u o v b hp hb hx => exact inv_consume h hp hb hx
   | control x nd i e c l hn hi he hk hl => exact inv_control h hn hi he hk hl
   | beginEnd x nd i o hn hi hl => exact inv_beginEnd h o hn hi hl
-  | finish x nd i o hn hi hl hpo hpi hq => exact inv_finish h hn hi hl hpo hpi hq
+  | finish x nd i o vF hn hi hl hpo hpi hq => exact inv_finish h vF hn hi hl hpo hpi hq
   | kill p b _ _ _ => exact inv_close h b .cancelled
-  | nativeEnd x i o _ _ _ => exact inv_close h x o
+  | nativeEnd x i o vF _ _ _ => exact inv_close h x o
 
 /-- The invariant holds along every run from a valid state. -/
 theorem inv_reach {σ σ' : Sys V} (hr : Reach σ σ') (h : Inv σ) : Inv σ' := by
