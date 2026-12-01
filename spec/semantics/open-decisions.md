@@ -33,13 +33,14 @@ These questions change what a user, agent, worker, host, or administrator can ob
   - *Replay recognition order:* **(A) Check replay after authentication/actor authorization** (prevents unauthorized callers from probing another principal's receipts) vs. **(B) Check replay before domain guards** (ensures an already-committed request still returns its cached reply even if domain state later changed).
   - *Payload mismatch on reused `RequestId`:* Exact rejection reason (`conflict` vs. `invalid`) and whether the mismatch attempt itself alters any protocol state.
 
-### S4. Retention Roots, Archived State, Receipts, Definition Defaults, and Ghost History
-- **Target gate:** D1.1 (Mathematical domains) / D1.6 (Core Data & Runtime)
-- **Fixed by D1.1:** Ghost proof history ($\mathrm{Roots}_{\mathrm{ghost}}$) is structurally excluded from $\mathrm{Retained}(\Sigma)$ so proof devices never prevent garbage collection.
+### S4. Retention Root Membership, Object Opacity, Receipts, and Defaults
+- **Target gate:** D1.4 (Definition defaults) / D1.6 (Core Data, Receipts & Runtime)
+- **Fixed by Gate D1.1:** $\mathrm{Retained}(\Sigma) = \bigcup_{v \in \mathrm{Roots}(\Sigma)} \mathrm{Refs}(v) \cup \mathrm{Pins}(\Sigma)$, $\mathrm{Valid}_{\mathrm{data}}(\Sigma) \iff \mathrm{Retained}(\Sigma) \subseteq \mathrm{dom}(\mathrm{Objects}_\Sigma)$, proof-only ghost history excluded, and schema $\mathrm{Lit}(v)$ forbids `Ref(O)` ($\mathrm{Refs}(v) = \varnothing$).
 - **Unresolved questions & competing options:**
-  - *S4a — Ended/archived execution records:* **(A)** Only non-ended executions ($\mathrm{Roots}_{\mathrm{live}}$) plus explicit `Pins` retain objects (ended execution archives do not block GC unless pinned) vs. **(B)** Archived/ended execution metadata belongs to $\mathrm{Roots}_{\mathrm{durable}}$ until explicit retention cleanup (`G-ret-9`).
-  - *S4b — Receipts and object retention:* **(A)** Receipts store canonical content/digests without pinning referenced objects (allowing objects to be GC'd once no live/durable root or pin holds them) vs. **(B)** Receipts belong to $\mathrm{Roots}_{\mathrm{durable}}$ until receipt retention expires.
-  - *S4c — Definition defaults & saved profiles:* **(A)** May contain `Ref(O)` and therefore belong to $\mathrm{Roots}_{\mathrm{durable}}$ while non-retired/active vs. **(B)** Forbid `Ref(O)` ($\mathrm{Refs}(v) = \varnothing$ enforced at registration/save), keeping definitions/profiles decoupled from `Objects`.
+  - *S4a — Ended/archived execution records:* Explicit retention policy for queryable ended-execution archives (whether archived records remain in $\mathrm{Roots}(\Sigma)$ until explicit retention cleanup `G-ret-9`, or require explicit `Pins`).
+  - *S4b — Receipts and object retention:* Governed by replay guarantees — if a receipt promises verbatim replay of a past reply payload carrying $\mathrm{Ref}(o)$, define whether receipts retain referenced objects until receipt expiry or whether replayed replies may point to GC'd objects.
+  - *S4c — Definition defaults & saved profiles:* Recommended for 0.0.2 to forbid `Ref(O)` ($\mathrm{Refs}(v) = \varnothing$) in definition defaults and saved profiles so `Registry` stays decoupled from `Objects`; otherwise include them in $\mathrm{Roots}(\Sigma)$.
+  - *S4d — Opaque objects vs. structured object graphs:* Recommended for minimality that objects store opaque immutable byte content (no automatic recursive tracking of inner `Ref(O)`); if structured object graphs are required, `Retained(Σ)` must close transitively over object contents.
 
 ### S5. Authorization and Outcome Scope for Settling Uncertain External Effects
 - **Target gate:** D1.6 (Core Data, Policy & Runtime) / D2 (Normative operations)
@@ -71,14 +72,14 @@ These questions change what a user, agent, worker, host, or administrator can ob
   - Whether `EngineHandle` is exposed in the 0.0.2 SDK surface or kept engine-internal only (resolving the current contradiction between `spec/sdk/agent-sdk.md` and `docs/plans/0.0.2-implement.md`), and how `EngineHandle` behaves when an agent is `Ending`.
   - Whether deterministic repeated host evaluation failures remain purely runtime/scheduler backoff & operator visibility (outside logical lifecycle) or gain an explicit logical fault/quarantine transition.
 
-### S9. `Value` Constructors, Numeric/String Canonical Domains, and Schema Compatibility
-- **Target gate:** D1.1 (Mathematical domains)
-- **Unresolved questions & competing options:**
-  - *S9a — Typed references in `Value`:* **(A)** Only `Ref(O)` (`ObjectRef`) is a primitive constructor of $V$ (with `FileRef` and `InteractionRef` derived as schema-validated `Record`s) vs. **(B)** `FileRef` and `InteractionRef` are also disjoint primitive constructors of $V$. (Wire encoding must keep any primitive reference constructor disjoint from ordinary user maps.)
-  - *S9b — Numeric domain $\mathcal{N}$ and Unicode normalization $\mathcal{S}$:*
-    - Numbers: **(1)** Finite IEEE-754 double-precision numbers normalized per RFC 8785 (`-0 = 0`, `1.0 = 1`, no `NaN`/$\pm\infty$, integers $> 2^{53}-1$ as strings) vs. **(2)** Distinct `Int(ℤ)` and `Float(𝔽_fin)` constructors vs. **(3)** Integers-only in logical core with decimals as strings.
-    - Strings: **(1)** NFC-normalized Unicode scalar strings definitionally in $\mathcal{S}$ vs. **(2)** Arbitrary UTF-8 scalar strings with NFC applied only during hashing.
-  - *S9c — Schema compatibility hook (`Compatible` in D1.5):* **(A)** Decidable syntactic structural subtyping $s_1 \le_{\mathrm{sub}} s_2$ proved sound for $\llbracket s_1 \rrbracket \subseteq \llbracket s_2 \rrbracket$ vs. **(B)** Exact syntactic equality $s_1 =_{\mathrm{syn}} s_2$ for 0.0.2 vs. **(C)** Full semantic subset $\llbracket s_1 \rrbracket \subseteq \llbracket s_2 \rrbracket$.
+### S9. `Value` Constructors, Numeric/String Canonical Domains, and Schema Compatibility — **RESOLVED AT GATE D1.1**
+- **Resolved in [`domains.md`](domains.md):**
+  - *S9a:* Only `Ref(O)` is a primitive constructor of $V$; `FileRef`, `InteractionRef`, and `ExecutionRef` are schema-typed `Record`s.
+  - *S9b:* $\mathcal{N} = \mathbb{F}_{64}^{\mathrm{finite}} / (-0 \sim 0)$ (no silent integer precision loss or silent coercion to strings); $\mathcal{S} = \mathrm{UnicodeScalar}^*$ preserves general user strings verbatim (intentional correction vs. historical `types.md:11`; identifier-specific normalization belongs to D1.4).
+  - *S9c:* Semantic subtyping is $s \sqsubseteq t \iff \llbracket s \rrbracket \subseteq \llbracket t \rrbracket$; schema `Lit(v)` requires $\mathrm{Refs}(v) = \varnothing$.
+- **Remaining follow-ups (owned by later gates):**
+  - Wire decoder rejection policy for unsafe JSON integers (`spec/types/`).
+  - Executable subtyping checker $\le_{\mathrm{check}}$ soundness ($s \le_{\mathrm{check}} t \implies s \sqsubseteq t$) and completeness policy (D1.5 / Phase C).
 
 ### S10. Compatibility Scope After Intentional Semantic Corrections
 - **Target gate:** D2 (Normative operations) / Phase R (Obligation matrix)
