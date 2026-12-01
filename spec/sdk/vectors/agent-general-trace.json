@@ -423,7 +423,7 @@
      {
       "ready": {
        "outcome": "ok",
-       "value": "{\"content\":\"Use cargo for tests.\",\"path\":\"AGENTS.md\",\"version\":33729}"
+       "value": "{\"content\":\"Use cargo for tests.\",\"path\":\"AGENTS.md\",\"version\":1846}"
       }
      }
     ],
@@ -992,7 +992,7 @@
      {
       "ready": {
        "outcome": "ok",
-       "value": "{\"content\":\"The user prefers small diffs.\",\"path\":\".agents/MEMORY.md\",\"version\":43972}"
+       "value": "{\"content\":\"The user prefers small diffs.\",\"path\":\".agents/MEMORY.md\",\"version\":46319}"
       }
      }
     ]
@@ -3136,7 +3136,7 @@
        "result": {
         "content": "# Review code carefully\nCheck tests first.",
         "path": ".agents/skills/code-review/SKILL.md",
-        "version": 51933
+        "version": 48556
        }
       },
       {
@@ -3259,7 +3259,7 @@
      {
       "ready": {
        "outcome": "ok",
-       "value": "{\"content\":\"# Review code carefully\\nCheck tests first.\",\"path\":\".agents/skills/code-review/SKILL.md\",\"version\":51933}"
+       "value": "{\"content\":\"# Review code carefully\\nCheck tests first.\",\"path\":\".agents/skills/code-review/SKILL.md\",\"version\":48556}"
       }
      }
     ],
@@ -3402,7 +3402,7 @@
       "result": {
        "content": "# Review code carefully\nCheck tests first.",
        "path": ".agents/skills/code-review/SKILL.md",
-       "version": 51933
+       "version": 48556
       }
      },
      {
@@ -3786,7 +3786,7 @@
       "result": {
        "content": "# Review code carefully\nCheck tests first.",
        "path": ".agents/skills/code-review/SKILL.md",
-       "version": 51933
+       "version": 48556
       }
      },
      {
@@ -4099,7 +4099,7 @@
      {
       "ready": {
        "outcome": "ok",
-       "value": "{\"content\":\"Use cargo for tests.\",\"path\":\"AGENTS.md\",\"version\":33729}"
+       "value": "{\"content\":\"Use cargo for tests.\",\"path\":\"AGENTS.md\",\"version\":1846}"
       }
      }
     ],
@@ -4249,7 +4249,7 @@
       "result": {
        "content": "# Review code carefully\nCheck tests first.",
        "path": ".agents/skills/code-review/SKILL.md",
-       "version": 51933
+       "version": 48556
       }
      },
      {
@@ -4605,7 +4605,7 @@
       "result": {
        "content": "# Review code carefully\nCheck tests first.",
        "path": ".agents/skills/code-review/SKILL.md",
-       "version": 51933
+       "version": 48556
       }
      },
      {
@@ -5040,7 +5040,7 @@
       "result": {
        "content": "# Review code carefully\nCheck tests first.",
        "path": ".agents/skills/code-review/SKILL.md",
-       "version": 51933
+       "version": 48556
       }
      },
      {
@@ -5379,7 +5379,7 @@
       "result": {
        "content": "# Review code carefully\nCheck tests first.",
        "path": ".agents/skills/code-review/SKILL.md",
-       "version": 51933
+       "version": 48556
       }
      },
      {
@@ -5665,7 +5665,7 @@
      {
       "ready": {
        "outcome": "ok",
-       "value": "{\"content\":\"The user prefers small diffs.\",\"path\":\".agents/MEMORY.md\",\"version\":43972}"
+       "value": "{\"content\":\"The user prefers small diffs.\",\"path\":\".agents/MEMORY.md\",\"version\":46319}"
       }
      }
     ]
@@ -5781,7 +5781,7 @@
       "result": {
        "content": "# Review code carefully\nCheck tests first.",
        "path": ".agents/skills/code-review/SKILL.md",
-       "version": 51933
+       "version": 48556
       }
      },
      {
@@ -6140,7 +6140,7 @@
       "result": {
        "content": "# Review code carefully\nCheck tests first.",
        "path": ".agents/skills/code-review/SKILL.md",
-       "version": 51933
+       "version": 48556
       }
      },
      {
@@ -6526,7 +6526,7 @@
       "result": {
        "content": "# Review code carefully\nCheck tests first.",
        "path": ".agents/skills/code-review/SKILL.md",
-       "version": 51933
+       "version": 48556
       }
      },
      {
@@ -6870,7 +6870,7 @@
       "result": {
        "content": "# Review code carefully\nCheck tests first.",
        "path": ".agents/skills/code-review/SKILL.md",
-       "version": 51933
+       "version": 48556
       }
      },
      {
@@ -7314,7 +7314,7 @@
       "result": {
        "content": "# Review code carefully\nCheck tests first.",
        "path": ".agents/skills/code-review/SKILL.md",
-       "version": 51933
+       "version": 48556
       }
      },
      {

@@ -104,7 +104,7 @@ def ConfigOK (d : Def) (cfg : List (Nat × Nat)) : Prop := ∀ kv ∈ cfg, kv.1 
 abbrev KeyOf (V : Type) := V → Option (Nat × List Nat × List (Nat × Nat))
 
 /-- The environment of an execution `y` an `Act` created. Its definition is named by its intent, bound by its parent,
-    in the parent's scope. Its capabilities are the parent's **narrowed to the request**, and must cover the definition's
+    in the parent's scope, **of the same kind as the execution** (an agent definition never runs as a native). Its capabilities are the parent's **narrowed to the request**, and must cover the definition's
     requirements (C4). Its data access is the definition's within the parent's. Its configuration is the request's
     overrides, then the definition's defaults. Its bindings are the definition's. -/
 def childEnv (keyOf : KeyOf V) (c : Core V S D) (σ' : Sys V) (y : ExecId) : Option Env :=
@@ -113,7 +113,8 @@ def childEnv (keyOf : KeyOf V) (c : Core V S D) (σ' : Sys V) (y : ExecId) : Opt
     match c.env px, c.defs k with
     | some pe, some d =>
       let caps := pe.caps.filter (· ∈ rc)
-      if pe.bindings.any (·.2 == k) && d.requires.all (· ∈ caps) && pe.scope.contains k then
+      if pe.bindings.any (·.2 == k) && d.requires.all (· ∈ caps) && pe.scope.contains k &&
+          ((σ'.xi y).map (·.kind) == some d.kind) then
         some ⟨k, d.implHash, caps, d.links, cfg ++ d.defaults, pe.scope, d.data.filter (· ∈ pe.data)⟩
       else none
     | _, _ => none
@@ -412,6 +413,27 @@ theorem under_parent {b x p : ExecId} (hu : Under b p) (hp : x.parent = .exec p)
   · cases hp
   · cases hp
     exact ⟨hu.1, hu.2.trans (List.dropLast_prefix _)⟩
+
+/-- **4.1 — kind consistency.** A created execution's kind is its definition's kind. -/
+theorem childEnv_kind {c : Core V S D} {σ' : Sys V} {y : ExecId} {e : Env} (h : childEnv keyOf c σ' y = some e) :
+    ∃ d i, c.defs e.key = some d ∧ σ'.xi y = some i ∧ i.kind = d.kind := by
+  unfold childEnv at h
+  split at h
+  · next k rc cfg px _ hp =>
+    split at h
+    · next pe d hpe hd =>
+      dsimp only at h
+      split at h
+      · next hc =>
+        cases h
+        simp only [Bool.and_eq_true] at hc
+        obtain ⟨-, hk⟩ := hc
+        cases hx : σ'.xi y with
+        | none => rw [hx] at hk; simp at hk
+        | some i => rw [hx] at hk; exact ⟨d, i, hd, rfl, by simpa using hk⟩
+      · cases h
+    · cases h
+  · cases h
 
 /-- **Valid_Core is preserved** by every Core step on a reachable state. -/
 theorem valid_step {c c' : Core V S D} (hr : CoreReach Prog keyOf Core.init c) (h : Valid c)

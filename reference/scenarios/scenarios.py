@@ -396,6 +396,37 @@ def scenario_core_operations():
     assert eng.core_release("o1", "ctx") and eng.core_gc("o1")
 
 
+# ------------------------------------------------------------------ scenario H: a refused proposal changes nothing
+def scenario_rejection_atomicity():
+    """A batch whose spawn breaks a Core guard (a definition its parent does not bind; a spawn kind that does not
+    match the definition) is refused as a whole: no execution, no ref, no context change."""
+    from sdk import Agent, X
+    from kernel import canon
+    rogue = Agent("rogue", "start")
+    rogue.state("start", to=["sent"])(lambda x: (x._req("spawn", kind="native", intent=canon(
+        {"def": "workspace:write", "args": {}})), x.goto("sent")))          # not bound by its parent
+    rogue.state("sent", to=[])(lambda x: None)
+    kindbad = Agent("kindbad", "start")
+    kindbad.state("start", to=["sent"])(lambda x: (x._req("spawn", kind="native", intent=canon(
+        {"def": "agent:general.sub", "args": {}})), x.goto("sent")))        # an agent definition spawned as native
+    kindbad.state("sent", to=[])(lambda x: None)
+    llm, ws, shell = ScriptedLLM(llm_script), Workspace(FILES), Shell("sandbox", {})
+    reg = registry(llm, ws, shell)
+    reg["workspace:write"] = {"kind": "native", "provider": ws.write}
+    links = dict(reg["agent:general"]["links"])
+    reg["rogue"] = {"kind": "agent", "program": rogue, "links": links}
+    reg["kindbad"] = {"kind": "agent", "program": kindbad, "links": links}
+    for name in ("rogue", "kindbad"):
+        eng = Engine(reg)
+        eng.join(0, User())
+        x = eng.create(0, name, None)
+        xk = json.dumps(x, sort_keys=True, separators=(",", ":"))
+        before = (json.dumps(eng.dump(), sort_keys=True), json.dumps(eng.ctx[xk], sort_keys=True))
+        eng.run()
+        after = (json.dumps(eng.dump(), sort_keys=True), json.dumps(eng.ctx[xk], sort_keys=True))
+        assert eng.refusals and after == before, (name, eng.refusals)   # refused, and nothing changed
+
+
 def record_vectors(path, limit=40):
     """Canonical SDK vectors (spec/sdk/agent-sdk.md): every state-function evaluation of the trace, view in and exact
     result out. Another SDK conforms when it reproduces every `expect`."""
@@ -442,6 +473,8 @@ if __name__ == "__main__":
     print("goal change during evaluation, TERM mid-turn, withdrawn question, interrupt rights: ok")
     scenario_core_operations()
     print("Core operations (registry, assignment, grants, retention guards): ok")
+    scenario_rejection_atomicity()
+    print("rejection atomicity (unbound definition, kind mismatch): ok")
     out = os.path.join(HERE, "..", "..", "spec", "sdk", "vectors", "agent-general-trace.json")
     os.makedirs(os.path.dirname(out), exist_ok=True)
     print("SDK vectors recorded:", record_vectors(out))

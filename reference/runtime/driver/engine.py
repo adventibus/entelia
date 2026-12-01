@@ -14,6 +14,10 @@ def key(x):
     return canon(x)
 
 
+class CoreRefusal(Exception):
+    """A Core guard refused a proposal: nothing is committed."""
+
+
 class Engine:
     def __init__(self, registry):
         self.k = Kernel()
@@ -70,6 +74,8 @@ class Engine:
         """Core `create` by a user: spawn with its environment, atomically."""
         before = set(self.execs())
         intent = canon({"def": defkey, "args": args, "config": config or {}})
+        nxt = [u for u in self.dump()["users"] if u["user"] == n][0]["next"]
+        self._child_env({"user": n, "path": [nxt]}, json.loads(intent), self.registry[defkey]["kind"])   # guards first
         assert self.user_req(n, {"op": "spawn", "kind": self.registry[defkey]["kind"], "intent": intent})
         self._init_children(before)
         return [json.loads(k) for k in set(self.execs()) - before][0]
@@ -88,19 +94,36 @@ class Engine:
                 self.env[xk] = env
                 self.cjournal.append((xk, None, None, env))
 
-    def _child_env(self, y, intent):
+    def _preview_children(self, x, nxt, reqs):
+        """The environments of the executions a batch would create, built from the proposal alone (their ids are
+        predicted from `next`, M3): raises `CoreRefusal` if any Core guard fails. Pure: changes nothing."""
+        n = nxt
+        for q in reqs:
+            if q["op"] == "spawn":
+                y = {"user": x["user"], "path": x["path"] + [n]}
+                self._child_env(y, json.loads(q["intent"]), q["kind"])
+            if q["op"] in ("ask", "spawn", "send", "grant", "forward", "resolve", "emit", "withdraw"):
+                n += 1
+
+    def _child_env(self, y, intent, kind=None):
         """The Core's creation rule (Lean `childEnv`, `LinkOK`), executed: a root takes the definition's links and the
         requested capabilities; a child must be bound by its parent and in its scope, its capabilities are the
         parent's narrowed to the request and must cover the definition's requirements, its data access is within the
         parent's. A violation is an error: the Core refuses such a creation."""
         k = intent["def"]
+        if k not in self.registry:
+            raise CoreRefusal(f"{k} is not registered")
         d = self.registry[k]
+        if kind is not None and kind != d["kind"]:
+            raise CoreRefusal(f"spawn kind {kind} does not match {k}'s kind {d['kind']}")   # 4.1
         req_caps = intent.get("caps")
         parent = y["path"][:-1]
         if parent:
             pe = self.env[key({"user": y["user"], "path": parent})]
-            assert k in pe["bindings"].values(), f"{k} is not bound by its parent"
-            assert k in pe["scope"], f"{k} is outside the parent's scope"
+            if not (k in pe["bindings"].values()):
+                raise CoreRefusal(f"{k} is not bound by its parent")
+            if not (k in pe["scope"]):
+                raise CoreRefusal(f"{k} is outside the parent's scope")
             caps = [c for c in pe["caps"] if req_caps is None or c in req_caps]
             data = [z for z in d.get("data", []) if z in pe["data"]]
             scope = pe["scope"]
@@ -108,11 +131,14 @@ class Engine:
             caps = list(req_caps if req_caps is not None else d.get("requires", []))
             data = list(d.get("data", []))
             scope = list(self.registry)
-        assert all(r in caps for r in d.get("requires", [])), f"{k} requires {d.get('requires')} beyond {caps}"
+        if not (all(r in caps for r in d.get("requires", []))):
+            raise CoreRefusal(f"{k} requires {d.get('requires')} beyond {caps}")
         links = dict(d.get("links", {}))
         for imp, target in links.items():                       # LinkOK: registered, in scope, within capabilities
-            assert target in self.registry and target in scope, f"link {imp} -> {target}"
-            assert all(r in caps for r in self.registry[target].get("requires", [])), f"link {imp} beyond caps"
+            if not (target in self.registry and target in scope):
+                raise CoreRefusal(f"link {imp} -> {target}")
+            if not (all(r in caps for r in self.registry[target].get("requires", []))):
+                raise CoreRefusal(f"link {imp} beyond caps")
         return {"def": k, "config": {**d.get("config", {}), **intent.get("config", {})}, "bindings": links,
                 "caps": caps, "scope": scope, "data": data,
                 "registry": {kk: {"kind": v["kind"]} for kk, v in self.registry.items()}}
@@ -310,6 +336,11 @@ class Engine:
                 continue
             to, data, reqs = r
             before = set(self.execs())
+            try:                                                   # every Core guard first: nothing is committed
+                self._preview_children(e["id"]["exec"], e["next"], reqs)
+            except CoreRefusal as why:
+                self.refusals.append((e["id"]["exec"]["path"], s, reqs, str(why)))
+                continue
             if self.k.call({"cmd": "batch", "exec": e["id"]["exec"], "reqs": reqs}):
                 self._commit_ctx(xk, to, data)
                 self.log.append(("commit", e["id"]["exec"]["path"], s, to, [q["op"] for q in reqs]))
