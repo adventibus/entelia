@@ -8,7 +8,7 @@ data access. Grants are bound to the current instance. Retention is by holders. 
 - **No bypass.** Execution happens only through `Act`: users' own requests, agents' commits, handlers and engine
   handling, protocol steps that end no native, and native requests and ends under their current assignment and epoch.
 - **Proved:**
-  - `act_refines` / `core_reach_refines` (C9: every Core run is an agent-model run, so T1–T8 and isolation hold);
+  - `act_reach` / `core_reach_refines` (C9: every Core step is an execution-model step, each agent running its own program);
   - `valid_step` / `core_valid` (C1, C3, C4 tree, C6, C7, 𝓜);
   - `created_linked` (C3 and C4 at creation);
   - `env_stable` (C5);
