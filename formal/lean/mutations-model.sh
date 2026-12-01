@@ -11,21 +11,32 @@ set -u
 export PATH="$HOME/.elan/bin:$PATH"
 command -v lake >/dev/null || { echo "lake not found"; exit 2; }
 here=$(cd "$(dirname "$0")" && pwd); work=$(mktemp -d); trap 'rm -rf "$work"' EXIT
-proofs="Entelia.Model.Integrity Entelia.Model.Guarantees Entelia.Model.Authority Entelia.Model.Durability Entelia.Model.Progress"
+proofs="Entelia.Model.Integrity Entelia.Model.Guarantees Entelia.Model.Authority Entelia.Model.Agent Entelia.Model.Durability Entelia.Model.Progress Entelia.Model.Uniformity Entelia.Model.Expressiveness Entelia.Model.Concurrent Entelia.Model.Liveness"
 proof=0; run=0; survived=0; invalid=0
 mutate() {  # name, file (under Entelia/Model), original text, replacement
   rm -rf "$work/m"; mkdir -p "$work/m"
-  cp -r "$here/Entelia" "$here/Entelia.lean" "$here/ModelChecks.lean" "$here/Checks.lean" "$here/lakefile.toml" \
+  cp -r "$here/Entelia" "$here/Entelia.lean" "$here/ModelChecks.lean" "$here/lakefile.toml" \
     "$here/lean-toolchain" "$here/lake-manifest.json" "$work/m/"
   [ -d "$here/.lake" ] && cp -r "$here/.lake" "$work/m/"
-  python3 - "$work/m/Entelia/Model/$2" "$3" "$4" <<'PY'
-import sys; p,a,b=sys.argv[1:]; s=open(p).read(); assert s.count(a)==1, ("not unique", a); open(p,'w').write(s.replace(a,b,1))
+  range=$(python3 - "$work/m/Entelia/Model/$2" "$3" "$4" <<'PY'
+import sys; p,a,b=sys.argv[1:]; s=open(p).read(); assert s.count(a)==1, ("not unique", a)
+i=s.index(a); start=s[:i].count("\n")+1; open(p,'w').write(s.replace(a,b,1)); print(start, start+b.count("\n"))
 PY
-  [ $? -eq 0 ] || { echo "PATCH FAILED  $1"; exit 2; }
-  if ! (cd "$work/m" && lake build Entelia.Model.Semantics >/dev/null 2>&1); then
-    echo "invalid          $1"; invalid=$((invalid+1)); return
+) || { echo "PATCH FAILED  $1"; exit 2; }
+  if [ "$2" = Semantics.lean ] || [ "$2" = Ops.lean ]; then
+    # the rules alone must still build
+    if ! (cd "$work/m" && lake build Entelia.Model.Semantics >/dev/null 2>&1); then
+      echo "invalid          $1"; invalid=$((invalid+1)); return
+    fi
   fi
-  if ! (cd "$work/m" && lake build $proofs >/dev/null 2>&1); then
+  out=$(cd "$work/m" && lake build $proofs 2>&1); rc=$?
+  if [ $rc -ne 0 ]; then
+    set -- "$1" "$2" $range
+    # an error inside the mutated definition itself means the mutant is not a model
+    if echo "$out" | grep -E "^error: Entelia/Model/$2:[0-9]+" | sed -E "s/^error: Entelia\/Model\/$2:([0-9]+).*/\1/" |
+        awk -v lo="$3" -v hi="$4" '$1>=lo && $1<=hi+1 {f=1} END {exit !f}'; then
+      echo "invalid          $1"; invalid=$((invalid+1)); return
+    fi
     echo "caught (proof)   $1"; proof=$((proof+1))
   elif ! (cd "$work/m" && lake build ModelChecks >/dev/null 2>&1); then
     echo "caught (run)     $1"; run=$((run+1))
@@ -106,7 +117,58 @@ mutate "close: requests not revoked" Ops.lean \
   $'fin := σ.fin ++ σ.outSub b,' \
   $'fin := σ.fin,'
 mutate "spawn: by an ended requester" $S \
-  $'σ.active p = true →\n      Step σ (σ.doSpawn p k)' \
-  $'True →\n      Step σ (σ.doSpawn p k)'
+  $'σ.active p = true →\n      Step σ (σ.doSpawn p k a)' \
+  $'True →\n      Step σ (σ.doSpawn p k a)'
+# --- the agent layer (Actors.lean, Agent.lean, Durability.lean)
+A=Agent.lean
+mutate "agent: acts as an outside principal" $A \
+  $'NotAgent σ p ∧ n = σ.ctr p ∧ ActorStep p σ σ\'' \
+  $'True ∧ n = σ.ctr p ∧ ActorStep p σ σ\''
+mutate "outside request: id not checked (duplicate on retry)" $A \
+  $'NotAgent σ p ∧ n = σ.ctr p ∧ ActorStep p σ σ\'' \
+  $'NotAgent σ p ∧ True ∧ ActorStep p σ σ\''
+mutate "intake: by an agent, bypassing its handler" $A \
+  $'NotAgent a.sys p → a.sys.active p = true → a.sys.box p = some b → e ∈ b.inbox → e.kind = .message →\n      AgentStep P a ⟨a.sys.doAdmit p e, a.ctx, a.rev⟩' \
+  $'True → a.sys.active p = true → a.sys.box p = some b → e ∈ b.inbox → e.kind = .message →\n      AgentStep P a ⟨a.sys.doAdmit p e, a.ctx, a.rev⟩'
+mutate "protocol: drops a message queued at an agent" Actors.lean \
+  $'(e.kind ≠ .message ∨ ∀ x, p = .exec x → ¬ agent x) → ProtoStep agent σ (σ.doIgnore p e)' \
+  $'True → ProtoStep agent σ (σ.doIgnore p e)'
+mutate "commit: revision not moved" $A \
+  $'Commit P x a ⟨σ\', upd a.ctx x (some (P.t v).1), upd a.rev x (a.rev x + 1)⟩' \
+  $'Commit P x a ⟨σ\', upd a.ctx x (some (P.t v).1), a.rev⟩'
+mutate "commit: a resting transition commits" $A \
+  $'a.view x = some v → ¬ P.Rest v →' \
+  $'a.view x = some v → True →'
+mutate "default: invents a success" $A \
+  $'EngineDefault P x a ⟨a.sys.doResolveQ (.exec x) e u .failed, a.ctx, a.rev⟩' \
+  $'EngineDefault P x a ⟨a.sys.doResolveQ (.exec x) e u .ok, a.ctx, a.rev⟩'
+mutate "engine handling: a request that may wait" $A \
+  $'(∀ r ∈ (P.Phi e v).2, allowedH r = true) →\n      (a.sys.doAdmit' \
+  $'True →\n      (a.sys.doAdmit'
+mutate "engine handling: S not restored" $A \
+  $'({ r.1 with s := v.ctx.s }, r.2.1)' \
+  $'(r.1, r.2.1)'
+mutate "pending: commits on another revision" Durability.lean \
+  $'pd.rev = a.rev pd.x ∧ a.view pd.x = some pd.view ∧ Commit P pd.x a a\'' \
+  $'True ∧ a.view pd.x = some pd.view ∧ Commit P pd.x a a\''
+mutate "pending: commits on another view" Durability.lean \
+  $'pd.rev = a.rev pd.x ∧ a.view pd.x = some pd.view ∧ Commit P pd.x a a\'' \
+  $'pd.rev = a.rev pd.x ∧ True ∧ Commit P pd.x a a\''
+# --- the concurrent engine (T5) and liveness (T7)
+mutate "concurrent commit without compare-and-swap" Concurrent.lean \
+  $'c.Holds i → (c.workers i).job = some (x, v) → c.store.view x = some v → Commit P x c.store a\' →' \
+  $'c.Holds i → (c.workers i).job = some (x, v) → True → Commit P x c.store a\' →'
+mutate "provider not idempotent" Concurrent.lean \
+  $'i.life.isEnded = false → c.exec x = 0 →' \
+  $'i.life.isEnded = false → True →'
+mutate "dispatch of an uncommitted intent" Concurrent.lean \
+  $'c.store.sys.xi x = some i → i.kind = .native →' \
+  $'i.kind = .native →'
+mutate "reflect leaves the completion queued" Semantics.lean \
+  $'σ.modBox p (fun b => { b with inbox := b.take e,\n                                pout := b.pout.map (fun x => if x.1 = u then (u, .ready o e.body) else x) })' \
+  $'σ.modBox p (fun b => { b with inbox := b.inbox,\n                                pout := b.pout.map (fun x => if x.1 = u then (u, .ready o e.body) else x) })'
+mutate "scheduler always prefers the handler (no alternation)" Liveness.lean \
+  $'if canT && (turnT || !canH) then (some true, false)' \
+  $'if canT && !canH then (some true, false)'
 echo "caught by proof $proof, by run only $run, survived $survived, invalid $invalid"
 [ "$survived" -eq 0 ] && [ "$invalid" -eq 0 ]

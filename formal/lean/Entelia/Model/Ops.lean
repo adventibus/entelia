@@ -83,7 +83,7 @@ def enq (σ : Sys V) (t : Principal) (e : Event V) : Sys V :=
   σ.modBox t (fun b => { b with inbox := b.inbox ++ [e] })
 
 /-- Add an EffectRef to `p`'s `P_out`. -/
-def addOut (σ : Sys V) (p : Principal) (u : IxId) (s : PStat V) : Sys V :=
+def addOut (σ : Sys V) (p : Principal) (u : IxId) (s : EStat V) : Sys V :=
   σ.modBox p (fun b => { b with pout := b.pout ++ [(u, s)] })
 
 /-- `p` holds a live EffectRef for `u`. -/

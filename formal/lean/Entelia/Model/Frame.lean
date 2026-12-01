@@ -74,7 +74,7 @@ theorem node_modBox_isSome (p q : Principal) (f : Box V → Box V) :
 
 theorem enq_eq (t : Principal) (e : Event V) : σ.enq t e = σ.modBox t (fun b => { b with inbox := b.inbox ++ [e] }) :=
   rfl
-theorem addOut_eq (p : Principal) (u : IxId) (s : PStat V) :
+theorem addOut_eq (p : Principal) (u : IxId) (s : EStat V) :
     σ.addOut p u s = σ.modBox p (fun b => { b with pout := b.pout ++ [(u, s)] }) := rfl
 
 /-- Receiving depends only on nodes' existence and execution info. -/

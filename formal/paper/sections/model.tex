@@ -194,13 +194,17 @@ removing crash and recovery steps leaves a run the model allows.
 
 \section{Agents}\label{sec:agents}
 
-An agent is a durable pure computation. Its context is $X = I \times L \times S \times D \times P$: business state
-$S$ (a position in the developer's state graph $G_A$), business data $D$, and $P = P_\mathit{out} \times P_\mathit{in}$,
-which is \emph{the engine's own record} of the agent's references, not a copy.
+An agent is a durable pure computation. Its context is $X = I \times L \times S \times D \times P$: identity, lifecycle,
+business state $S$ (a position in the developer's state graph $G_A$), business data $D$, and the \emph{reference
+space} $P = P_\mathit{out} \times P_\mathit{in}$---its EffectRefs with their Live or Ready result, and the EventRefs it
+holds. The engine stores only $(S, D)$ for the agent; $I$, $L$ and $P$ are \emph{the engine's own records}, read when
+the agent computes. There is no separate promise object: waiting, results and answers are all references.
 
-\paragraph{A transition returns its requests.} $t(x) = (x', \mathit{reqs})$. The requests are explicit, because a send
-whose pair is created and resolved in one commit leaves no trace in $P$: read off $x'$, a sending transition would look
-idle. The engine validates $x'$ and every request and commits all of them together, or nothing. $t$ never writes $P$.
+\paragraph{A transition sees its whole context and returns its requests.} $t(x) = (x', \mathit{reqs})$, where $x$ is
+the whole context (never the queue). So a reflected result changes what $t$ sees, and $t$ resumes on it. The requests
+are explicit, because a send whose pair is created and resolved in one commit leaves no trace in $P$: read off $x'$, a
+sending transition would look idle. The engine validates $x'$ and every request and commits all of them together, or
+nothing. $t$ never writes $P$.
 
 \begin{figure}[H]
 \centering
@@ -216,15 +220,23 @@ idle. The engine validates $x'$ and every request and commits all of them togeth
 \label{fig:commit}
 \end{figure}
 
-\paragraph{Who does what.} Only transitions request effects; only handlers consume events. A declared handler takes a
-business event in (its payload into $D$, its EventRef into $P_\mathit{in}$) and may move $S$ along the handler edges
-$R_h$. Completions, observations and controls are reflected by fixed engine rules. A business event with an EventRef
-and no declared handler is forwarded to the parent (the engine's default); one without is ignored.
+\paragraph{No bypass.} Only transitions request effects in an agent's name; only its handlers take its business events
+in. Nobody acts \emph{as} an agent: every other step is an outside principal's own action (a user's, a native
+worker's) or one of the engine's fixed rules---reflecting completions and observations, applying controls, the orderly
+end, KILL, and the defaults below. A declared handler takes a business event in (its payload into $D$, its EventRef
+into $P_\mathit{in}$) and may move $S$ along the handler edges $R_h$; the program may also defer an event.
 
-\paragraph{Engine handling.} $\Phi_e = \mathit{Return} \circ t_H^* \circ h_e$ runs on a common handling subgraph in
-one atomic step. Its contract: \emph{state restoration} ($S$ is back where it was; $D$ and $P$ keep their new values),
-\emph{guaranteed return} (a measure $\mu$ decreases at every handling step), and \emph{no external dependency} (it
-may only send, forward, resolve and notify; anything that must wait is admitted into $G_A$ instead).
+\paragraph{Engine handling and defaults.} $\Phi_e = \mathit{Return} \circ t_H^* \circ h_e$ runs on a common handling
+subgraph in one atomic step, in every state that still receives (Active, Stopped, Ending). Its contract: \emph{state
+restoration} ($S$ is back where it was), \emph{guaranteed return} (a measure $\mu$ decreases at every handling step),
+and \emph{no external dependency} (it may only send, forward, resolve and notify). A business event the agent neither
+declares nor gives to engine handling gets the engine's default: with an EventRef, it is forwarded unread to the
+parent, keeping its EventRef, body and origin; if that cannot be registered, its EventRef is resolved Failed---the
+engine never invents a success. Without an EventRef, it is dropped.
 
-\paragraph{Waiting is a fixpoint.} There is no Wait, Join or Await. An agent rests while
-$t(x) = (x, [\,])$; resting blocks no input, and a deferred event blocks nothing behind it.
+\paragraph{Revisions.} Every commit of an agent gets a new revision. A proposal evaluated on one view and revision
+commits only on the same ones, so a stale proposal never commits---even when the commit before it kept the context
+(a send) or the context later returned to an old value.
+
+\paragraph{Waiting is a fixpoint.} There is no Wait, Join or Await. An agent rests while $t(x) = (x, [\,])$, and a
+resting transition commits nothing. Resting blocks no input, and a deferred event blocks nothing behind it.

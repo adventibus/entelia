@@ -25,7 +25,7 @@ def CompAt (σ : Sys V) (u : IxId) (o : Outcome) (v : Option V) : Prop :=
 
 /-- `u`'s owner holds its Ready result `(o, v)`. -/
 def ReadyAt (σ : Sys V) (u : IxId) (o : Outcome) (v : Option V) : Prop :=
-  ∃ b, σ.box u.owner = some b ∧ (u, PStat.ready o v) ∈ b.pout
+  ∃ b, σ.box u.owner = some b ∧ (u, EStat.ready o v) ∈ b.pout
 
 /-- `u`'s EventRef is held: in a `P_in`, carried by a queued event, or as an execution's creation ref. -/
 def Held (σ : Sys V) (u : IxId) : Prop :=
@@ -144,7 +144,7 @@ theorem CompAt_modBox (p : Principal) (f : Box V → Box V) (u : IxId) (o : Outc
 
 theorem ReadyAt_modBox (p : Principal) (f : Box V → Box V) (u : IxId) (o : Outcome) (v : Option V) :
     ReadyAt (σ.modBox p f) u o v ↔
-      if u.owner = p then ∃ b, σ.box p = some b ∧ (u, PStat.ready o v) ∈ (f b).pout else ReadyAt σ u o v := by
+      if u.owner = p then ∃ b, σ.box p = some b ∧ (u, EStat.ready o v) ∈ (f b).pout else ReadyAt σ u o v := by
   unfold ReadyAt
   rw [Sys.box_modBox]
   split
@@ -194,8 +194,8 @@ theorem Causal.markFin (hc : Causal σ) (w : IxId) : Causal (σ.markFin w) :=
     unresolved). -/
 theorem Causal.modBox (hc : Causal σ) (p : Principal) (f : Box V → Box V)
     (fc : ∀ b, σ.box p = some b → ∀ e ∈ (f b).inbox, ∀ u, e.id = .comp u → e ∈ b.inbox)
-    (fr : ∀ b, σ.box p = some b → ∀ u o v, (u, PStat.ready o v) ∈ (f b).pout →
-      (u, PStat.ready o v) ∈ b.pout ∨ CompAt σ u o v)
+    (fr : ∀ b, σ.box p = some b → ∀ u o v, (u, EStat.ready o v) ∈ (f b).pout →
+      (u, EStat.ready o v) ∈ b.pout ∨ CompAt σ u o v)
     (fh : ∀ b, σ.box p = some b → ∀ u, (u ∈ (f b).pin ∨ ∃ e ∈ (f b).inbox, e.ref = some u) →
       (u ∈ b.pin ∨ ∃ e ∈ b.inbox, e.ref = some u) ∨ σ.res u = none) :
     Causal (σ.modBox p f) := by
@@ -657,8 +657,8 @@ theorem causal_beginEnd (hc : Causal σ) {x : ExecId} {nd : Node V} {i : XInfo} 
     (fun y hy => ⟨nd.box, hb, hy⟩) (fun x' j e' hj hjo => ?_)
   cases e'; cases hj; exact Or.inl ⟨i, hxi, hjo⟩
 
-theorem causal_spawn (h : Inv σ) (hc : Causal σ) {p : Principal} (k : XKind) (hp : σ.active p = true) :
-    Causal (σ.doSpawn p k) := by
+theorem causal_spawn (h : Inv σ) (hc : Causal σ) {p : Principal} (k : XKind) (a : Option V) (hp : σ.active p = true) :
+    Causal (σ.doSpawn p k a) := by
   have hpn := node_isSome_of_active hp
   have hpath : ∀ y, p = .exec y → y.path ≠ [] := by
     intro y hy; subst hy

@@ -47,7 +47,7 @@ def At (σ : Sys V) (u : IxId) : Loc → Prop
   | .fin => u ∈ σ.fin
 
 /-- The owner holds a live EffectRef for `u`. -/
-def Live (σ : Sys V) (u : IxId) : Prop := ∃ b d, σ.box u.owner = some b ∧ (u, PStat.live d) ∈ b.pout
+def Live (σ : Sys V) (u : IxId) : Prop := ∃ b d, σ.box u.owner = some b ∧ (u, EStat.live d) ∈ b.pout
 
 /-- Resource conservation (core.md §4). -/
 structure Conserved (σ : Sys V) : Prop where

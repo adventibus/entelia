@@ -102,9 +102,11 @@ outside world. Its central claim is that the system's logical state is always du
 every state change is an atomic operation preserving that validity. Every interaction is a pair of references: the
 requester's EffectRef and a linear EventRef held by whoever must settle it; these are conserved, authorized, and
 causally consistent. Part~I explains the model in plain words. Part~II defines it exactly as it is formalized in
-Lean~4. Part~III states its properties---global validity, resource conservation, authority, causality, agent
-refinement with atomic batch commits, recovery safety, and the absence of stuck resources---each with the name of the
-Lean theorem that proves it for every program and every run, together with non-vacuity runs and a mutation audit.
+Lean~4. Part~III states its properties---state validity and the safety of every step, resource conservation,
+authority, causality, agent refinement with atomic batch commits and full input/output isolation, recovery over an
+abstract store, conditional enabledness, execution uniformity and expressiveness---each with the name of the Lean
+theorem that proves it for every program and every run---and the store-backed concurrent refinement and fair progress
+model-checked in TLA$^+$, together with non-vacuity runs (including an asynchronous resume) and mutation audits.
 \end{abstract}
 
 \tableofcontents

@@ -3,7 +3,7 @@
 Working note for the 0.0.2 verification. Delete once the work is committed and the README and property map are
 updated.
 
-Branch `0.0.2-dev`. Last pushed commit: `786d614` (v2.1 account). **Nothing from v2.2 onward is committed yet.**
+Branch `0.0.2-dev`. Only v2.4 is in the tree; earlier specs are in the git history.
 
 ---
 
@@ -21,75 +21,60 @@ Branch `0.0.2-dev`. Last pushed commit: `786d614` (v2.1 account). **Nothing from
 | `Causal` | ghost resolution record `res`; `Causal` = completions and Ready results match `res`, held ⇒ unresolved, `res` ⇒ born; one preservation lemma per rule (including KILL / native end) | done |
 | `Integrity` | `causal_step`, `GlobalInv = Inv ∧ Causal`, **`global_validity_full` (T1, full)**, `completion_matches_resolution`, `ready_matches_resolution`, `held_unresolved`, **`outcome_immutable`**, `consumed_is_resolved` | done |
 | non-vacuity (`ModelChecks.lean`) | `run_reachable` / `run_globalInv` (ask, answer, orderly end), `kill_reachable` (KILL mid-question), `run2_reachable` / `run2_globalInv` (grant delegation, ignore, forwardQ, admit, emit, observe, the three refusals, forward, resolveQ, reflect, STOP control): **all 23 rules fire on reachable states** where `GlobalInv` holds | done |
-| `Agent` (T4) | `Req`; validation `applyReq` = exactly each rule's guard; **batch commit** `applyReqs` (all or nothing: `applyReqs_append_none`, `applyReqs_append`); `Program` (`t : X → X × Req*`, `R_t`, `R_h`, declared `h`, engine handling `h_e`/`t_H`/`μ`); `runH`, `Phi`; `AgentStep` (world, start, commit, handle, engineHandle) | done |
-| agent theorems | **`agent_refines_execution`**, **`agent_global_validity`** (T4 → T1); `applyReq_step`, `applyReqs_reach`; `transition_deterministic`, `proposal_queue_independent`, `commit_atomic`, `invalid_proposal_no_commit`, `transition_follows_graph`, **`state_follows_graph`** (every step: S stays, or moves along `R_t` / `R_h`), `commit_other_ctx`, `ended_no_commit`, **`rest_commit_noop`** (rest is a fixpoint), `handler_creates_no_effect`, `applyReq_resolve_held` / `applyReq_forward_held` (no minted ref), `applyReq_authorized`; handling: `runH_steps_le` (**guaranteed return** within `μ`), `handling_terminates`, `Phi_restores` (**state restoration**), `engine_handling_contract` | done |
-| agent non-vacuity | `prog` (a concrete program), `agent_run : AReach prog init a6` (start, a commit that creates a worker, engine handling of the worker's question), `agent_run_valid`, `agent_rests` | done |
-| `Durability` (T6) | `Runtime = Persistent × Volatile`, `Pending`, `crash`, `RStep` (eval, commit, atomic, crash); `crash_preserves_committed_state`, `recovery_idempotent`, `crash_loses_only_volatile`, **`runtime_refines`** (π(Traces_runtime) ⊆ Traces_agent ⊆ Traces_exec), **`recovery_preserves_validity`**, `reexecution_preserves_identity`, **`crash_transparent`**, `stale_proposal_rejected` (no duplicate commit) | done |
-| recovery non-vacuity | `crash_run`: evaluate, crash, re-evaluate, commit reaches the crash-free state `a4`; `crash_run_valid` | done |
-| `Progress` (T7, Lean part) | `completion_reflectable` (uses the invariant), `held_resolvable`, `queued_resolvable`, `ready_consumable`, `ending_finishable`, `deferred_event_nonblocking`, `rest_does_not_block_input`, `new_input_enables_handling`; `Idle`, **`idle_no_pending`** | done; fairness-conditional progress stays for TLA+ (T5) |
+| `Actors` | who acts: `ActorStep` (a principal's own steps), `ProtoStep` (the engine's fixed rules); frame lemmas — counters (`ctr_other`), `P_in` (`PinSub`), Ready results (`ActorStep.ready`, `ProtoStep.ready`), queued messages by identity (`ActorStep.keepMsg`, `ProtoStep.keepMsg`) | done |
+| `Safety` | `StepSafety` (valid, authorized sends and grants, authorized ends, finality, immutable outcomes, fin monotone), **`system_safety`**, `SafeRun`, **`runs_safe`** | done |
+| `Agent` (T4) | `Req` (with `kill`, `spawn` with intent); validation `applyReq` = each rule's guard, `applyReq_actor`; **batch commit** (`applyReqs_chain`, `applyReqs_append_none`); `View` = the whole context `X` (no queue); `Program` (`t : View → Ctx × Req*`, `R_t`, `R_h`, `declared`/`accepts`/`h`, `h_e`/`t_H`/`μ`); `AgentStep` = `OutsideRequest` (non-agent, proposed id) / `intake` (non-agent) / `Internal` (proto, start, `Commit` with revision, `Handle`, `EngineHandle` in any receiving state, `EngineDefault`) — **no `world` bypass** | done |
+| agent theorems | **`agent_refines_execution`**, **`agent_global_validity`**, `agent_runs_safe`; isolation: **`agent_effect_requires_transition`**, **`agent_input_requires_handler`**, **`agent_message_requires_handler`**, **`agent_consume_requires_transition`**; `view_queue_independent`, `transition_deterministic`, `commit_atomic`, `invalid_proposal_no_commit`, **`rest_no_commit`**, `state_follows_graph`, `commit_other`, `ended_no_commit`, `AgentStep.rev_le`; `default_never_invents_success`, `forwardQ_keeps_request`, `retry_creates_nothing`, `spawn_records_intent`, `intent_stable`; handling: `runH_steps_le`, `handling_terminates`, `Phi_restores`, `engine_handling_contract` | done |
+| agent non-vacuity | `agent_run` (start, a commit creating a worker, engine handling), **`async_run`** (ask → rest while Live → user answers → reflect → resume on the Ready result → consume, `async_rests_while_waiting`, `async_resumes`, `async_run_valid`) | done |
+| `Durability` (T6, abstract store) | `Pending` = (agent, revision, view, proposal), `CommitsPending`; `runtime_refines`, `recovery_preserves_validity`, `runtime_runs_safe`, **`stale_after_commit`** (no context assumption: covers context-preserving sends and ABA), `pending_commits_its_proposal`, `reexecution_preserves_identity`, `crash_transparent` | done |
+| recovery non-vacuity | `crash_run`, `crash_run_valid`, `crash_run_no_duplicate` | done |
+| `Progress` (T7, Lean part) | conditional enabledness (`completion_reflectable`, `queued_resolvable`, …); `ProtocolIdle` + `protocolIdle_no_pending`; **`EngineIdle` + `engine_idle_only_deferred`** | done; fairness, scheduling and starvation stay for TLA⁺ |
 | `Authority` | **`sent_authorized`** (every newly queued message / control / observation was sent by a receiving principal with a valid ref for its target), **`end_authorized`** (an execution ends only by its own finish, its native ancestor's end, or a KILL with control authority) | done |
-| mutation audit | `lean/mutations-model.sh`: 23 single-rule weakenings; a mutant counts as caught only if its rules build and a *theorem* fails (caught by a run only, or an invalid mutant, is reported separately) — **23 / 23 caught by proof** | done |
-| paper | `paper/entelia-model.tex` rewritten for v2.4: Part I the model, Part II the definitions as in Lean, Part III the theorems with Lean names, non-vacuity and mutation audit; 12 pages, clean build. The v2.1 sections are kept in `paper/sections/v2.1/` | done |
-| retire v2.2 Lean files | `Core`, `Properties`, `Exec`, `System*`, `Checks`, `mutations*.sh` (old) | to decide (still in the tree; `SystemProps` no longer compiles and is out of the root import) |
+| `Uniformity` (T3) | `Sys.mapK` (relabel kinds), every do-function commutes, **`step_uniform`**, `reach_uniform` | done |
+| `Expressiveness` (T8) | **`message_passing`**, **`dynamic_spawn`**, **`request_response`** (from any state), `await` / `awaitAll` with `*_rests` / `*_resumes` | done |
+| `Concurrent` (T5, every size) | the concurrent engine over the abstract store: leases + epochs, snapshots, `CCommit` (compare-and-swap on the agent's view), crashes, expiries, idempotent dispatch; **`concurrent_refines`**, `concurrent_validity`, **`commit_is_evaluated`**, `stale_view_never_commits`, **`dispatch_committed`**, **`dispatch_at_most_once`**; runs `conc_run`, `arrival_keeps_evaluation_run`, `stale_abort_run` | done |
+| `Liveness` (T7, every size) | `WeakFair`, `wf_leads_to`; **`completion_eventually_reflected`**, `eventref_eventually_settled`, **`intent_eventually_dispatched`**; scheduling: **`alternation_no_starvation`** (both sides) | done |
+| TLA⁺ (T5, T7) | `tla/AbstractV24.tla`, `tla/DurableV24.tla`: leases + epochs + CAS on the view version, crashes, expiries, transactional outbox, idempotent provider, fenced worker reports, endless messages with alternation; **`Refines`**, `DispatchCommitted`, `OutboxCommitted`, `AtMostOnce`, `EndedClosed`, `FencedAfterEnd`; liveness `RequestsExecuted`, `Reflected`, `EventsHandled`, `Completes` — 3 runs, 1.26 M states, 5 reach witnesses, **13 / 13 mutations detected** | done (model-checked at the stated sizes) |
+| mutation audit | `lean/mutations-model.sh`: 39 single-rule weakenings (23 execution, 11 agent/runtime, 5 concurrent/liveness); caught only if the mutated definition still builds and a *theorem* fails — **39 / 39 caught by proof** | done |
+| paper | `paper/entelia-model.tex` rewritten for v2.4: Part I the model, Part II the definitions as in Lean, Part III the theorems with Lean names, non-vacuity and mutation audit; updated for the review of `d307633` (14 pages, clean build). | done |
+| retire earlier specs | the v2.1/v2.2 Lean files, their mutation scripts, `Checks.lean`, the v2.1 TLA⁺ models, `veil/` and the v2.1 paper sections are removed (git history keeps them) | done |
 
-Modelling note (agent layer): the `world` agent step allows any execution step that leaves the contexts alone. This
-over-approximates (it also lets an agent's events be admitted without its handler), so validity results are, if
-anything, stronger; the isolation properties are stated about `commit`, `handle` and `engineHandle`.
+Agent layer: there is no catch-all step. An agent-system step is an outside principal's own request or intake, or an
+internal step of the engine; the isolation theorems show no one acts as an agent.
 
-Audit: all 1573 declarations of `Entelia.Model` / `Entelia.ModelChecks` depend only on `propext`, `Classical.choice`,
+Audit: all 1887 declarations of `Entelia.Model` / `Entelia.ModelChecks` depend only on `propext`, `Classical.choice`,
 `Quot.sound` (checked with `Lean.collectAxioms` over the environment); no `sorry`. `lake build` builds
-all Model files and `ModelChecks`. `Entelia.lean` no longer imports the v2.2 `SystemProps` (it no longer compiles);
-the other v2.2 files stay until they are retired.
+all Model files and `ModelChecks`.
 
 Model refinements found while proving:
 - the close delivers completions from each surviving owner's own `P_out` (duplicate-free), instead of from a list of
   held refs;
-- the engine-default `resolveQ` rule resolves a queued EventRef without admitting it (core.md §3).
+- the engine-default `resolveQ` rule resolves a queued EventRef without admitting it (core.md §3);
+- from the review of `d307633` (counterexamples in the Lean agent layer, not changes to the design): `t` did not see
+  `P` (no asynchronous resume) → `View`; `world` let anyone act as an agent → actor/protocol split; a Send that keeps
+  the context could be committed twice → revisions; `admit` needed Active, so engine handling could not run in
+  Stopped/Ending → *receives* in `Step`, Active in the agent/actor layer.
 
-## 1. Where we were (v2.2, Lean)
+## 0.1 Review of `d307633` — plan (v2.5 of the agent layer)
 
-All files below build with no `sorry`, except where marked.
+The execution model stays as it is. The review found the agent layer weaker than core.md §8–§10; these items make the
+Lean agent model say exactly `X = I × L × S × D × P`, `t : X → X × Req*`, `h`, and "every agent step goes through `t`,
+`h` or a named engine rule". Terminology: there is no Promise; `P = P_out × P_in` is the **reference space** (the
+agent's EffectRefs and EventRefs, read from the engine).
 
-| File | Content | State |
-|---|---|---|
-| `Core.lean` | agent model v2.2: ValidT, ValidH, Step (with `refuse`), engine (tbar/hbar, turns) | done |
-| `Properties.lean` | observation integrity both ways, quiet handler, at-most-once discharge, duty conservation, memo soundness (idle = fixpoint), turns, enabledness | done |
-| `Exec.lean`, `Checks.lean` | decidable validity proved equal to the model's; 47 `#guard` scenarios (the review's counterexamples are refused) | done |
-| `System.lean` | system rules v2.2 (22 rules) and the fixes below | done |
-| `SystemLocal.lean` | every agent evolves only by its own program (`local_reach`) | done |
-| `SystemInv.lean` | `Inv0` (below) | done |
-| `SystemComp.lean` | completion correlation (below) | done |
-| `SystemDuty.lean` | one holder per open question | primitives and `transfer` lemma done; per-rule cases **paused** (superseded by section 2) |
-| `SystemProps.lean` | old v2.1, does not compile | to rewrite |
-
-`Inv0` covers, for every reachable system:
-- the identity tree: paths, parents, ag/nat disjoint, roots below their counters;
-- event identity: every queue's ids are distinct and below `evNext`;
-- control authority: a queued control comes from an ancestor;
-- completions carry no duty;
-- refusals are made only at ended agents or settled natives;
-- awaiting implies running.
-
-Completion correlation (`compInv_reachable`):
-- an open child means its promise is live, the request was executed, and no completion is queued;
-- a queued completion is unique, its promise live, its execution closed;
-- an executed live request of a running agent has an open child or a queued completion — none is lost.
-
-Model fixes found by the proofs (in `System.lean`; most disappear in v2.4 (core.md §14)):
-1. An ask needs a running reply execution that is not already awaiting an answer.
-2. `cancel` closes the question.
-3. Duties go only to executions that can hold one.
-4. A reply execution is completed only by an answer; a plain send can't forge one. User sends need an accepting
-   target.
-5. Refusals happen once per duty.
-6. A native answers or rejects only while running.
-
-Not yet updated:
-- Mutation suites: `mutations.sh` needs a rerun; `mutations-system.sh` is still v2.1.
-- Veil, TLA+, the paper, `property-map.md` and the READMEs are still v2.1.
-
-
----
+| # | Pri | Item | Change | Theorems | State |
+|---|---|---|---|---|---|
+| A1 | P0 | `t` reads the whole context | `View` = (id, life, ctx, `P_in`, `P_out` with Live/Ready results, next id), built from Σ, never stored; `t : View → Ctx × Req*`, `h : Event → View → Ctx` | `view_queue_independent`; a reflected result changes the view (`reflect_changes_view`) | done |
+| A2 | P0 | no bypass of the program | `world` replaced by `ext`: only a non-agent principal's own steps (`ActorStep`) and the engine's protocol rules (`ProtoStep`: join, reflect, observe, control, ignore of non-messages, finish, native end); agents get `kill` as a request | `agent_effect_requires_transition`, `agent_input_requires_handler`, `agent_consume_requires_transition` | done |
+| A3 | P0 | engine handling in every receiving state; default policy | `admit` guard weakened to *receives* in `Step` (the Active-only restriction moves to the actor and handler rules); `engineHandle` needs only *receives*; `engineDefault`: an undeclared message with an EventRef is forwarded to the parent, or resolved **Failed** if that is impossible; one without is ignored | default policy theorems; `engineHandle` in Stopped/Ending in a run | done |
+| A4 | P0 | stale proposals | per-agent commit revision `rev`; a pending proposal stores (agent, revision, view, proposal); commit needs the same revision and view; every commit increments the revision | `stale_pending_rejected` (no `t(c) ≠ c` assumption: covers a Send that keeps the context, and ABA), `rev_monotone`, `pending_commits_its_proposal` | done |
+| A5 | P1 | request identity | an outside principal's request carries its proposed id `n`; accepted only if `n = ctr p` | `retry_creates_nothing` | done |
+| A6 | P1 | origin and forward | origin of an event = the owner of its EventRef (derived, no new field); `forwardQ` keeps EventRef, body and origin; `forward` from `P_in` moves only the EventRef | `forwardQ_preserves_request` | done |
+| A7 | P1 | native intent | a native execution is created with its intent (operation and arguments, abstract `V`), recorded in Σ and never changed | `native_intent_recorded`, `intent_immutable` | done |
+| A8 | P1 | idle | `ProtocolIdle` (today's `Idle`) vs `EngineIdle` (no internal agent-system step); deferral is the program's `accepts` | `engine_idle_only_deferred` | done |
+| A9 | P1 | async resume run | request → rest → completion → reflect → resume → consume, one concrete agent | `async_resume_run` and its `GlobalInv` | done |
+| A10 | P1 | naming and paper | `PStat` → `EStat` (EffectRef state); paper: T4 contract, T6 "abstract-store recovery", "conditional enabledness", the two idles, `SystemSafety` vs `GlobalInv` | — | done |
+| — | P2 | T5, T8 | TLA⁺ refinement; general expressiveness | later | later |
 
 ## 2. Design — now in `core.md` v2.4
 
@@ -152,7 +137,7 @@ identity, lifecycle and persistence.
 | T4 Agent Refinement | Lean, agent model | yes |
 | T6 Recovery Safety | Lean, over an abstract store (crash = drop volatile state) | yes |
 | T7 Conditional Progress | Lean: rest/idle/enabledness lemmas; fairness-based progress in TLA+ | the Lean part |
-| T5 Durable Refinement | TLA+ (`DurableEngine` refines the execution model; serializability, fencing) | after this goal |
+| T5 Durable Refinement | Lean `Concurrent.lean` (every size) + TLA+ `DurableV24` (lower level, bounded) | done |
 | T8 Expressiveness | Lean, after the safety core | after this goal |
 
 The paper is rewritten from core.md v2.4. Its theorem statements cite the Lean names.
@@ -332,16 +317,12 @@ Top theorems:
 | `Types.lean` | ids, principals, outcomes, life, events, refs, boxes, records, the system state |
 | `Ops.lean` | box access and update, fresh ids, `closeSubtree` |
 | `Semantics.lean` | `Can`, `Receives`, `Step` (3.3), `init`, `Reach` |
-| `Frame.lean` | how each primitive changes boxes, locations and counters (the compositional lemmas, reusing the v2.2 technique) |
+| `Frame.lean` | how each primitive changes boxes, locations and counters (the compositional lemmas) |
 | `Identity.lean`, `Conservation.lean`, `Authority.lean`, `Causality.lean`, `Lifecycle.lean` | the components of 3.4 |
 | `GlobalValidity.lean` | `init_valid`, `step_preserves`, `global_validity`, non-vacuity theorems |
 | `Agent/Core.lean`, `Agent/Handling.lean`, `Agent/Properties.lean`, `Agent/Refinement.lean` | stage 2 |
 | `Durable/Store.lean`, `Durable/Recovery.lean` | stage 2b |
 | `Progress.lean` | stage 2c |
-| `Checks.lean` (not a module) | `#guard` scenarios: normal runs, refusals, KILL, nativeEnd, failure paths |
-
-The v2.2 files (`Core`, `Properties`, `Exec`, `System*`, `Checks`) stay until the Model files cover them, then they
-are removed with their mutation scripts.
 
 ### 3.10 Milestones
 
@@ -357,9 +338,9 @@ are removed with their mutation scripts.
 | M8 | Progress | the Lean part of T7 |
 | M9 | Audit | `lean-check.sh` clean; mutation suite; acceptance criteria 1–8 checked |
 | M10 | Paper | rewritten from core.md v2.4 (Part I model, Part II definitions as in Lean, Part III theorems with Lean names); builds; old v2.x material removed |
-| M11 | Docs | README, `property-map.md`, the lean README, `docs/guarantees.md`, `docs/plans/0.0.2-formal.md`; v2.2 Lean files retired |
+| M11 | Docs | README, `property-map.md`, the lean README, `docs/guarantees.md`, `docs/plans/0.0.2-formal.md`; earlier specs removed |
 | M12 | Commit | push to `0.0.2-dev`, with your go-ahead (never to `main`) |
 
 After this goal:
-- **T5 in TLA+:** `DurableEngine` refinement, serializability, fencing, worker delivery, fairness-based progress.
+- **T5 in TLA+:** `DurableV24` refinement, CAS commits, fencing, worker delivery, fairness-based progress.
 - **T8:** expressiveness in Lean.

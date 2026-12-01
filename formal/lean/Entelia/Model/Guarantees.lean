@@ -136,7 +136,7 @@ theorem ended_final (h : Inv σ) (hs : Step σ σ') {x : ExecId} {i : XInfo} (hx
   have same : σ'.xi x = σ.xi x → ∃ j, σ'.xi x = some j ∧ j.life = .ended o := fun e => ⟨i, by rw [e, hx], he⟩
   cases hs with
   | join => exact same (by simp [Sys.xi, upd])
-  | spawn p k hp =>
+  | spawn p k a hp =>
     apply same; rw [spawn_xi]; split
     · next e =>
       exfalso
@@ -218,7 +218,7 @@ theorem ended_requests_nothing (h : Inv σ) (hs : Step σ σ') {x : ExecId} {i :
   have ne_of_act : ∀ p, σ.active p = true → p ≠ .exec x := fun p hp e => by rw [e, hna] at hp; cases hp
   cases hs with
   | join => rfl
-  | spawn p k hp => unfold Sys.doSpawn; simp [Sys.addOut_eq, upd, Ne.symm (ne_of_act p hp)]
+  | spawn p k a hp => unfold Sys.doSpawn; simp [Sys.addOut_eq, upd, Ne.symm (ne_of_act p hp)]
   | ask p t b hp => unfold Sys.doAsk; simp [Sys.enq_eq, Sys.addOut_eq, upd, Ne.symm (ne_of_act p hp)]
   | askFail p t hp => unfold Sys.doFail; simp [Sys.addOut_eq, upd, Ne.symm (ne_of_act p hp)]
   | send p t k b r _ hp => unfold Sys.doSend; simp [Sys.enq_eq, upd, Ne.symm (ne_of_act p hp)]
@@ -249,13 +249,13 @@ theorem ended_requests_nothing (h : Inv σ) (hs : Step σ σ') {x : ExecId} {i :
     held that very right, or is the message right a new execution gets to its requester. -/
 theorem grants_authorized (hs : Step σ σ') {g : Principal × Principal × Right} (hg : g ∈ σ'.grants) :
     g ∈ σ.grants ∨ (∃ p, σ.receives p = true ∧ σ.can p g.2.1 g.2.2 = true) ∨
-      (∃ p k, σ.active p = true ∧ g = (.exec (p.child (σ.fresh p).n), p, .msg) ∧ σ' = σ.doSpawn p k) := by
+      (∃ p k a, σ.active p = true ∧ g = (.exec (p.child (σ.fresh p).n), p, .msg) ∧ σ' = σ.doSpawn p k a) := by
   cases hs with
-  | spawn p k hp =>
+  | spawn p k a hp =>
     unfold Sys.doSpawn at hg; simp [Sys.addOut_eq] at hg
     rcases hg with hg | hg
     · exact Or.inl hg
-    · exact Or.inr (Or.inr ⟨p, k, hp, by rw [hg], rfl⟩)
+    · exact Or.inr (Or.inr ⟨p, k, a, hp, by rw [hg], rfl⟩)
   | grant p q t r hp hc =>
     simp [Sys.doGrant] at hg
     rcases hg with hg | hg

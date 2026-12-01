@@ -1,7 +1,7 @@
 # entelia — the core model (v2.4)
 
-Status: **v2.4 adopted for 0.0.2 (2026-12-01); verification in progress** — plan and state in
-[`STATUS.md`](STATUS.md) §3. v2.2 was partly re-verified in Lean; v2.4 replaces its structure (§14), so the proofs are
+Status: **v2.4 adopted for 0.0.2 (2026-12-01); T1–T8 established (§13)** — plan and state in
+[`STATUS.md`](STATUS.md) §3. v2.4 replaced the earlier structure (§14), so the proofs were
 rebuilt on it. This is the top of the specification. Every other document — execution semantics, policies, the
 distributed implementation, the verification — elaborates this model and must **refine** it. Before adding a concept
 anywhere, first ask whether this model already expresses it.
@@ -140,7 +140,8 @@ Resolve  ⇒ resource consumption   the EventRef disappears; its completion appe
 - **A question is an ordinary effect.** `Ask(target, q)`: the asker holds the EffectRef, and the EventRef travels in
   the event. Several questions from one execution are separate interactions.
 - **Only the engine commits a ref's creation, transfer or destruction.** Computations only request. An agent's
-  Promise space is its share of the engine's resources: `P_a = π_a(𝓡_Σ)`, with `P = P_out × P_in`.
+  reference space is its share of the engine's resources: `P_a = π_a(𝓡_Σ)`, with `P = P_out × P_in` (its EffectRefs
+  with their Live/Ready state, and its EventRefs). There is no separate Promise object.
 
 **Atomic operations** — every ref change is part of one operation, never alone:
 
@@ -345,7 +346,7 @@ Valid_Global(Σ) = IdentityIntegrity ∧ ContextIntegrity ∧ ResourceConservati
 t : X → X × Req*   single execution head; the only computation that spans time
 G_A = (S, R_t, R_h)    the state graph: R_t moves by t, R_h moves by an agent handler
 ℰ = H × Q × 𝒜      h : Q × X → Q × X   consumes events and reflects them
-Req = ask | create | native | send | forward | resolve | consume | grant | beginEnd   (with arguments)
+Req = ask | create | native(intent) | send | forward | resolve | emit | consume | grant | kill | beginEnd
 ```
 
 **A transition returns its requests explicitly.**
@@ -354,6 +355,15 @@ Req = ask | create | native | send | forward | resolve | consume | grant | begin
   sending transition would look like an idle one, so the requests must be returned.
 - The engine validates `x'` and every request, and commits them all together, or nothing.
 - `x'` never writes `P` directly: the engine changes `P` only by committing requests and by its own rules.
+- **`t` sees the whole context.** Its input is the view `(I, L, S, D, P)` the engine builds from Σ: identity,
+  lifecycle, business state and data, and the reference space — every EffectRef with its Live/Ready result, every
+  EventRef held. It never sees the queue. So a reflected result changes what `t` sees, and `t` resumes on it.
+- **No bypass.** Every change to an agent's references goes through `t` (requests), `h` (taking an event in), or a
+  named engine rule (reflection, observation, controls, the defaults of §9, the end and KILL). Nobody acts *as* an
+  agent.
+- **Each commit has a revision.** A proposal is evaluated on a view and a revision of the agent; it commits only on
+  the same view and revision, and the commit increments the revision. A stale proposal never commits, even when
+  the context it produced equals the old one.
 
 **The developer and the engine.**
 
@@ -398,7 +408,7 @@ Agent axioms:
 | completion | reflected into its EffectRef (§3) |
 | observation | updates its EffectRef's data |
 | control | lifecycle rules, under authority |
-| business event with an EventRef | forwarded to the parent (root → user) |
+| business event with an EventRef | forwarded unread to the parent (root → user), keeping its EventRef, body and origin; if that can't be registered, its EventRef is resolved Failed — the engine never invents a success |
 | business event without | consumed and ignored |
 | declared business event | reflected into the context (payload into D, EventRef into `P_in`); S may move along `R_h` |
 
@@ -480,16 +490,16 @@ admitted EventRef may never be resolved, and effects may never complete.
 
 ## 13. What the verification proves
 
-| | Theorem | Meaning |
-|---|---|---|
-| T1 | Global Validity | every reachable state is globally valid |
-| T2 | Resource Conservation | no interaction right or obligation is lost, duplicated or forged |
-| T3 | Execution Uniformity | agents and workers keep the same interaction contract |
-| T4 | Agent Refinement | the agent model correctly implements the execution model |
-| T5 | Durable Refinement | store-backed concurrent execution keeps the atomic semantics |
-| T6 | Recovery Safety | failure and recovery preserve validity and the committed semantics |
-| T7 | Conditional Progress | under stated fairness and environment conditions, enabled operations progress |
-| T8 | Expressiveness | message passing, dynamic spawn, request/response and async waiting are expressible without extra primitives |
+| | Theorem | Meaning | Established by |
+|---|---|---|---|
+| T1 | Global Validity | every reachable state is globally valid, and every step is safe | Lean: `global_validity_full`, `system_safety` |
+| T2 | Resource Conservation | no interaction right or obligation is lost, duplicated or forged | Lean: `resource_conservation` |
+| T3 | Execution Uniformity | agents and workers keep the same interaction contract | Lean: `step_uniform` |
+| T4 | Agent Refinement | the agent model correctly implements the execution model | Lean: `agent_global_validity`, the isolation theorems |
+| T5 | Durable Refinement | store-backed concurrent execution keeps the atomic semantics | Lean, every size: `concurrent_refines`, `commit_is_evaluated`, `dispatch_at_most_once`; TLC: `DurableV24` refines `AbstractV24` |
+| T6 | Recovery Safety | failure and recovery preserve validity and the committed semantics | Lean, abstract store: `recovery_preserves_validity`, `stale_after_commit` |
+| T7 | Conditional Progress | under stated fairness and environment conditions, enabled operations progress | Lean: enabledness, idles, `completion_eventually_reflected`, `intent_eventually_dispatched`, `alternation_no_starvation` (weak fairness); TLC: liveness |
+| T8 | Expressiveness | message passing, dynamic spawn, request/response and async waiting are expressible without extra primitives | Lean: `request_response`, `dynamic_spawn`, `await`/`awaitAll` |
 
 The plan, the files and the acceptance criteria are in [`STATUS.md`](STATUS.md) §3.
 
@@ -510,7 +520,5 @@ The plan, the files and the acceptance criteria are in [`STATUS.md`](STATUS.md) 
 
 ## 15. Earlier versions
 
-- **v2.1** (`786d614`) was proved in Lean and model-checked with TLC.
-- **v2.2** strengthened its contracts: observation integrity, unique event ids, send-on-enqueue, native input. The
-  Lean proofs for its agent layer and part of its system layer were redone, but not committed. They are kept until
-  v2.4's proofs replace them.
+v2.1–v2.3 and their proofs and model checks were removed from the tree; they are in the git history (v2.1 is
+`786d614`). Only v2.4 is specified and verified here.

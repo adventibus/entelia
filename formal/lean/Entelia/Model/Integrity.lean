@@ -23,7 +23,7 @@ variable {V : Type} {σ σ' : Sys V}
 theorem causal_step (h : Inv σ) (hc : Causal σ) (hs : Step σ σ') : Causal σ' := by
   cases hs with
   | join n _ => exact causal_join hc n
-  | spawn p k hp => exact causal_spawn h hc k hp
+  | spawn p k a hp => exact causal_spawn h hc k a hp
   | ask p t body _ _ _ => exact causal_ask hc body
   | askFail p t hp _ _ => exact causal_fail h hc (receives_of_active hp)
   | send p t k body r _ _ _ _ =>
@@ -91,7 +91,7 @@ theorem res_step (h : Inv σ) (hc : Causal σ) (hs : Step σ σ') {u : IxId} (hu
     intro w hw e; subst e; rw [hw] at hu; cases hu
   cases hs with
   | join n _ => rfl
-  | spawn p k _ => unfold Sys.doSpawn; simp [Sys.addOut_eq, modBox_res]
+  | spawn p k a _ => unfold Sys.doSpawn; simp [Sys.addOut_eq, modBox_res]
   | ask p t body _ _ _ => unfold Sys.doAsk; simp [Sys.addOut_eq, Sys.enq_eq, modBox_res]
   | askFail p t _ _ _ | sendFail p t r _ _ _ | forwardFail p u t b _ _ _ _ _ =>
     unfold Sys.doFail
@@ -145,7 +145,7 @@ theorem outcome_immutable {σ₀ : Sys V} (h0 : Reach Sys.init σ₀) (h1 : Reac
 /-- **A consumed result is the resolved one.** The value a computation consumes is the one its EventRef was resolved
     with, and that record stays fixed afterwards. -/
 theorem consumed_is_resolved (hr : Reach Sys.init σ) {p : Principal} {u : IxId} {o : Outcome} {v : Option V}
-    {b : Box V} (hb : σ.box p = some b) (hx : (u, PStat.ready o v) ∈ b.pout) :
+    {b : Box V} (hb : σ.box p = some b) (hx : (u, EStat.ready o v) ∈ b.pout) :
     σ.res u = some (o, v) ∧ (σ.doConsume p u).res u = some (o, v) := by
   have g := global_validity_full hr
   have hown : u.owner = p := (g.inv.wf p b hb).owner _ hx

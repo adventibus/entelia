@@ -2,6 +2,7 @@
    agent and a native worker, and refusals. `#guard` fails the build. Not a module, so `#guard` can evaluate. -/
 import Entelia.Model.Durability
 import Entelia.Model.Progress
+import Entelia.Model.Liveness
 
 namespace Entelia.ModelChecks
 open Entelia.Model
@@ -18,7 +19,7 @@ def pinOf (σ : S) (p : Principal) : List IxId :=
   | some b => b.pin
   | none => []
 
-def poutOf (σ : S) (p : Principal) : List (IxId × PStat Nat) :=
+def poutOf (σ : S) (p : Principal) : List (IxId × EStat Nat) :=
   match σ.box p with
   | some b => b.pout
   | none => []
@@ -40,13 +41,13 @@ def W : Principal := .exec wk
 def s0 : S := Sys.init
 def s1 : S := { s0 with node := upd s0.node usr (some ⟨Box.empty, none⟩) }   -- join
 #guard s1.active usr
-def s2 : S := s1.doSpawn usr .agent                                    -- the user creates the agent
+def s2 : S := s1.doSpawn usr .agent none                                    -- the user creates the agent
 #guard s2.execs == [ag]
 #guard (s2.xi ag).map (·.holdsOwn) == some true
 #guard poutOf s2 usr == [(⟨usr, 0⟩, .live none)]
 #guard ag.creation == ⟨usr, 0⟩
 #guard s2.active A
-def s3 : S := s2.doSpawn A .native                                     -- the agent creates a worker
+def s3 : S := s2.doSpawn A .native none                                     -- the agent creates a worker
 #guard s3.execs == [ag, wk]
 #guard wk.parent == A
 #guard s3.can W A .msg                                                 -- the worker may message its requester
@@ -109,8 +110,8 @@ def s14a : S := s13.doReflect usr (firstEv s13 usr) ⟨usr, 0⟩ .ok
 
 theorem run_reachable : Reach Sys.init s14 := by
   have r1 : Reach Sys.init s1 := Reach.tail (Reach.refl _) (Step.join s0 0 rfl)
-  have r2 : Reach Sys.init s2 := Reach.tail r1 (Step.spawn s1 usr .agent rfl)
-  have r3 : Reach Sys.init s3 := Reach.tail r2 (Step.spawn s2 A .native rfl)
+  have r2 : Reach Sys.init s2 := Reach.tail r1 (Step.spawn s1 usr .agent none rfl)
+  have r3 : Reach Sys.init s3 := Reach.tail r2 (Step.spawn s2 A .native none rfl)
   have r4 : Reach Sys.init s4 := Reach.tail r3 (Step.ask s3 W A (some 7) rfl rfl rfl)
   have r5 : Reach Sys.init s5 := Reach.tail r4 (Step.admit s4 A e4 (bx s4 A) rfl rfl (by decide) rfl)
   have r6 : Reach Sys.init s6 := Reach.tail r5 (Step.resolve s5 A q .ok (some 42) (bx s5 A) rfl rfl (by decide))
@@ -139,8 +140,8 @@ theorem run_globalInv : GlobalInv s14 := global_validity_full run_reachable
 /-- KILL is reachable too: the user kills the agent while the worker's question is queued. -/
 theorem kill_reachable : Reach Sys.init k1 := by
   have r1 : Reach Sys.init s1 := Reach.tail (Reach.refl _) (Step.join s0 0 rfl)
-  have r2 : Reach Sys.init s2 := Reach.tail r1 (Step.spawn s1 usr .agent rfl)
-  have r3 : Reach Sys.init s3 := Reach.tail r2 (Step.spawn s2 A .native rfl)
+  have r2 : Reach Sys.init s2 := Reach.tail r1 (Step.spawn s1 usr .agent none rfl)
+  have r3 : Reach Sys.init s3 := Reach.tail r2 (Step.spawn s2 A .native none rfl)
   have r4 : Reach Sys.init s4 := Reach.tail r3 (Step.ask s3 W A (some 7) rfl rfl rfl)
   exact Reach.tail r4 (Step.kill s4 usr ag rfl rfl rfl)
 
@@ -162,7 +163,7 @@ def isCtl (e : Event Nat) : Bool := match e.kind with | .control _ => true | _ =
 def w2 : ExecId := ⟨0, [0, 1]⟩
 def W2 : Principal := .exec w2
 
-def h1 : S := s3.doSpawn A .native                                     -- a second worker
+def h1 : S := s3.doSpawn A .native none                                     -- a second worker
 #guard h1.execs == [ag, wk, w2]
 def h2 : S := h1.closeSubtree w2 .ok                                   -- which ends at once
 #guard !h2.receives W2 && h2.can A W2 .msg                             -- the agent may still address it
@@ -184,7 +185,7 @@ def f1 : S := g8.doFail A                                              -- ask W2
 def f2 : S := f1.doFail A                                              -- control W2 (sendFail)
 def f3 : S := f2.doFail A                                              -- forward q2 to W2 (forwardFail): q2 stays
 #guard pinOf f3 A == [q2]
-#guard ((poutOf f3 A).filter (fun x => x.2 == PStat.ready .failed none)).length == 3
+#guard ((poutOf f3 A).filter (fun x => x.2 == EStat.ready .failed none)).length == 3
 def g9 : S := f3.doForward A q2 usr                                    -- the agent forwards it back to the user
 def g10 : S := g9.doResolveQ usr (pick g9 usr isMsg) q2 .ok            -- the engine resolves it from the queue
 #guard (inboxOf g10 W).any (fun e => e.id == .comp q2)
@@ -198,9 +199,9 @@ def g13 : S := g12.doControl wk nW iW (pick g12 W isCtl) .stopped
 
 theorem run2_reachable : Reach Sys.init g13 := by
   have r1 : Reach Sys.init s1 := Reach.tail (Reach.refl _) (Step.join s0 0 rfl)
-  have r2 : Reach Sys.init s2 := Reach.tail r1 (Step.spawn s1 usr .agent rfl)
-  have r3 : Reach Sys.init s3 := Reach.tail r2 (Step.spawn s2 A .native rfl)
-  have r4 : Reach Sys.init h1 := Reach.tail r3 (Step.spawn s3 A .native rfl)
+  have r2 : Reach Sys.init s2 := Reach.tail r1 (Step.spawn s1 usr .agent none rfl)
+  have r3 : Reach Sys.init s3 := Reach.tail r2 (Step.spawn s2 A .native none rfl)
+  have r4 : Reach Sys.init h1 := Reach.tail r3 (Step.spawn s3 A .native none rfl)
   have r5 : Reach Sys.init h2 := Reach.tail r4 (Step.nativeEnd h1 w2 ⟨.native, .active, true⟩ .ok rfl rfl rfl)
   have r6 : Reach Sys.init g1 := Reach.tail r5 (Step.grant h2 A W usr .msg rfl rfl)
   have r7 : Reach Sys.init g2 := Reach.tail r6 (Step.send g1 W A .message (some 1) .msg (Or.inl ⟨rfl, rfl⟩) rfl rfl rfl)
@@ -235,6 +236,13 @@ theorem run2_globalInv : GlobalInv g13 := global_validity_full run2_reachable
   The engine handles every business message on the handling subgraph: `h_e` sets D to 2, `t_H` counts D down to 0
   (measure D), and Return restores S. -/
 
+theorem notAgent_user (σ : S) (n : Nat) : NotAgent σ (.user n) := fun _ h => by cases h
+
+theorem notAgent_of_xi {σ : S} {x : ExecId} {i : XInfo} (hi : σ.xi x = some i) (hk : i.kind = .native) :
+    NotAgent σ (.exec x) := by
+  rintro y hy ⟨j, hj, hjk⟩
+  cases hy; rw [hi] at hj; cases hj; rw [hk] at hjk; cases hjk
+
 def tH0 (c : Ctx Nat Nat) : Option (Ctx Nat Nat × List (Req Nat)) :=
   if c.d > 0 then some (⟨c.s, c.d - 1⟩, []) else none
 
@@ -245,72 +253,243 @@ theorem tH0_dec (c c' : Ctx Nat Nat) (rs : List (Req Nat)) (h : tH0 c = some (c'
 
 def prog : Program Nat Nat Nat where
   init := ⟨0, 0⟩
-  t := fun c => if c.s = 0 then (⟨1, c.d⟩, [.spawn .native]) else (c, [])
+  t := fun v => if v.ctx.s = 0 then (⟨1, v.ctx.d⟩, [.spawn .native none]) else (v.ctx, [])
   Rt := fun a b => b = a + 1
   Rh := fun _ _ => False
   declared := fun _ => false
-  h := fun _ c => c
+  accepts := fun _ _ => false
+  h := fun _ v => v.ctx
   engineHandled := fun e => e.kind == .message
-  hE := fun _ c => ⟨c.s, 2⟩
+  hE := fun _ v => ⟨v.ctx.s, 2⟩
   tH := tH0
   μ := fun c => c.d
   dec := tH0_dec
 
-def a0 : AState Nat Nat Nat := AState.init
-def a1 : AState Nat Nat Nat := ⟨s1, a0.ctx⟩                             -- the user joins
-def a2 : AState Nat Nat Nat := ⟨s2, a0.ctx⟩                             -- and creates the agent
-def a3 : AState Nat Nat Nat := ⟨s2, upd a0.ctx ag (some prog.init)⟩     -- which gets its initial context
-def a4 : AState Nat Nat Nat := ⟨s3, upd a3.ctx ag (some ⟨1, 0⟩)⟩        -- its transition commits: S 0 → 1, one worker
-def a5 : AState Nat Nat Nat := ⟨s4, a4.ctx⟩                             -- the worker asks the agent
-def a6 : AState Nat Nat Nat := ⟨s5, upd a4.ctx ag (some (prog.Phi e4 ⟨1, 0⟩).1)⟩   -- the engine handles it
-#guard (prog.Phi e4 ⟨1, 0⟩).1.s == 1 && (prog.Phi e4 ⟨1, 0⟩).1.d == 0 && (prog.Phi e4 ⟨1, 0⟩).2.isEmpty
-#guard (prog.runH (prog.hE e4 ⟨1, 0⟩)).2.2 == 2                         -- two handling steps, then Return
-
-theorem prog_phi_nil (e : Event Nat) (c : Ctx Nat Nat) : (prog.Phi e c).2 = [] :=
+theorem prog_phi_nil (e : Event Nat) (v : View Nat Nat Nat) : (prog.Phi e v).2 = [] :=
   prog.runH_reqs_nil (fun c c' rs h => by
     show rs = []; unfold prog tH0 at h; simp only at h; split at h
     · cases h; rfl
     · cases h) _
 
+abbrev AS := AState Nat Nat Nat
+def a0 : AS := AState.init
+def a1 : AS := ⟨s1, a0.ctx, a0.rev⟩                                     -- the user joins (a protocol step)
+def a2 : AS := ⟨s2, a0.ctx, a0.rev⟩                                     -- and creates the agent (its own request)
+def a3 : AS := ⟨s2, upd a0.ctx ag (some prog.init), a0.rev⟩             -- which gets its initial context
+def v3 : View Nat Nat Nat := ⟨ag, .active, prog.init, [], [], 0⟩        -- what its transition sees
+def a4 : AS := ⟨s3, upd a3.ctx ag (some (prog.t v3).1), upd a3.rev ag (a3.rev ag + 1)⟩   -- it commits
+def a5 : AS := ⟨s4, a4.ctx, a4.rev⟩                                     -- the worker asks the agent
+def v5 : View Nat Nat Nat := ⟨ag, .active, ⟨1, 0⟩, [], [(⟨A, 0⟩, .live none)], 1⟩
+def a6 : AS := ⟨s5, upd a5.ctx ag (some (prog.Phi e4 v5).1), a5.rev⟩    -- the engine handles the question
+#guard (prog.Phi e4 v5).1.s == 1 && (prog.Phi e4 v5).1.d == 0 && (prog.Phi e4 v5).2.isEmpty
+#guard (prog.runH (prog.hE e4 v5)).2.2 == 2                             -- two handling steps, then Return
+
+theorem a3_view : a3.view ag = some v3 := rfl
+theorem v3_not_rest : ¬ prog.Rest v3 := by
+  intro h; have := congrArg (·.2) h; simp [prog, v3] at this
+theorem commit_a4 : Commit prog ag a3 a4 :=
+  Commit.mk a3 v3 s3 ⟨_, rfl, rfl⟩ rfl a3_view v3_not_rest (Or.inr rfl) rfl
+
 theorem agent_run : AReach prog AState.init a6 := by
-  have r1 : AReach prog a0 a1 := AReach.tail (AReach.refl _) (AgentStep.world a0 s1 (Step.join s0 0 rfl))
-  have r2 : AReach prog a0 a2 := AReach.tail r1 (AgentStep.world a1 s2 (Step.spawn s1 usr .agent rfl))
-  have r3 : AReach prog a0 a3 := AReach.tail r2 (AgentStep.start a2 ag ⟨_, rfl, rfl⟩ rfl)
-  have r4 : AReach prog a0 a4 :=
-    AReach.tail r3 (AgentStep.commit ag a3 a4 (Commit.mk a3 prog.init s3 ⟨_, rfl, rfl⟩ rfl rfl (Or.inr rfl) rfl))
-  have r5 : AReach prog a0 a5 := AReach.tail r4 (AgentStep.world a4 s4 (Step.ask s3 W A (some 7) rfl rfl rfl))
-  exact AReach.tail r5 (AgentStep.engineHandle a5 ag ⟨1, 0⟩ e4 (bx s4 A) s5 ⟨_, rfl, rfl⟩ rfl rfl rfl rfl (by decide)
-    rfl (by rw [prog_phi_nil]; intro r hr; cases hr) (by rw [prog_phi_nil]; rfl))
+  have r1 : AReach prog a0 a1 :=
+    AReach.tail (AReach.refl _) (AgentStep.internal _ _ (Internal.proto a0 s1 (ProtoStep.join s0 0 rfl)))
+  have r2 : AReach prog a0 a2 :=
+    AReach.tail r1 (AgentStep.actor a1 usr 0 s2 ⟨(notAgent_user _ 0), rfl, ActorStep.spawn s1 .agent none rfl⟩)
+  have r3 : AReach prog a0 a3 := AReach.tail r2 (AgentStep.internal _ _ (Internal.start a2 ag ⟨_, rfl, rfl⟩ rfl))
+  have r4 : AReach prog a0 a4 := AReach.tail r3 (AgentStep.internal _ _ (Internal.commit ag a3 a4 commit_a4))
+  have r5 : AReach prog a0 a5 :=
+    AReach.tail r4 (AgentStep.actor a4 W 0 s4 ⟨(notAgent_of_xi (i := ⟨.native, .active, true⟩) rfl rfl), rfl, ActorStep.ask s3 A (some 7) rfl rfl rfl⟩)
+  exact AReach.tail r5 (AgentStep.internal _ _ (Internal.engineHandle ag a5 a6
+    (EngineHandle.mk a5 v5 e4 (bx s4 A) s5 ⟨_, rfl, rfl⟩ rfl rfl rfl rfl rfl (by decide) rfl
+      (by rw [prog_phi_nil]; intro r hr; cases hr) (by rw [prog_phi_nil]; rfl))))
 
 /-- The agent run projects to a valid execution state (T4 → T1 on a concrete program). -/
 theorem agent_run_valid : GlobalInv a6.α := agent_global_validity agent_run
 
-/-- After its commit the agent rests: its transition is a fixpoint. -/
-theorem agent_rests : prog.Rest ⟨1, 0⟩ := rfl
+/-- After its commit the agent rests: its transition is a fixpoint, and no commit is enabled. -/
+theorem agent_rests : prog.Rest v5 := rfl
+
+/-! ## Non-vacuity of asynchronous resume: request → rest → completion → reflect → resume → consume
+
+  An agent asks the user a question and waits. While its EffectRef is Live, its transition rests. The user answers
+  (42); the engine reflects the completion, so the agent's view shows a Ready result; the transition resumes on it,
+  reads the value into D and consumes the result, in one commit. -/
+
+/-- The first Ready result with outcome Ok in a reference space. -/
+def readyOk (l : List (IxId × EStat Nat)) : Option (IxId × Option Nat) :=
+  l.findSome? (fun y => match y.2 with | .ready .ok w => some (y.1, w) | _ => none)
+
+def prog2 : Program Nat Nat (Option Nat) where
+  init := ⟨0, none⟩
+  t := fun v =>
+    if v.ctx.s = 0 then (⟨1, none⟩, [.ask usr (some 7)])
+    else if v.ctx.s = 1 then
+      match readyOk v.pout with
+      | some (u, w) => (⟨2, w⟩, [.consume u])
+      | none => (v.ctx, [])
+    else (v.ctx, [])
+  Rt := fun a b => b = a + 1
+  Rh := fun _ _ => False
+  declared := fun _ => false
+  accepts := fun _ _ => false
+  h := fun _ v => v.ctx
+  engineHandled := fun _ => false
+  hE := fun _ v => v.ctx
+  tH := fun _ => none
+  μ := fun _ => 0
+  dec := fun _ _ _ h => by cases h
+
+abbrev BS := AState Nat Nat (Option Nat)
+def u0 : IxId := ⟨A, 0⟩                                                  -- the agent's question
+def b3 : BS := ⟨s2, upd (fun _ => none) ag (some prog2.init), fun _ => 0⟩  -- the agent has its initial context
+def w3 : View Nat Nat (Option Nat) := ⟨ag, .active, prog2.init, [], [], 0⟩
+def c4 : S := s2.doAsk A usr (some 7)
+def b4 : BS := ⟨c4, upd b3.ctx ag (some (prog2.t w3).1), upd b3.rev ag (b3.rev ag + 1)⟩  -- it asks the user
+def w4 : View Nat Nat (Option Nat) := ⟨ag, .active, ⟨1, none⟩, [], [(u0, .live none)], 1⟩
+def eq4 : Event Nat := pick c4 usr isMsg
+def c5 : S := c4.doAdmit usr eq4                                         -- the user takes the question in
+def c6 : S := c5.doResolve usr u0 .ok (some 42)                          -- and answers 42
+def ec6 : Event Nat := pick c6 A isComp
+def c7 : S := c6.doReflect A ec6 u0 .ok                                  -- the engine reflects the completion
+def b7 : BS := ⟨c7, b4.ctx, b4.rev⟩
+def w7 : View Nat Nat (Option Nat) := ⟨ag, .active, ⟨1, none⟩, [], [(u0, .ready .ok (some 42))], 1⟩
+def c8 : S := c7.doConsume A u0
+def b8 : BS := ⟨c8, upd b7.ctx ag (some (prog2.t w7).1), upd b7.rev ag (b7.rev ag + 1)⟩  -- it resumes and consumes
+#guard (inboxOf c6 A).map (·.id) == [.comp u0]
+#guard poutOf c7 A == [(u0, .ready .ok (some 42))]
+#guard poutOf c8 A == [] && c8.fin.contains u0
+
+theorem b4_view : b4.view ag = some w4 := rfl
+theorem b7_view : b7.view ag = some w7 := rfl
+
+/-- **While the request is open, the agent rests.** -/
+theorem async_rests_while_waiting : prog2.Rest w4 := rfl
+
+/-- **Once the result is reflected, the transition resumes on it**: the view now shows the Ready result, and the
+    transition reads the value into D and consumes the result. -/
+theorem async_resumes : prog2.t w7 = (⟨2, some 42⟩, [.consume u0]) := rfl
+
+theorem async_run : AReach prog2 AState.init b8 := by
+  have r1 : AReach prog2 AState.init ⟨s1, fun _ => none, fun _ => 0⟩ :=
+    AReach.tail (AReach.refl _) (AgentStep.internal _ _ (Internal.proto _ s1 (ProtoStep.join s0 0 rfl)))
+  have r2 : AReach prog2 AState.init ⟨s2, fun _ => none, fun _ => 0⟩ :=
+    AReach.tail r1 (AgentStep.actor _ usr 0 s2 ⟨(notAgent_user _ 0), rfl, ActorStep.spawn s1 .agent none rfl⟩)
+  have r3 : AReach prog2 AState.init b3 :=
+    AReach.tail r2 (AgentStep.internal _ _ (Internal.start _ ag ⟨_, rfl, rfl⟩ rfl))
+  have r4 : AReach prog2 AState.init b4 :=
+    AReach.tail r3 (AgentStep.internal _ _ (Internal.commit ag b3 b4
+      (Commit.mk b3 w3 c4 ⟨_, rfl, rfl⟩ rfl rfl (by intro h; have := congrArg (·.2) h; simp [prog2, w3] at this)
+        (Or.inr rfl) rfl)))
+  have r5 : AReach prog2 AState.init ⟨c5, b4.ctx, b4.rev⟩ :=
+    AReach.tail r4 (AgentStep.intake b4 usr eq4 (bx c4 usr) (notAgent_user _ 0) rfl rfl (by decide) rfl)
+  have r6 : AReach prog2 AState.init ⟨c6, b4.ctx, b4.rev⟩ :=
+    AReach.tail r5 (AgentStep.actor _ usr 1 c6 ⟨(notAgent_user _ 0), rfl, ActorStep.resolve c5 u0 .ok (some 42) (bx c5 usr) rfl rfl (by decide)⟩)
+  have r7 : AReach prog2 AState.init b7 :=
+    AReach.tail r6 (AgentStep.internal _ _ (Internal.proto _ c7
+      (ProtoStep.reflect c6 A ec6 u0 .ok (bx c6 A) rfl rfl (by decide) rfl rfl rfl)))
+  exact AReach.tail r7 (AgentStep.internal _ _ (Internal.commit ag b7 b8
+    (Commit.mk b7 w7 c8 ⟨_, rfl, rfl⟩ rfl b7_view (by intro h; have := congrArg (·.2) h; simp [prog2, w7, readyOk] at this)
+      (Or.inr rfl) rfl)))
+
+/-- The asynchronous run is valid, and the agent ends with the answer in its data. -/
+theorem async_run_valid : GlobalInv b8.α ∧ b8.ctx ag = some ⟨2, some 42⟩ := ⟨agent_global_validity async_run, rfl⟩
 
 /-! ## Non-vacuity of recovery: a crash between evaluation and commit
 
-  The store commits up to `a3` (the agent has its initial context). The agent's transition is evaluated, the runtime
-  crashes, recovers, re-evaluates and commits: the store ends at `a4`, the same state as without the crash. -/
+  The store commits up to `a3`. The agent's transition is evaluated, the runtime crashes, recovers, re-evaluates and
+  commits: the store ends at `a4`, the same state as without the crash. -/
 
 def rt3 : Runtime Nat Nat Nat := ⟨a3, none⟩
-def pd : Pending Nat Nat Nat := ⟨ag, prog.init, prog.t prog.init⟩
+def pd : Pending Nat Nat Nat := ⟨ag, 0, v3, prog.t v3⟩
 def rtE : Runtime Nat Nat Nat := ⟨a3, some pd⟩
-
-theorem commit_a4 : Commit prog ag a3 a4 := Commit.mk a3 prog.init s3 ⟨_, rfl, rfl⟩ rfl rfl (Or.inr rfl) rfl
 
 theorem crash_run : RReach prog Runtime.init ⟨a4, none⟩ := by
   have r1 : RReach prog Runtime.init ⟨a1, none⟩ :=
-    RReach.tail (RReach.refl _) (RStep.atomic _ a1 (AgentStep.world a0 s1 (Step.join s0 0 rfl)))
+    RReach.tail (RReach.refl _) (RStep.atomic _ a1 (AgentStep.internal _ _ (Internal.proto a0 s1 (ProtoStep.join s0 0 rfl))))
   have r2 : RReach prog Runtime.init ⟨a2, none⟩ :=
-    RReach.tail r1 (RStep.atomic _ a2 (AgentStep.world a1 s2 (Step.spawn s1 usr .agent rfl)))
-  have r3 : RReach prog Runtime.init rt3 := RReach.tail r2 (RStep.atomic _ a3 (AgentStep.start a2 ag ⟨_, rfl, rfl⟩ rfl))
-  have r4 : RReach prog Runtime.init rtE := RReach.tail r3 (RStep.eval rt3 ag prog.init rfl)     -- evaluate
-  have r5 : RReach prog Runtime.init rtE.crash := RReach.tail r4 (RStep.crash rtE)               -- crash
-  have r6 : RReach prog Runtime.init rtE := RReach.tail r5 (RStep.eval rtE.crash ag prog.init rfl)  -- re-evaluate
-  exact RReach.tail r6 (RStep.commit rtE pd a4 rfl rfl commit_a4)                               -- commit
+    RReach.tail r1 (RStep.atomic _ a2 (AgentStep.actor a1 usr 0 s2 ⟨(notAgent_user _ 0), rfl, ActorStep.spawn s1 .agent none rfl⟩))
+  have r3 : RReach prog Runtime.init rt3 :=
+    RReach.tail r2 (RStep.atomic _ a3 (AgentStep.internal _ _ (Internal.start a2 ag ⟨_, rfl, rfl⟩ rfl)))
+  have r4 : RReach prog Runtime.init rtE := RReach.tail r3 (RStep.eval rt3 ag v3 a3_view)       -- evaluate
+  have r5 : RReach prog Runtime.init rtE.crash := RReach.tail r4 (RStep.crash rtE)              -- crash
+  have r6 : RReach prog Runtime.init rtE := RReach.tail r5 (RStep.eval rtE.crash ag v3 a3_view)  -- re-evaluate
+  exact RReach.tail r6 (RStep.commit rtE pd a4 rfl ⟨rfl, a3_view, commit_a4⟩)                    -- commit
 
 /-- The store after the crash run holds exactly the state of the crash-free run, and it is valid. -/
 theorem crash_run_valid : GlobalInv (Runtime.π ⟨a4, none⟩ : AState Nat Nat Nat).α := recovery_preserves_validity crash_run
+
+/-- After the commit, the old proposal is stale for ever, although re-evaluating would give the same proposal. -/
+theorem crash_run_no_duplicate : ∀ a', ¬ CommitsPending prog a4 pd a' :=
+  stale_after_commit commit_a4 (AReach.refl _) rfl (Nat.le_refl _)
+
+/-! ## Non-vacuity of the concurrent engine (T5)
+
+  The store commits up to `a3`. Worker 0 takes the lease and evaluates the agent's transition, then crashes. Worker 1
+  takes the lease (a new epoch), evaluates again and commits by compare-and-swap; the provider then executes the new
+  native worker's intent, once. In a second run a message arrives between evaluation and commit: the agent's view is
+  unchanged, so the evaluation still commits. In a third, the agent is killed in between: its view changed, so the
+  evaluation aborts. -/
+
+abbrev CS := CState Nat Nat Nat
+def cc0 : CS := CState.init
+def cc1 : CS := { cc0 with store := a1 }
+def cc2 : CS := { cc1 with store := a2 }
+def cc3 : CS := { cc2 with store := a3 }
+def cc4 : CS := { cc3 with lease := some (0, cc3.epoch + 1), epoch := cc3.epoch + 1, workers := upd cc3.workers 0 ⟨cc3.epoch + 1, none⟩ }
+def cc5 : CS := { cc4 with workers := upd cc4.workers 0 ⟨(cc4.workers 0).ep, some (ag, v3)⟩ }
+def cc6 : CS := { cc5 with workers := upd cc5.workers 0 ⟨(cc5.workers 0).ep, none⟩, lease := if (cc5.lease.map (·.1)) = some 0 then none else cc5.lease }
+def cc7 : CS := { cc6 with lease := some (1, cc6.epoch + 1), epoch := cc6.epoch + 1, workers := upd cc6.workers 1 ⟨cc6.epoch + 1, none⟩ }
+def cc8 : CS := { cc7 with workers := upd cc7.workers 1 ⟨(cc7.workers 1).ep, some (ag, v3)⟩ }
+def cc9 : CS := { cc8 with store := a4, workers := upd cc8.workers 1 ⟨(cc8.workers 1).ep, none⟩ }
+def cc10 : CS := { cc9 with exec := upd cc9.exec wk (cc9.exec wk + 1) }
+
+theorem cc3_reach : CReach prog CState.init cc3 :=
+  CReach.tail (CReach.tail (CReach.tail (CReach.refl _)
+    (CStep.store cc0 a1 (AgentStep.internal _ _ (Internal.proto a0 s1 (ProtoStep.join s0 0 rfl)))))
+    (CStep.store cc1 a2 (AgentStep.actor a1 usr 0 s2 ⟨notAgent_user _ 0, rfl, ActorStep.spawn s1 .agent none rfl⟩)))
+    (CStep.store cc2 a3 (AgentStep.internal _ _ (Internal.start a2 ag ⟨_, rfl, rfl⟩ rfl)))
+
+theorem cc5_reach : CReach prog CState.init cc5 :=
+  CReach.tail (CReach.tail cc3_reach (CStep.acquire cc3 0 rfl)) (CStep.begin cc4 0 ag v3 rfl rfl a3_view)
+
+theorem conc_run : CReach prog CState.init cc10 := by
+  have r6 : CReach prog CState.init cc6 := CReach.tail cc5_reach (CStep.crash cc5 0)           -- worker 0 crashes
+  have r7 : CReach prog CState.init cc7 := CReach.tail r6 (CStep.acquire cc6 1 rfl)
+  have r8 : CReach prog CState.init cc8 := CReach.tail r7 (CStep.begin cc7 1 ag v3 rfl rfl a3_view)
+  have r9 : CReach prog CState.init cc9 := CReach.tail r8
+    (CStep.commit cc8 cc9 1 ag v3 (CCommit.mk a4 rfl rfl a3_view commit_a4))
+  exact CReach.tail r9 (CStep.dispatch cc9 wk ⟨.native, .active, true⟩ rfl rfl rfl rfl)
+
+/-- The concurrent run is valid and safe, and the worker's intent ran once. -/
+theorem conc_run_valid : (GlobalInv cc10.store.α ∧ SafeRun Sys.init cc10.store.α) ∧ cc10.exec wk = 1 :=
+  ⟨concurrent_validity conc_run, rfl⟩
+
+/-- A message arrives between evaluation and commit: the view is unchanged, the evaluation still commits. -/
+def mA : AS := ⟨s2.doSend usr A .message (some 5), a3.ctx, a3.rev⟩
+def cm6 : CS := { cc5 with store := mA }
+def a4' : AS := ⟨mA.sys.doSpawn A .native none, upd mA.ctx ag (some (prog.t v3).1), upd mA.rev ag (mA.rev ag + 1)⟩
+def cm7 : CS := { cm6 with store := a4', workers := upd cm6.workers 0 ⟨(cm6.workers 0).ep, none⟩ }
+
+theorem mA_view : mA.view ag = some v3 := rfl
+
+theorem arrival_keeps_evaluation_run : CReach prog CState.init cm7 := by
+  have r6 : CReach prog CState.init cm6 := CReach.tail cc5_reach (CStep.store cc5 _ (AgentStep.actor a3 usr 1 _
+    ⟨notAgent_user _ 0, rfl, ActorStep.send s2 A .message (some 5) .msg (Or.inl ⟨rfl, rfl⟩) rfl rfl rfl⟩))
+  exact CReach.tail r6 (CStep.commit cm6 cm7 0 ag v3
+    (CCommit.mk a4' rfl rfl mA_view (Commit.mk mA v3 _ ⟨_, rfl, rfl⟩ rfl mA_view v3_not_rest (Or.inr rfl) rfl)))
+
+/-- The agent is killed between evaluation and commit: its view changed, so the evaluation aborts. -/
+def mK : AS := ⟨s2.closeSubtree ag .cancelled, a3.ctx, a3.rev⟩
+def ck6 : CS := { cc5 with store := mK }
+def ck7 : CS := { ck6 with workers := upd ck6.workers 0 ⟨(ck6.workers 0).ep, none⟩ }
+
+theorem mK_view_changed : mK.view ag ≠ some v3 := by
+  intro h; have := congrArg (Option.map (·.life)) h; simp [AState.view, mK, Sys.view, v3] at this
+  revert this; decide
+
+theorem stale_abort_run : CReach prog CState.init ck7 := by
+  have r6 : CReach prog CState.init ck6 := CReach.tail cc5_reach (CStep.store cc5 _ (AgentStep.actor a3 usr 1 _
+    ⟨notAgent_user _ 0, rfl, ActorStep.kill s2 ag rfl rfl rfl⟩))
+  exact CReach.tail r6 (CStep.abort ck6 0 ag v3 rfl (Or.inr mK_view_changed))
 
 end Entelia.ModelChecks

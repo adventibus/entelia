@@ -1,6 +1,0 @@
-spec Scheduling.tla
-check INVARIANTS TypeOK
-check PROPERTIES FlowProgresses EventsHandled
-reach BothRunnable | k=3
-run k=1 | K=1
-run k=3 | K=3

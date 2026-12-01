@@ -73,7 +73,7 @@ theorem Live_enq (t : Principal) (e : Event V) (u : IxId) : Live (σ.enq t e) u 
 
 /-! ### Requested interactions (`P_out`) -/
 
-theorem At_addOut (p : Principal) (w : IxId) (s : PStat V) (u : IxId) (L : Loc) :
+theorem At_addOut (p : Principal) (w : IxId) (s : EStat V) (u : IxId) (L : Loc) :
     At (σ.addOut p w s) u L ↔ At σ u L ∨
       ((σ.box p).isSome ∧ L = .ready ∧ u = w ∧ u.owner = p ∧ s.isReady = true) := by
   cases L with
@@ -86,15 +86,15 @@ theorem At_addOut (p : Principal) (w : IxId) (s : PStat V) (u : IxId) (L : Loc) 
   | ready =>
     simp only [At, Sys.addOut_eq, Sys.box_modBox]
     by_cases h : u.owner = p
-    · subst h; cases hb : σ.box u.owner <;> cases s <;> simp [PStat.isReady] <;> grind
+    · subst h; cases hb : σ.box u.owner <;> cases s <;> simp [EStat.isReady] <;> grind
     · simp [h]
   | fin => simp [At, Sys.addOut_eq]
 
-theorem Live_addOut (p : Principal) (w : IxId) (s : PStat V) (u : IxId) :
+theorem Live_addOut (p : Principal) (w : IxId) (s : EStat V) (u : IxId) :
     Live (σ.addOut p w s) u ↔ Live σ u ∨ ((σ.box p).isSome ∧ u = w ∧ u.owner = p ∧ s.isLive = true) := by
   simp only [Live, Sys.addOut_eq, Sys.box_modBox]
   by_cases h : u.owner = p
-  · subst h; cases hb : σ.box u.owner <;> cases s <;> simp [PStat.isLive] <;> grind
+  · subst h; cases hb : σ.box u.owner <;> cases s <;> simp [EStat.isLive] <;> grind
   · simp [h]
 
 /-! ### Basic consequences of the invariant -/
@@ -108,7 +108,7 @@ theorem Inv.unborn_live (h : Inv σ) {u : IxId} (hu : ¬ Born σ u) : ¬ Live σ
   exact h.unborn hu L hL
 
 /-- Every EffectRef names a created interaction. -/
-theorem Inv.pout_born (h : Inv σ) {p : Principal} {b : Box V} (hb : σ.box p = some b) {x : IxId × PStat V}
+theorem Inv.pout_born (h : Inv σ) {p : Principal} {b : Box V} (hb : σ.box p = some b) {x : IxId × EStat V}
     (hx : x ∈ b.pout) : Born σ x.1 := by
   have ho := (h.wf p b hb).owner x hx
   obtain ⟨w, s⟩ := x
@@ -176,11 +176,11 @@ theorem Sys.modBox_comp (σ : Sys V) (p : Principal) (f g : Box V → Box V) :
 def takeF (e : Event V) (b : Box V) : Box V := { b with inbox := b.take e }
 def pinAddF (l : List IxId) (b : Box V) : Box V := { b with pin := b.pin ++ l }
 def pinEraseF (u : IxId) (b : Box V) : Box V := { b with pin := b.pin.erase u }
-def poutSetF (u : IxId) (s : PStat V) (b : Box V) : Box V :=
+def poutSetF (u : IxId) (s : EStat V) (b : Box V) : Box V :=
   { b with pout := b.pout.map (fun x => if x.1 = u then (u, s) else x) }
 def poutDropF (u : IxId) (b : Box V) : Box V := { b with pout := b.pout.filter (fun x => x.1 != u) }
 
-theorem pair_unique {l : List (IxId × PStat V)} (hn : (l.map (·.1)).Nodup) {u : IxId} {a c : PStat V}
+theorem pair_unique {l : List (IxId × EStat V)} (hn : (l.map (·.1)).Nodup) {u : IxId} {a c : EStat V}
     (ha : (u, a) ∈ l) (hc : (u, c) ∈ l) : a = c := by
   induction l with
   | nil => cases ha
@@ -192,7 +192,7 @@ theorem pair_unique {l : List (IxId × PStat V)} (hn : (l.map (·.1)).Nodup) {u 
     · exfalso; exact hn.1 ⟨(u, a), ha, by rw [← hc]⟩
     · exact ih hn.2 ha hc
 
-theorem mem_poutSet {b : Box V} {u w : IxId} {s t : PStat V} :
+theorem mem_poutSet {b : Box V} {u w : IxId} {s t : EStat V} :
     (w, t) ∈ (poutSetF u s b).pout ↔ (w ≠ u ∧ (w, t) ∈ b.pout) ∨ (w = u ∧ t = s ∧ ∃ t0, (u, t0) ∈ b.pout) := by
   simp only [poutSetF, List.mem_map]
   constructor
@@ -267,7 +267,7 @@ theorem Live_pinErase (p : Principal) (u w : IxId) : Live (σ.modBox p (pinErase
   simp only [Live, Sys.box_modBox]; by_cases h : w.owner = p <;> cases hb : σ.box p <;> simp_all [pinEraseF]
 
 /-- Setting the status of a live EffectRef. -/
-theorem At_poutSet (p : Principal) (u : IxId) (s : PStat V) (hp : u.owner = p)
+theorem At_poutSet (p : Principal) (u : IxId) (s : EStat V) (hp : u.owner = p)
     (hnd : ∀ b, σ.box p = some b → (b.pout.map (·.1)).Nodup) (hu : Live σ u) (w : IxId) (L : Loc) :
     At (σ.modBox p (poutSetF u s)) w L ↔
       (At σ w L ∧ ¬ (w = u ∧ L = .ready)) ∨ (w = u ∧ L = .ready ∧ s.isReady = true) := by
@@ -284,17 +284,17 @@ theorem At_poutSet (p : Principal) (u : IxId) (s : PStat V) (hp : u.owner = p)
     by_cases h : w.owner = p
     · rw [if_pos h, h, hb0]
       simp only [Option.map_some, Option.some.injEq, exists_eq_left', mem_poutSet]
-      have hno : ∀ o v, (u, PStat.ready o v) ∉ b0.pout := fun o v hm => by
+      have hno : ∀ o v, (u, EStat.ready o v) ∉ b0.pout := fun o v hm => by
         have := pair_unique hn hx0 hm; cases this
       cases s with
-      | live d => simp [PStat.isReady, mem_poutSet]; grind
-      | ready o v => simp [PStat.isReady, mem_poutSet]; grind
+      | live d => simp [EStat.isReady, mem_poutSet]; grind
+      | ready o v => simp [EStat.isReady, mem_poutSet]; grind
     · rw [if_neg h]
       have : w ≠ u := fun e => h (e ▸ hp)
       simp [this]
   | fin => simp [At, poutSetF]
 
-theorem Live_poutSet (p : Principal) (u : IxId) (s : PStat V) (hp : u.owner = p) (hu : Live σ u) (w : IxId) :
+theorem Live_poutSet (p : Principal) (u : IxId) (s : EStat V) (hp : u.owner = p) (hu : Live σ u) (w : IxId) :
     Live (σ.modBox p (poutSetF u s)) w ↔ (Live σ w ∧ w ≠ u) ∨ (w = u ∧ s.isLive = true) := by
   obtain ⟨b0, d0, hb0, hx0⟩ := hu
   rw [hp] at hb0
@@ -303,8 +303,8 @@ theorem Live_poutSet (p : Principal) (u : IxId) (s : PStat V) (hp : u.owner = p)
   · rw [if_pos h, h, hb0]
     simp only [Option.map_some, Option.some.injEq, exists_eq_left', mem_poutSet]
     cases s with
-    | live d => simp [PStat.isLive, mem_poutSet]; grind
-    | ready o v => simp [PStat.isLive, mem_poutSet]; grind
+    | live d => simp [EStat.isLive, mem_poutSet]; grind
+    | ready o v => simp [EStat.isLive, mem_poutSet]; grind
   · rw [if_neg h]
     have : w ≠ u := fun e => h (e ▸ hp)
     simp [this]

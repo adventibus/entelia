@@ -102,16 +102,16 @@ structure Event (V : Type) where
   deriving DecidableEq, Repr
 
 /-- The state of an EffectRef: live (with the data observed so far), or ready with its outcome. -/
-inductive PStat (V : Type) where
+inductive EStat (V : Type) where
   | live (data : Option V)
   | ready (o : Outcome) (v : Option V)
   deriving DecidableEq, Repr
 
-def PStat.isLive {V : Type} : PStat V → Bool
+def EStat.isLive {V : Type} : EStat V → Bool
   | .live _ => true
   | _ => false
 
-def PStat.isReady {V : Type} : PStat V → Bool
+def EStat.isReady {V : Type} : EStat V → Bool
   | .ready _ _ => true
   | _ => false
 
@@ -119,7 +119,7 @@ def PStat.isReady {V : Type} : PStat V → Bool
 structure Box (V : Type) where
   inbox : List (Event V)
   pin   : List IxId
-  pout  : List (IxId × PStat V)
+  pout  : List (IxId × EStat V)
   deriving DecidableEq, Repr
 
 def Box.empty {V : Type} : Box V := ⟨[], [], []⟩
@@ -159,6 +159,9 @@ structure Sys (V : Type) where
   fin    : List IxId
   /-- ghost: the resolution of each resolved interaction — its outcome and value (a proof device) -/
   res    : IxId → Option (Outcome × Option V)
+  /-- the committed intent of each execution: what it was created to do (for a native execution, the operation and
+      arguments dispatched to the outside world) -/
+  intent : ExecId → Option V
 
 /-- Function update. -/
 def upd {α β : Type} [DecidableEq α] (f : α → β) (a : α) (b : β) : α → β := fun x => if x = a then b else f x
@@ -171,6 +174,7 @@ def upd {α β : Type} [DecidableEq α] (f : α → β) (a : α) (b : β) : α �
 
 /-- The initial system: nothing exists. -/
 def Sys.init {V : Type} : Sys V :=
-  { node := fun _ => none, execs := [], ctr := fun _ => 0, evN := 0, grants := [], fin := [], res := fun _ => none }
+  { node := fun _ => none, execs := [], ctr := fun _ => 0, evN := 0, grants := [], fin := [], res := fun _ => none,
+    intent := fun _ => none }
 
 end Entelia.Model

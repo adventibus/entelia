@@ -34,6 +34,8 @@ $\Sigma = (\mathit{node}, \mathit{execs}, \mathit{ctr}, \mathit{evN}, \mathit{gr
         $\mathit{holdsOwn}$ saying the execution still holds its creation EventRef;
   \item $\mathit{ctr}(p)$: $p$'s next interaction number; $\mathit{evN}$: the next message number;
   \item $\mathit{grants}$: SendRefs $(q, t, r)$, $r \in \{\mathsf{msg}, \mathsf{ctl}\}$;
+  \item $\mathit{intent}(x)$: what execution $x$ was created to do (for a native execution, the operation and arguments
+        dispatched to the outside world), recorded at creation;
   \item ghost state (changing no behaviour): $\mathit{fin}$, the finished interactions; $\mathit{res}(u)$, the recorded
         resolution $(o, v)$ of $u$, if any.
 \end{itemize}
@@ -61,7 +63,7 @@ Rule & Guard & Effect \\
 \midrule
 \lean{join} & no node $\mathsf{user}(n)$ & add a user with an empty box \\
 \lean{spawn} & $p$ active & $E_{u^\star}$ live at $p$; a new execution $p \child u^\star.n$, Active, holding its creation
-  ref; a grant ($\mathit{child}, p, \mathsf{msg}$) \\
+  ref, with its intent recorded; a grant ($\mathit{child}, p, \mathsf{msg}$) \\
 \lean{ask} & $p$ active, $\mathit{can}(p,t,\mathsf{msg})$, $t$ receives & $E_{u^\star}$ live at $p$; a message carrying
   $R_{u^\star}$ queued at $t$ \\
 \lean{send} & $p$ active, $\mathit{can}(p,t,r)$ with $r$ matching the kind, $t$ receives & a message or control queued at
@@ -78,7 +80,8 @@ Rule & Guard & Effect \\
 \lean{resolveQ} & $p$ receives, a queued message carrying $R_u$ & the same, taking the event out unread \\
 \lean{emit} & $p$ receives, holds $R_u$ (in $P_\mathit{in}$ or as its creation ref), $u$'s owner receives & an
   observation about $u$ queued at its owner; own pair \\
-\lean{admit} & $p$ active, a queued message & take it in; its EventRef (if any) into $P_\mathit{in}(p)$ \\
+\lean{admit} & $p$ receives, a queued message & take it in; its EventRef (if any) into $P_\mathit{in}(p)$ (the agent and
+  actor layers restrict business intake to Active principals) \\
 \lean{ignore} & $p$ receives, a droppable event & drop it (no EventRef, a stale observation, an inapplicable control) \\
 \lean{reflect} & $p$ receives, $\kcomp(o)$ about $u$ queued, $E_u$ live at $p$ & $E_u$ becomes $\Ready(o, v)$ \\
 \lean{observe} & $p$ receives, an observation about $u$, $E_u$ live & $E_u$'s data becomes the observation's value \\
@@ -133,40 +136,63 @@ born interactions have a resolution. The global invariant is
 $\mathit{GlobalInv}(\Sigma) = \mathit{Inv}(\Sigma) \wedge \mathit{Causal}(\Sigma)$ (\lean{GlobalInv}).
 \end{definition}
 
+\section{Who acts}\label{sec:actors}
+
+\begin{definition}[Actor and protocol steps, \lean{Actors.lean}]
+An \emph{actor step} of $p$ (\lean{ActorStep}) is one of the rules of \cref{sec:rules} taken by $p$ on its own behalf:
+spawn, ask, send, grant, forward, forwardQ, resolve, resolveQ, emit, consume, beginEnd (of $p$ itself), KILL, and the
+three refusals. A \emph{protocol step} (\lean{ProtoStep}) is one of the engine's fixed rules: join, reflect, observe,
+control, finish, native end, and dropping an event that carries nothing---a business message only at a principal that
+is not an agent. Every actor and protocol step is an execution step (\lean{ActorStep.step}, \lean{ProtoStep.step}).
+\end{definition}
+
 \section{Agents, handling and the runtime}\label{sec:agentdefs}
 
 \begin{definition}[Requests and batches, \lean{Agent.lean}]
-$\mathit{Req} = \mathsf{ask} \mid \mathsf{spawn} \mid \mathsf{send} \mid \mathsf{grant} \mid \mathsf{forward} \mid
-\mathsf{resolve} \mid \mathsf{emit} \mid \mathsf{consume} \mid \mathsf{beginEnd}$. The engine validates one request of
-agent $x$ with exactly the guard of the corresponding rule, and applies it (\lean{applyReq}); a request to a target
-that cannot receive gets its Failed pair. A batch applies its requests in sequence, each validated against the state
-the previous ones left, and yields a result only if all are valid (\lean{applyReqs}).
+$\mathit{Req} = \mathsf{ask} \mid \mathsf{spawn}(\mathit{kind}, \mathit{intent}) \mid \mathsf{send} \mid \mathsf{grant}
+\mid \mathsf{forward} \mid \mathsf{resolve} \mid \mathsf{emit} \mid \mathsf{consume} \mid \mathsf{kill} \mid
+\mathsf{beginEnd}$. The engine validates one request of agent $x$ with exactly the guard of the corresponding rule and
+applies it (\lean{applyReq}); every accepted request is an actor step of $x$ (\lean{applyReq\_actor}). A batch applies
+its requests in sequence, each validated against the state the previous ones left, and yields a result only if all
+are valid (\lean{applyReqs}).
+\end{definition}
+
+\begin{definition}[Context and view]
+The engine stores an agent's business context $(s, d) \in S \times D$ (\lean{Ctx}). The \emph{view}
+(\lean{View}) is the whole context $X$, built from $\Sigma$: identity, lifecycle, $(s,d)$, $P_\mathit{in}$,
+$P_\mathit{out}$ with each EffectRef's Live or Ready result, and the next interaction number. It contains no queue.
 \end{definition}
 
 \begin{definition}[Agent program, \lean{Program}]
-A context is $(s, d) \in S \times D$; $P$ is read from the agent's box. A program has an initial context; a transition
-$t : X \to X \times \mathit{Req}^*$; state-graph relations $R_t, R_h$ on $S$; declared business events and their handler
-$h$; and for engine handling, an entry $h_e$, a step $t_H : X \to \mathit{Option}(X \times \mathit{Req}^*)$ (none is
-Return) and a measure $\mu$ with $t_H(c) = (c', \_) \Rightarrow \mu(c') < \mu(c)$. $\mathit{runH}$ runs $t_H$ to its
-return, collecting requests; $\Phi_e(c) = (\mathit{runH}(h_e(c))$ with $S$ restored to $c.s$, its requests$)$. Engine
-handling may request only send, forward, resolve and emit (\lean{allowedH}). $\mathit{Rest}(c) \iff t(c) = (c, [\,])$.
+A program has an initial context; a transition $t : \mathit{View} \to \mathit{Ctx} \times \mathit{Req}^*$; state-graph
+relations $R_t, R_h$ on $S$; declared business events, whether the agent accepts one now ($\mathit{accepts}$; otherwise
+it defers it), and their handler $h : \mathit{Event} \times \mathit{View} \to \mathit{Ctx}$; and for engine handling an
+entry $h_e$, a step $t_H : \mathit{Ctx} \to \mathit{Option}(\mathit{Ctx} \times \mathit{Req}^*)$ (none is Return) and a
+measure $\mu$ with $t_H(c) = (c', \_) \Rightarrow \mu(c') < \mu(c)$. $\Phi_e(v)$ runs $t_H$ from $h_e(v)$ to its
+return and restores $S$ (\lean{runH}, \lean{Phi}). Engine handling may request only send, forward, resolve and emit
+(\lean{allowedH}). $\mathit{Rest}(v) \iff t(v) = (v.\mathit{ctx}, [\,])$.
 \end{definition}
 
 \begin{definition}[Agent system, \lean{AgentStep}]
-State: $(\Sigma, \mathit{ctx} : \mathit{ExecId} \pfun X)$. Steps:
+State: $(\Sigma, \mathit{ctx}, \mathit{rev})$---the execution system, each agent's business context and commit revision.
+Steps:
 \begin{itemize}[nosep]
-  \item \lean{world}: any execution step, contexts unchanged (engine rules, users, native workers);
-  \item \lean{start}: a new agent gets the initial context;
-  \item \lean{commit}: the agent computes, $t(c) = (c', \mathit{rs})$, $S$ stays or moves along $R_t$, and
-        $\mathit{applyReqs}(\mathit{rs})$ succeeds; context and requests commit together (\lean{Commit});
-  \item \lean{handle}: a declared business message is admitted and $h$ moves $S$ along $R_h$ (or keeps it);
-  \item \lean{engineHandle}: the message is admitted, $\Phi_e$ runs, and its allowed requests commit in the same step.
+  \item \lean{actor}: an \emph{outside request} (\lean{OutsideRequest}): an actor step of a principal that is not an
+        agent, carrying the interaction id it proposes, accepted only if that is the principal's next id;
+  \item \lean{intake}: an Active principal that is not an agent takes a business message in;
+  \item internal steps (\lean{Internal}): a protocol step; \lean{start} (a new agent gets its initial context);
+        \lean{Commit} (the agent computes, does not rest, $t(v) = (c', \mathit{rs})$, $S$ stays or moves along $R_t$,
+        $\mathit{applyReqs}(\mathit{rs})$ succeeds; context, requests and a new revision commit together);
+        \lean{Handle} (an Active agent takes in a declared message it accepts, $h$ moves $S$ along $R_h$ or keeps it);
+        \lean{EngineHandle} (in any receiving state: the message is taken in, $\Phi_e$ runs, its allowed requests
+        commit, in one step); \lean{EngineDefault} (an undeclared message: dropped without an EventRef; with one,
+        forwarded unread to the parent, or resolved Failed if that cannot be registered).
 \end{itemize}
 \end{definition}
 
 \begin{definition}[Runtime, \lean{Durability.lean}]
 $\mathit{Runtime} = \mathit{Persistent} \times \mathit{Volatile}$: the committed agent-system state, and an optional
-evaluated but uncommitted proposal $(x, c, t(c))$. Steps: \lean{eval} (evaluate on the current context; nothing is
-written), \lean{commit} (commit the pending proposal if it was evaluated on the current context), \lean{atomic} (any
-other committed agent-system step), and \lean{crash}: $(p, v) \mapsto (p, \bot)$.
+pending proposal $(x, \mathit{rev}, \mathit{view}, t(\mathit{view}))$. Steps: \lean{eval} (evaluate on the current
+view; nothing is written), \lean{commit} (\lean{CommitsPending}: the same revision, the same view, a valid commit),
+\lean{atomic} (any other committed agent-system step), and \lean{crash}: $(p, v) \mapsto (p, \bot)$.
 \end{definition}

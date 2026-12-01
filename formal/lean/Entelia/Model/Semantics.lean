@@ -20,12 +20,12 @@ namespace Sys
 
 /-- Create an execution of kind `k` (agent or native): the ref pair, the new identity and its creation EventRef, and a
     message grant from the child to its requester. -/
-def doSpawn (σ : Sys V) (p : Principal) (k : XKind) : Sys V :=
+def doSpawn (σ : Sys V) (p : Principal) (k : XKind) (a : Option V) : Sys V :=
   let u := σ.fresh p
   let c := p.child u.n
   let σ1 := (σ.addOut p u (.live none)).tick p
   { σ1 with node := upd σ1.node (.exec c) (some ⟨Box.empty, some ⟨k, .active, true⟩⟩), execs := σ1.execs ++ [c],
-            grants := σ1.grants ++ [(.exec c, p, .msg)] }
+            grants := σ1.grants ++ [(.exec c, p, .msg)], intent := upd σ1.intent c a }
 
 /-- Ask `t`: the EffectRef at the asker, the EventRef in the event at the target. -/
 def doAsk (σ : Sys V) (p t : Principal) (body : Option V) : Sys V :=
@@ -123,9 +123,9 @@ inductive Step : Sys V → Sys V → Prop where
   | join (σ : Sys V) (n : Nat) :
       σ.node (.user n) = none →
       Step σ { σ with node := upd σ.node (.user n) (some ⟨Box.empty, none⟩) }
-  | spawn (σ : Sys V) (p : Principal) (k : XKind) :
+  | spawn (σ : Sys V) (p : Principal) (k : XKind) (a : Option V) :
       σ.active p = true →
-      Step σ (σ.doSpawn p k)
+      Step σ (σ.doSpawn p k a)
   | ask (σ : Sys V) (p t : Principal) (body : Option V) :
       σ.active p = true → σ.can p t .msg = true → σ.receives t = true →
       Step σ (σ.doAsk p t body)
@@ -164,7 +164,7 @@ inductive Step : Sys V → Sys V → Prop where
       σ.receives u.owner = true →
       Step σ (σ.doEmit p u body)
   | admit (σ : Sys V) (p : Principal) (e : Event V) (b : Box V) :
-      σ.active p = true → σ.box p = some b → e ∈ b.inbox → e.kind = .message →
+      σ.receives p = true → σ.box p = some b → e ∈ b.inbox → e.kind = .message →
       Step σ (σ.doAdmit p e)
   | ignore (σ : Sys V) (p : Principal) (e : Event V) (b : Box V) :
       σ.receives p = true → σ.box p = some b → e ∈ b.inbox → Droppable σ p e →

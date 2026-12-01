@@ -31,7 +31,7 @@ variable {V : Type}
 theorem inv_step {σ σ' : Sys V} (h : Inv σ) (hs : Step σ σ') : Inv σ' := by
   cases hs with
   | join n hn => exact inv_join h hn
-  | spawn p k hp => exact inv_spawn h k hp
+  | spawn p k a hp => exact inv_spawn h k a hp
   | ask p t body hp _ ht => exact inv_ask h body hp ht
   | askFail p t hp _ _ => exact inv_fail h (receives_of_active hp)
   | send p t k body r hk hp _ ht =>

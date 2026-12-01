@@ -168,7 +168,7 @@ theorem sent_authorized (hs : Step σ σ') {q : Principal} {b' : Box V} {e : Eve
   cases hs with
   | join n _ =>
     exact noNew (InboxFrom.setNode σ _ _ (by simp [Box.empty]))
-  | spawn p k _ =>
+  | spawn p k a _ =>
     have h1 : InboxFrom σ ((σ.addOut p (σ.fresh p) (.live none)).tick p) :=
       (InboxFrom.sameInbox σ p (fun b => { b with pout := b.pout ++ [(σ.fresh p, .live none)] }) (fun _ => rfl)).trans
         (InboxFrom.of_box rfl)
@@ -263,7 +263,7 @@ theorem end_authorized (h : Inv σ) (hs : Step σ σ') {x : ExecId} {i j : XInfo
     intro e; rw [e, hx] at hx'; cases hx'; rw [hne] at he; cases he
   cases hs with
   | join => exact (same (by simp [Sys.xi, upd])).elim
-  | spawn p k hp =>
+  | spawn p k a hp =>
     rw [spawn_xi] at hx'
     split at hx'
     · cases hx'; simp [Life.isEnded] at he

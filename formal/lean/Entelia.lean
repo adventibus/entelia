@@ -1,13 +1,5 @@
 module
 
-public import Entelia.Core
-public import Entelia.Properties
-public import Entelia.Exec
-public import Entelia.System
-public import Entelia.SystemLocal
-public import Entelia.SystemInv
-public import Entelia.SystemComp
-public import Entelia.SystemDuty
 public import Entelia.Model.Types
 public import Entelia.Model.Ops
 public import Entelia.Model.Semantics
@@ -22,5 +14,11 @@ public import Entelia.Model.Causal
 public import Entelia.Model.Integrity
 public import Entelia.Model.Agent
 public import Entelia.Model.Durability
+public import Entelia.Model.Actors
 public import Entelia.Model.Progress
 public import Entelia.Model.Authority
+public import Entelia.Model.Safety
+public import Entelia.Model.Uniformity
+public import Entelia.Model.Expressiveness
+public import Entelia.Model.Concurrent
+public import Entelia.Model.Liveness

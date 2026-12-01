@@ -195,7 +195,7 @@ theorem wf_enqE {t : Principal} {e : Event V} (hw : ∀ q b, σ.box q = some b �
   · exact (hw q b hb).evN_le (by simp [Sys.enq_eq])
 
 /-- Adding an EffectRef for a new interaction of the owner. -/
-theorem wf_addOut {p : Principal} {u : IxId} {s : PStat V} (hw : ∀ q b, σ.box q = some b → BoxWF σ q b)
+theorem wf_addOut {p : Principal} {u : IxId} {s : EStat V} (hw : ∀ q b, σ.box q = some b → BoxWF σ q b)
     (hu : ∀ b, σ.box p = some b → u ∉ b.pout.map (·.1)) (ho : u.owner = p) :
     ∀ q b, (σ.addOut p u s).box q = some b → BoxWF (σ.addOut p u s) q b := by
   rw [Sys.addOut_eq]
@@ -251,7 +251,7 @@ theorem inv_ask (h : Inv σ) {p t : Principal} (body : Option V) (hp : σ.active
     constructor
     · rintro ((h1 | ⟨-, -, -, -, h2⟩) | (⟨h3, h4⟩ | ⟨-, -, h5⟩))
       · exact Or.inl h1
-      · simp [PStat.isReady] at h2
+      · simp [EStat.isReady] at h2
       · exact Or.inr ⟨h3, (Option.some.inj h4).symm⟩
       · cases h5
     · rintro (h1 | ⟨h3, rfl⟩)
@@ -291,7 +291,7 @@ theorem inv_fail (h : Inv σ) {p : Principal} (hp : σ.receives p = true) : Inv 
   generalize hu : σ.fresh p = u at hun hfr ⊢
   have hAt : ∀ w L, At ((σ.addOut p u (.ready .failed none)).tick p) w L ↔ At σ w L ∨ (L = .ready ∧ w = u) := by
     intro w L
-    simp only [At_tick, At_addOut, hbp, true_and, PStat.isReady, and_true]
+    simp only [At_tick, At_addOut, hbp, true_and, EStat.isReady, and_true]
     constructor
     · rintro (h1 | ⟨h2, h3, -⟩)
       · exact Or.inl h1
@@ -300,7 +300,7 @@ theorem inv_fail (h : Inv σ) {p : Principal} (hp : σ.receives p = true) : Inv 
       · exact Or.inl h1
       · exact Or.inr ⟨h2, rfl, by rw [← hu]; rfl⟩
   have hLive : ∀ w, Live ((σ.addOut p u (.ready .failed none)).tick p) w ↔ Live σ w := by
-    intro w; simp [Live_addOut, PStat.isLive]
+    intro w; simp [Live_addOut, EStat.isLive]
   refine ⟨?_, ?_, ?_⟩
   · refine h.cons.change (fun w => w = u) (fun _ => .ready) (fun w => ?_) (fun w hw L => ?_)
       (fun w hw => ?_) (fun w hw L => ?_) (fun w hw => ?_)
@@ -464,9 +464,8 @@ theorem BoxWF.sub {σ' : Sys V} {p : Principal} {b b' : Box V} (h : BoxWF σ p b
 
 theorem take_sublist (b : Box V) (e : Event V) : (b.take e).Sublist b.inbox := List.filter_sublist
 
-theorem inv_admit (h : Inv σ) {p : Principal} {e : Event V} {b : Box V} (hp : σ.active p = true)
+theorem inv_admit (h : Inv σ) {p : Principal} {e : Event V} {b : Box V} (hrp : σ.receives p = true)
     (hb : σ.box p = some b) (he : e ∈ b.inbox) (hk : e.kind = .message) : Inv (σ.doAdmit p e) := by
-  have hrp := receives_of_active hp
   have heq : σ.doAdmit p e = (σ.modBox p (takeF e)).modBox p (pinAddF e.ref.toList) := by
     rw [← Sys.modBox_comp]; rfl
   rw [heq]
@@ -553,7 +552,7 @@ theorem Inv.liveAt (h : Inv σ) {p : Principal} {u : IxId} (hl : σ.liveAt p u =
     have ho := (h.wf p b hb).owner _ hx
     cases st with
     | live d => exact ⟨⟨b, d, by simp at ho; rw [ho]; exact hb, hx⟩, ho⟩
-    | ready o v => simp [PStat.isLive] at hs
+    | ready o v => simp [EStat.isLive] at hs
 
 /-- A step that removes an event carrying no obligation leaves every resource in place. -/
 theorem inv_take (h : Inv σ) {p : Principal} {e : Event V} {b : Box V} (hp : σ.receives p = true)
@@ -603,7 +602,7 @@ theorem inv_reflect (h : Inv σ) {p : Principal} {e : Event V} {u : IxId} {o : O
       (At σ x L ∧ ¬ (x = u ∧ L = .comp)) ∨ (x = u ∧ L = .ready) := by
     intro x L
     rw [At_poutSet p u _ hown hnd1 hlive1, At_take]
-    simp only [PStat.isReady, and_true]
+    simp only [EStat.isReady, and_true]
     constructor
     · rintro (⟨⟨h1, h2, h3⟩, h4⟩ | h5)
       · refine Or.inl ⟨h1, fun ⟨hx, hL⟩ => h3 ⟨hL, by rw [hx, hown], by rw [hx, hu']⟩⟩
@@ -618,7 +617,7 @@ theorem inv_reflect (h : Inv σ) {p : Principal} {e : Event V} {u : IxId} {o : O
   have hLive : ∀ x, Live ((σ.modBox p (takeF e)).modBox p (poutSetF u (.ready o e.body))) x ↔ Live σ x ∧ x ≠ u := by
     intro x
     rw [Live_poutSet p u _ hown hlive1, Live_take]
-    simp [PStat.isLive]
+    simp [EStat.isLive]
   refine ⟨?_, ?_, ?_⟩
   · refine h.cons.change (fun x => x = u) (fun _ => .ready) (fun x => by simp; rintro rfl; exact h.cons.born _ _ hcomp)
       (fun x hx L => ?_) (fun x hx => ?_) (fun x hx L => ?_) (fun x hx => ?_)
@@ -645,7 +644,7 @@ theorem inv_reflect (h : Inv σ) {p : Principal} {e : Event V} {u : IxId} {o : O
              cid := fun e' he' => w.cid e' ((take_sublist b e).subset he'),
              refm := fun e' he' => w.refm e' ((take_sublist b e).subset he') }
     · simp only [Function.comp, poutSetF, takeF, List.map_map]
-      have : ((fun x : IxId × PStat V => x.1) ∘ fun x => if x.1 = u then (u, PStat.ready o e.body) else x) =
+      have : ((fun x : IxId × EStat V => x.1) ∘ fun x => if x.1 = u then (u, EStat.ready o e.body) else x) =
           (fun x => x.1) := by
         funext x; simp only [Function.comp]; split <;> simp_all
       rw [this]; exact w.pout
@@ -676,13 +675,13 @@ theorem inv_observe (h : Inv σ) {p : Principal} {e : Event V} {u : IxId} {b : B
     intro b1 hb1; simp [hb] at hb1; rw [← hb1]; exact w.pout
   refine ⟨h1.cons.same (fun x => by simp) (fun x L => ?_) (fun x => ?_), ?_, ?_⟩
   · rw [At_poutSet p u _ hown hnd1 hlive1]
-    simp only [PStat.isReady, Bool.false_eq_true, and_false, or_false]
+    simp only [EStat.isReady, Bool.false_eq_true, and_false, or_false]
     refine ⟨fun hh => hh.1, fun hh => ⟨hh, fun ⟨hx, hL⟩ => ?_⟩⟩
     subst hx; subst hL
     obtain ⟨L, hL, ho⟩ := (h1.cons.live x).mp hlive1
     have := h1.cons.uniq _ _ _ hh hL; subst this; exact ho
   · rw [Live_poutSet p u _ hown hlive1]
-    simp only [PStat.isLive, and_true]
+    simp only [EStat.isLive, and_true]
     exact ⟨fun hh => hh.elim (fun a => a.1) (fun a => a ▸ hlive1), fun hh => by
       by_cases hx : x = u
       · exact Or.inr hx
@@ -693,7 +692,7 @@ theorem inv_observe (h : Inv σ) {p : Principal} {e : Event V} {u : IxId} {b : B
              msg := fun e' he' n hn => by have := w1.msg e' he' n hn; simp at this ⊢; exact this,
              pout := ?_, owner := ?_ }
     · simp only [poutSetF, List.map_map]
-      have : ((fun x : IxId × PStat V => x.1) ∘ fun x => if x.1 = u then (u, PStat.live e.body) else x) =
+      have : ((fun x : IxId × EStat V => x.1) ∘ fun x => if x.1 = u then (u, EStat.live e.body) else x) =
           (fun x => x.1) := by
         funext x; simp only [Function.comp]; split <;> simp_all
       rw [this]; exact w1.pout
@@ -1182,8 +1181,8 @@ theorem node_isSome_of_active {p : Principal} (h : σ.active p = true) : (σ.nod
   unfold Sys.active at h; cases hn : σ.node p <;> simp_all
 
 /-- The spawned state, with its box and execution info computed. -/
-theorem spawn_box (σ : Sys V) (p : Principal) (k : XKind) (hcp : Principal.exec (p.child (σ.fresh p).n) ≠ p) (q : Principal) :
-    (σ.doSpawn p k).box q =
+theorem spawn_box (σ : Sys V) (p : Principal) (k : XKind) (a : Option V) (hcp : Principal.exec (p.child (σ.fresh p).n) ≠ p) (q : Principal) :
+    (σ.doSpawn p k a).box q =
       if q = .exec (p.child (σ.fresh p).n) then some Box.empty
       else if q = p then (σ.box p).map (fun b => { b with pout := b.pout ++ [(σ.fresh p, .live none)] })
       else σ.box q := by
@@ -1196,8 +1195,8 @@ theorem spawn_box (σ : Sys V) (p : Principal) (k : XKind) (hcp : Principal.exec
     simp only [Sys.addOut_eq, Sys.node_tick, Sys.fresh] at this ⊢
     rw [this]
 
-theorem spawn_xi (σ : Sys V) (p : Principal) (k : XKind) (y : ExecId) :
-    (σ.doSpawn p k).xi y = if y = p.child (σ.fresh p).n then some ⟨k, .active, true⟩ else σ.xi y := by
+theorem spawn_xi (σ : Sys V) (p : Principal) (k : XKind) (a : Option V) (y : ExecId) :
+    (σ.doSpawn p k a).xi y = if y = p.child (σ.fresh p).n then some ⟨k, .active, true⟩ else σ.xi y := by
   unfold Sys.doSpawn
   simp only [Sys.fresh]
   by_cases e : y = p.child (σ.ctr p)
@@ -1207,7 +1206,7 @@ theorem spawn_xi (σ : Sys V) (p : Principal) (k : XKind) (y : ExecId) :
     simp only [Sys.xi, upd, e', if_false, Sys.addOut_eq, Sys.node_tick, e] at this ⊢
     exact this
 
-theorem inv_spawn (h : Inv σ) {p : Principal} (k : XKind) (hp : σ.active p = true) : Inv (σ.doSpawn p k) := by
+theorem inv_spawn (h : Inv σ) {p : Principal} (k : XKind) (a : Option V) (hp : σ.active p = true) : Inv (σ.doSpawn p k a) := by
   have hpn := node_isSome_of_active hp
   have hpath : ∀ y, p = .exec y → y.path ≠ [] := by
     intro y hy; subst hy
@@ -1222,16 +1221,16 @@ theorem inv_spawn (h : Inv σ) {p : Principal} (k : XKind) (hp : σ.active p = t
   have hcp : Principal.exec (p.child (σ.fresh p).n) ≠ p := by
     intro e; rw [e] at hcn; rw [hcn] at hpn; cases hpn
   have hcpath : (p.child (σ.fresh p).n).path ≠ [] := by cases p <;> simp [Principal.child]
-  have hbox := spawn_box σ p k hcp
-  have hxi := spawn_xi σ p k
+  have hbox := spawn_box σ p k a hcp
+  have hxi := spawn_xi σ p k a
   have hbc : σ.box (.exec (p.child (σ.fresh p).n)) = none := by simp [Sys.box, hcn]
   have hxc : σ.xi (p.child (σ.fresh p).n) = none := by simp [Sys.xi, hcn]
   have hbp : (σ.box p).isSome := box_isSome_of_active hp
-  have hctr : (σ.doSpawn p k).ctr = upd σ.ctr p (σ.ctr p + 1) := by unfold Sys.doSpawn; simp [Sys.addOut_eq]
+  have hctr : (σ.doSpawn p k a).ctr = upd σ.ctr p (σ.ctr p + 1) := by unfold Sys.doSpawn; simp [Sys.addOut_eq]
   generalize hu : σ.fresh p = u at hcre hun hcn hcp hcpath hbox hxi hbc hxc
   generalize hc : p.child u.n = c at hcre hcn hcp hcpath hbox hxi hbc hxc
   have hown : u.owner = p := by rw [← hu]; rfl
-  have hAt : ∀ w L, At (σ.doSpawn p k) w L ↔ At σ w L ∨ (L = .own c ∧ w = u) := by
+  have hAt : ∀ w L, At (σ.doSpawn p k a) w L ↔ At σ w L ∨ (L = .own c ∧ w = u) := by
     intro w L
     cases L with
     | own y =>
@@ -1268,7 +1267,7 @@ theorem inv_spawn (h : Inv σ) {p : Principal} (k : XKind) (hp : σ.active p = t
         · rw [if_pos e2, e2]; cases hb : σ.box p <;> simp
         · rw [if_neg e2]; simp
     | fin => simp only [At]; unfold Sys.doSpawn; simp [Sys.addOut_eq]
-  have hLive : ∀ w, Live (σ.doSpawn p k) w ↔ Live σ w ∨ w = u := by
+  have hLive : ∀ w, Live (σ.doSpawn p k a) w ↔ Live σ w ∨ w = u := by
     intro w
     simp only [Live, hbox]
     by_cases e1 : w.owner = .exec c
@@ -1299,7 +1298,7 @@ theorem inv_spawn (h : Inv σ) {p : Principal} (k : XKind) (hp : σ.active p = t
     · rw [hLive]; exact ⟨fun hh => hh.elim id (fun h2 => absurd h2 hw), Or.inl⟩
   · intro q b hb
     rw [hbox] at hb
-    have hevN : (σ.doSpawn p k).evN = σ.evN := by unfold Sys.doSpawn; simp [Sys.addOut_eq]
+    have hevN : (σ.doSpawn p k a).evN = σ.evN := by unfold Sys.doSpawn; simp [Sys.addOut_eq]
     split at hb
     · cases hb
       exact { pin := by simp [Box.empty], pout := by simp [Box.empty], inbox := by simp [Box.empty],
@@ -1324,7 +1323,7 @@ theorem inv_spawn (h : Inv σ) {p : Principal} (k : XKind) (hp : σ.active p = t
           · exact w.owner x hx
           · simp at hx; subst hx; exact hown
       · exact (h.wf q b hb).evN_le (Nat.le_of_eq hevN.symm)
-  · have hnode : ∀ q, (σ.doSpawn p k).node q = if q = .exec c then some ⟨Box.empty, some ⟨k, .active, true⟩⟩
+  · have hnode : ∀ q, (σ.doSpawn p k a).node q = if q = .exec c then some ⟨Box.empty, some ⟨k, .active, true⟩⟩
         else if q = p then (σ.node p).map (fun nd => { nd with box := { nd.box with pout := nd.box.pout ++ [(u, .live none)] } })
         else σ.node q := by
       intro q; unfold Sys.doSpawn
@@ -1334,7 +1333,7 @@ theorem inv_spawn (h : Inv σ) {p : Principal} (k : XKind) (hp : σ.active p = t
       · have := Sys.node_modBox σ p q (fun b => { b with pout := b.pout ++ [(σ.fresh p, .live none)] })
         simp only [upd, e1, if_false, Sys.addOut_eq, Sys.node_tick, Sys.fresh] at this ⊢
         rw [this]
-    have hexecs : (σ.doSpawn p k).execs = σ.execs ++ [c] := by
+    have hexecs : (σ.doSpawn p k a).execs = σ.execs ++ [c] := by
       unfold Sys.doSpawn; rw [← hc, ← hu]; simp [Sys.addOut_eq]
     have hcne : c ∉ σ.execs := fun hm => by
       have := h.shape.execs.2 c hm; rw [hcn] at this; cases this

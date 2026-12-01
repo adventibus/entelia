@@ -219,7 +219,7 @@ theorem fixBox_queued {b : ExecId} {o : Outcome} {bx : Box V} {i : EvId} {u : Ix
 
 theorem fixBox_comp {b : ExecId} {o : Outcome} {bx : Box V} {u : IxId} :
     (∃ e ∈ (σ.fixBox b o bx).inbox, e.id = .comp u) ↔
-      (∃ e ∈ bx.inbox, e.id = .comp u) ∨ ((∃ d, (u, PStat.live d) ∈ bx.pout) ∧ u ∈ σ.heldSub b) := by
+      (∃ e ∈ bx.inbox, e.id = .comp u) ∨ ((∃ d, (u, EStat.live d) ∈ bx.pout) ∧ u ∈ σ.heldSub b) := by
   unfold Sys.fixBox
   simp only [List.mem_append, List.mem_map, List.mem_filter]
   constructor
@@ -232,10 +232,10 @@ theorem fixBox_comp {b : ExecId} {o : Outcome} {bx : Box V} {u : IxId} :
       obtain ⟨w, st⟩ := x
       cases st with
       | live d => exact ⟨⟨d, hx⟩, hm⟩
-      | ready _ _ => simp [PStat.isLive] at hl
+      | ready _ _ => simp [EStat.isLive] at hl
   · rintro (⟨e, he, hid⟩ | ⟨⟨d, hx⟩, hm⟩)
     · exact ⟨_, Or.inl ⟨e, he, rfl⟩, by rw [strip_id]; exact hid⟩
-    · refine ⟨_, Or.inr ⟨(u, .live d), ⟨hx, by simp [PStat.isLive, hm]⟩, rfl⟩, rfl⟩
+    · refine ⟨_, Or.inr ⟨(u, .live d), ⟨hx, by simp [EStat.isLive, hm]⟩, rfl⟩, rfl⟩
 
 /-! ## Locations in the closed state -/
 
@@ -526,10 +526,10 @@ theorem wf_fixBox (h : Inv σ) {b : ExecId} {o : Outcome} {q : Principal} {bx : 
         rw [List.map_map]; congr 1; funext e; exact strip_id _ e
       rw [this]; exact w.inbox
     · rw [List.map_map]
-      have : ((fun e : Event V => e.id) ∘ fun x : IxId × PStat V => (compEv x.1 (Sys.closeOut b o x.1) (.exec b) none : Event V)) =
+      have : ((fun e : Event V => e.id) ∘ fun x : IxId × EStat V => (compEv x.1 (Sys.closeOut b o x.1) (.exec b) none : Event V)) =
           (fun x => EvId.comp x.1) := rfl
       rw [this]
-      exact nodup_map_of_inj (f := fun x : IxId × PStat V => x.1) (g := EvId.comp) (fun a c hac => by cases hac; rfl)
+      exact nodup_map_of_inj (f := fun x : IxId × EStat V => x.1) (g := EvId.comp) (fun a c hac => by cases hac; rfl)
         (w.pout.sublist (List.filter_sublist.map _))
     · intro a ha c hc
       obtain ⟨e, he, rfl⟩ := List.mem_map.mp ha
