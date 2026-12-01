@@ -61,6 +61,12 @@ def llm_script(args, i):
         return {"content": f"step {args['turn']}"}
     if lu.startswith("long chat"):
         return {"content": "noted"}
+    if lu == "Mixed batch":
+        if not tool_results_since_last_user(msgs):
+            return {"tool_calls": [{"id": "m1", "name": "load_skill", "arguments": {"name": "docs"}},
+                                   {"id": "m2", "name": "http", "arguments": {"url": "https://example.test"}},
+                                   {"id": "m3", "name": "shell", "arguments": {"command": "long job"}}]}
+        return {"content": "mixed done"}
     if lu == "Run the long job":
         if not tool_results_since_last_user(msgs):
             return {"tool_calls": [{"id": "l1", "name": "shell", "arguments": {"command": "long job"}}]}
@@ -258,6 +264,40 @@ def scenario_goal_and_compaction():
     assert all_closed(eng) == [] and not eng.refusals
 
 
+# ------------------------------------------------------------------ scenario E: review counterexamples
+def scenario_counterexamples():
+    """A batch where some calls are collected and one still runs when the interrupt comes; a steer that carries an
+    EventRef; a dynamically linked tool (`http`) the harness has no code for."""
+    llm, ws = ScriptedLLM(llm_script), Workspace(FILES)
+    shell = Shell("sandbox", {}, hold=["long job"])
+    reg = registry(llm, ws, shell)
+    reg["http:get"] = {"kind": "native", "provider": lambda args, view, env: [("end", "ok", {"status": 200})]}
+    reg["agent:general"]["links"] = {**reg["agent:general"]["links"], "http": "http:get"}
+    eng = Engine(reg)
+    user = User()
+    eng.join(0, user)
+    ag = eng.create(0, "agent:general", None)
+    eng.run()
+    ask(eng, 0, ag, {"type": "user.message", "text": "Mixed batch"})
+    eng.run()                                                        # skill and http collected; shell still running
+    xk = json.dumps(ag, sort_keys=True, separators=(",", ":"))
+    calls = eng.ctx[xk][1]["tool_batch"]["calls"]
+    assert [c["phase"] for c in calls] == ["collected", "collected", "execution"], calls
+    assert calls[1]["result"] == {"status": 200}                     # the dynamic tool ran through its binding
+    ask(eng, 0, ag, {"type": "user.steer", "text": "hurry"})         # a steer that carries an EventRef
+    send(eng, 0, ag, {"type": "user.interrupt"})
+    eng.run()
+    conv = eng.ctx[xk][1]["conversation"]
+    tools = [(m["id"], m["content"]) for m in conv if m["role"] == "tool"]
+    assert [t[0] for t in tools] == ["m1", "m2", "m3"], tools        # every call answered once, in call order
+    assert tools[1][1] == {"status": 200} and tools[2][1] == {"error": "interrupted"}
+    acks = [v for _, o, v in user.results if o == "ok" and v and "accepted" in v]
+    assert acks, user.results                                        # the steer's EventRef was answered
+    send(eng, 0, ag, {"type": "user.command", "command": {"kind": "exit"}})
+    eng.run()
+    assert all_closed(eng) == [] and not eng.refusals
+
+
 def record_vectors(path, limit=40):
     """Canonical SDK vectors (spec/sdk/agent-sdk.md): every state-function evaluation of the trace, view in and exact
     result out. Another SDK conforms when it reproduces every `expect`."""
@@ -298,6 +338,8 @@ if __name__ == "__main__":
     print("interrupt while an approval is pending (withdraw): ok")
     scenario_goal_and_compaction()
     print("goal continuation and compaction: ok")
+    scenario_counterexamples()
+    print("review counterexamples (partial batch interrupt, steer EventRef, dynamic tool): ok")
     out = os.path.join(HERE, "..", "..", "spec", "sdk", "vectors", "agent-general-trace.json")
     os.makedirs(os.path.dirname(out), exist_ok=True)
     print("SDK vectors recorded:", record_vectors(out))

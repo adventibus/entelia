@@ -36,6 +36,11 @@ def prelude(x):
             x.forward(q["ref"], x.parent)
             q["forwarded"] = True
             return
+    for r in list(d.get("acks", [])):                               # EventRef accountability (§8)
+        d["acks"].remove(r)
+        if r in x.held():
+            x.resolve(r, "ok", {"accepted": True})
+            return
     for s in list(d["sends"]):                                      # sends that failed leave Ready(Failed)
         if x.observe(s).ready:
             x.consume(s)
@@ -140,7 +145,8 @@ def assemble(x):
             "project": d["context"]["instructions"],
             "skills": [s["name"] for s in d["context"]["skills"]],
             "loaded": sorted(d["context"]["loaded"]),
-            "tools": ["load_skill", "shell", "delegate"],
+            "active_skills": [{"name": k, "content": v} for k, v in sorted(d["context"]["loaded"].items())],
+            "tools": tool_names(x),
             "goal": d["goal"]["objective"] if d["goal"] and d["goal"]["active"] else None,
             "turn": d["turn"]["id"],
             "messages": d["conversation"]}
@@ -209,6 +215,16 @@ def model(x):
 
 
 # ------------------------------------------------------------------ tools (§12)
+INTERNAL = {"llm", "workspace_read", "workspace_list"}          # bindings the harness uses itself, not tools
+ALIASES = {"delegate": "subagent"}
+
+
+def tool_names(x):
+    """The tools shown to the model: the internal `load_skill`, and every linked binding that is a tool (dynamic)."""
+    names = ["load_skill"] + sorted(b for b in x.bindings if b not in INTERNAL)
+    return [n for n, b in ALIASES.items() if b in x.bindings and n not in names] + names
+
+
 def needs_approval(x, call):
     return call["name"] in cfg(x, "require_approval", ["shell"])
 
@@ -222,10 +238,14 @@ def start_tool(x, call):
             call["phase"], call["result"] = "collected", {"error": "unknown skill"}
             return
         call["ref"] = x.invoke("workspace_read", {"path": sk["path"]})
-    elif call["name"] == "shell":
+    elif call["name"] == "shell" and "shell" in x.bindings:
         call["ref"] = x.invoke("shell", {**call["arguments"], "owner": "agent"})
-    elif call["name"] == "delegate":
-        call["ref"] = x.invoke("subagent", {"task": call["arguments"]["task"]})
+    elif ALIASES.get(call["name"], call["name"]) in x.bindings and call["name"] not in INTERNAL:
+        b = ALIASES.get(call["name"], call["name"])                 # any linked effect or agent (dynamic tools)
+        if not isinstance(call["arguments"], dict):
+            call["phase"], call["result"] = "collected", {"error": "arguments must be an object"}
+            return
+        call["ref"] = x.invoke(b, call["arguments"])
     else:
         call["phase"], call["result"] = "collected", {"error": f"unknown tool {call['name']}"}   # back to the model
         return
@@ -254,8 +274,10 @@ def tools(x):
             else:
                 c["phase"], c["result"] = "collected", {"error": "rejected by approval"}
             progressed = True
+    running = sum(1 for c in calls if c["phase"] in ("approval", "execution"))
     for c in calls:                                                # 3/4. approvals or effects for planned calls
-        if c["phase"] == "planned":
+        if c["phase"] == "planned" and running < cfg(x, "max_parallel_tools", 8):
+            running += 1
             if needs_approval(x, c):
                 c["ref"] = x.ask(x.parent, {"type": "approval.request", "tool": c["name"],
                                             "arguments": c["arguments"], "digest": digest(c)})
@@ -354,8 +376,8 @@ def drain(x):
         x.resolve(t["input"]["ref"], "cancelled")
     if d["tool_batch"]:
         for c in d["tool_batch"]["calls"]:                          # history stays well-formed: every call answered
-            if c["phase"] != "collected":
-                d["conversation"].append({"role": "tool", "id": c["id"], "content": {"error": "interrupted"}})
+            content = c["result"] if c["phase"] == "collected" else {"error": "interrupted"}
+            d["conversation"].append({"role": "tool", "id": c["id"], "content": content})
     d["turn"], d["tool_batch"], d["drain"] = None, None, None
     x.goto("close" if d["exit"] else "idle")
 
@@ -414,6 +436,13 @@ def on_agent_message(x, ev, body):
 @agent.handler("user.steer")
 def on_steer(x, ev, body):
     x.data["pending_steering"].append({"text": body["text"]})
+    ack(x, ev)
+
+
+def ack(x, ev):
+    """A message that carries an EventRef but needs no answer of its own is acknowledged by the prelude."""
+    if ev["ref"] is not None:
+        x.data.setdefault("acks", []).append(ev["ref"])
 
 
 @agent.handler("agent.question")
@@ -430,6 +459,7 @@ def allowed(x, ev, kind):
 @agent.handler("user.command", to="drain")
 def on_command(x, ev, body):
     c = body["command"]
+    ack(x, ev)
     if not allowed(x, ev, c["kind"]):
         x.data.setdefault("rejected_commands", []).append(c["kind"])
         return
@@ -452,6 +482,8 @@ def on_command(x, ev, body):
 @agent.handler("user.interrupt", to="drain")
 def on_interrupt(x, ev, body):
     d = x.data
+    if body.get("type") == "user.interrupt":
+        ack(x, ev)
     if x.state in ("bootstrap", "context", "close"):
         return
     p = plan_of(d)

@@ -26,7 +26,10 @@ Core is compared against it. It is not a second engine. See [`reference/README.m
 - **Journal and recovery.** The driver journals every accepted command. A crash is simulated at any point: the kernel
   process is killed, a new one replays the journal, and evaluations in flight are discarded and re-run on the restored
   view. Purity makes the result identical; the scenarios check it.
-- **Scheduler.** Deterministic, with a seed. It respects weak fairness (round-robin over enabled steps) and alternates
-  handler and transition work as in the TLA⁺ model.
+- **Scope of the reference.** The scheduler is deterministic and priority-ordered: it is not round-robin, and fairness
+  is not claimed. A driver commit (kernel batch, context, child environments) is one abstract step of a single-threaded
+  driver, not a persistent transaction. Linking, capabilities and worker epochs are proved in the Lean Core
+  (`formal/lean/Entelia/Core`); the driver applies only a simplified linking.
 - **Agreement.** Every operation the kernel applies is one of the Lean `Step` / `ActorStep` rules, so the runtime's
-  traces are traces of the verified model. Tests assert `Valid` on dumps by the checks `ModelChecks` uses.
+  traces are traces of the verified model (`KernelLib.lean` proves each kernel operation a `Step`). The scenarios check
+  closure (no open interaction at the end), refusals and results; they do not re-check `Valid` on dumps.

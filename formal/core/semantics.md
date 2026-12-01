@@ -1,6 +1,19 @@
 # Core semantics (step 02)
 
-Status: **formalised** in `formal/lean/Entelia/Core/Core.lean` (C1, C3–C9 and M2 proved; C2 by construction).
+Status: **formalised and audited** in `formal/lean/Entelia/Core/Core.lean`.
+- **State and steps.** The Core state is the agent system (`AState`) together with 𝓡, 𝓑 (definition, implementation,
+  capabilities, bindings, configuration, scope, data access), 𝓒, 𝓦 and 𝓜 (grants, objects, retention).
+- **No bypass.** Execution happens only through `Act`: users' own requests, agents' commits, handlers and engine
+  handling, protocol steps that end no native, and native requests and ends under their current assignment and epoch.
+- **Proved:**
+  - `act_refines` / `core_reach_refines` (C9: every Core run is an agent-model run, so T1–T8 and isolation hold);
+  - `valid_step` / `core_valid` (C1, C3, C4 tree, C6, C7, 𝓜);
+  - `created_linked` (C3 and C4 at creation);
+  - `env_stable` (C5);
+  - `management_keeps_execution` (C8).
+- **By construction:** C2, since `childEnv` and `create` do not depend on the kind; M2, through the premises of
+  `Act.native` and `Act.nativeEnd`.
+- **Abstract:** schemas are interface hashes, and configuration values are opaque.
 Originally drafted for formalisation ([semantics plan](../../docs/plans/0.0.2-semantics.md), step 02). This document
 defines the Core state, its operations and its invariants precisely enough to formalise in Lean
 (`formal/lean/Entelia/Core/`) and to implement without deciding semantics implicitly. The execution model it extends is
