@@ -1,4 +1,33 @@
-# Property map — core model v2.1
+# Property map — core model v2.4
+
+One row per property of [`core.md`](core.md) v2.4: the Lean theorem that proves it (every program, every run) and a
+planted mutation of `lean/mutations-model.sh` that a theorem catches. Grades: `PROVED` (Lean) · `BY CONSTRUCTION` ·
+`OPEN`.
+
+| Property (core.md) | Lean | Grade | Broken by (mutation) |
+|---|---|---|---|
+| global validity (§7, T1) | `global_validity_full`, `structural_validity`, `inv_step`, `causal_step` | PROVED | every mutation below |
+| conservation (§4, T2) | `resource_conservation`, `effect_ref_correspondence` | PROVED | ask: no EffectRef; fail: pair left open; forward: EventRef copied; resolve: EventRef kept; resolve: no completion; consume: not finished; close: requests not revoked |
+| every effect creates a pair (§3) | conservation over `send`, `grant`, `emit` (own pair finished) | PROVED | send / grant: own pair not finished |
+| authority (§5) | `sent_authorized`, `grants_authorized`, `applyReq_authorized` | PROVED | ask / send / forward: no authority; emit / forward: ref not held; grant: amplification |
+| lifecycle authority (§6) | `end_authorized` | PROVED | kill: no authority |
+| ended has no authority (§6) | `ended_requests_nothing`, `ended_final`, `ended_no_commit` | PROVED | spawn: by an ended requester |
+| orderly end (§6) | `inv_finish` (Shape: an ended execution holds nothing) | PROVED | finish: requests still open; finish: EventRefs still held |
+| controls (§6) | `inv_control`, `Control.apply_not_ended` | PROVED | control: any lifecycle move |
+| children never outlive parent (§6) | `parent_open`, `close_ends_subtree` | PROVED | close: requests not revoked |
+| causality (§7) | `completion_matches_resolution`, `ready_matches_resolution`, `held_unresolved`, `outcome_immutable`, `consumed_is_resolved` | PROVED | resolve / finish: wrong outcome recorded; reflect: value dropped |
+| execution uniformity (T3) | one `Step` relation for agents, workers and users | BY CONSTRUCTION | — |
+| agent refinement, batch commit (§8, T4) | `agent_global_validity`, `applyReqs_reach`, `applyReqs_append_none`, `commit_atomic`, `invalid_proposal_no_commit` | PROVED | (any rule mutation, through refinement) |
+| agent contract (§8) | `transition_deterministic`, `proposal_queue_independent`, `state_follows_graph`, `commit_other_ctx`, `handler_creates_no_effect`, `applyReq_resolve_held` | PROVED | — |
+| engine handling (§9) | `runH_steps_le`, `Phi_restores`, `engine_handling_contract` | PROVED | — |
+| recovery (§7, T6) | `runtime_refines`, `recovery_preserves_validity`, `crash_transparent`, `reexecution_preserves_identity`, `stale_proposal_rejected` | PROVED | — |
+| waiting, no stuck resource (§10, T7 Lean part) | `completion_reflectable`, `queued_resolvable`, `deferred_event_nonblocking`, `rest_commit_noop`, `idle_no_pending` | PROVED | — |
+| durable concurrent refinement (T5), fair progress | — | OPEN (TLA⁺) | — |
+| expressiveness (T8) | the concrete runs in `ModelChecks.lean` | shown by example | — |
+
+---
+
+# Property map — core model v2.1 (history)
 
 One row per property of [`../core.md`](../core.md): where it is established, its grade, and the planted mutation that
 must break its check. The formal account is [`../paper/entelia-model.pdf`](../paper/entelia-model.tex); the summary

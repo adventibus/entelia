@@ -1,0 +1,179 @@
+% =====================================================================================================================
+\part{Theorems}\label{part:thms}
+% =====================================================================================================================
+
+Every statement below is a Lean~4 theorem (Lean name in the margin note). All are proved for every program, every
+number of principals and every run; none uses \lean{sorry}, and each depends only on the standard axioms
+\lean{propext}, \lean{Classical.choice} and \lean{Quot.sound}. ``Reachable'' means reachable from the initial state by
+the rules of \cref{sec:rules} (\lean{Reach}).
+
+\section{T1: global validity}\label{sec:t1}
+
+\begin{theorem}[Structural validity]\label{thm:structural}
+Every rule preserves $\mathit{Inv}$, and every reachable state satisfies it.
+\evid{\lean{inv\_step}, \lean{structural\_validity} --- one preservation theorem per rule in \lean{Preserve.lean} and
+\lean{Close.lean}}
+\end{theorem}
+
+\begin{theorem}[Causal integrity]\label{thm:causal}
+Every rule preserves $\mathit{Causal}$ (given $\mathit{Inv}$).
+\evid{\lean{causal\_step}; one lemma per rule in \lean{Causal.lean}, the subtree close included}
+\end{theorem}
+
+\begin{theorem}[T1, global validity]\label{thm:t1}
+Every reachable state satisfies $\mathit{GlobalInv} = \mathit{Inv} \wedge \mathit{Causal}$.
+\evid{\lean{global\_validity\_full}}
+\end{theorem}
+
+\emph{Proof idea.} The invariant is never assumed by a rule: each guard reads only the current state. Each rule is
+decomposed into primitives (box edits, counters, ghost records), and a characterization lemma says, for every
+interaction, where it is after the primitive in terms of where it was before (e.g.\ \lean{At\_pinErase},
+\lean{At\_complete}, \lean{At\_close}). Conservation then follows by one generic lemma (\lean{Conserved.change}). The
+subtree close is the hardest case: it is characterized location by location (\lean{At\_close}), using that the subtree
+is closed under children (\lean{Inv.own\_inSub}).
+
+\section{T2: resource conservation}\label{sec:t2}
+
+\begin{theorem}[T2]
+In every reachable state, every created interaction is at exactly one location and nothing uncreated is anywhere; its
+EffectRef is live exactly while it is open and Ready exactly when its result is held, so
+$r + c + d + z = 1$, $\#E_\mathit{live} = r + c$, $\#E_\mathit{ready} = d$.
+\evid{\lean{resource\_conservation}, \lean{effect\_ref\_correspondence}}
+\end{theorem}
+
+\begin{corollary}[Linearity and finality]
+A finished interaction stays finished and is nowhere else (\lean{resolved\_never\_reopens}); an open execution holds
+its creation ref and its requester's EffectRef is live (\lean{creation\_ref\_held}); children never outlive their
+parent (\lean{parent\_open}); an ended execution stays ended with the same outcome (\lean{ended\_final}) and makes no
+request (\lean{ended\_requests\_nothing}); KILL ends the whole subtree (\lean{close\_ends\_subtree}).
+\end{corollary}
+
+\section{T3: execution uniformity}\label{sec:t3}
+
+T3 holds by construction: agents, native workers and users act through the same rules (\lean{Step} has no
+agent-specific rule), so every theorem of \cref{sec:t1,sec:t2,sec:auth,sec:causalthm} holds for all of them alike. The
+agent layer (\cref{sec:t4}) adds no rule of its own: it only validates and batches the same steps.
+
+\section{Authority}\label{sec:auth}
+
+\begin{theorem}[Every sent event is authorized]
+If a step newly queues an event at $t$ that is not an engine completion, its sender receives, and: a message was sent
+with $\mathit{can}(\mathit{sender}, t, \mathsf{msg})$; a control with $\mathit{can}(\mathit{sender}, t, \mathsf{ctl})$;
+an observation about $u$ goes to $u$'s owner from the holder of $R_u$ (in its $P_\mathit{in}$ or as its creation ref).
+\evid{\lean{sent\_authorized}}
+\end{theorem}
+
+\begin{theorem}[Delegation attenuates]
+Every SendRef in the new state was there before, or was granted by a receiving principal that held that very right, or
+is the message right a new execution gets to its requester.
+\evid{\lean{grants\_authorized}}
+\end{theorem}
+
+\begin{theorem}[Nobody ends an execution without authority]
+If a step ends execution $x$, then $x$ finished itself (orderly), or a native worker whose subtree contains $x$ ended,
+or a receiving principal with control authority over the root of a subtree containing $x$ killed it.
+\evid{\lean{end\_authorized}}
+\end{theorem}
+
+\section{Causality}\label{sec:causalthm}
+
+\begin{theorem}[Completions and results carry their resolution]
+In every reachable state, a completion in transit and a Ready result for $u$ carry exactly the outcome and value $u$
+was resolved with, and a held EventRef is unresolved.
+\evid{\lean{completion\_matches\_resolution}, \lean{ready\_matches\_resolution}, \lean{held\_unresolved}}
+\end{theorem}
+
+\begin{theorem}[An outcome is immutable]
+Once $u$ is resolved in a reachable state, every later state records the same outcome and value; a consumed result is
+the resolved one.
+\evid{\lean{res\_step}, \lean{outcome\_immutable}, \lean{consumed\_is\_resolved}}
+\end{theorem}
+
+\section{T4: agent refinement}\label{sec:t4}
+
+\begin{theorem}[Validation is sound; batches are atomic]
+An accepted request is an execution step (\lean{applyReq\_step}); an accepted batch is a run of execution steps
+(\lean{applyReqs\_reach}); a batch whose prefix is rejected is rejected as a whole (\lean{applyReqs\_append\_none}),
+and an accepted batch splits into accepted parts (\lean{applyReqs\_append}). A resolve or forward is accepted only for
+an EventRef the agent holds (\lean{applyReq\_resolve\_held}, \lean{applyReq\_forward\_held}); an ask only with
+authority (\lean{applyReq\_authorized}).
+\end{theorem}
+
+\begin{theorem}[T4, refinement]
+Every agent-system step projects to a run of execution steps, so every reachable agent-system state projects to a
+state satisfying $\mathit{GlobalInv}$.
+\evid{\lean{agent\_refines\_execution}, \lean{agent\_reach\_refines}, \lean{agent\_global\_validity}}
+\end{theorem}
+
+\begin{theorem}[The agent contract]\leavevmode
+\begin{itemize}[nosep]
+  \item \emph{Determinism and isolation:} an agent's commit from a given state has one result
+        (\lean{transition\_deterministic}); its proposal depends only on its context, never on the queue
+        (\lean{proposal\_queue\_independent}); a commit changes no other agent's context (\lean{commit\_other\_ctx}).
+  \item \emph{Atomicity:} a commit applies the whole batch together with the proposed context
+        (\lean{commit\_atomic}); an invalid proposal is never committed (\lean{invalid\_proposal\_no\_commit}).
+  \item \emph{State graph:} in every step, an agent's business state stays, moves along $R_t$, or moves along $R_h$
+        (\lean{state\_follows\_graph}, \lean{transition\_follows\_graph}).
+  \item \emph{Lifecycle:} an ended agent commits nothing (\lean{ended\_no\_commit}); a declared handler creates no
+        interaction, finishes none and grants nothing (\lean{handler\_creates\_no\_effect}).
+  \item \emph{Engine handling:} its run takes at most $\mu(h_e(c))$ steps (\lean{runH\_steps\_le},
+        \lean{handling\_terminates}); it restores $S$ (\lean{Phi\_restores}); it commits only allowed requests,
+        atomically with the event's admission (\lean{engine\_handling\_contract}).
+  \item \emph{Rest:} a resting transition commits no change (\lean{rest\_commit\_noop}).
+\end{itemize}
+\end{theorem}
+
+\section{T6: recovery safety}\label{sec:t6}
+
+\begin{theorem}[T6]
+A crash keeps the committed state and is idempotent (\lean{crash\_preserves\_committed\_state},
+\lean{recovery\_idempotent}, \lean{crash\_loses\_only\_volatile}). The persistent projection of every runtime run is an
+agent-system run, $\pi(\mathit{Traces}_\mathit{runtime}) \subseteq \mathit{Traces}_\mathit{agent} \subseteq
+\mathit{Traces}_\mathit{exec}$ (\lean{runtime\_refines}), so every state the store holds is globally valid
+(\lean{recovery\_preserves\_validity}). Re-evaluation after a crash proposes exactly what was lost
+(\lean{reexecution\_preserves\_identity}), so a crash between evaluation and commit is invisible
+(\lean{crash\_transparent}); and after a commit that changes the context, the old proposal can never commit again
+(\lean{stale\_proposal\_rejected}).
+\end{theorem}
+
+\section{T7: waiting and progress (the Lean part)}\label{sec:t7}
+
+\begin{theorem}[Nothing gets stuck]
+In every valid state: a completion queued at a receiving principal can be reflected (\lean{completion\_reflectable});
+an EventRef in $P_\mathit{in}$ or in a queued message can be resolved (\lean{held\_resolvable},
+\lean{queued\_resolvable}); a Ready result can be consumed (\lean{ready\_consumable}); an Ending execution with nothing
+open can finish (\lean{ending\_finishable}); any queued business message, not only the head, can be taken in
+(\lean{deferred\_event\_nonblocking}); resting blocks no input (\lean{rest\_does\_not\_block\_input}); new input enables
+handling (\lean{new\_input\_enables\_handling}). If no internal engine step is enabled, nothing is pending: no
+completion and no EventRef-carrying message is queued at a receiving principal (\lean{idle\_no\_pending}).
+\end{theorem}
+Progress under fairness ($\Diamond$Reflected, \dots) needs a scheduler and is left to the TLA$^+$ model (T5).
+
+\section{Verification}\label{sec:verification}
+
+\paragraph{Non-vacuity.} The invariant is shown to hold on states the rules actually reach, not only vacuously. Three
+concrete runs are proved reachable (\lean{ModelChecks.lean}) and satisfy $\mathit{GlobalInv}$:
+\begin{itemize}[nosep]
+  \item \lean{run\_reachable}, \lean{run\_globalInv}: a user creates an agent, the agent creates a worker, the worker asks
+        the agent, the agent answers, the worker ends, the agent ends in order, the user consumes the result;
+  \item \lean{kill\_reachable}: the user kills the agent while the worker's question is queued;
+  \item \lean{run2\_reachable}, \lean{run2\_globalInv}: a grant delegates a right, a message is ignored, a question is
+        forwarded from the queue, taken in, emitted on, observed, refused onward to an ended worker three ways,
+        forwarded back, resolved from the queue, reflected, and the worker is stopped by a control.
+\end{itemize}
+Together these fire all 23 rules. The agent and runtime layers have their own runs: a concrete program whose commit
+creates a worker and whose engine handling runs two steps (\lean{agent\_run}, \lean{agent\_run\_valid},
+\lean{agent\_rests}), and a crash between evaluation and commit that ends in the crash-free state
+(\lean{crash\_run}, \lean{crash\_run\_valid}).
+
+\paragraph{Mutations.} \lean{mutations-model.sh} plants 23 single-rule weakenings: dropped EffectRefs, pairs left open,
+copied EventRefs, missing completions, wrong recorded outcomes, dropped values, removed authority checks (ask, send,
+forward, emit, grant, KILL), finishes with work open, arbitrary lifecycle moves, missing revocation, spawns by ended
+requesters. A mutant counts as \emph{caught} only if its rules still build and a \emph{theorem} then fails; one caught
+only by a concrete run is reported separately, and one whose rules do not build is invalid. All 23 are caught by a
+proof.
+
+\paragraph{Scope.} Proved here: T1--T4, T6 and the Lean part of T7, for the execution model with an abstract atomic
+store. Not proved here: T5 (store-backed concurrent execution refines the atomic semantics) and fairness-conditional
+progress, which are TLA$^+$/TLC work; T8 (expressiveness) is argued by the runs above, not proved in general. The
+physical effects of native workers on $\Omega$ are the providers' contract.

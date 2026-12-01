@@ -1,9 +1,12 @@
 name = "entelia"
 version = "0.0.2"
-defaultTargets = ["Entelia", "Checks"]
+defaultTargets = ["Entelia", "Checks", "ModelChecks"]
 
 [[lean_lib]]
 name = "Entelia"
 
 [[lean_lib]]
 name = "Checks"
+
+[[lean_lib]]
+name = "ModelChecks"

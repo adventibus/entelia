@@ -1,331 +1,516 @@
-# entelia — the core model (v2.1)
+# entelia — the core model (v2.4)
 
-Status: **adopted for 0.0.2 and verified (2026-12-01)** — proved in Lean 4 and model-checked with TLC; see
-[`README.md`](README.md), the formal account [`paper/entelia-model.tex`](paper/entelia-model.tex) and
-[`property-map.md`](property-map.md). The top of the specification. Every other document — execution
-semantics, policies, the distributed implementation, the verification plan
-([docs/plans/0.0.2-formal.md](../docs/plans/0.0.2-formal.md)) — elaborates this model and must **refine** it. Before adding a
-concept anywhere, first ask whether this model already expresses it. §15 lists what v2 and v2.1 changed.
+Status: **v2.4 adopted for 0.0.2 (2026-12-01); verification in progress** — plan and state in
+[`STATUS.md`](STATUS.md) §3. v2.2 was partly re-verified in Lean; v2.4 replaces its structure (§14), so the proofs are
+rebuilt on it. This is the top of the specification. Every other document — execution semantics, policies, the
+distributed implementation, the verification — elaborates this model and must **refine** it. Before adding a concept
+anywhere, first ask whether this model already expresses it.
 
-> **An agent has two channels: effects are its output channel, events are its input channel.** Every interaction of an
-> agent goes through them. An agent is itself one kind of execution of an effect, so creating, talking to, controlling,
-> answering and completing an agent all follow the one effect–event contract. **Agent space**—the pure computation of
-> \(t\) over the context—lies **inside engine space**, which contains it and everything asynchronous around it.
+> **The logical state of the whole system is always durable and globally valid, and every state change is an atomic
+> operation that preserves that validity.** The inner world is globally valid and durable; the outer world is free.
+> An agent is an easy-to-program abstraction for interacting safely with both.
 
-- An **effect** is the agent's output channel; an **event** is its input channel.
-- The **queue** separates an input's arrival from its handling in time.
-- A **promise** is the agent's reference to an external execution it requested, alive until its final result is consumed.
-- A **user** is a free subject outside the system who may start interactions at will.
+```
+Goal         = Global Validity
+Interaction  = Effect, Event, Ref
+Foundation   = Atomic Durable State
+Agent        = Recoverable Pure Computation
+```
 
-## 1. The world, users and executions
+Design rule: **if a combination of existing concepts gives the same observable behaviour, it is not a core object.**
+What safety needs stays, even where a program could express it: authority, atomicity, execution identity, lifecycle,
+persistence.
 
-\[ \mathit{User} \subseteq \Omega \qquad \mathit{Principal} = \mathit{User} + \mathit{ExecutionId} \qquad \mathit{Execution} = \mathit{AgentExecution} + \mathit{NativeExecution} \]
+---
 
-A **user** lives in the environment \(\Omega\) and defines no internal computation model: it may request any valid effect and
-create events, and is bound by none of the transition, promise or lifecycle rules agents obey. An **agent** is one kind of
-execution an effect can create; a **native** execution is any other. A caller uses one interface for both.
+## 1. Two worlds and five layers
 
-## 2. Effects
+`𝒰 = Σ × Ω`.
+- `Σ` is the engine-managed, durable logical state: executions, queues, refs, authority, identity, intents.
+- `Ω` is the outside world (files, networks, LLM providers, humans, remote services), deliberately not managed.
+- `Ω` is outside global validity and ACID.
 
-\[ \boxed{\mathit{Effect} = \mathit{Operation} \times \mathit{Arguments}} \qquad \mathit{Invocation} = \mathit{UUID} \times \mathit{Principal} \times \mathit{Effect} \]
-
-Every effect execution has one contract:
-
-| Contract | Means |
-|---|---|
-| identity | a unique execution UUID |
-| input | external input through events — only the kinds its contract accepts; others are explicitly refused |
-| output | events it emits and its actions on the world |
-| completion | its final outcome, fixed once |
-
-Creating an agent is an ordinary effect: \(\mathit{CreateAgent}(t, h, x_0) \in \mathit{Effect}\).
-
-**How a pure \(t\) requests effects.** \(t\) has no output type besides \(X\): a request is a **new live promise**. For
-\(x' = t(x)\),
-
-\[ \Delta U = \mathrm{dom}(P_{\mathrm{live}}(x')) \setminus \mathrm{dom}(P_{\mathrm{live}}(x)) \qquad O_t(x, x') = P_{\mathrm{live}}(x')|_{\Delta U} \]
-
-and each new handle carries its intention (the effect to execute). The engine executes exactly \(O_t\), after the commit:
-\(\mathit{Commit}(x', O_t) \prec \mathit{Execute}(O_t)\). The UUIDs of \(\Delta U\) are **determined by \(x\)** — taken from an identifier
-space the engine assigned to the agent, advanced by a counter in \(I\) — so a retried evaluation of the same \(x\) yields the
-same execution identities.
-
-## 3. Events
-
-\[ \boxed{\mathit{Event} = \mathit{UUID} \times \mathit{Source} \times \mathit{Target} \times \mathit{Payload} \times \mathit{Callback}^{?}} \]
-
-| Part | Means |
-|---|---|
-| UUID | the event's unique identity |
-| Source | the original origin and the last forwarder |
-| Target | the receiving execution |
-| Payload | the information carried, and the event's kind |
-| Callback | an optional effect reference for answering |
-
-Source and target are not bound to parent and child: an event may come from another agent, a native execution, a parent, a
-child, a user or the outside environment.
-
-**The queue.** \(Q = \mathit{Event}^*\), \(\mathit{Enqueue}(q, e) = q \oplus e\). An arrival neither changes nor interrupts the computation
-in progress — \((q, x) \to (q \oplus e, x)\) — so a sender never waits for the receiver. A queue does not promise unlimited
-capacity: storage failure and capacity limits belong to the engine's delivery contract.
-
-**Completion.** \(\boxed{\mathit{id}(\mathit{Completion}_u) = \mathit{id}(\mathit{Invocation}_u) = u}\). An invocation has at most one logical
-final outcome; intermediate events get their own UUIDs and may refer to \(u\). An event for a UUID whose promise no longer
-exists (§6) never recreates it.
-
-## 4. The agent
-
-\[ \boxed{\mathit{Agent} = T \times H \times X \times Q} \qquad a = (t, h, x, q) \]
-
-\[ \boxed{t : X \to X \qquad\qquad h : Q \times X \to Q \times X} \qquad\qquad \boxed{X = I \times L \times S \times D \times P \times F} \]
-
-| | |
-|---|---|
-| \(I\) | identity, parent, the identifier counter |
-| \(L\) | lifecycle |
-| \(S\) | business state |
-| \(D\) | internal data |
-| \(P\) | live references to external executions, and their unconsumed data |
-| \(F\) | temporary execution frames |
-| \(Q\) | the event queue, independent of the context |
-
-\(t\) and \(h\) are pure. The state graph is the projection of \(t\) on \(S\), \(G_t = \{(\pi_S(x), \pi_S(t(x))) \mid x \in X\}\).
-
-**Types do not make them safe; validity does.** A pure \(t : X \to X\) could still rewrite its identity or forge an outcome;
-an \(h\) could delete events or create promises. So each has a validity predicate, and **the engine commits only valid
-results**:
-
-\[ \mathit{Valid}_T : X \times X \to \mathit{Prop} \qquad\qquad \mathit{Valid}_H : (Q \times X) \times (Q \times X) \to \mathit{Prop} \]
-
-| | \(\mathit{Valid}_T(x, x')\) requires | \(\mathit{Valid}_H((q, x), (q', x'))\) requires |
+| Layer | Role | Defines |
 |---|---|---|
-| identity | \(I\) unchanged except the identifier counter, advanced by exactly the new promises | \(I\) unchanged |
-| promises | may add live handles (requests) and remove ready data (consumption, §6); never writes an outcome, never removes a live handle | never adds a live handle (no effects) and never changes one — it only retires it on \(u\)'s completion, moving \(u\) from live to ready; may record data for a live \(u\) |
-| queue | — (\(t\) sees no queue) | \(q'\) is \(q\) with some of **its own snapshot's** events consumed, rejected or marked deferred — nothing inserted, reordered, or removed that it was not given |
-| lifecycle | only the transitions its program may make (finish, fail) | only control effects on \(L\) (STOP, CONT, TERM) |
-| scope | — | changes within the handler's declared scope (the data it may write, the frames it may create): the former A19 |
+| goal | what always holds | `Valid_Global(Σ)` for every reachable committed `Σ` |
+| persistent store | where the logical state lives | `Σ` with ACID |
+| engine | how state may change | atomic operations, each preserving `Valid_Global` |
+| execution model | how any execution interacts | events in, effects out, refs as resources — the same for every execution (§2–§7) |
+| agent model | how the developer computes | durable pure computation `t : X → X` (§8–§10) |
 
-## 5. Agent space and engine space — the authority boundary
+The engine's job is not to make a wrong program right. It is to make sure a right program is never made wrong by its
+execution environment.
 
-**Engine space contains agent space.** The engine holds every context and queue and evaluates \(t\) itself; agent space is
-the part of it that is a pure computation over one agent's context—the program—cut off from the queue, the engine's
-records and the world. Effects leave agent space as new live promises; events enter the agent through the queue and the
-handler. Everything else in engine space—queues, delivery, execution of effects, lifecycle, durability—surrounds it.
+---
 
-| | Agent space \(T \times X\) (inside engine space) | The rest of engine space (\(H \times Q\) and the engine) |
-|---|---|---|
-| function | \(t : X \to X\) | \(h : Q \times X \to Q \times X\) |
-| does | business computation; requests effects; consumes results; progresses frames | delivers and handles events; executes effects; records results; manages lifecycle and durability; changes the context only within a handler's validity |
-| cannot | access events or the queue | create effects |
+## 2. Executions and principals
 
-| Operation | Transition \(t\) | Handler \(h\) |
-|---|---|---|
-| read the context | ✓ | ✓ |
-| change the context | ✓ (within \(\mathit{Valid}_T\)) | ✓ (within \(\mathit{Valid}_H\)) |
-| access the queue | | ✓ (its snapshot) |
-| request effects (create live promises) | ✓ | |
-| record external results | | ✓ |
-| retire a live handle on completion | | ✓ |
-| consume a final result | ✓ | |
-| create frames | ✓ | ✓ |
-| progress frames | ✓ | |
+```
+Execution = AgentExecution ⊔ NativeExecution          Execution : Event* ⇝ Effect*
+Principal = Execution ⊔ User
+```
 
-\[ \boxed{t : \text{compute and act} \qquad\qquad h : \text{receive and observe}} \]
+- **An execution** takes events and emits effects.
+  - **AgentExecution:** the engine also manages its computation (§8).
+  - **NativeExecution (worker):** an outside implementation computes (LLM, Python, browser, remote service, human).
+- **Agents and workers differ only in how they compute.** Communication, references, ownership, completion and
+  conservation are identical.
+- **A user** is a free principal outside the system. It uses the same refs and rules, but is not an engine-managed
+  execution and has no lifecycle.
 
-The program in agent space defines only \(t\). A user who writes a handler extends engine space, with a handler's validity,
-never the engine's authority.
+**Every execution has:**
+- an identity and a parent (fixed at creation);
+- a lifecycle (§6);
+- an input queue;
+- outgoing resources `P_out` (what it requested);
+- incoming resources `P_in` (what it must settle);
+- an outcome once ended.
 
-## 6. Promises
+**Identity.**
+- Every request has an interaction id `u = (requester, n)`, with `n` the requester's own counter.
+- The execution an interaction creates is named by that interaction (the requester's path extended by `n`). So:
+  - identities are unique and never reused;
+  - the parent never changes;
+  - every chain of parents reaches a user;
+  - a subtree is a path prefix.
+- Ownership is a tree. **Communication is not limited to the tree:** any two principals may interact with authority
+  (§5).
 
-\[ \boxed{P = P_{\mathrm{live}} \times P_{\mathrm{data}}} \qquad P_{\mathrm{live}} : \mathit{UUID} \rightharpoonup \mathit{Handle} \qquad P_{\mathrm{data}} : \mathit{UUID} \rightharpoonup \mathit{Data} \]
+**Workers use one SDK, the common interaction interface:** `invoke`, `receive`, `send`, `resolve`, `forward`,
+`observe`.
+- The engine validates every call and commits every resource change.
+- A worker can't reach another queue, mint a ref, or change another execution's result.
+- The engine guarantees what a worker does through this interface. The worker's internal computation and its
+  physical effects on `Ω` are the provider's contract.
 
-There is no read mark, no join, no drop and no garbage collection in the model. A promise's state is **derived**:
+**Physical vs logical.**
+- **Users:** a user is physically in `Ω`, but its logical resources are in `Σ`: `User_physical ∈ Ω`,
+  `Resources(User) ⊆ Σ`.
+- **Workers:** a worker's memory is outside, but its logical identity, refs, queue and grants are engine-managed.
+- So conservation and authority cover users and workers too.
 
-\[ \mathit{Live}(u) \iff u \in \mathrm{dom}\,P_{\mathrm{live}} \qquad \mathit{Ready}(u) \iff u \notin \mathrm{dom}\,P_{\mathrm{live}} \land u \in \mathrm{dom}\,P_{\mathrm{data}} \qquad \mathit{Absent}(u) \iff u \notin \mathrm{dom}\,P_{\mathrm{live}} \cup \mathrm{dom}\,P_{\mathrm{data}} \]
+**Idempotent requests.**
+- Every request carries the interaction id it proposes, `(p, n)`.
+- The engine commits it only if `n` is `p`'s next id. A retried request whose id is already committed (e.g. after a
+  lost reply: `Invoke(u) → Commit(u) → reply lost → Retry(u)`) returns the existing commit and creates nothing new.
+- Fencing (§7) stops a stale instance. Request ids stop a duplicate from the same instance.
 
-\[ \boxed{\varnothing \xrightarrow{\ t\ } \mathit{Live} \xrightarrow{\ h\ } \mathit{Ready} \xrightarrow{\ t\ } \varnothing} \]
+---
 
-| Step | Live handle | Data | By |
+## 3. Effects, events and refs
+
+```
+Effect      = Operation × Arguments            — any action leaving an execution's own computation boundary
+Event       = Envelope × Payload × Option(EventRef)
+Envelope    = Id × Origin × Sender × Target × Kind     (+ the interaction it is about, if any)
+Kind        = message | control(c) | observation | completion(outcome)
+```
+
+**Effects inside and outside.** An effect need not touch `Ω`.
+- Effects that complete inside `Σ` (create an execution, send, forward, resolve) are fully guaranteed.
+- For effects that reach `Ω`, only the *interaction* is guaranteed: intent, refs, delivery, completion. The physical
+  side effect is the provider's contract.
+
+**Refs.**
+
+| Ref | Held by | Copyable | Rights |
 |---|---|---|---|
-| request | created | initialised | \(t\) |
-| intermediate event | kept | updated | \(h\) |
-| completion event | removed | final outcome recorded | \(h\) |
-| consumption of the final outcome | — | removed | \(t\) |
+| EffectRef | the requester (in `P_out`) | no | observe and consume the result; message and control to the execution it created |
+| EventRef | whoever must settle the interaction (in `P_in`, a queue, or as an execution's creation ref) | no (linear) | resolve, or forward |
+| SendRef | any principal it was granted to | yes, attenuating | message (and control, if granted) to one target |
 
-Consumption is not a mere read: it is the **logical consumption** of the result into the agent's computation, committed
-atomically with whatever \(t\) did with it — \(P_{\mathrm{data}}' = P_{\mathrm{data}} \setminus \{u\}\) together with the change to \(S\) and
-\(D\). If the commit fails, the promise stays `Ready`. Anything still needed afterwards belongs in \(D\). Every outcome
-(`Ok`, `Failed`, `Cancelled`, `Unknown`) is consumed the same way; consuming several at once (all of a set, the first that
-succeeded, a quorum) is ordinary computation of \(t\). A promise is a **transient** object: created when an external
-execution is requested, gone when its final result has been consumed. Storage reclamation and duplicate suppression are
-engine implementation matters; the one model rule is that an **absent UUID is never recreated** by a late event.
+**Resource axioms:**
 
-## 7. Frames and propagation
+```
+Effect   ⇒ pair creation          every effect creates (EffectRef_u, EventRef_u)
+Event    ⇒ Optional(EventRef)     only an unresolved interaction travels with an event
+Forward  ⇒ ownership transfer     the same EventRef, a new holder
+Resolve  ⇒ resource consumption   the EventRef disappears; its completion appears
+```
 
-\[ \boxed{F = \mathit{FrameId} \rightharpoonup \mathit{Frame}} \qquad \mathit{Frame} = (\mathit{Continuation}, \mathit{LocalData}, \mathit{Status}) \]
+- **The creation EventRef is bound to the execution's life.**
+  - The EventRef of the interaction that created execution `v` is held by `v` itself. It can't be forwarded or
+    resolved by an operation.
+  - It is resolved exactly when `v` ends, with `v`'s outcome: `Resolve(R_creation(v), o) ⟺ LogicalEnd(v, o)`.
+  - So `Open(v) ⇒ #CreationRef(v) = 1`, and a requester never sees a completion for an execution that is still
+    running.
+  - No new ref type is needed: the operations allowed on an EventRef depend on the kind of its interaction.
+- **A completion is an event, not an effect**, so it creates no pair and there is no regress.
+- **A notification** (progress, a plain message) carries no EventRef.
+- **A question is an ordinary effect.** `Ask(target, q)`: the asker holds the EffectRef, and the EventRef travels in
+  the event. Several questions from one execution are separate interactions.
+- **Only the engine commits a ref's creation, transfer or destruction.** Computations only request. An agent's
+  Promise space is its share of the engine's resources: `P_a = π_a(𝓡_Σ)`, with `P = P_out × P_in`.
 
-So that handling an event does not disturb the business flow, a handler that needs more computation or outside action for an
-event creates a frame; \(t\) progresses frames, requesting effects as needed, and removes a frame when done. Frames are a
-**map, not a strict stack**: which frame (or the main flow) progresses is decided by what is runnable, and the continuation
-keeps only the return relation — so a frame waiting on another frame's result cannot deadlock the others. Returning is not
-restoring a past context: data and observations reflected meanwhile stay.
+**Atomic operations** — every ref change is part of one operation, never alone:
 
-**Callbacks and propagation.** \(\mathit{Callback} : \mathit{Value} \to \mathit{EffectIntent}\) is a restricted effect reference for
-answering the original interaction. Passing an event to the parent is an ordinary effect requested by \(t\):
+| Operation | Committed atomically |
+|---|---|
+| ask | the intent; the EffectRef in the asker's `P_out`; the EventRef in the target's queue |
+| create an execution | the intent; the ref pair; the new identity; the creation EventRef held by the new execution |
+| native effect | the intent; the ref pair; the EventRef held by the new logical native execution (its physical start comes later) |
+| send | the event's registration; the send's own pair created and resolved |
+| forward | the EventRef's revocation at its holder and registration at the target; the forward's own pair created and resolved |
+| resolve (answer, reject) | the EventRef's destruction; the completion's registration; the resolve's own pair created and resolved |
+| reflect a completion | the completion's consumption; Live → Ready (a result-free success goes straight to finished) |
+| consume a result | the Ready result's removal; the use of it in the context |
+| end, KILL | the end of the executions; the resolution, cancellation or revocation of every interaction involved (§6) |
 
-\[ \mathit{Propagate}(e) = \mathit{Send}(\mathit{parent}(a), e') \qquad \mathit{id}(e') \ne \mathit{id}(e) \quad \mathit{origin}(e') = \mathit{origin}(e) \quad \mathit{callback}(e') = \mathit{callback}(e) \]
+- **Failures.**
+  - When a send, forward or resolve can't be registered (the target has ended), the original EventRef stays where it
+    was, and the operation's own pair resolves as Failed.
+  - An agent's `t` handles the failure of its own effects: it sees `Ready(Failed)`.
+  - The engine handles the failure of effects it created. If its default forward of a queued event can't be
+    registered, the event stays queued, and the engine resolves its EventRef as Failed. The original requester is
+    told; nothing is dropped.
+- **Registered ≠ accepted.** A send completes on committed registration. A later business rejection is a separate
+  outcome.
+- **Unfinished work in an implementation.** If an implementation needs an asynchronous step between commits, that
+  in-between state must be named, globally valid, and shown to refine these operations.
 
-The forwarding effect has its own promise, which tracks only delivery. A callback that carries a **duty to answer** may not
-disappear — wherever it is held, in a frame or in \(D\) — until it is answered or the duty has been safely handed on. The
-engine guarantees the consistency of that responsibility and authority; whether to answer or forward is the agent's decision.
+---
 
-## 8. Hierarchy
+## 4. Conservation
 
-\[ \boxed{\mathit{parent} : \mathit{AgentId} \to \mathit{Principal}} \qquad \mathit{Create}_a(b) \Rightarrow \mathit{parent}(b) = a \]
+For every interaction `u` created so far, counted from the actual state:
+- `r(u)` — valid EventRefs: held, queued, or the creation ref of a (logical) execution;
+- `c(u)` — unreflected completions;
+- `d(u)` — Ready results;
+- `z(u)` — finished (consumed, result-free success, or cancelled with its requester).
 
-Fixed at creation, acyclic; every chain of parents reaches a user in finitely many steps. Creation is a downward effect;
-handing on responsibility is an upward event. A parent manages its children's executions and can never change their context.
+```
+r(u) + c(u) + d(u) + z(u) = 1
+#EffectRef_live(u)  = r(u) + c(u)
+#EffectRef_ready(u) = d(u)
+```
 
-## 9. Lifecycle
+The lifecycle of `u`: `∅ →request (E_u, R_u) →resolve (E_u, Completion_u) →reflect Ready_u →consume ∅`.
+- Forward changes only where `R_u` is.
+- If the requester is gone (KILL), the interaction finishes directly: `z = 1`.
 
-\[ \boxed{L = \mathit{Active} + \mathit{Stopped} + \mathit{Ending}(\mathit{Outcome}) + \mathit{Ended}(\mathit{Outcome})} \]
+**Further invariants on the same resources** (no new objects):
+- each ref belongs to exactly one interaction, and `E_u`, `R_u` share `u`;
+- a fixed outcome never changes;
+- an ended ref's authority never comes back;
+- a finished interaction never reopens; ids are never reused.
 
-| Lifecycle | Transition | Handler |
+---
+
+## 5. Authority
+
+**Every interaction is authorised when it commits:** `Σ →Send(a, r, e) Σ' ⇒ Authorized_Σ(a, r, e)`. A UUID is an
+identifier, not an authority.
+- Message or control to an execution needs its live EffectRef (the requester) or a SendRef with that right.
+- A created execution receives a message SendRef to its requester.
+- Resolve or forward needs the EventRef.
+- Granting a SendRef passes on at most the rights the granter has: delegation only attenuates.
+- Completions come only from the resolution of the matching EventRef, or from the end of the execution an
+  interaction created.
+- **Two kinds of observation, two authorities.** Both go only to the owner of `E_u`.
+
+  | Observation | About | Who may emit |
+  |---|---|---|
+  | progress of an interaction | how the request `u` is going | the current holder of `R_u` (it may have been forwarded) |
+  | state of an execution | the execution `v` that `u` created | `v` itself, or the engine; never anyone the ref was forwarded to |
+
+  Because a creation ref can't be forwarded, only `v` holds `R_u` for `v`'s creation interaction. Receiving a
+  forwarded question never lets a principal report on the asking execution's internals.
+- **A stored ref is not an authority:** `StoredRef(a, u) ⇏ Authorized(a, u)`.
+  - The engine's ownership and grant records are the authority.
+  - Every operation that uses a ref is re-validated when it commits.
+  - Revoking a ref (KILL, an end) is an explicit engine operation that also updates the holder's `P`.
+  - Conservation counts *valid logical* refs, not identifiers left behind.
+- A revoked or ended ref causes no valid operation.
+
+---
+
+## 6. Lifecycle, ending, failure, KILL
+
+`L = Active + Stopped + Ending(Outcome) + Ended(Outcome)`
+
+| | Active | Stopped | Ending |
+|---|---|---|---|
+| events registered | ✓ | ✓ | ✓ |
+| completion, observation, control reflected | ✓ | ✓ | ✓ |
+| engine handling (§9) | ✓ | ✓ | ✓ |
+| agent `t` | ✓ | ✗ | only to close existing interactions |
+| take in a new business event | ✓ | ✗ | ✗ |
+| new work (ask, create, send) | ✓ | ✗ | ✗ |
+| answer, forward | ✓ | ✓ | ✓ |
+| cancel existing executions | ✓ | by authority | ✓ |
+
+- **STOP** halts business computation, not the engine's interaction management.
+- **Controls:** STOP: Active → Stopped; CONT: Stopped → Active; TERM: Active or Stopped → Ending(Cancelled). Each
+  needs control authority.
+- **Orderly end** of `v`:
+  `CanEnd(v) ⟺ P_out(v) = ∅ ∧ P_in^other(v) = ∅ ∧ Outstanding(v) = ∅`.
+  - `P_in^other` excludes the creation ref.
+  - `Outstanding` is the EventRefs still queued for `v`.
+  - In the same commit, `v` becomes `Ended(o)` and its creation ref resolves with `o`.
+  - The check is atomic with refusing new requests.
+- **A physical failure is not a logical end:** `WorkerFailure ⇏ ExecutionEnd`. A crashed or disconnected worker
+  stays open and can be recovered or retried.
+- **A logical end always closes resources:** `ExecutionEnd(v, o) ⇒ CloseResources(v)`. For every ended execution
+  (KILL, a worker's final end, or an orderly end where it is already empty):
+  - its creation ref resolves with `o`;
+  - every other EventRef it holds or has queued resolves as Cancelled;
+  - every interaction it requested that is still open finishes, and its EventRef is revoked wherever it is.
+- **KILL** of `b` closes `b`'s subtree at once, with Cancelled. It does not delete anything: it ends every interaction
+  involved, keeping conservation. A late result can't reopen anything. Stopping a physical worker at once is the
+  provider's contract.
+- **Children never outlive their parent:** `Ended(v) ⇒ ∀ w ∈ Descendants(v), Ended(w)`.
+  - An orderly end needs `P_out(v) = ∅`. That includes the creation EffectRefs of `v`'s children, so every child has
+    ended and its result was consumed.
+  - A forced end (KILL, a worker's final end) closes the whole subtree.
+  - The ownership tree stays immutable, and every open execution keeps its creation ref with a live requester.
+- **After an end:**
+  - an event sent to an ended execution is not registered: the sender's own pair resolves as Failed;
+  - a stopped worker's SDK calls follow the Stopped column above (no new work; handling, answering and forwarding
+    are allowed).
+- **Finality:** Ended stays ended; an ended execution commits no effect.
+
+---
+
+## 7. Global validity, atomicity and ACID
+
+```
+Valid_Global(Σ) = IdentityIntegrity ∧ ContextIntegrity ∧ ResourceConservation
+                ∧ AuthorityIntegrity ∧ CausalConsistency ∧ LifecycleConsistency
+∀ Σ ∈ Reachable(Σ₀), Valid_Global(Σ)
+```
+
+- `Valid_Global` is a **theorem, derived from the operations**. It is never assumed.
+- **Local validity is not enough:** `(∀a, Valid_A(x_a)) ⇏ Valid_Global(Σ)`.
+- **Atomic boundaries are derived:** what would break `Valid_Global` if split commits together (§3).
+- **No global lock.** Operations on disjoint state, or that commute, may run concurrently. What matters is that every
+  logically observable state is valid.
+- **Causality:**
+  - an effect is executed only from a committed intent, at most once logically;
+  - an external effect is never dispatched before its intent commits;
+  - a completion exists only after a resolution, and matches its invocation;
+  - an event is consumed at most once;
+  - an outcome is fixed once set.
+- **Context integrity:**
+  - no computation changes another execution's context directly;
+  - an arrival changes only the queue;
+  - the engine changes contexts only by its rules: reflecting completions and observations, applying controls,
+    revoking refs, closing executions;
+  - events registered during a computation survive its commit (the queue suffix is kept).
+
+**ACID, in Entelia's terms:**
+
+| Property | Meaning | Ensured by |
 |---|---|---|
-| Active | normal computation | ordinary events |
-| Stopped | stopped | control events |
-| Ending | ending work | ending-related events |
-| Ended | none | none |
+| Atomicity | one logical operation commits entirely or not at all | store transactions + the operation boundaries above |
+| Consistency | every commit preserves `Valid_Global` | the engine's rules and their proofs (not the store) |
+| Isolation | concurrent operations equal some sequence of the atomic operations | store isolation + disjoint or commuting operations |
+| Durability | a committed logical state survives failures | the store |
 
-STOP, CONT and TERM are handled at the commit boundary of the current computation; **KILL** is the engine's one privileged
-operation that revokes the right to execute at once.
+**Persisted** — everything that decides the meaning and the valid future:
+- contexts (`I, L, S, D, P`);
+- queues;
+- execution lifecycles;
+- intents and execution records;
+- refs and ownership;
+- authority grants;
+- identity counters;
+- the agent program version;
+- fencing epochs and worker consumption records.
 
-**Ending resolves or transfers obligations.** \(\boxed{\mathit{Ending}(a) \Rightarrow \mathit{ResolveOrTransferObligations}(a)}\): when
-ending starts, every callback with a duty to answer that \(a\) holds — in frames or in \(D\) — is answered or handed to
-\(\mathit{parent}(a)\). Otherwise a parent holding a child's question while waiting for that child to end would wait forever.
-An ordinary end then resolves the executions \(a\) owns; a forced end cancels logically and fences, without promising that
-outside work physically stops. When an agent ends, the effect that created it completes:
-\(\mathit{Ended}(b, o) \Rightarrow \mathit{Completion}(u_b, o)\).
+**Not persisted** — what doesn't affect meaning:
+- caches;
+- uncommitted intermediate values;
+- engine-handling positions;
+- recomputable scheduling data;
+- rebuildable indexes.
 
-## 10. The engine
+**Recovery.**
+- `Recover(Store) = Σ_committed`; recovery and any later retry or cancellation are themselves valid operations.
+- **The recovery claim** is `π(Traces_recovery) ⊆ Traces_abstract`: removing the internal crash and recovery steps
+  leaves a run the model allows. Since `Ω` changes freely, we do not claim equal outcomes with and without failure.
+  Under the same inputs in the same logical order, and the same program version, resuming from the last commit equals
+  continuing without failure.
+- **Worker input.**
+  - Delivery to a worker is distinct from the consumption commit. The EventRef passes to the worker in the same commit
+    as the consumption.
+  - A worker that crashes in between sees the event again: at-least-once to the worker, at-most-once in `Σ`.
+  - Each SDK call carries the execution's fencing epoch, so a stale instance can't act.
 
-\[ \boxed{\Sigma = \mathcal A \times K} \qquad \mathcal A : \mathit{AgentId} \rightharpoonup \mathit{Agent} \]
+---
 
-\(K\) holds the engine's records — executions, deliveries, identifiers, authority — and the **evaluation memo** (below). The
-behaviour of users and the outside environment is a nondeterministic input to \(\Sigma\). Each agent changes only by three
-operations, each applied atomically and only when valid:
+## 8. The agent model
 
-\[ \hat t(q, x) = (q, t(x)) \qquad \hat h(q, x) = h(q, x) \qquad \mathit{enqueue}_e(q, x) = (q \oplus e, x) \]
+```
+𝒜 = T × X          X = I × L × S × D × P          P = P_out × P_in
+t : X → X × Req*   single execution head; the only computation that spans time
+G_A = (S, R_t, R_h)    the state graph: R_t moves by t, R_h moves by an agent handler
+ℰ = H × Q × 𝒜      h : Q × X → Q × X   consumes events and reflects them
+Req = ask | create | native | send | forward | resolve | consume | grant | beginEnd   (with arguments)
+```
 
-**What runs when.** The handler is driven by events, the transition by state. For each agent the engine runs
-\[ \boxed{\begin{gathered} h \text{ when there is an event it has not handled: the queue is non-empty and } (q, x) \text{ differs from its memo} \\ t \text{ when there is a state it has not evaluated: the agent computes and } x \text{ differs from its memo} \end{gathered}} \]
-taking turns when both are ready; neither ready means the agent is idle. The engine's own steps—the orderly end of an
-ending agent that owns nothing open, and KILL—come first. Each commit of one can make the other ready: a recorded result
-changes \(x\); a requested effect later brings a completion event.
+**A transition returns its requests explicitly.**
+- `t(x) = (x', reqs)`: the proposed context and the list of requests.
+- A send whose pair is created and resolved in one commit leaves no trace in `P`. If requests were read off `x'`, a
+  sending transition would look like an idle one, so the requests must be returned.
+- The engine validates `x'` and every request, and commits them all together, or nothing.
+- `x'` never writes `P` directly: the engine changes `P` only by committing requests and by its own rules.
 
-**Concurrent arrivals are preserved.** A handler runs on a snapshot \(q_s\); events \(e\) that arrive meanwhile are kept by the
-commit: \(\boxed{(q_s \oplus e, x) \longrightarrow (q_s' \oplus e, x')}\) where \(h(q_s, x) = (q_s', x')\) — a handler's result is
-applied as dispositions on the events of its snapshot, never by overwriting the queue.
+**The developer and the engine.**
 
-**Rest, and how the engine knows it.** \(\boxed{\mathit{Rest}(q, x) \iff t(x) = x \land h(q, x) = (q, x)}\). The engine cannot know a
-fixpoint without evaluating; so it records, in engine space (never in \(X\)), the last input it evaluated \(t\) and \(h\) on and
-the result. It evaluates \(t\) again only when \(x\) differs from the memo, and \(h\) only on events not yet tried on the current
-\(x\). A fixpoint need not exist — \(t(x_0) = x_1,\ t(x_1) = x_0\) computes forever — so the kernel guarantees not termination
-but:
-
-\[ \mathit{Rest} \Rightarrow \mathit{Idle} \qquad\qquad \mathit{ContinuouslyEnabled} \Rightarrow \Diamond\,\mathit{Scheduled} \quad (\text{fair scheduling}) \]
-
-\(\mathit{Rest} \Rightarrow \mathit{Idle}\) concerns evaluation: an ending agent at rest that owns nothing open still takes one
-engine step, its end, and is then idle for ever. Fair scheduling alone does not keep a stream of events from starving
-\(t\) — evaluating \(t\) is possible only while the engine is idle, and an event may be waiting every time — so **the engine
-alternates \(t\) and \(h\) when both are runnable**; with alternation neither starves the other.
-
-## 11. Axioms
-
-**Agent space:**
-
-| Axiom | Statement |
+| The developer defines | The engine is responsible for |
 |---|---|
-| purity | \(t\) is a pure function |
-| validity | only results satisfying \(\mathit{Valid}_T\) are committed |
-| isolation | it does not access another execution's internal state |
-| input opacity | it observes neither the queue nor the engine's state |
-| effect-only interaction | every action on the outside is a new live promise |
-| observation by consumption | outside results are read only through \(P_{\mathrm{data}}\), and consuming one removes it in the same commit |
+| the state graph `G_A` | scheduling |
+| the context `X` and business data | persistence and atomic commit |
+| the pure transition `t` | event delivery, ref lifecycle, authority |
+| which business events it handles | resume and failure recovery |
 
-**Engine space:**
+The developer writes no locks, brokers, retries, callback bookkeeping, stacks or recovery protocols. They only define
+`t(x) = (x', reqs)`.
 
-| Axiom | Statement |
+**Who does what.**
+
+| | `t` (and `t_H`, §9) | handler `h` | engine |
+|---|---|---|---|
+| request an effect | ✓ | ✗ | validates and commits |
+| consume or reflect an event | ✗ | ✓ | validates and commits |
+| request resolve or forward of an EventRef | ✓ | ✗ | validates and commits |
+| request consuming a Ready result | ✓ | ✗ | validates and commits |
+| change S | along `R_t` | along `R_h` (engine handling restores it) | — |
+| change D | ✓ | ✓ | — |
+
+Agent axioms:
+- **Purity:** `t` and `h` are pure.
+- **Single head:** one current position.
+- **Input isolation:** only `h` consumes events.
+- **Output isolation:** only transitions request effects.
+- **Commit atomicity:** a computation's context change and all its intents commit together. An invalid result is not
+  committed.
+- `t` proposes; the engine validates and commits.
+
+---
+
+## 9. Event handling
+
+**Defaults** (`Consume(e) ∧ HasRef(e) ⇒ Admit ∨ Forward ∨ Resolve`: an EventRef is never silently dropped):
+
+| Event | Without a declared agent handler |
 |---|---|
-| identity | identifiers are unique and never reused; an absent UUID is never recreated |
-| atomicity | context changes and event consumption are atomic; concurrent arrivals are preserved |
-| durability | committed information and intentions are never lost |
-| serialization | one agent's logical computations are serialized |
-| handler purity and validity | handlers are pure, create no effects, and commit only within \(\mathit{Valid}_H\) |
-| conservation | outstanding executions, unconsumed results and duties to answer are never dropped arbitrarily; ending resolves or transfers them |
-| single settlement | an execution's final outcome is fixed once |
-| authority | events, callbacks and control rights are checked |
-| fairness | a computation that stays runnable is not excluded forever |
+| completion | reflected into its EffectRef (§3) |
+| observation | updates its EffectRef's data |
+| control | lifecycle rules, under authority |
+| business event with an EventRef | forwarded to the parent (root → user) |
+| business event without | consumed and ignored |
+| declared business event | reflected into the context (payload into D, EventRef into `P_in`); S may move along `R_h` |
 
-## 12. The whole model
+- **Deferring** leaves an event queued, and it blocks nothing behind it.
+- **Engine handling** `Φ_e = Return ∘ t_H* ∘ h_e` runs on a common handling subgraph `G_H`, which can be entered from
+  any eligible state. It commits in **one atomic step**, so no handler ever sees its intermediate positions: there is
+  no frame, stack or nesting.
 
-\[ \boxed{\begin{gathered} \mathit{User} \subseteq \Omega \qquad \mathit{Agent} = T \times H \times X \times Q \qquad X = I \times L \times S \times D \times P \times F \\ P = P_{\mathrm{live}} \times P_{\mathrm{data}} \qquad t : X \to X \qquad h : Q \times X \to Q \times X \qquad \varnothing \xrightarrow{t} \mathit{Live} \xrightarrow{h} \mathit{Ready} \xrightarrow{t} \varnothing \end{gathered}} \]
-
-## 13. What the verification proves first
-
-| Layer | Scope |
+| Contract | Statement |
 |---|---|
-| objects | agent, effect, event, promise, user, frame |
-| one agent | \(t\), \(h\), enqueue, consumption, quiescence |
-| interaction | creation, parenthood, callbacks, propagation, lifecycle |
-| durable engine | durability, failure recovery, concurrency, fencing, delivery |
+| State restoration | `π_S(Φ_e(x)) = π_S(x)`; D and P keep their new values; not a rollback |
+| Guaranteed return | a measure `μ : X_H → ℕ` decreases at every `t_H` step before return, and every non-return handling state has a next step (an acyclic `G_H` is one way to prove it) |
+| No external dependency | `t_H` never waits for an outside result; events arriving meanwhile stay queued |
 
-First targets for one agent: **context and queue isolation** (enqueue never changes \(x\); concurrent arrivals survive a handler's
-commit), **observation conservation** (a ready result stays until \(t\) consumes it; consumption is atomic with its use; an
-absent UUID never returns), **fixpoint quiescence** (rest ⇒ idle; no evaluation without a changed input), and **deterministic
-effect creation** (\(O_t\) and its UUIDs are functions of \(x\)).
+- **Effects engine handling may request:** send, forward, resolve, reject, notify. Anything that must wait (an LLM, a
+  user, a new execution, a session) is admitted into `G_A`, where `t` may wait freely.
+- **Evaluation and commit are separate claims.**
+  - Evaluation: every valid handling evaluation terminates, `HandlingEvaluation(x, e)↓`.
+  - Commit: if its commit succeeds, the global invariant holds after it, `Commit(Φ_e) ⇒ Inv(Σ')`.
+  - Whether the commit succeeds depends on concurrent changes (an authority revoked, a target ended). That is a
+    conditional-progress question (§10), not part of termination.
+- **A total function bounds the logic, not the runtime.**
 
-| Previous property | v2 property |
+---
+
+## 10. Waiting and scheduling
+
+- **There is no Wait, Join or Await.** `t(x) = (x, [])` until a Ready condition holds.
+  - `Rest_T(x) ⟺ t(x) = (x, [])`: no context change, no effect request, no resource request.
+  - `Idle_E(Σ) ⟺` no internal step is enabled. Outside input is excluded from this check.
+  - Where the engine rejects invalid results, rest is a fixpoint of the *validly applied* `t`.
+- **The engine (not `t` or `h`) guarantees:**
+  - a deferred event does not block others;
+  - neither events nor computation starve the other;
+  - the same context and input are not re-evaluated for ever;
+  - no input is lost across a commit.
+
+---
+
+## 11. Definitions, rules, assumptions, theorems
+
+What is assumed and what must be proved are kept strictly apart. In the formal model, no rule may require the
+invariant (or any part of it) of its result.
+
+| Kind | Content |
 |---|---|
-| JoinSoundness | ObservationSoundness — \(t\) consumes only ready results |
-| JoinPersistence | UnobservedDataRetention — a ready result stays until consumed |
-| JoinOnce | ObservationCommitIntegrity — a result is consumed once, with its use |
-| Drop, GC transparency | gone — consumption removes; NoResurrection — absent UUIDs never return |
-| ActivationConservation | NoLostWake |
-| StayDoesNotReenter | FixpointQuiescence |
-| RequestConservation | CallbackResponsibilityConservation |
-| handler action authority | TransitionHandlerSeparation (\(\mathit{Valid}_T\), \(\mathit{Valid}_H\)) |
-| DispatchAlternation | SchedulingFairness |
+| Definitions | effect, event, ref, execution, principal, system state Σ |
+| Structural constraints (of the agent model) | `t`, `h` pure; single head; only `h` consumes events; only transitions request effects; `t` returns its requests |
+| Execution rules | the atomic operations of §3 and §6, each with its guard (the engine's validation) and its exact effect |
+| Environment assumptions | the store's failure model (crash = lose volatile state); provider contracts for `Ω`; fairness of scheduling (only for progress) |
+| Theorems to prove | conservation (§4); authority (§5); finality, children-end and creation-ref binding (§6); causality and context integrity (§7); global validity (§7); the handling contracts (§9); recovery (§7); T1–T8 (§13) |
 
-## 14. Settled by the verification
+Design principles, which are *not* assumptions of any proof:
+- **Every execution:** input is events; output is effects; interaction through valid refs; the engine commits every
+  ref change atomically.
+- **Agents:** purity; a single head; input and output isolation; commit atomicity; State restoration; Guaranteed
+  return.
 
-1. **Frame scheduling.** Which frame (or the main flow) progresses is \(t\)'s own, pure choice. Between \(t\) and \(h\) the
-   engine alternates when both are runnable (§10).
-2. **Queue selection.** A handler takes the queue (or a prefix of it) as its snapshot, disposes only of the events its
-   lifecycle admits (§9's table) and keeps the rest in order — so a stopped agent still sees CONT behind a completion.
-3. **Events of native executions.** Native executions accept no events in 0.0.2; they only complete. A send to an absent
-   target fails its own promise; an event that reaches an ended agent stays in its queue and its duty is refused.
-4. **Forced ending.** KILL ends the agent and its whole subtree at once. Requests committed but not yet executed are never
-   executed; the duties the killed agents hold or have queued are refused with outcome `Cancelled`; native executions they
-   own are cancelled logically — their late completions change nothing.
+---
 
-Formalising the model also fixed four details, stated in the sections above: a handler never changes a live handle, it
-only retires it on its completion (§4); `Ending` records the outcome the end will have — finish `Ok`, fail `Failed`, TERM
-`Cancelled` — and KILL ends `Cancelled` (§9); the duties an agent holds are engine-visible callback tokens in \(D\) or
-\(F\), and accepting an event with a callback is holding it (§7); event identities are unique, so the store keeps each
-delivered event once (§3).
+## 12. Guarantee scope
 
-## 15. What v2 and v2.1 changed
-
-| Before (v1 and the elaborated plan up to B16) | v2.1 |
+| Property | Engine |
 |---|---|
-| `Executable = Agent + Effect`; effects as a kind of thing | effects and events are directions; executions are agent or native, with one contract |
-| state and event handlers that both act | \(t\) computes and acts; \(h\) receives and observes; work an event needs goes through a frame |
-| join, \(J\), drop; read marks and GC (v2) | \(\varnothing \to \mathit{Live} \to \mathit{Ready} \to \varnothing\): consuming a final result removes the promise |
-| type signatures as the safety boundary (v2) | validity predicates \(\mathit{Valid}_T\), \(\mathit{Valid}_H\); the engine commits only valid results |
-| effect requests as a separate output | the new live promises of \(t(x)\), with UUIDs determined by \(x\) |
-| held requests \(H\), request routing, escalation | events with callbacks; propagation; duty-to-answer conservation; ending resolves or transfers |
-| the evaluation obligation \((entry, r, v)\) | rest as the common fixpoint; an engine-space evaluation memo to discover it |
-| frames as a stack (v2) | frames as a map with continuations |
-| lifecycle `active`, `stopped`, `faulted`, `terminating`, `done`, `killed` | Active, Stopped, Ending, Ended(Outcome) |
-| users implicit | \(\mathit{User} \subseteq \Omega\), a free principal at the root of every parent chain |
+| structural validity of the system | ✓ |
+| context recovery after failure; resuming the execution position | ✓ |
+| no duplicate *logical* effect commit | ✓ |
+| conservation of interaction resources | ✓ |
+| correctness of business logic | ✗ |
+| absence of every business deadlock | ✗ |
+| eventual completion of every outside effect | ✗ |
+| exactly-once *physical* outside side effects; a worker's internal state | provider's contract |
+
+**Liveness is conditional, never a safety claim.** For example,
+`QueuedCompletion(u) ∧ RemainsEligible(u) ∧ Fairness ⇒ ◇Reflected(u)`. A deferred event may never be taken, an
+admitted EventRef may never be resolved, and effects may never complete.
+
+---
+
+## 13. What the verification proves
+
+| | Theorem | Meaning |
+|---|---|---|
+| T1 | Global Validity | every reachable state is globally valid |
+| T2 | Resource Conservation | no interaction right or obligation is lost, duplicated or forged |
+| T3 | Execution Uniformity | agents and workers keep the same interaction contract |
+| T4 | Agent Refinement | the agent model correctly implements the execution model |
+| T5 | Durable Refinement | store-backed concurrent execution keeps the atomic semantics |
+| T6 | Recovery Safety | failure and recovery preserve validity and the committed semantics |
+| T7 | Conditional Progress | under stated fairness and environment conditions, enabled operations progress |
+| T8 | Expressiveness | message passing, dynamic spawn, request/response and async waiting are expressible without extra primitives |
+
+The plan, the files and the acceptance criteria are in [`STATUS.md`](STATUS.md) §3.
+
+---
+
+## 14. What v2.4 removed
+
+| Earlier concept | Now |
+|---|---|
+| frames (v2.1–v2.3), handling stacks, handling flags | engine handling is one atomic, terminating, state-restoring commit (§9) |
+| callback objects (v2.1), reply executions and `awaiting` (v2.2), duty objects | interactions as ref pairs; the EventRef is the right and obligation to settle (§3) |
+| a user-written handler checked by `Valid_H` | engine-owned handlers with fixed reflection rules; agents declare which business events they take (§9) |
+| `P = P_live × P_data` with ad-hoc duties in `D` | `P = P_out × P_in`, the agent's projection of the engine's resources |
+| "only `t` creates effects; handlers never" and "S only through `t`" | transitions request effects; handlers move S only along `R_h`; the engine commits refs |
+| `t : X → X`, with requests read off new promises | `t : X → X × Req*`: requests are returned explicitly |
+| the agent as the top concept | the execution: agents and workers share one interaction model (§2) |
+| resume and recovery as features | consequences of global validity over a durable store (§7) |
+
+## 15. Earlier versions
+
+- **v2.1** (`786d614`) was proved in Lean and model-checked with TLC.
+- **v2.2** strengthened its contracts: observation integrity, unique event ids, send-on-enqueue, native input. The
+  Lean proofs for its agent layer and part of its system layer were redone, but not committed. They are kept until
+  v2.4's proofs replace them.

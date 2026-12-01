@@ -4,14 +4,32 @@ This directory holds the execution model of entelia 0.0.2 and its verification.
 
 | Path | What |
 |---|---|
-| [`core.md`](core.md) | **the model** — normative text: agents, effects, events, promises, frames, the hierarchy, the lifecycle, the engine |
-| [`paper/entelia-model.tex`](paper/entelia-model.tex) | **the formal account** — the conceptual model, then every definition, rule and theorem, with diagrams (build: `latexmk -pdf`) |
+| [`core.md`](core.md) | **the model (v2.4)** — normative text: executions, effects, events and refs, conservation, authority, lifecycle, global validity, agents |
+| [`STATUS.md`](STATUS.md) | the verification plan and its progress |
+| [`paper/entelia-model.tex`](paper/entelia-model.tex) | **the formal account (v2.4)** — the model, its definitions as in Lean, and the theorems with their Lean names (build: `latexmk -pdf`) |
 | [`property-map.md`](property-map.md) | every property: where it is proved or checked, its grade, and the planted bug that breaks it |
-| [`lean/`](lean/README.md) | Lean 4 proofs: objects, one agent, the system of agents (for every program, every size) |
+| [`lean/`](lean/README.md) | Lean 4 proofs: the v2.4 execution model, agents and recovery (`Entelia/Model/`), plus the legacy v2.2 files |
 | [`tla/`](tla/README.md) | TLA⁺ models checked with TLC: the durable engine and its scheduling |
 | [`veil/`](veil/README.md) | Veil model checks that run the Lean kernel's own functions |
 
 ## What is established
+
+### v2.4 (current, Lean — `lean/Entelia/Model/`)
+
+| Theorem | Result |
+|---|---|
+| T1 global validity | `GlobalInv = Inv ∧ Causal` holds in every reachable state (`global_validity_full`) |
+| T2 conservation | every interaction in exactly one place; EffectRef live ⇔ open (`resource_conservation`) |
+| authority | every sent event authorized (`sent_authorized`); delegation attenuates; executions end only with authority (`end_authorized`) |
+| causality | completions and results carry their resolution; outcomes immutable (`outcome_immutable`) |
+| T4 agent refinement | every agent step is a run of execution steps, batch commits atomic (`agent_global_validity`) |
+| T6 recovery | crashes keep committed state; runtime traces refine agent traces (`recovery_preserves_validity`, `crash_transparent`) |
+| T7 (Lean part) | nothing gets stuck; idle means nothing pending (`idle_no_pending`) |
+| non-vacuity, mutations | runs firing all 23 rules; 23 / 23 planted rule weakenings caught by a theorem |
+
+T5 (store-backed concurrency) and fairness-conditional progress for v2.4 are TLA⁺ work, not yet redone.
+
+### Earlier models (v2.1 / v2.2)
 
 | Layer | Evidence | Result |
 |---|---|---|
@@ -35,7 +53,7 @@ store, and providers that settle what they executed. Without them nothing is pro
 
 ```sh
 export PATH=$HOME/.elan/bin:$PATH
-(cd lean && lake build && ./mutations.sh && ./mutations-system.sh)   # proofs, checks, 29 + 17 mutations
+(cd lean && lake build && ./mutations-model.sh)                       # v2.4 proofs, runs, 23 mutations
 (cd veil && lake build)                                               # model checks (outputs pinned)
 S=<skill-dir>   # the formal-verify skill of the agent-formal-verify plugin (pinned TLC v1.7.4)
 bash $S/scripts/lean-check.sh "$PWD/lean"                             # axiom and sorry audit
