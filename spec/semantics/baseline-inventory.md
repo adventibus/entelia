@@ -47,9 +47,11 @@ This document isolates the pre-D0 baseline **without deleting historical evidenc
 
 | Path | Classification | Notes |
 |---|---|---|
-| `spec/semantics/constitution.md` | **Normative (Approved — Gate D0)** | Approved minimal D0 Semantic Constitution (includes Mathematical Minimality). |
-| `spec/semantics/domains.md` | **Normative (Approved — Gate D1.1)** | Approved D1.1 Common Mathematical Domains (`Identity`, `Value`, `Schema`, `References`). |
-| `spec/semantics/annex/d1.1-domains-review.md` | **Non-Normative Review Annex** | Baseline comparison (`6593c1d`), minimality classifications, examples/non-examples, counterexamples, and design rationale for D1.1. |
+| `spec/semantics/constitution.md` | **Normative (Approved — Gate D0 Amendment 1)** | Approved minimal D0 Semantic Constitution (Obligation-Driven Execution & Provider responsibility split). |
+| `spec/semantics/domains.md` | **Normative (Approved — Gate D1.1 Amendment 1)** | Approved D1.1 Common Mathematical Domains (`X = ℕ*`, `ρ = []`, `I ≅ X \ {ρ}`, representable `O`, `Value`, `Schema`, `References`). |
+| `spec/semantics/annex/d1.1-domains-review.md` | **Non-Normative Review Annex** | Baseline comparison (`6593c1d`), Amendment 1 notes, minimality classifications, examples/non-examples, counterexamples, and design rationale for D1.1. |
+| `spec/semantics/execution.md` | **Normative (Approved — Gate D1.2)** | Approved D1.2 Obligation-Driven Execution Calculus ($\Sigma_X = (N, \mathrm{evN}, \mathcal{I}, Q)$, tentative-state `Collect`, strict ownership & bidirectional completion invariants, unified settlement/reflection, acyclic `CoreRequest → KernelOp → Σ'_X`). |
+| `spec/semantics/annex/d1.2-execution-review.md` | **Non-Normative Review Annex** | Semantic change record vs. `6593c1d`, v2.5 theorem reuse map, traces, 1-step `Collect` proof sketch, and D2 follow-ups (`S12–S14`). |
 | `formal/AGENTS.md` | **Governance (Active)** | Formalization and implementation semantic authority rules (applies repository-wide). |
 | `spec/semantics/baseline-inventory.md` | **Governance / Record (Active)** | This non-destructive baseline classification record. |
 | `spec/semantics/open-decisions.md` | **Non-Normative Register (Active)** | Unresolved semantic decisions (`S1–S11`) and open formalization choices (`FC1–FC5`), kept strictly outside normative text. |

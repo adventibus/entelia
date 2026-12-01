@@ -81,9 +81,10 @@ These questions change what a user, agent, worker, host, or administrator can ob
   - Wire decoder rejection policy for unsafe JSON integers (`spec/types/`).
   - Executable subtyping checker $\le_{\mathrm{check}}$ soundness ($s \le_{\mathrm{check}} t \implies s \sqsubseteq t$) and completeness policy (D1.5 / Phase C).
 
-### S10. Compatibility Scope After Intentional Semantic Corrections
+### S10. Theorem Reuse & Intentional Divergence from Historical v2.5 (`6593c1d`)
 - **Target gate:** D2 (Normative operations) / Phase R (Obligation matrix)
-- **Unresolved question:** Exact observation/refinement relation and compliant scope for the compatibility obligation against the historical v2.4/v2.5 Execution calculus, explicitly distinguishing meaning-preserving normalizations (`KEEP`/`NORMALIZE`) from intentional semantic corrections (`CORRECT`/`EXTEND`, e.g., unauthorized `KILL` of ended targets, `Control` events addressed to a `User`, `Stopped` outside-principal `withdraw`/`grant`).
+- **Context (D0/D1.1 Amendment 1):** Because the Obligation-Driven Execution Calculus replaces `Principal`, `CreationRef`, `Life`/`Control`, and subtree mortality with root-reachability existence ($L = \mathrm{Reach}(\rho)$), strict v2.5 trace inclusion is no longer assumed.
+- **Unresolved question:** Exact list of historical v2.5 invariants and theorems to preserve/adapt (conservation, linearity, ownership, queue semantics, fencing, recovery) vs. superseded v2.5 guarantees explicitly retired or moved to Core Authority Scope / Provider contracts.
 
 ### S11. `Definition`, `Interface`, `Implementation`, Versioning, and Composition Boundaries
 - **Target gate:** D1.4 (Core Definition & Registry) / D1.5 (Core Linking)
@@ -92,6 +93,25 @@ These questions change what a user, agent, worker, host, or administrator can ob
   - *Versioning target:* Does `Version` in `DefKey = Name × Version` version the `Interface`, the `Implementation`, or the `(Interface, Implementation)` pair (i.e., whether changing implementation code alone requires a new `DefKey` version)?
   - *Common vs. kind-specific `Interface`:* Exact fields shared by `Agent` and `Native` interfaces vs. kind-specific declarations (state graph `G_A`, declared business events, effect policy, worker requirements).
   - *`Import` / `Slot` placement:* Whether `Import`s and `Slot`s are intrinsic to `Interface` identity or separate composition metadata, and the structural definition of `Compatible(I_provided, I_required)` (beyond hash equality).
+
+### S12. `KILL` Authorization on a `Dead` Target (`AF1`)
+- **Target gate:** D1.2 (Execution domains) / D2 (Normative operations)
+- **Unresolved questions & competing options:**
+  - **(A) Always require current `CanAccess(Σ, x, y, kill)` (Recommended):** On a `Dead` target ($y \notin L$), `KILL` succeeds as an authorized benign no-op **only** while $x$ still holds live authorization (e.g., an unreflected `Pending` interaction to $y$). Otherwise refused (`forbidden`), closing cross-execution existence oracles (`AF1`).
+  - **(B) Require live target strictly:** Refuse `KILL(x, y)` whenever $y \notin L$, even on unreflected `Pending` races.
+
+### S13. `withdraw` Racing an Unreflected Resolution (`Pending`, `AF2`)
+- **Target gate:** D1.2 (Execution domains) / D2 (Normative operations)
+- **Unresolved questions & competing options:**
+  - **(A) Benign no-op on `Pending` (Recommended):** When requester `x` withdraws `i` while $\mathcal{I}(i) = \mathrm{Pending}$ (already settled before `reflect`), accept as a no-op (sequence-number handling finalized in D2) so an execution batch is not spuriously refused on a race invisible in its `View`.
+  - **(B) Refuse on `Pending`:** Refuse the batch so the execution re-evaluates after `reflect` makes the result `Ready`.
+
+### S14. L1 Signals/`Mode` Elimination (Resolved at Gate D1.2) and D2 Event Causality (`AF6`)
+- **Resolved at Gate D1.2 ([`execution.md`](execution.md)):**
+  - *S14a:* Eliminated `Control` and `Mode` from L1 ($\Sigma_X = (N, \mathrm{evN}, \mathcal{I}, Q)$); cooperative `STOP`/`CONT`/`TERM` move to L2 Provider signal handlers via `MsgEv`, and `KILL(x) := CancelAll(R(x)) ; Collect`. *(Intentional semantic change vs. v2.5 engine-enforced `STOP`/`TERM`; hard suspension if ever required belongs to L3/L4 policy.)*
+- **Remaining D2 Event Causality decisions (Target gate: D2):**
+  - *S14b — `forward` payload & `sender`:* Whether `forward` preserves or may update payload `body`, and whether `sender` on a forwarded `MsgEv` records the original requester or immediate forwarder.
+  - *S14c — Post-`withdraw` remaining `MsgEv` & `ObsEv` reflection order:* Exact handling of a `MsgEv` whose `EventRef` was stripped by `withdraw` (`KeepMsg`), and ordering of multiple queued `ObsEv` reflections.
 
 ---
 

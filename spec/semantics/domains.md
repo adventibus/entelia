@@ -1,8 +1,8 @@
 # D1.1 — Common Mathematical Domains
 
-Status: **APPROVED — GATE D1.1 (Normative Foundation)**  
+Status: **APPROVED — GATE D1.1 AMENDMENT 1 (Unified Execution Identity `X = ℕ*`, `ρ = []`)**  
 Layer: **Common Mathematical Domains** (shared foundation beneath L1–L4; depends only on [`constitution.md`](constitution.md)).  
-Review rationale, baseline comparison (`6593c1d`), and examples/non-examples live in [`annex/d1.1-domains-review.md`](annex/d1.1-domains-review.md).
+Review rationale, baseline comparison (`6593c1d`), Amendment 1 notes, and examples/non-examples live in [`annex/d1.1-domains-review.md`](annex/d1.1-domains-review.md).
 
 D1.1 defines four shared mathematical structures: **Identity**, **Value**, **Schema**, and **References**.
 
@@ -12,42 +12,43 @@ D1.1 defines four shared mathematical structures: **Identity**, **Value**, **Sch
 
 ### 1.1 Cross-Layer Identity Domains
 
-Layer-local identifiers (`EvId` in L1, `BindingId` in L3, `WorkerId`/`RequestId`/`Epoch` in L4) live in their owning layers. Cross-layer domains are:
+Layer-local identifiers (`EvId` in L1, `BindingId`/`ScopeId` in L3, `ActorId`/`WorkerId`/`RequestId`/`Epoch` in L4) live in their owning layers. Cross-layer domains are:
 
-- **Typed atomic identities:** $U$ (`UserId`) and $O$ (`ObjectId`), pairwise disjoint sets with decidable equality (`=`). Neither carries arithmetic structure or authority.
+- **Typed atomic identity:** $O$ (`ObjectId`), a set equipped with decidable equality (`=`) and finite lossless byte representation (so `Ref(O)` satisfies the canonical wire encoding round-trip in §2.2), carrying no arithmetic structure or authority.
 - **Name and Version:** $\mathrm{Name}, \mathrm{Version} \subseteq \mathcal{S}$ (non-empty strings; lexical normalization, grammar, and ordering belong to D1.4).
 - **Composite structured identities** (structural equality):
 
 $$\begin{aligned}
-X &:= U \times \mathbb{N}^+_{\mathrm{list}} && \text{(Execution identity, } \mathrm{ExecId}\text{; } \mathbb{N}^+_{\mathrm{list}} = \text{non-empty lists } [n_1, \dots, n_k],\; k \ge 1,\; n_i \in \mathbb{N}\text{)} \\
-P &:= U \sqcup X && \text{(Logical Principal, } \mathrm{Principal}\text{)} \\
-I &:= P \times \mathbb{N} && \text{(Interaction identity, } \mathrm{IxId}\text{; } \mathrm{owner}(p, n) := p,\; \mathrm{seq}(p, n) := n\text{)} \\
+X &:= \mathbb{N}^* && \text{(Execution identity, } \mathrm{ExecId}\text{: finite lists } [n_1, \dots, n_k],\; k \ge 0,\; n_i \in \mathbb{N}\text{)} \\
+\rho &:= [] \in X && \text{(Bootstrap root execution)} \\
+I &:= X \times \mathbb{N} && \text{(Interaction identity, } \mathrm{IxId}\text{; } \mathrm{owner}(x, n) := x,\; \mathrm{seq}(x, n) := n\text{)} \\
 K &:= \mathrm{Name} \times \mathrm{Version} && \text{(Definition key, } \mathrm{DefKey}\text{)}
 \end{aligned}$$
 
-Freshness is relative to an allocation history $H$: $\mathrm{fresh}(a, H) :\iff a \notin H$. Currently existing identities and historically allocated identities are distinct (e.g., a deleted `ObjectId` is never reused). Concrete allocation mechanisms are defined in the owning domain operations (D2).
+*(No separate `UserId` or `Principal` primitive exists in the logical calculus; all logical participants—including Auth and User executions—are elements of $X$. External authentication identifiers live in L4 Auth/Runtime data.)*
 
-### 1.2 Derived Execution Hierarchy
+Freshness is relative to an allocation history $H$: $\mathrm{fresh}(a, H) :\iff a \notin H$. Currently existing identities and historically allocated identities are distinct (e.g., a dead execution identity or deleted `ObjectId` is never reused). Concrete allocation mechanisms are defined in the owning domain operations (D2).
 
-Parentage, root ownership, creation interaction, and subtrees are pure projections of $X$, never independent state. For $x = (u, [n_1, \dots, n_k]) \in X$ ($k \ge 1$):
+### 1.2 Derived Creation Provenance
+
+Creation provenance is a pure projection of $X$, never independent state. It records **historical creation lineage** only—it does *not* by itself dictate liveness or authority subordination. For $x \in X$ and $n \in \mathbb{N}$:
 
 $$\begin{aligned}
-\mathrm{root}(x) &:= u \in U \\
-\mathrm{parent}(x) &:= \begin{cases} \mathrm{inl}(u) & \text{if } k = 1 \\ \mathrm{inr}(u, [n_1, \dots, n_{k-1}]) & \text{if } k > 1 \end{cases} \in P \\
-\mathrm{creation}(x) &:= (\mathrm{parent}(x), n_k) \in I \\
-\mathrm{child}(p, n) &:= \begin{cases} (u, [n]) & \text{if } p = \mathrm{inl}(u) \\ (u, \pi \mathbin{+\!+} [n]) & \text{if } p = \mathrm{inr}(u, \pi) \end{cases} \in X \\
-\mathrm{ancestor}(x, y) &:\iff x.u = y.u \land x.\pi \prec_{\mathrm{prefix}} y.\pi \\
-\mathrm{subtree}(x, y) &:\iff x.u = y.u \land x.\pi \preceq_{\mathrm{prefix}} y.\pi
+\mathrm{child}(x, n) &:= x \mathbin{+\!+} [n] \in X \setminus \{\rho\} \\
+\mathrm{parent}([n_1, \dots, n_k]) &:= [n_1, \dots, n_{k-1}] \in X && (k \ge 1) \\
+\mathrm{creation}([n_1, \dots, n_k]) &:= ([n_1, \dots, n_{k-1}],\; n_k) \in I && (k \ge 1) \\
+\mathrm{ancestor}(x, y) &:\iff x \prec_{\mathrm{prefix}} y \\
+\mathrm{lineage}(x, y) &:\iff x \preceq_{\mathrm{prefix}} y
 \end{aligned}$$
 
 ### 1.3 Properties
 
-- **Definitional:** $x.\pi \ne []$ for all $x \in X$; all hierarchy projections are total functions; `parent` is total (not injective: $\mathrm{parent}(u, [0]) = \mathrm{parent}(u, [1])$); identity membership never confers authority.
+- **Definitional:** $\rho = []$ is the unique root with no parent or creation interaction; `parent` and `creation` are total on $X \setminus \{\rho\}$ (`parent` is not injective: $\mathrm{parent}([0]) = \mathrm{parent}([1]) = \rho$); identity membership never confers authority.
 - **Derived theorems (pure algebra):**
-  1. **Identity-space bijection ($X \cong I$):** $\mathrm{creation}(\mathrm{child}(p, n)) = (p, n)$ and $\mathrm{child}(\mathrm{creation}(x)) = x$. Both `creation` and `child` are injective. *(Bijection on identity spaces does not imply every allocated interaction creates an execution.)*
-  2. **Rooted acyclicity:** $\neg\mathrm{ancestor}(x, x)$; iterating $\mathrm{parent}$ reaches $\mathrm{inl}(\mathrm{root}(x))$ in $|x.\pi|$ steps.
-  3. **Subtree disjointness:** Distinct roots or prefix-incomparable paths have disjoint subtrees.
-- **State invariants & transition obligations (L1–L3, D2):** Allocated interactions satisfy $n < \mathrm{ctr}(p)$; created executions $x \in \mathrm{dom}(X_\Sigma)$ have $\mathrm{creation}(x)$ allocated and (for $|x.\pi| > 1$) $\mathrm{parent}(x) \in \mathrm{dom}(X_\Sigma)$; allocation histories grow monotonically and allocated identities are never reused.
+  1. **Identity-space bijection ($I \cong X \setminus \{\rho\}$):** $\mathrm{creation}(\mathrm{child}(x, n)) = (x, n)$ for all $(x, n) \in I$, and $\mathrm{child}(\mathrm{creation}(y)) = y$ for all $y \in X \setminus \{\rho\}$. Both `creation` and `child` are injective. *(Bijection on identity spaces does not imply every allocated interaction creates an execution.)*
+  2. **Rooted acyclicity:** $\neg\mathrm{ancestor}(x, x)$; iterating `parent` from any $x \in X$ reaches $\rho$ in $|x|$ steps.
+  3. **Disjoint incomparable lineages:** Prefix-incomparable execution identities have disjoint creation lineages.
+- **State invariants & transition obligations (L1–L3, D2):** Allocated interactions $(x, n)$ satisfy $x \in \mathrm{Born}$ and $n < N(x)$; created non-root executions $y \in \mathrm{Born} \setminus \{\rho\}$ have $\mathrm{creation}(y)$ allocated and $\mathrm{parent}(y) \in \mathrm{Born}$; allocation histories grow monotonically and allocated identities are never reused.
 
 ---
 
@@ -61,7 +62,7 @@ Written as an inductive data type:
 
 $$V ::= \mathrm{Null} \mid \mathrm{Bool}(\mathbb{B}) \mid \mathrm{Num}(\mathcal{N}) \mid \mathrm{Str}(\mathcal{S}) \mid \mathrm{List}(V^*) \mid \mathrm{Map}(\mathcal{S} \rightharpoonup_{\mathrm{fin}} V) \mid \mathrm{Ref}(O)$$
 
-- **Numeric domain:** $\mathcal{N} := \mathbb{F}_{64}^{\mathrm{finite}} / (-0 \sim 0)$ — finite IEEE-754 binary64 numbers excluding `NaN` and $\pm\infty$, identifying $-0$ with $+0$ (and `1.0` with `1`). Wire decoders MUST NOT silently lose precision on integer inputs outside exact binary64 integer range (nor silently coerce numbers into strings); exact integers beyond safe binary64 precision use explicit `Str` values.
+- **Numeric domain:** $\mathcal{N} := \mathbb{F}_{64}^{\mathrm{finite}} / (-0 \sim 0)$ — finite IEEE-754 binary64 numbers excluding `NaN` and $\pm\infty$, identifying $-0$ with $+0$ (and `1.0` with `1`). Every value $n \in \mathcal{N}$ round-trips losslessly under canonical encoding ($\mathrm{decode}(\mathrm{encode}(\mathrm{Num}(n))) = \mathrm{Num}(n)$). Separately, wire decoders for text formats such as JSON MUST NOT silently round exact integer literals outside the safe exact integer range ($\pm(2^{53} - 1)$) or silently coerce them to strings; exact integers beyond safe binary64 precision are authored explicitly as `Str` values.
 - **String domain:** $\mathcal{S} := \mathrm{UnicodeScalar}^*$ — general user strings preserve their Unicode scalar sequences verbatim (consistent with RFC 8785); identifier-specific normalization belongs to the owning identifier domain (e.g., `Name` in D1.4), never globally to $\mathcal{S}$.
 - **Maps:** Finite partial maps $\mathcal{S} \rightharpoonup_{\mathrm{fin}} V$ with unique keys and order-independent equality.
 - **Typed references:** Only $\mathrm{Ref}(O)$ (`ObjectRef`) is a primitive constructor of $V$, reflecting its distinct retention semantics. Binary data is never inline in $V$; it is referenced via $\mathrm{Ref}(O)$. `FileRef`, `InteractionRef`, and `ExecutionRef` are schema-typed `Map` values; `EventRef` and `EffectRef` are engine-managed logical resources.
