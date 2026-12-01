@@ -217,6 +217,12 @@ operations, each applied atomically and only when valid:
 
 \[ \hat t(q, x) = (q, t(x)) \qquad \hat h(q, x) = h(q, x) \qquad \mathit{enqueue}_e(q, x) = (q \oplus e, x) \]
 
+**What runs when.** The handler is driven by events, the transition by state. For each agent the engine runs
+\[ \boxed{\begin{gathered} h \text{ when there is an event it has not handled: the queue is non-empty and } (q, x) \text{ differs from its memo} \\ t \text{ when there is a state it has not evaluated: the agent computes and } x \text{ differs from its memo} \end{gathered}} \]
+taking turns when both are ready; neither ready means the agent is idle. The engine's own steps—the orderly end of an
+ending agent that owns nothing open, and KILL—come first. Each commit of one can make the other ready: a recorded result
+changes \(x\); a requested effect later brings a completion event.
+
 **Concurrent arrivals are preserved.** A handler runs on a snapshot \(q_s\); events \(e\) that arrive meanwhile are kept by the
 commit: \(\boxed{(q_s \oplus e, x) \longrightarrow (q_s' \oplus e, x')}\) where \(h(q_s, x) = (q_s', x')\) — a handler's result is
 applied as dispositions on the events of its snapshot, never by overwriting the queue.

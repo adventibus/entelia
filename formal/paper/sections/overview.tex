@@ -326,6 +326,84 @@ ended$(o)$ & no & nothing; late events stay queued \\
 the engine ends it, it has no live execution and holds no duty. An ended agent never changes again.
 
 % ---------------------------------------------------------------------------------------------------------------------
+\section{How an agent runs: events drive the handler, state drives the transition}\label{sec:loop}
+
+The two functions of an agent are driven by two different things.
+\begin{itemize}[leftmargin=1.5em,itemsep=1pt]
+\item The \textbf{handler} is driven by \textbf{events}: it runs when there is an event it has not yet handled.
+\item The \textbf{transition} is driven by \textbf{state}: it runs when the context is one it has not yet evaluated---a state
+  from which the agent may still move.
+\end{itemize}
+Each commit of one can make the other runnable: a handler that records a result changes the context, so the transition
+runs; a transition that requests an effect will, later, cause a completion event, so the handler runs.
+
+\begin{figure}[H]
+\centering
+\begin{tikzpicture}
+  \tikzset{l/.style={font=\footnotesize, fill=white, inner sep=1.5pt, align=center}}
+  \node[enginebox, minimum width=30mm, minimum height=11mm] (q) at (0,0) {queue\\[-1pt]\scriptsize an event not yet handled};
+  \node[enginebox, minimum width=30mm, minimum height=11mm] (h) at (4.8,0) {\textbf{handler} $h$};
+  \node[agentbox, minimum width=30mm, minimum height=11mm] (x) at (9.6,0) {context\\[-1pt]\scriptsize a state not yet evaluated};
+  \node[agentbox, minimum width=30mm, minimum height=11mm] (t) at (9.6,-2.6) {\textbf{transition} $t$};
+  \node[worldbox, minimum width=30mm, minimum height=11mm] (ex) at (0,-2.6) {executions};
+  \draw[->, thick] (q) -- node[l,above=2pt]{triggers} (h);
+  \draw[->, thick] (h) -- node[l,above=2pt]{records, applies} (x);
+  \draw[->, thick] ([xshift=-5mm]x.south) -- node[l,left=2pt]{triggers} ([xshift=-5mm]t.north);
+  \draw[->, thick] ([xshift=5mm]t.north) -- node[l,right=2pt]{next state} ([xshift=5mm]x.south);
+  \draw[->, thick, agentc] (t) -- node[l,above=2pt]{effects (output channel)} (ex);
+  \draw[->, thick, enginec] (ex) -- node[l,left=2pt]{events (input\\channel)} (q);
+\end{tikzpicture}
+\caption{The two drivers. Events trigger the handler; an unevaluated state triggers the transition. Neither ever calls the
+other: they meet only in the context, and only through committed steps.}
+\label{fig:drivers}
+\end{figure}
+
+For each agent, the engine repeats:
+
+\begin{figure}[H]
+\centering
+\begin{minipage}{0.9\linewidth}
+\begin{algorithmic}[1]
+\If{KILL was requested}
+  \State end the agent now: ended($\cancelled$) \Comment{the one pre-emptive step}
+\ElsIf{the agent is ending, has no live execution and holds no duty}
+  \State end it: ended($o$) \Comment{the orderly end}
+\ElsIf{\Call{HandlerReady}{} \textbf{and} (it is the handler's turn \textbf{or not} \Call{TransitionReady}{})}
+  \State run $h$ on a snapshot of the queue; commit if valid, else refuse
+  \State remember (queue, context) as handled; the turn passes to the transition
+\ElsIf{\Call{TransitionReady}{}}
+  \State run $t$ on the context; commit if valid, else refuse
+  \State remember the context as evaluated; the turn passes to the handler
+\Else
+  \State the agent is idle: it is at rest until an event arrives or the context changes
+\EndIf
+\end{algorithmic}
+\smallskip
+\begin{tabularx}{\linewidth}{@{}l@{\quad}X@{}}
+\textsc{HandlerReady} & the agent has not ended, its queue is not empty, and $h$ has not been run on this very queue and context \\
+\textsc{TransitionReady} & the agent is active or ending, and $t$ has not been run on this very context
+\end{tabularx}
+\end{minipage}
+\caption{The engine's loop for one agent. Events make the handler ready; a new state makes the transition ready; when both
+are ready they take turns; KILL and the orderly end are the engine's own steps.}
+\label{fig:loop}
+\end{figure}
+
+\noindent Three points are exact:
+\begin{itemize}[leftmargin=1.5em,itemsep=1pt]
+\item \emph{Why ``not yet evaluated''.} The engine cannot know whether $t$ would change the context without running it. So
+  it remembers the last context it ran $t$ on (and the last queue and context it ran $h$ on), in its own records, never in
+  the context. If $t(x) = x$, the agent is at \emph{rest} for that state and $t$ is not run again until something---usually
+  a handler recording a result---changes the context. A fixpoint need not exist: an agent may compute for ever; the model
+  guarantees not termination but that rest is recognised and nothing runs without a changed input.
+\item \emph{Why the memo for $h$.} A handler may leave events it cannot take yet (for example a stopped agent leaves every
+  non-control event). Re-running it on the same queue and context would change nothing, so it runs again only after an
+  arrival or a change of context.
+\item \emph{Why turns.} Running the transition is possible only between handler runs. With fairness alone a stream of events
+  could keep the engine handling for ever and starve the transition; with turns, neither starves the other.
+\end{itemize}
+
+% ---------------------------------------------------------------------------------------------------------------------
 \section{The engine}\label{sec:engine-overview}
 
 The engine holds every agent's context and queue, and its own records: which requests it executed, which ends it
@@ -351,13 +429,7 @@ effect committed by one and an event delivered to another.}
 \label{fig:engine-overview}
 \end{figure}
 
-\paragraph{When the engine evaluates.} It evaluates $t$ only on a context it has not evaluated before, and $h$ only on a
-queue and context it has not evaluated before (and only if the queue is non-empty). An agent at \emph{rest}---where $t$
-and $h$ would change nothing---is therefore never evaluated again until something changes; an arrival makes the handler
-runnable again. A fixpoint need not exist: the model guarantees not termination but that rest is recognised.
-
-\paragraph{Scheduling.} When both $t$ and $h$ are runnable, the engine \emph{alternates} between them. Fairness alone does
-not suffice: a stream of events would otherwise starve the transition.
+How the engine decides which step an agent takes next is the subject of \cref{sec:loop}.
 
 % ---------------------------------------------------------------------------------------------------------------------
 \section{A run, end to end}\label{sec:run}
