@@ -410,6 +410,7 @@ Agent axioms:
 | control | lifecycle rules, under authority |
 | business event with an EventRef | forwarded unread to the parent (root → user), keeping its EventRef, body and origin; if that can't be registered, its EventRef is resolved Failed — the engine never invents a success |
 | business event without | consumed and ignored |
+| declared business event at an Ending agent | the default above: it will never be taken in again |
 | declared business event | reflected into the context (payload into D, EventRef into `P_in`); S may move along `R_h` |
 
 - **Deferring** leaves an event queued, and it blocks nothing behind it.

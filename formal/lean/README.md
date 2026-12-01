@@ -23,7 +23,7 @@ The model of [`../core.md`](../core.md) in Lean 4 (`leanprover/lean4:v4.35.0`, n
 | `Concurrent` | T5: the concurrent engine over the abstract store, `concurrent_refines`, `commit_is_evaluated`, `dispatch_at_most_once` |
 | `Liveness` | T7: weak fairness, `completion_eventually_reflected`, `intent_eventually_dispatched`, `alternation_no_starvation` |
 | `ModelChecks.lean` | concrete runs firing all 23 rules, an agent program, an asynchronous resume, a crash run, concurrent-engine runs (non-vacuity) |
-| `mutations-model.sh` | 41 single-rule weakenings; each must be caught by a *theorem* (41 / 41) |
+| `mutations-model.sh` | 42 single-rule weakenings; each must be caught by a *theorem* (42 / 42) |
 
 ```sh
 lake build && ./mutations-model.sh

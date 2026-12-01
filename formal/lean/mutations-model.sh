@@ -139,6 +139,9 @@ mutate "commit: revision not moved" $A \
 mutate "commit: a resting transition commits" $A \
   $'a.view x = some v → ¬ P.Rest v →' \
   $'a.view x = some v → True →'
+mutate "an Ending agent's declared message is stuck (no default)" $A \
+  $'isAgent a.sys x → (P.declared e = false ∨ IsEnding a.sys x) → P.engineHandled e = false → a.sys.receives (.exec x) = true →\n      a.sys.box (.exec x) = some b → e ∈ b.inbox → e.kind = .message → e.ref = none →' \
+  $'isAgent a.sys x → P.declared e = false → P.engineHandled e = false → a.sys.receives (.exec x) = true →\n      a.sys.box (.exec x) = some b → e ∈ b.inbox → e.kind = .message → e.ref = none →'
 mutate "default: invents a success" $A \
   $'EngineDefault P x a ⟨a.sys.doResolveQ (.exec x) e u .failed, a.ctx, a.rev⟩' \
   $'EngineDefault P x a ⟨a.sys.doResolveQ (.exec x) e u .ok, a.ctx, a.rev⟩'

@@ -143,13 +143,27 @@ theorem engine_idle_only_deferred {P : Program V S D} {a : AState V S D} (h : In
     have hd : P.declared e = false := by cases hh : P.declared e <;> simp_all
     have hE : P.engineHandled e = false := by cases hh : P.engineHandled e <;> simp_all
     cases hr : e.ref with
-    | none => exact hi ⟨_, Internal.engineDefault x a _ (EngineDefault.drop a e b hx hd hE hrx hb he hk hr)⟩
+    | none => exact hi ⟨_, Internal.engineDefault x a _ (EngineDefault.drop a e b hx (Or.inl hd) hE hrx hb he hk hr)⟩
     | some u =>
       by_cases hpar : a.sys.can (.exec x) x.parent .msg = true ∧ a.sys.receives x.parent = true
       · exact hi ⟨_, Internal.engineDefault x a _
-          (EngineDefault.toParent a e u b hx hd hE hrx hb he hk hr hpar.1 hpar.2)⟩
-      · exact hi ⟨_, Internal.engineDefault x a _ (EngineDefault.fail a e u b hx hd hE hrx hb he hk hr hpar)⟩
+          (EngineDefault.toParent a e u b hx (Or.inl hd) hE hrx hb he hk hr hpar.1 hpar.2)⟩
+      · exact hi ⟨_, Internal.engineDefault x a _ (EngineDefault.fail a e u b hx (Or.inl hd) hE hrx hb he hk hr hpar)⟩
   · exact hi ⟨_, Internal.handle x a _ (Handle.mk a v e b hx hv hd hacc hp hb he hk hg)⟩
   · exact hi ⟨_, Internal.start a x hx hc⟩
+
+/-- **An Ending agent is never blocked by a queued message.** Every business message queued at a receiving, Ending agent
+    that is not given to engine handling — declared or not — can be taken by the engine's default: dropped, forwarded
+    to the parent, or its EventRef resolved Failed. So declared messages cannot keep an Ending agent from finishing. -/
+theorem ending_not_blocked {P : Program V S D} {a : AState V S D} {x : ExecId} (hx : isAgent a.sys x)
+    (hend : IsEnding a.sys x) (hrx : a.sys.receives (.exec x) = true) {b : Box V} (hb : a.sys.box (.exec x) = some b)
+    {e : Event V} (he : e ∈ b.inbox) (hk : e.kind = .message) (hE : P.engineHandled e = false) :
+    ∃ a', EngineDefault P x a a' := by
+  cases hr : e.ref with
+  | none => exact ⟨_, EngineDefault.drop a e b hx (Or.inr hend) hE hrx hb he hk hr⟩
+  | some u =>
+    by_cases hp : a.sys.can (.exec x) x.parent .msg = true ∧ a.sys.receives x.parent = true
+    · exact ⟨_, EngineDefault.toParent a e u b hx (Or.inr hend) hE hrx hb he hk hr hp.1 hp.2⟩
+    · exact ⟨_, EngineDefault.fail a e u b hx (Or.inr hend) hE hrx hb he hk hr hp⟩
 
 end Entelia.Model

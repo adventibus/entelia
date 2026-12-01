@@ -862,21 +862,25 @@ inductive EngineHandle (P : Program V S D) (x : ExecId) : AState V S D → AStat
       (a.sys.doAdmit (.exec x) e).applyReqsE x (P.Phi e v).2 = some σ' →
       EngineHandle P x a ⟨σ', upd a.ctx x (some (P.Phi e v).1), a.rev⟩
 
-/-- **The engine's default** for a business message the agent neither declares nor gives to engine handling: one
+/-- An execution is Ending: it will never take a business event in again. -/
+def IsEnding (σ : Sys V) (x : ExecId) : Prop := ∃ i o, σ.xi x = some i ∧ i.life = .ending o
+
+/-- **The engine's default** for a business message the agent does not give to engine handling and either does not
+    declare or can no longer take in because it is Ending (a Stopped agent may resume, so it defers instead): one
     without an EventRef is dropped; one with an EventRef is forwarded unread to the parent, or, if that cannot be
     registered, its EventRef is resolved **Failed**. -/
 inductive EngineDefault (P : Program V S D) (x : ExecId) : AState V S D → AState V S D → Prop where
   | drop (a : AState V S D) (e : Event V) (b : Box V) :
-      isAgent a.sys x → P.declared e = false → P.engineHandled e = false → a.sys.receives (.exec x) = true →
+      isAgent a.sys x → (P.declared e = false ∨ IsEnding a.sys x) → P.engineHandled e = false → a.sys.receives (.exec x) = true →
       a.sys.box (.exec x) = some b → e ∈ b.inbox → e.kind = .message → e.ref = none →
       EngineDefault P x a ⟨a.sys.doIgnore (.exec x) e, a.ctx, a.rev⟩
   | toParent (a : AState V S D) (e : Event V) (u : IxId) (b : Box V) :
-      isAgent a.sys x → P.declared e = false → P.engineHandled e = false → a.sys.receives (.exec x) = true →
+      isAgent a.sys x → (P.declared e = false ∨ IsEnding a.sys x) → P.engineHandled e = false → a.sys.receives (.exec x) = true →
       a.sys.box (.exec x) = some b → e ∈ b.inbox → e.kind = .message → e.ref = some u →
       a.sys.can (.exec x) x.parent .msg = true → a.sys.receives x.parent = true →
       EngineDefault P x a ⟨a.sys.doForwardQ (.exec x) e x.parent, a.ctx, a.rev⟩
   | fail (a : AState V S D) (e : Event V) (u : IxId) (b : Box V) :
-      isAgent a.sys x → P.declared e = false → P.engineHandled e = false → a.sys.receives (.exec x) = true →
+      isAgent a.sys x → (P.declared e = false ∨ IsEnding a.sys x) → P.engineHandled e = false → a.sys.receives (.exec x) = true →
       a.sys.box (.exec x) = some b → e ∈ b.inbox → e.kind = .message → e.ref = some u →
       ¬ (a.sys.can (.exec x) x.parent .msg = true ∧ a.sys.receives x.parent = true) →
       EngineDefault P x a ⟨a.sys.doResolveQ (.exec x) e u .failed, a.ctx, a.rev⟩

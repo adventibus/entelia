@@ -199,11 +199,11 @@ theorem undeclared_message_leaves {P : Program V S D} {r : Nat → AState V S D}
   refine wf_leads_to (pending := fun a => Queued a.sys (.exec x) e ∧ a.sys.receives (.exec x) = true ∧ isAgent a.sys x)
     hwf (fun m ⟨⟨b, hb, he⟩, hrx, hx⟩ => ?_) (fun m _ ht ⟨hq, _⟩ => ?_) n
   · cases hr : e.ref with
-    | none => exact ⟨_, EngineDefault.drop _ e b hx hd hE hrx hb he hk hr⟩
+    | none => exact ⟨_, EngineDefault.drop _ e b hx (Or.inl hd) hE hrx hb he hk hr⟩
     | some u =>
       by_cases hp : (r m).sys.can (.exec x) x.parent .msg = true ∧ (r m).sys.receives x.parent = true
-      · exact ⟨_, EngineDefault.toParent _ e u b hx hd hE hrx hb he hk hr hp.1 hp.2⟩
-      · exact ⟨_, EngineDefault.fail _ e u b hx hd hE hrx hb he hk hr hp⟩
+      · exact ⟨_, EngineDefault.toParent _ e u b hx (Or.inl hd) hE hrx hb he hk hr hp.1 hp.2⟩
+      · exact ⟨_, EngineDefault.fail _ e u b hx (Or.inl hd) hE hrx hb he hk hr hp⟩
   · rcases ht with ht | ht | ⟨u, ht⟩ <;> rw [ht] at hq
     · exact not_queued_after_take _ _ e _ (fun _ => rfl) hq
     · obtain ⟨b', hb', he'⟩ := hq
