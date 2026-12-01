@@ -49,6 +49,17 @@
        }
       }
      },
+     "memory": {
+      "n": 2,
+      "owner": {
+       "exec": {
+        "path": [
+         0
+        ],
+        "user": 0
+       }
+      }
+     },
      "purpose": "bootstrap",
      "reads": [],
      "skills": {
@@ -83,6 +94,11 @@
     },
     {
      "intent": "{\"args\":{\"prefix\":\".agents/skills\"},\"def\":\"workspace:list\"}",
+     "kind": "native",
+     "op": "spawn"
+    },
+    {
+     "intent": "{\"args\":{\"path\":\".agents/MEMORY.md\"},\"def\":\"workspace:read\"}",
      "kind": "native",
      "op": "spawn"
     }
@@ -138,6 +154,17 @@
       }
      }
     },
+    "memory": {
+     "n": 2,
+     "owner": {
+      "exec": {
+       "path": [
+        0
+       ],
+       "user": 0
+      }
+     }
+    },
     "purpose": "bootstrap",
     "reads": [],
     "skills": {
@@ -175,7 +202,7 @@
     "user": 0
    },
    "life": "active",
-   "next": 2,
+   "next": 3,
    "pin": [],
    "pout": [
     [
@@ -197,6 +224,22 @@
     [
      {
       "n": 1,
+      "owner": {
+       "exec": {
+        "path": [
+         0
+        ],
+        "user": 0
+       }
+      }
+     },
+     {
+      "live": null
+     }
+    ],
+    [
+     {
+      "n": 2,
       "owner": {
        "exec": {
         "path": [
@@ -247,6 +290,17 @@
       }
      }
     },
+    "memory": {
+     "n": 2,
+     "owner": {
+      "exec": {
+       "path": [
+        0
+       ],
+       "user": 0
+      }
+     }
+    },
     "purpose": "bootstrap",
     "reads": [],
     "skills": {
@@ -286,6 +340,17 @@
     "goal": null,
     "load": {
      "instructions": null,
+     "memory": {
+      "n": 2,
+      "owner": {
+       "exec": {
+        "path": [
+         0
+        ],
+        "user": 0
+       }
+      }
+     },
      "purpose": "bootstrap",
      "reads": [],
      "skills": {
@@ -340,7 +405,7 @@
     "user": 0
    },
    "life": "active",
-   "next": 2,
+   "next": 3,
    "pin": [],
    "pout": [
     [
@@ -358,13 +423,29 @@
      {
       "ready": {
        "outcome": "ok",
-       "value": "{\"content\":\"Use cargo for tests.\",\"path\":\"AGENTS.md\",\"version\":49799}"
+       "value": "{\"content\":\"Use cargo for tests.\",\"path\":\"AGENTS.md\",\"version\":11689}"
       }
      }
     ],
     [
      {
       "n": 1,
+      "owner": {
+       "exec": {
+        "path": [
+         0
+        ],
+        "user": 0
+       }
+      }
+     },
+     {
+      "live": null
+     }
+    ],
+    [
+     {
+      "n": 2,
       "owner": {
        "exec": {
         "path": [
@@ -405,6 +486,17 @@
    "goal": null,
    "load": {
     "instructions": null,
+    "memory": {
+     "n": 2,
+     "owner": {
+      "exec": {
+       "path": [
+        0
+       ],
+       "user": 0
+      }
+     }
+    },
     "purpose": "bootstrap",
     "reads": [],
     "skills": {
@@ -442,12 +534,28 @@
     "user": 0
    },
    "life": "active",
-   "next": 2,
+   "next": 3,
    "pin": [],
    "pout": [
     [
      {
       "n": 1,
+      "owner": {
+       "exec": {
+        "path": [
+         0
+        ],
+        "user": 0
+       }
+      }
+     },
+     {
+      "live": null
+     }
+    ],
+    [
+     {
+      "n": 2,
       "owner": {
        "exec": {
         "path": [
@@ -488,6 +596,17 @@
    "goal": null,
    "load": {
     "instructions": null,
+    "memory": {
+     "n": 2,
+     "owner": {
+      "exec": {
+       "path": [
+        0
+       ],
+       "user": 0
+      }
+     }
+    },
     "purpose": "bootstrap",
     "reads": [],
     "skills": {
@@ -536,7 +655,23 @@
     "drain": null,
     "exit": false,
     "goal": null,
-    "load": null,
+    "load": {
+     "instructions": null,
+     "memory": {
+      "n": 2,
+      "owner": {
+       "exec": {
+        "path": [
+         0
+        ],
+        "user": 0
+       }
+      }
+     },
+     "purpose": "bootstrap",
+     "reads": [],
+     "skills": null
+    },
     "pending_commands": [],
     "pending_inputs": [],
     "pending_steering": [],
@@ -565,7 +700,7 @@
      }
     }
    ],
-   "to": "idle"
+   "to": "context"
   },
   "program": "agent:general",
   "state": "context",
@@ -577,7 +712,7 @@
     "user": 0
    },
    "life": "active",
-   "next": 2,
+   "next": 3,
    "pin": [],
    "pout": [
     [
@@ -596,6 +731,268 @@
       "ready": {
        "outcome": "ok",
        "value": "{\"skills\":[{\"description\":\"Review code carefully\",\"name\":\"code-review\",\"path\":\".agents/skills/code-review/SKILL.md\"},{\"description\":\"Write docs\",\"name\":\"docs\",\"path\":\".agents/skills/docs/SKILL.md\"}]}"
+      }
+     }
+    ],
+    [
+     {
+      "n": 2,
+      "owner": {
+       "exec": {
+        "path": [
+         0
+        ],
+        "user": 0
+       }
+      }
+     },
+     {
+      "live": null
+     }
+    ]
+   ],
+   "rights": [
+    [
+     {
+      "user": 0
+     },
+     "msg"
+    ]
+   ]
+  }
+ },
+ {
+  "config": {
+   "mode": "conversational"
+  },
+  "data": {
+   "context": {
+    "instructions": "Use cargo for tests.",
+    "loaded": {},
+    "skills": [
+     {
+      "description": "Review code carefully",
+      "name": "code-review",
+      "path": ".agents/skills/code-review/SKILL.md"
+     },
+     {
+      "description": "Write docs",
+      "name": "docs",
+      "path": ".agents/skills/docs/SKILL.md"
+     }
+    ]
+   },
+   "conversation": [],
+   "drain": null,
+   "exit": false,
+   "goal": null,
+   "load": {
+    "instructions": null,
+    "memory": {
+     "n": 2,
+     "owner": {
+      "exec": {
+       "path": [
+        0
+       ],
+       "user": 0
+      }
+     }
+    },
+    "purpose": "bootstrap",
+    "reads": [],
+    "skills": null
+   },
+   "pending_commands": [],
+   "pending_inputs": [],
+   "pending_steering": [],
+   "questions": [],
+   "sends": [],
+   "tool_batch": null,
+   "turn": null,
+   "turn_seq": 0,
+   "usage": {
+    "turns": 0
+   }
+  },
+  "expect": null,
+  "program": "agent:general",
+  "state": "context",
+  "view": {
+   "id": {
+    "path": [
+     0
+    ],
+    "user": 0
+   },
+   "life": "active",
+   "next": 3,
+   "pin": [],
+   "pout": [
+    [
+     {
+      "n": 2,
+      "owner": {
+       "exec": {
+        "path": [
+         0
+        ],
+        "user": 0
+       }
+      }
+     },
+     {
+      "live": null
+     }
+    ]
+   ],
+   "rights": [
+    [
+     {
+      "user": 0
+     },
+     "msg"
+    ]
+   ]
+  }
+ },
+ {
+  "config": {
+   "mode": "conversational"
+  },
+  "data": {
+   "context": {
+    "instructions": "Use cargo for tests.",
+    "loaded": {},
+    "skills": [
+     {
+      "description": "Review code carefully",
+      "name": "code-review",
+      "path": ".agents/skills/code-review/SKILL.md"
+     },
+     {
+      "description": "Write docs",
+      "name": "docs",
+      "path": ".agents/skills/docs/SKILL.md"
+     }
+    ]
+   },
+   "conversation": [],
+   "drain": null,
+   "exit": false,
+   "goal": null,
+   "load": {
+    "instructions": null,
+    "memory": {
+     "n": 2,
+     "owner": {
+      "exec": {
+       "path": [
+        0
+       ],
+       "user": 0
+      }
+     }
+    },
+    "purpose": "bootstrap",
+    "reads": [],
+    "skills": null
+   },
+   "pending_commands": [],
+   "pending_inputs": [],
+   "pending_steering": [],
+   "questions": [],
+   "sends": [],
+   "tool_batch": null,
+   "turn": null,
+   "turn_seq": 0,
+   "usage": {
+    "turns": 0
+   }
+  },
+  "expect": {
+   "data": {
+    "context": {
+     "instructions": "Use cargo for tests.",
+     "loaded": {},
+     "memory": "The user prefers small diffs.",
+     "skills": [
+      {
+       "description": "Review code carefully",
+       "name": "code-review",
+       "path": ".agents/skills/code-review/SKILL.md"
+      },
+      {
+       "description": "Write docs",
+       "name": "docs",
+       "path": ".agents/skills/docs/SKILL.md"
+      }
+     ]
+    },
+    "conversation": [],
+    "drain": null,
+    "exit": false,
+    "goal": null,
+    "load": null,
+    "pending_commands": [],
+    "pending_inputs": [],
+    "pending_steering": [],
+    "questions": [],
+    "sends": [],
+    "tool_batch": null,
+    "turn": null,
+    "turn_seq": 0,
+    "usage": {
+     "turns": 0
+    }
+   },
+   "requests": [
+    {
+     "op": "consume",
+     "ref": {
+      "n": 2,
+      "owner": {
+       "exec": {
+        "path": [
+         0
+        ],
+        "user": 0
+       }
+      }
+     }
+    }
+   ],
+   "to": "idle"
+  },
+  "program": "agent:general",
+  "state": "context",
+  "view": {
+   "id": {
+    "path": [
+     0
+    ],
+    "user": 0
+   },
+   "life": "active",
+   "next": 3,
+   "pin": [],
+   "pout": [
+    [
+     {
+      "n": 2,
+      "owner": {
+       "exec": {
+        "path": [
+         0
+        ],
+        "user": 0
+       }
+      }
+     },
+     {
+      "ready": {
+       "outcome": "ok",
+       "value": "{\"content\":\"The user prefers small diffs.\",\"path\":\".agents/MEMORY.md\",\"version\":15453}"
       }
      }
     ]
@@ -618,6 +1015,7 @@
    "context": {
     "instructions": "Use cargo for tests.",
     "loaded": {},
+    "memory": "The user prefers small diffs.",
     "skills": [
      {
       "description": "Review code carefully",
@@ -659,7 +1057,7 @@
     "user": 0
    },
    "life": "active",
-   "next": 2,
+   "next": 3,
    "pin": [],
    "pout": [],
    "rights": [
@@ -680,6 +1078,7 @@
    "context": {
     "instructions": "Use cargo for tests.",
     "loaded": {},
+    "memory": "The user prefers small diffs.",
     "skills": [
      {
       "description": "Review code carefully",
@@ -728,6 +1127,7 @@
     "context": {
      "instructions": "Use cargo for tests.",
      "loaded": {},
+     "memory": "The user prefers small diffs.",
      "skills": [
       {
        "description": "Review code carefully",
@@ -794,7 +1194,7 @@
     "user": 0
    },
    "life": "active",
-   "next": 2,
+   "next": 3,
    "pin": [
     {
      "n": 1,
@@ -822,6 +1222,7 @@
    "context": {
     "instructions": "Use cargo for tests.",
     "loaded": {},
+    "memory": "The user prefers small diffs.",
     "skills": [
      {
       "description": "Review code carefully",
@@ -880,6 +1281,7 @@
     "context": {
      "instructions": "Use cargo for tests.",
      "loaded": {},
+     "memory": "The user prefers small diffs.",
      "skills": [
       {
        "description": "Review code carefully",
@@ -926,7 +1328,7 @@
      },
      "iteration": 1,
      "model_ref": {
-      "n": 2,
+      "n": 3,
       "owner": {
        "exec": {
         "path": [
@@ -945,7 +1347,7 @@
    },
    "requests": [
     {
-     "intent": "{\"args\":{\"active_skills\":[],\"goal\":null,\"instructions\":\"You are a helpful assistant.\",\"loaded\":[],\"messages\":[{\"content\":\"Fix the failing test\",\"role\":\"user\"}],\"project\":\"Use cargo for tests.\",\"skills\":[\"code-review\",\"docs\"],\"tools\":[\"delegate\",\"load_skill\",\"shell\",\"subagent\"],\"turn\":1},\"def\":\"llm:generate\"}",
+     "intent": "{\"args\":{\"active_skills\":[],\"goal\":null,\"instructions\":\"You are a helpful assistant.\",\"loaded\":[],\"memory\":\"The user prefers small diffs.\",\"messages\":[{\"content\":\"Fix the failing test\",\"role\":\"user\"}],\"project\":\"Use cargo for tests.\",\"skills\":[\"code-review\",\"docs\"],\"tools\":[\"delegate\",\"load_skill\",\"shell\",\"subagent\"],\"turn\":1},\"def\":\"llm:generate\"}",
      "kind": "native",
      "op": "spawn"
     }
@@ -962,7 +1364,7 @@
     "user": 0
    },
    "life": "active",
-   "next": 2,
+   "next": 3,
    "pin": [
     {
      "n": 1,
@@ -990,6 +1392,7 @@
    "context": {
     "instructions": "Use cargo for tests.",
     "loaded": {},
+    "memory": "The user prefers small diffs.",
     "skills": [
      {
       "description": "Review code carefully",
@@ -1036,7 +1439,7 @@
     },
     "iteration": 1,
     "model_ref": {
-     "n": 2,
+     "n": 3,
      "owner": {
       "exec": {
        "path": [
@@ -1064,7 +1467,7 @@
     "user": 0
    },
    "life": "active",
-   "next": 3,
+   "next": 4,
    "pin": [
     {
      "n": 1,
@@ -1076,7 +1479,7 @@
    "pout": [
     [
      {
-      "n": 2,
+      "n": 3,
       "owner": {
        "exec": {
         "path": [
@@ -1109,6 +1512,7 @@
    "context": {
     "instructions": "Use cargo for tests.",
     "loaded": {},
+    "memory": "The user prefers small diffs.",
     "skills": [
      {
       "description": "Review code carefully",
@@ -1155,7 +1559,7 @@
     },
     "iteration": 1,
     "model_ref": {
-     "n": 2,
+     "n": 3,
      "owner": {
       "exec": {
        "path": [
@@ -1177,6 +1581,7 @@
     "context": {
      "instructions": "Use cargo for tests.",
      "loaded": {},
+     "memory": "The user prefers small diffs.",
      "skills": [
       {
        "description": "Review code carefully",
@@ -1295,7 +1700,7 @@
     {
      "op": "consume",
      "ref": {
-      "n": 2,
+      "n": 3,
       "owner": {
        "exec": {
         "path": [
@@ -1319,7 +1724,7 @@
     "user": 0
    },
    "life": "active",
-   "next": 3,
+   "next": 4,
    "pin": [
     {
      "n": 1,
@@ -1331,7 +1736,7 @@
    "pout": [
     [
      {
-      "n": 2,
+      "n": 3,
       "owner": {
        "exec": {
         "path": [
@@ -1367,6 +1772,7 @@
    "context": {
     "instructions": "Use cargo for tests.",
     "loaded": {},
+    "memory": "The user prefers small diffs.",
     "skills": [
      {
       "description": "Review code carefully",
@@ -1488,11 +1894,12 @@
   "expect": {
    "data": {
     "ask_kinds": {
-     "{\"n\":4,\"owner\":{\"exec\":{\"path\":[0],\"user\":0}}}": "ask"
+     "{\"n\":5,\"owner\":{\"exec\":{\"path\":[0],\"user\":0}}}": "ask"
     },
     "context": {
      "instructions": "Use cargo for tests.",
      "loaded": {},
+     "memory": "The user prefers small diffs.",
      "skills": [
       {
        "description": "Review code carefully",
@@ -1562,7 +1969,7 @@
        "name": "load_skill",
        "phase": "execution",
        "ref": {
-        "n": 3,
+        "n": 4,
         "owner": {
          "exec": {
           "path": [
@@ -1582,7 +1989,7 @@
        "name": "shell",
        "phase": "approval",
        "ref": {
-        "n": 4,
+        "n": 5,
         "owner": {
          "exec": {
           "path": [
@@ -1602,7 +2009,7 @@
        "name": "delegate",
        "phase": "execution",
        "ref": {
-        "n": 5,
+        "n": 6,
         "owner": {
          "exec": {
           "path": [
@@ -1672,7 +2079,7 @@
     "user": 0
    },
    "life": "active",
-   "next": 3,
+   "next": 4,
    "pin": [
     {
      "n": 1,
@@ -1698,11 +2105,12 @@
   },
   "data": {
    "ask_kinds": {
-    "{\"n\":4,\"owner\":{\"exec\":{\"path\":[0],\"user\":0}}}": "ask"
+    "{\"n\":5,\"owner\":{\"exec\":{\"path\":[0],\"user\":0}}}": "ask"
    },
    "context": {
     "instructions": "Use cargo for tests.",
     "loaded": {},
+    "memory": "The user prefers small diffs.",
     "skills": [
      {
       "description": "Review code carefully",
@@ -1772,7 +2180,7 @@
       "name": "load_skill",
       "phase": "execution",
       "ref": {
-       "n": 3,
+       "n": 4,
        "owner": {
         "exec": {
          "path": [
@@ -1792,7 +2200,7 @@
       "name": "shell",
       "phase": "approval",
       "ref": {
-       "n": 4,
+       "n": 5,
        "owner": {
         "exec": {
          "path": [
@@ -1812,7 +2220,7 @@
       "name": "delegate",
       "phase": "execution",
       "ref": {
-       "n": 5,
+       "n": 6,
        "owner": {
         "exec": {
          "path": [
@@ -1862,7 +2270,7 @@
     "user": 0
    },
    "life": "active",
-   "next": 6,
+   "next": 7,
    "pin": [
     {
      "n": 1,
@@ -1872,22 +2280,6 @@
     }
    ],
    "pout": [
-    [
-     {
-      "n": 3,
-      "owner": {
-       "exec": {
-        "path": [
-         0
-        ],
-        "user": 0
-       }
-      }
-     },
-     {
-      "live": null
-     }
-    ],
     [
      {
       "n": 4,
@@ -1907,6 +2299,22 @@
     [
      {
       "n": 5,
+      "owner": {
+       "exec": {
+        "path": [
+         0
+        ],
+        "user": 0
+       }
+      }
+     },
+     {
+      "live": null
+     }
+    ],
+    [
+     {
+      "n": 6,
       "owner": {
        "exec": {
         "path": [
@@ -1982,7 +2390,19 @@
        "exec": {
         "path": [
          0,
-         5
+         6
+        ],
+        "user": 0
+       }
+      }
+     },
+     "memory": {
+      "n": 2,
+      "owner": {
+       "exec": {
+        "path": [
+         0,
+         6
         ],
         "user": 0
        }
@@ -1996,7 +2416,7 @@
        "exec": {
         "path": [
          0,
-         5
+         6
         ],
         "user": 0
        }
@@ -2031,6 +2451,11 @@
      "intent": "{\"args\":{\"prefix\":\".agents/skills\"},\"def\":\"workspace:list\"}",
      "kind": "native",
      "op": "spawn"
+    },
+    {
+     "intent": "{\"args\":{\"path\":\".agents/MEMORY.md\"},\"def\":\"workspace:read\"}",
+     "kind": "native",
+     "op": "spawn"
     }
    ],
    "to": "context"
@@ -2041,7 +2466,7 @@
    "id": {
     "path": [
      0,
-     5
+     6
     ],
     "user": 0
    },
@@ -2070,11 +2495,12 @@
   },
   "data": {
    "ask_kinds": {
-    "{\"n\":4,\"owner\":{\"exec\":{\"path\":[0],\"user\":0}}}": "ask"
+    "{\"n\":5,\"owner\":{\"exec\":{\"path\":[0],\"user\":0}}}": "ask"
    },
    "context": {
     "instructions": "Use cargo for tests.",
     "loaded": {},
+    "memory": "The user prefers small diffs.",
     "skills": [
      {
       "description": "Review code carefully",
@@ -2144,7 +2570,7 @@
       "name": "load_skill",
       "phase": "execution",
       "ref": {
-       "n": 3,
+       "n": 4,
        "owner": {
         "exec": {
          "path": [
@@ -2164,7 +2590,7 @@
       "name": "shell",
       "phase": "approval",
       "ref": {
-       "n": 4,
+       "n": 5,
        "owner": {
         "exec": {
          "path": [
@@ -2184,7 +2610,7 @@
       "name": "delegate",
       "phase": "execution",
       "ref": {
-       "n": 5,
+       "n": 6,
        "owner": {
         "exec": {
          "path": [
@@ -2234,7 +2660,7 @@
     "user": 0
    },
    "life": "active",
-   "next": 6,
+   "next": 7,
    "pin": [
     {
      "n": 1,
@@ -2244,22 +2670,6 @@
     }
    ],
    "pout": [
-    [
-     {
-      "n": 3,
-      "owner": {
-       "exec": {
-        "path": [
-         0
-        ],
-        "user": 0
-       }
-      }
-     },
-     {
-      "live": null
-     }
-    ],
     [
      {
       "n": 4,
@@ -2279,6 +2689,22 @@
     [
      {
       "n": 5,
+      "owner": {
+       "exec": {
+        "path": [
+         0
+        ],
+        "user": 0
+       }
+      }
+     },
+     {
+      "live": null
+     }
+    ],
+    [
+     {
+      "n": 6,
       "owner": {
        "exec": {
         "path": [
@@ -2324,7 +2750,19 @@
       "exec": {
        "path": [
         0,
-        5
+        6
+       ],
+       "user": 0
+      }
+     }
+    },
+    "memory": {
+     "n": 2,
+     "owner": {
+      "exec": {
+       "path": [
+        0,
+        6
        ],
        "user": 0
       }
@@ -2338,7 +2776,7 @@
       "exec": {
        "path": [
         0,
-        5
+        6
        ],
        "user": 0
       }
@@ -2370,12 +2808,12 @@
    "id": {
     "path": [
      0,
-     5
+     6
     ],
     "user": 0
    },
    "life": "active",
-   "next": 2,
+   "next": 3,
    "pin": [],
    "pout": [
     [
@@ -2385,7 +2823,7 @@
        "exec": {
         "path": [
          0,
-         5
+         6
         ],
         "user": 0
        }
@@ -2402,7 +2840,24 @@
        "exec": {
         "path": [
          0,
-         5
+         6
+        ],
+        "user": 0
+       }
+      }
+     },
+     {
+      "live": null
+     }
+    ],
+    [
+     {
+      "n": 2,
+      "owner": {
+       "exec": {
+        "path": [
+         0,
+         6
         ],
         "user": 0
        }
@@ -2434,11 +2889,12 @@
   },
   "data": {
    "ask_kinds": {
-    "{\"n\":4,\"owner\":{\"exec\":{\"path\":[0],\"user\":0}}}": "ask"
+    "{\"n\":5,\"owner\":{\"exec\":{\"path\":[0],\"user\":0}}}": "ask"
    },
    "context": {
     "instructions": "Use cargo for tests.",
     "loaded": {},
+    "memory": "The user prefers small diffs.",
     "skills": [
      {
       "description": "Review code carefully",
@@ -2508,7 +2964,7 @@
       "name": "load_skill",
       "phase": "execution",
       "ref": {
-       "n": 3,
+       "n": 4,
        "owner": {
         "exec": {
          "path": [
@@ -2528,7 +2984,7 @@
       "name": "shell",
       "phase": "approval",
       "ref": {
-       "n": 4,
+       "n": 5,
        "owner": {
         "exec": {
          "path": [
@@ -2548,7 +3004,7 @@
       "name": "delegate",
       "phase": "execution",
       "ref": {
-       "n": 5,
+       "n": 6,
        "owner": {
         "exec": {
          "path": [
@@ -2590,13 +3046,14 @@
   "expect": {
    "data": {
     "ask_kinds": {
-     "{\"n\":4,\"owner\":{\"exec\":{\"path\":[0],\"user\":0}}}": "ask"
+     "{\"n\":5,\"owner\":{\"exec\":{\"path\":[0],\"user\":0}}}": "ask"
     },
     "context": {
      "instructions": "Use cargo for tests.",
      "loaded": {
       "code-review": "# Review code carefully\nCheck tests first."
      },
+     "memory": "The user prefers small diffs.",
      "skills": [
       {
        "description": "Review code carefully",
@@ -2666,7 +3123,7 @@
        "name": "load_skill",
        "phase": "collected",
        "ref": {
-        "n": 3,
+        "n": 4,
         "owner": {
          "exec": {
           "path": [
@@ -2679,7 +3136,7 @@
        "result": {
         "content": "# Review code carefully\nCheck tests first.",
         "path": ".agents/skills/code-review/SKILL.md",
-        "version": 35048
+        "version": 27129
        }
       },
       {
@@ -2690,7 +3147,7 @@
        "name": "shell",
        "phase": "approval",
        "ref": {
-        "n": 4,
+        "n": 5,
         "owner": {
          "exec": {
           "path": [
@@ -2710,7 +3167,7 @@
        "name": "delegate",
        "phase": "execution",
        "ref": {
-        "n": 5,
+        "n": 6,
         "owner": {
          "exec": {
           "path": [
@@ -2753,7 +3210,7 @@
     {
      "op": "consume",
      "ref": {
-      "n": 3,
+      "n": 4,
       "owner": {
        "exec": {
         "path": [
@@ -2777,7 +3234,7 @@
     "user": 0
    },
    "life": "active",
-   "next": 6,
+   "next": 7,
    "pin": [
     {
      "n": 1,
@@ -2789,7 +3246,7 @@
    "pout": [
     [
      {
-      "n": 3,
+      "n": 4,
       "owner": {
        "exec": {
         "path": [
@@ -2802,13 +3259,13 @@
      {
       "ready": {
        "outcome": "ok",
-       "value": "{\"content\":\"# Review code carefully\\nCheck tests first.\",\"path\":\".agents/skills/code-review/SKILL.md\",\"version\":35048}"
+       "value": "{\"content\":\"# Review code carefully\\nCheck tests first.\",\"path\":\".agents/skills/code-review/SKILL.md\",\"version\":27129}"
       }
      }
     ],
     [
      {
-      "n": 4,
+      "n": 5,
       "owner": {
        "exec": {
         "path": [
@@ -2824,7 +3281,7 @@
     ],
     [
      {
-      "n": 5,
+      "n": 6,
       "owner": {
        "exec": {
         "path": [
@@ -2855,13 +3312,14 @@
   },
   "data": {
    "ask_kinds": {
-    "{\"n\":4,\"owner\":{\"exec\":{\"path\":[0],\"user\":0}}}": "ask"
+    "{\"n\":5,\"owner\":{\"exec\":{\"path\":[0],\"user\":0}}}": "ask"
    },
    "context": {
     "instructions": "Use cargo for tests.",
     "loaded": {
      "code-review": "# Review code carefully\nCheck tests first."
     },
+    "memory": "The user prefers small diffs.",
     "skills": [
      {
       "description": "Review code carefully",
@@ -2931,7 +3389,7 @@
       "name": "load_skill",
       "phase": "collected",
       "ref": {
-       "n": 3,
+       "n": 4,
        "owner": {
         "exec": {
          "path": [
@@ -2944,7 +3402,7 @@
       "result": {
        "content": "# Review code carefully\nCheck tests first.",
        "path": ".agents/skills/code-review/SKILL.md",
-       "version": 35048
+       "version": 27129
       }
      },
      {
@@ -2955,7 +3413,7 @@
       "name": "shell",
       "phase": "approval",
       "ref": {
-       "n": 4,
+       "n": 5,
        "owner": {
         "exec": {
          "path": [
@@ -2975,7 +3433,7 @@
       "name": "delegate",
       "phase": "execution",
       "ref": {
-       "n": 5,
+       "n": 6,
        "owner": {
         "exec": {
          "path": [
@@ -3025,7 +3483,7 @@
     "user": 0
    },
    "life": "active",
-   "next": 6,
+   "next": 7,
    "pin": [
     {
      "n": 1,
@@ -3037,7 +3495,7 @@
    "pout": [
     [
      {
-      "n": 4,
+      "n": 5,
       "owner": {
        "exec": {
         "path": [
@@ -3053,7 +3511,7 @@
     ],
     [
      {
-      "n": 5,
+      "n": 6,
       "owner": {
        "exec": {
         "path": [
@@ -3099,7 +3557,19 @@
       "exec": {
        "path": [
         0,
-        5
+        6
+       ],
+       "user": 0
+      }
+     }
+    },
+    "memory": {
+     "n": 2,
+     "owner": {
+      "exec": {
+       "path": [
+        0,
+        6
        ],
        "user": 0
       }
@@ -3113,7 +3583,7 @@
       "exec": {
        "path": [
         0,
-        5
+        6
        ],
        "user": 0
       }
@@ -3145,12 +3615,12 @@
    "id": {
     "path": [
      0,
-     5
+     6
     ],
     "user": 0
    },
    "life": "active",
-   "next": 2,
+   "next": 3,
    "pin": [],
    "pout": [
     [
@@ -3160,7 +3630,7 @@
        "exec": {
         "path": [
          0,
-         5
+         6
         ],
         "user": 0
        }
@@ -3177,7 +3647,24 @@
        "exec": {
         "path": [
          0,
-         5
+         6
+        ],
+        "user": 0
+       }
+      }
+     },
+     {
+      "live": null
+     }
+    ],
+    [
+     {
+      "n": 2,
+      "owner": {
+       "exec": {
+        "path": [
+         0,
+         6
         ],
         "user": 0
        }
@@ -3209,13 +3696,14 @@
   },
   "data": {
    "ask_kinds": {
-    "{\"n\":4,\"owner\":{\"exec\":{\"path\":[0],\"user\":0}}}": "ask"
+    "{\"n\":5,\"owner\":{\"exec\":{\"path\":[0],\"user\":0}}}": "ask"
    },
    "context": {
     "instructions": "Use cargo for tests.",
     "loaded": {
      "code-review": "# Review code carefully\nCheck tests first."
     },
+    "memory": "The user prefers small diffs.",
     "skills": [
      {
       "description": "Review code carefully",
@@ -3285,7 +3773,7 @@
       "name": "load_skill",
       "phase": "collected",
       "ref": {
-       "n": 3,
+       "n": 4,
        "owner": {
         "exec": {
          "path": [
@@ -3298,7 +3786,7 @@
       "result": {
        "content": "# Review code carefully\nCheck tests first.",
        "path": ".agents/skills/code-review/SKILL.md",
-       "version": 35048
+       "version": 27129
       }
      },
      {
@@ -3309,7 +3797,7 @@
       "name": "shell",
       "phase": "approval",
       "ref": {
-       "n": 4,
+       "n": 5,
        "owner": {
         "exec": {
          "path": [
@@ -3329,7 +3817,7 @@
       "name": "delegate",
       "phase": "execution",
       "ref": {
-       "n": 5,
+       "n": 6,
        "owner": {
         "exec": {
          "path": [
@@ -3379,7 +3867,7 @@
     "user": 0
    },
    "life": "active",
-   "next": 6,
+   "next": 7,
    "pin": [
     {
      "n": 1,
@@ -3391,7 +3879,7 @@
    "pout": [
     [
      {
-      "n": 4,
+      "n": 5,
       "owner": {
        "exec": {
         "path": [
@@ -3407,7 +3895,7 @@
     ],
     [
      {
-      "n": 5,
+      "n": 6,
       "owner": {
        "exec": {
         "path": [
@@ -3453,7 +3941,19 @@
       "exec": {
        "path": [
         0,
-        5
+        6
+       ],
+       "user": 0
+      }
+     }
+    },
+    "memory": {
+     "n": 2,
+     "owner": {
+      "exec": {
+       "path": [
+        0,
+        6
        ],
        "user": 0
       }
@@ -3467,7 +3967,7 @@
       "exec": {
        "path": [
         0,
-        5
+        6
        ],
        "user": 0
       }
@@ -3505,6 +4005,18 @@
     "goal": null,
     "load": {
      "instructions": null,
+     "memory": {
+      "n": 2,
+      "owner": {
+       "exec": {
+        "path": [
+         0,
+         6
+        ],
+        "user": 0
+       }
+      }
+     },
      "purpose": "bootstrap",
      "reads": [],
      "skills": {
@@ -3513,7 +4025,7 @@
        "exec": {
         "path": [
          0,
-         5
+         6
         ],
         "user": 0
        }
@@ -3547,7 +4059,7 @@
        "exec": {
         "path": [
          0,
-         5
+         6
         ],
         "user": 0
        }
@@ -3563,12 +4075,12 @@
    "id": {
     "path": [
      0,
-     5
+     6
     ],
     "user": 0
    },
    "life": "active",
-   "next": 2,
+   "next": 3,
    "pin": [],
    "pout": [
     [
@@ -3578,7 +4090,7 @@
        "exec": {
         "path": [
          0,
-         5
+         6
         ],
         "user": 0
        }
@@ -3587,7 +4099,7 @@
      {
       "ready": {
        "outcome": "ok",
-       "value": "{\"content\":\"Use cargo for tests.\",\"path\":\"AGENTS.md\",\"version\":49799}"
+       "value": "{\"content\":\"Use cargo for tests.\",\"path\":\"AGENTS.md\",\"version\":11689}"
       }
      }
     ],
@@ -3598,7 +4110,24 @@
        "exec": {
         "path": [
          0,
-         5
+         6
+        ],
+        "user": 0
+       }
+      }
+     },
+     {
+      "live": null
+     }
+    ],
+    [
+     {
+      "n": 2,
+      "owner": {
+       "exec": {
+        "path": [
+         0,
+         6
         ],
         "user": 0
        }
@@ -3630,13 +4159,14 @@
   },
   "data": {
    "ask_kinds": {
-    "{\"n\":4,\"owner\":{\"exec\":{\"path\":[0],\"user\":0}}}": "ask"
+    "{\"n\":5,\"owner\":{\"exec\":{\"path\":[0],\"user\":0}}}": "ask"
    },
    "context": {
     "instructions": "Use cargo for tests.",
     "loaded": {
      "code-review": "# Review code carefully\nCheck tests first."
     },
+    "memory": "The user prefers small diffs.",
     "skills": [
      {
       "description": "Review code carefully",
@@ -3706,7 +4236,7 @@
       "name": "load_skill",
       "phase": "collected",
       "ref": {
-       "n": 3,
+       "n": 4,
        "owner": {
         "exec": {
          "path": [
@@ -3719,7 +4249,7 @@
       "result": {
        "content": "# Review code carefully\nCheck tests first.",
        "path": ".agents/skills/code-review/SKILL.md",
-       "version": 35048
+       "version": 27129
       }
      },
      {
@@ -3730,7 +4260,7 @@
       "name": "shell",
       "phase": "approval",
       "ref": {
-       "n": 4,
+       "n": 5,
        "owner": {
         "exec": {
          "path": [
@@ -3750,7 +4280,7 @@
       "name": "delegate",
       "phase": "execution",
       "ref": {
-       "n": 5,
+       "n": 6,
        "owner": {
         "exec": {
          "path": [
@@ -3800,7 +4330,7 @@
     "user": 0
    },
    "life": "active",
-   "next": 6,
+   "next": 7,
    "pin": [
     {
      "n": 1,
@@ -3812,7 +4342,7 @@
    "pout": [
     [
      {
-      "n": 4,
+      "n": 5,
       "owner": {
        "exec": {
         "path": [
@@ -3828,7 +4358,7 @@
     ],
     [
      {
-      "n": 5,
+      "n": 6,
       "owner": {
        "exec": {
         "path": [
@@ -3869,6 +4399,18 @@
    "goal": null,
    "load": {
     "instructions": null,
+    "memory": {
+     "n": 2,
+     "owner": {
+      "exec": {
+       "path": [
+        0,
+        6
+       ],
+       "user": 0
+      }
+     }
+    },
     "purpose": "bootstrap",
     "reads": [],
     "skills": {
@@ -3877,7 +4419,7 @@
       "exec": {
        "path": [
         0,
-        5
+        6
        ],
        "user": 0
       }
@@ -3909,12 +4451,12 @@
    "id": {
     "path": [
      0,
-     5
+     6
     ],
     "user": 0
    },
    "life": "active",
-   "next": 2,
+   "next": 3,
    "pin": [],
    "pout": [
     [
@@ -3924,7 +4466,24 @@
        "exec": {
         "path": [
          0,
-         5
+         6
+        ],
+        "user": 0
+       }
+      }
+     },
+     {
+      "live": null
+     }
+    ],
+    [
+     {
+      "n": 2,
+      "owner": {
+       "exec": {
+        "path": [
+         0,
+         6
         ],
         "user": 0
        }
@@ -3956,13 +4515,14 @@
   },
   "data": {
    "ask_kinds": {
-    "{\"n\":4,\"owner\":{\"exec\":{\"path\":[0],\"user\":0}}}": "ask"
+    "{\"n\":5,\"owner\":{\"exec\":{\"path\":[0],\"user\":0}}}": "ask"
    },
    "context": {
     "instructions": "Use cargo for tests.",
     "loaded": {
      "code-review": "# Review code carefully\nCheck tests first."
     },
+    "memory": "The user prefers small diffs.",
     "skills": [
      {
       "description": "Review code carefully",
@@ -4032,7 +4592,7 @@
       "name": "load_skill",
       "phase": "collected",
       "ref": {
-       "n": 3,
+       "n": 4,
        "owner": {
         "exec": {
          "path": [
@@ -4045,7 +4605,7 @@
       "result": {
        "content": "# Review code carefully\nCheck tests first.",
        "path": ".agents/skills/code-review/SKILL.md",
-       "version": 35048
+       "version": 27129
       }
      },
      {
@@ -4056,7 +4616,7 @@
       "name": "shell",
       "phase": "approval",
       "ref": {
-       "n": 4,
+       "n": 5,
        "owner": {
         "exec": {
          "path": [
@@ -4076,7 +4636,7 @@
       "name": "delegate",
       "phase": "execution",
       "ref": {
-       "n": 5,
+       "n": 6,
        "owner": {
         "exec": {
          "path": [
@@ -4126,7 +4686,7 @@
     "user": 0
    },
    "life": "active",
-   "next": 6,
+   "next": 7,
    "pin": [
     {
      "n": 1,
@@ -4138,7 +4698,7 @@
    "pout": [
     [
      {
-      "n": 4,
+      "n": 5,
       "owner": {
        "exec": {
         "path": [
@@ -4154,7 +4714,7 @@
     ],
     [
      {
-      "n": 5,
+      "n": 6,
       "owner": {
        "exec": {
         "path": [
@@ -4195,6 +4755,18 @@
    "goal": null,
    "load": {
     "instructions": null,
+    "memory": {
+     "n": 2,
+     "owner": {
+      "exec": {
+       "path": [
+        0,
+        6
+       ],
+       "user": 0
+      }
+     }
+    },
     "purpose": "bootstrap",
     "reads": [],
     "skills": {
@@ -4203,7 +4775,7 @@
       "exec": {
        "path": [
         0,
-        5
+        6
        ],
        "user": 0
       }
@@ -4250,7 +4822,24 @@
     "drain": null,
     "exit": false,
     "goal": null,
-    "load": null,
+    "load": {
+     "instructions": null,
+     "memory": {
+      "n": 2,
+      "owner": {
+       "exec": {
+        "path": [
+         0,
+         6
+        ],
+        "user": 0
+       }
+      }
+     },
+     "purpose": "bootstrap",
+     "reads": [],
+     "skills": null
+    },
     "pending_commands": [],
     "pending_inputs": [
      {
@@ -4278,7 +4867,7 @@
        "exec": {
         "path": [
          0,
-         5
+         6
         ],
         "user": 0
        }
@@ -4286,7 +4875,7 @@
      }
     }
    ],
-   "to": "idle"
+   "to": "context"
   },
   "program": "agent:general",
   "state": "context",
@@ -4294,12 +4883,12 @@
    "id": {
     "path": [
      0,
-     5
+     6
     ],
     "user": 0
    },
    "life": "active",
-   "next": 2,
+   "next": 3,
    "pin": [],
    "pout": [
     [
@@ -4309,7 +4898,7 @@
        "exec": {
         "path": [
          0,
-         5
+         6
         ],
         "user": 0
        }
@@ -4320,6 +4909,23 @@
        "outcome": "ok",
        "value": "{\"skills\":[{\"description\":\"Review code carefully\",\"name\":\"code-review\",\"path\":\".agents/skills/code-review/SKILL.md\"},{\"description\":\"Write docs\",\"name\":\"docs\",\"path\":\".agents/skills/docs/SKILL.md\"}]}"
       }
+     }
+    ],
+    [
+     {
+      "n": 2,
+      "owner": {
+       "exec": {
+        "path": [
+         0,
+         6
+        ],
+        "user": 0
+       }
+      }
+     },
+     {
+      "live": null
      }
     ]
    ],
@@ -4344,13 +4950,14 @@
   },
   "data": {
    "ask_kinds": {
-    "{\"n\":4,\"owner\":{\"exec\":{\"path\":[0],\"user\":0}}}": "ask"
+    "{\"n\":5,\"owner\":{\"exec\":{\"path\":[0],\"user\":0}}}": "ask"
    },
    "context": {
     "instructions": "Use cargo for tests.",
     "loaded": {
      "code-review": "# Review code carefully\nCheck tests first."
     },
+    "memory": "The user prefers small diffs.",
     "skills": [
      {
       "description": "Review code carefully",
@@ -4420,7 +5027,7 @@
       "name": "load_skill",
       "phase": "collected",
       "ref": {
-       "n": 3,
+       "n": 4,
        "owner": {
         "exec": {
          "path": [
@@ -4433,7 +5040,7 @@
       "result": {
        "content": "# Review code carefully\nCheck tests first.",
        "path": ".agents/skills/code-review/SKILL.md",
-       "version": 35048
+       "version": 27129
       }
      },
      {
@@ -4444,7 +5051,7 @@
       "name": "shell",
       "phase": "approval",
       "ref": {
-       "n": 4,
+       "n": 5,
        "owner": {
         "exec": {
          "path": [
@@ -4464,7 +5071,7 @@
       "name": "delegate",
       "phase": "execution",
       "ref": {
-       "n": 5,
+       "n": 6,
        "owner": {
         "exec": {
          "path": [
@@ -4514,7 +5121,7 @@
     "user": 0
    },
    "life": "active",
-   "next": 6,
+   "next": 7,
    "pin": [
     {
      "n": 1,
@@ -4526,7 +5133,7 @@
    "pout": [
     [
      {
-      "n": 4,
+      "n": 5,
       "owner": {
        "exec": {
         "path": [
@@ -4542,7 +5149,7 @@
     ],
     [
      {
-      "n": 5,
+      "n": 6,
       "owner": {
        "exec": {
         "path": [
@@ -4592,6 +5199,748 @@
    "drain": null,
    "exit": false,
    "goal": null,
+   "load": {
+    "instructions": null,
+    "memory": {
+     "n": 2,
+     "owner": {
+      "exec": {
+       "path": [
+        0,
+        6
+       ],
+       "user": 0
+      }
+     }
+    },
+    "purpose": "bootstrap",
+    "reads": [],
+    "skills": null
+   },
+   "pending_commands": [],
+   "pending_inputs": [
+    {
+     "ref": null,
+     "sender": null,
+     "text": "Review the implementation"
+    }
+   ],
+   "pending_steering": [],
+   "questions": [],
+   "sends": [],
+   "tool_batch": null,
+   "turn": null,
+   "turn_seq": 0,
+   "usage": {
+    "turns": 0
+   }
+  },
+  "expect": null,
+  "program": "agent:general",
+  "state": "context",
+  "view": {
+   "id": {
+    "path": [
+     0,
+     6
+    ],
+    "user": 0
+   },
+   "life": "active",
+   "next": 3,
+   "pin": [],
+   "pout": [
+    [
+     {
+      "n": 2,
+      "owner": {
+       "exec": {
+        "path": [
+         0,
+         6
+        ],
+        "user": 0
+       }
+      }
+     },
+     {
+      "live": null
+     }
+    ]
+   ],
+   "rights": [
+    [
+     {
+      "exec": {
+       "path": [
+        0
+       ],
+       "user": 0
+      }
+     },
+     "msg"
+    ]
+   ]
+  }
+ },
+ {
+  "config": {
+   "mode": "conversational"
+  },
+  "data": {
+   "ask_kinds": {
+    "{\"n\":5,\"owner\":{\"exec\":{\"path\":[0],\"user\":0}}}": "ask"
+   },
+   "context": {
+    "instructions": "Use cargo for tests.",
+    "loaded": {
+     "code-review": "# Review code carefully\nCheck tests first."
+    },
+    "memory": "The user prefers small diffs.",
+    "skills": [
+     {
+      "description": "Review code carefully",
+      "name": "code-review",
+      "path": ".agents/skills/code-review/SKILL.md"
+     },
+     {
+      "description": "Write docs",
+      "name": "docs",
+      "path": ".agents/skills/docs/SKILL.md"
+     }
+    ]
+   },
+   "conversation": [
+    {
+     "content": "Fix the failing test",
+     "role": "user"
+    },
+    {
+     "content": null,
+     "role": "assistant",
+     "tool_calls": [
+      {
+       "arguments": {
+        "name": "code-review"
+       },
+       "id": "c1",
+       "name": "load_skill"
+      },
+      {
+       "arguments": {
+        "command": "cargo test"
+       },
+       "id": "c2",
+       "name": "shell"
+      },
+      {
+       "arguments": {
+        "task": "Review the implementation"
+       },
+       "id": "c3",
+       "name": "delegate"
+      }
+     ]
+    }
+   ],
+   "drain": null,
+   "exit": false,
+   "goal": null,
+   "load": null,
+   "pending_commands": [],
+   "pending_inputs": [],
+   "pending_steering": [
+    {
+     "text": "prefer small changes"
+    }
+   ],
+   "questions": [],
+   "sends": [],
+   "tool_batch": {
+    "calls": [
+     {
+      "arguments": {
+       "name": "code-review"
+      },
+      "id": "c1",
+      "name": "load_skill",
+      "phase": "collected",
+      "ref": {
+       "n": 4,
+       "owner": {
+        "exec": {
+         "path": [
+          0
+         ],
+         "user": 0
+        }
+       }
+      },
+      "result": {
+       "content": "# Review code carefully\nCheck tests first.",
+       "path": ".agents/skills/code-review/SKILL.md",
+       "version": 27129
+      }
+     },
+     {
+      "arguments": {
+       "command": "cargo test"
+      },
+      "id": "c2",
+      "name": "shell",
+      "phase": "approval",
+      "ref": {
+       "n": 5,
+       "owner": {
+        "exec": {
+         "path": [
+          0
+         ],
+         "user": 0
+        }
+       }
+      },
+      "result": null
+     },
+     {
+      "arguments": {
+       "task": "Review the implementation"
+      },
+      "id": "c3",
+      "name": "delegate",
+      "phase": "execution",
+      "ref": {
+       "n": 6,
+       "owner": {
+        "exec": {
+         "path": [
+          0
+         ],
+         "user": 0
+        }
+       }
+      },
+      "result": null
+     }
+    ],
+    "turn": 1
+   },
+   "turn": {
+    "compact_ref": null,
+    "id": 1,
+    "input": {
+     "ref": {
+      "n": 1,
+      "owner": {
+       "user": 0
+      }
+     },
+     "sender": {
+      "user": 0
+     },
+     "text": "Fix the failing test"
+    },
+    "iteration": 1,
+    "model_ref": null,
+    "result": null
+   },
+   "turn_seq": 1,
+   "usage": {
+    "turns": 1
+   }
+  },
+  "expect": null,
+  "program": "agent:general",
+  "state": "tools",
+  "view": {
+   "id": {
+    "path": [
+     0
+    ],
+    "user": 0
+   },
+   "life": "active",
+   "next": 7,
+   "pin": [
+    {
+     "n": 1,
+     "owner": {
+      "user": 0
+     }
+    }
+   ],
+   "pout": [
+    [
+     {
+      "n": 5,
+      "owner": {
+       "exec": {
+        "path": [
+         0
+        ],
+        "user": 0
+       }
+      }
+     },
+     {
+      "live": null
+     }
+    ],
+    [
+     {
+      "n": 6,
+      "owner": {
+       "exec": {
+        "path": [
+         0
+        ],
+        "user": 0
+       }
+      }
+     },
+     {
+      "live": null
+     }
+    ]
+   ],
+   "rights": [
+    [
+     {
+      "user": 0
+     },
+     "msg"
+    ]
+   ]
+  }
+ },
+ {
+  "config": {
+   "mode": "one_shot"
+  },
+  "data": {
+   "context": {
+    "instructions": "Use cargo for tests.",
+    "loaded": {},
+    "skills": [
+     {
+      "description": "Review code carefully",
+      "name": "code-review",
+      "path": ".agents/skills/code-review/SKILL.md"
+     },
+     {
+      "description": "Write docs",
+      "name": "docs",
+      "path": ".agents/skills/docs/SKILL.md"
+     }
+    ]
+   },
+   "conversation": [],
+   "drain": null,
+   "exit": false,
+   "goal": null,
+   "load": {
+    "instructions": null,
+    "memory": {
+     "n": 2,
+     "owner": {
+      "exec": {
+       "path": [
+        0,
+        6
+       ],
+       "user": 0
+      }
+     }
+    },
+    "purpose": "bootstrap",
+    "reads": [],
+    "skills": null
+   },
+   "pending_commands": [],
+   "pending_inputs": [
+    {
+     "ref": null,
+     "sender": null,
+     "text": "Review the implementation"
+    }
+   ],
+   "pending_steering": [],
+   "questions": [],
+   "sends": [],
+   "tool_batch": null,
+   "turn": null,
+   "turn_seq": 0,
+   "usage": {
+    "turns": 0
+   }
+  },
+  "expect": {
+   "data": {
+    "context": {
+     "instructions": "Use cargo for tests.",
+     "loaded": {},
+     "memory": "The user prefers small diffs.",
+     "skills": [
+      {
+       "description": "Review code carefully",
+       "name": "code-review",
+       "path": ".agents/skills/code-review/SKILL.md"
+      },
+      {
+       "description": "Write docs",
+       "name": "docs",
+       "path": ".agents/skills/docs/SKILL.md"
+      }
+     ]
+    },
+    "conversation": [],
+    "drain": null,
+    "exit": false,
+    "goal": null,
+    "load": null,
+    "pending_commands": [],
+    "pending_inputs": [
+     {
+      "ref": null,
+      "sender": null,
+      "text": "Review the implementation"
+     }
+    ],
+    "pending_steering": [],
+    "questions": [],
+    "sends": [],
+    "tool_batch": null,
+    "turn": null,
+    "turn_seq": 0,
+    "usage": {
+     "turns": 0
+    }
+   },
+   "requests": [
+    {
+     "op": "consume",
+     "ref": {
+      "n": 2,
+      "owner": {
+       "exec": {
+        "path": [
+         0,
+         6
+        ],
+        "user": 0
+       }
+      }
+     }
+    }
+   ],
+   "to": "idle"
+  },
+  "program": "agent:general",
+  "state": "context",
+  "view": {
+   "id": {
+    "path": [
+     0,
+     6
+    ],
+    "user": 0
+   },
+   "life": "active",
+   "next": 3,
+   "pin": [],
+   "pout": [
+    [
+     {
+      "n": 2,
+      "owner": {
+       "exec": {
+        "path": [
+         0,
+         6
+        ],
+        "user": 0
+       }
+      }
+     },
+     {
+      "ready": {
+       "outcome": "ok",
+       "value": "{\"content\":\"The user prefers small diffs.\",\"path\":\".agents/MEMORY.md\",\"version\":15453}"
+      }
+     }
+    ]
+   ],
+   "rights": [
+    [
+     {
+      "exec": {
+       "path": [
+        0
+       ],
+       "user": 0
+      }
+     },
+     "msg"
+    ]
+   ]
+  }
+ },
+ {
+  "config": {
+   "mode": "conversational"
+  },
+  "data": {
+   "ask_kinds": {
+    "{\"n\":5,\"owner\":{\"exec\":{\"path\":[0],\"user\":0}}}": "ask"
+   },
+   "context": {
+    "instructions": "Use cargo for tests.",
+    "loaded": {
+     "code-review": "# Review code carefully\nCheck tests first."
+    },
+    "memory": "The user prefers small diffs.",
+    "skills": [
+     {
+      "description": "Review code carefully",
+      "name": "code-review",
+      "path": ".agents/skills/code-review/SKILL.md"
+     },
+     {
+      "description": "Write docs",
+      "name": "docs",
+      "path": ".agents/skills/docs/SKILL.md"
+     }
+    ]
+   },
+   "conversation": [
+    {
+     "content": "Fix the failing test",
+     "role": "user"
+    },
+    {
+     "content": null,
+     "role": "assistant",
+     "tool_calls": [
+      {
+       "arguments": {
+        "name": "code-review"
+       },
+       "id": "c1",
+       "name": "load_skill"
+      },
+      {
+       "arguments": {
+        "command": "cargo test"
+       },
+       "id": "c2",
+       "name": "shell"
+      },
+      {
+       "arguments": {
+        "task": "Review the implementation"
+       },
+       "id": "c3",
+       "name": "delegate"
+      }
+     ]
+    }
+   ],
+   "drain": null,
+   "exit": false,
+   "goal": null,
+   "load": null,
+   "pending_commands": [],
+   "pending_inputs": [],
+   "pending_steering": [
+    {
+     "text": "prefer small changes"
+    }
+   ],
+   "questions": [],
+   "sends": [],
+   "tool_batch": {
+    "calls": [
+     {
+      "arguments": {
+       "name": "code-review"
+      },
+      "id": "c1",
+      "name": "load_skill",
+      "phase": "collected",
+      "ref": {
+       "n": 4,
+       "owner": {
+        "exec": {
+         "path": [
+          0
+         ],
+         "user": 0
+        }
+       }
+      },
+      "result": {
+       "content": "# Review code carefully\nCheck tests first.",
+       "path": ".agents/skills/code-review/SKILL.md",
+       "version": 27129
+      }
+     },
+     {
+      "arguments": {
+       "command": "cargo test"
+      },
+      "id": "c2",
+      "name": "shell",
+      "phase": "approval",
+      "ref": {
+       "n": 5,
+       "owner": {
+        "exec": {
+         "path": [
+          0
+         ],
+         "user": 0
+        }
+       }
+      },
+      "result": null
+     },
+     {
+      "arguments": {
+       "task": "Review the implementation"
+      },
+      "id": "c3",
+      "name": "delegate",
+      "phase": "execution",
+      "ref": {
+       "n": 6,
+       "owner": {
+        "exec": {
+         "path": [
+          0
+         ],
+         "user": 0
+        }
+       }
+      },
+      "result": null
+     }
+    ],
+    "turn": 1
+   },
+   "turn": {
+    "compact_ref": null,
+    "id": 1,
+    "input": {
+     "ref": {
+      "n": 1,
+      "owner": {
+       "user": 0
+      }
+     },
+     "sender": {
+      "user": 0
+     },
+     "text": "Fix the failing test"
+    },
+    "iteration": 1,
+    "model_ref": null,
+    "result": null
+   },
+   "turn_seq": 1,
+   "usage": {
+    "turns": 1
+   }
+  },
+  "expect": null,
+  "program": "agent:general",
+  "state": "tools",
+  "view": {
+   "id": {
+    "path": [
+     0
+    ],
+    "user": 0
+   },
+   "life": "active",
+   "next": 7,
+   "pin": [
+    {
+     "n": 1,
+     "owner": {
+      "user": 0
+     }
+    }
+   ],
+   "pout": [
+    [
+     {
+      "n": 5,
+      "owner": {
+       "exec": {
+        "path": [
+         0
+        ],
+        "user": 0
+       }
+      }
+     },
+     {
+      "live": null
+     }
+    ],
+    [
+     {
+      "n": 6,
+      "owner": {
+       "exec": {
+        "path": [
+         0
+        ],
+        "user": 0
+       }
+      }
+     },
+     {
+      "live": null
+     }
+    ]
+   ],
+   "rights": [
+    [
+     {
+      "user": 0
+     },
+     "msg"
+    ]
+   ]
+  }
+ },
+ {
+  "config": {
+   "mode": "one_shot"
+  },
+  "data": {
+   "context": {
+    "instructions": "Use cargo for tests.",
+    "loaded": {},
+    "memory": "The user prefers small diffs.",
+    "skills": [
+     {
+      "description": "Review code carefully",
+      "name": "code-review",
+      "path": ".agents/skills/code-review/SKILL.md"
+     },
+     {
+      "description": "Write docs",
+      "name": "docs",
+      "path": ".agents/skills/docs/SKILL.md"
+     }
+    ]
+   },
+   "conversation": [],
+   "drain": null,
+   "exit": false,
+   "goal": null,
    "load": null,
    "pending_commands": [],
    "pending_inputs": [
@@ -4616,6 +5965,7 @@
     "context": {
      "instructions": "Use cargo for tests.",
      "loaded": {},
+     "memory": "The user prefers small diffs.",
      "skills": [
       {
        "description": "Review code carefully",
@@ -4671,12 +6021,12 @@
    "id": {
     "path": [
      0,
-     5
+     6
     ],
     "user": 0
    },
    "life": "active",
-   "next": 2,
+   "next": 3,
    "pin": [],
    "pout": [],
    "rights": [
@@ -4700,13 +6050,14 @@
   },
   "data": {
    "ask_kinds": {
-    "{\"n\":4,\"owner\":{\"exec\":{\"path\":[0],\"user\":0}}}": "ask"
+    "{\"n\":5,\"owner\":{\"exec\":{\"path\":[0],\"user\":0}}}": "ask"
    },
    "context": {
     "instructions": "Use cargo for tests.",
     "loaded": {
      "code-review": "# Review code carefully\nCheck tests first."
     },
+    "memory": "The user prefers small diffs.",
     "skills": [
      {
       "description": "Review code carefully",
@@ -4776,7 +6127,7 @@
       "name": "load_skill",
       "phase": "collected",
       "ref": {
-       "n": 3,
+       "n": 4,
        "owner": {
         "exec": {
          "path": [
@@ -4789,7 +6140,7 @@
       "result": {
        "content": "# Review code carefully\nCheck tests first.",
        "path": ".agents/skills/code-review/SKILL.md",
-       "version": 35048
+       "version": 27129
       }
      },
      {
@@ -4800,7 +6151,7 @@
       "name": "shell",
       "phase": "approval",
       "ref": {
-       "n": 4,
+       "n": 5,
        "owner": {
         "exec": {
          "path": [
@@ -4820,7 +6171,7 @@
       "name": "delegate",
       "phase": "execution",
       "ref": {
-       "n": 5,
+       "n": 6,
        "owner": {
         "exec": {
          "path": [
@@ -4870,7 +6221,7 @@
     "user": 0
    },
    "life": "active",
-   "next": 6,
+   "next": 7,
    "pin": [
     {
      "n": 1,
@@ -4882,7 +6233,7 @@
    "pout": [
     [
      {
-      "n": 4,
+      "n": 5,
       "owner": {
        "exec": {
         "path": [
@@ -4898,7 +6249,7 @@
     ],
     [
      {
-      "n": 5,
+      "n": 6,
       "owner": {
        "exec": {
         "path": [
@@ -4931,6 +6282,7 @@
    "context": {
     "instructions": "Use cargo for tests.",
     "loaded": {},
+    "memory": "The user prefers small diffs.",
     "skills": [
      {
       "description": "Review code carefully",
@@ -4982,6 +6334,7 @@
     "context": {
      "instructions": "Use cargo for tests.",
      "loaded": {},
+     "memory": "The user prefers small diffs.",
      "skills": [
       {
        "description": "Review code carefully",
@@ -5021,12 +6374,12 @@
      },
      "iteration": 1,
      "model_ref": {
-      "n": 2,
+      "n": 3,
       "owner": {
        "exec": {
         "path": [
          0,
-         5
+         6
         ],
         "user": 0
        }
@@ -5041,7 +6394,7 @@
    },
    "requests": [
     {
-     "intent": "{\"args\":{\"active_skills\":[],\"goal\":null,\"instructions\":\"You are a helpful assistant.\",\"loaded\":[],\"messages\":[{\"content\":\"Review the implementation\",\"role\":\"user\"}],\"project\":\"Use cargo for tests.\",\"skills\":[\"code-review\",\"docs\"],\"tools\":[\"delegate\",\"load_skill\",\"shell\",\"subagent\"],\"turn\":1},\"def\":\"llm:generate\"}",
+     "intent": "{\"args\":{\"active_skills\":[],\"goal\":null,\"instructions\":\"You are a helpful assistant.\",\"loaded\":[],\"memory\":\"The user prefers small diffs.\",\"messages\":[{\"content\":\"Review the implementation\",\"role\":\"user\"}],\"project\":\"Use cargo for tests.\",\"skills\":[\"code-review\",\"docs\"],\"tools\":[\"delegate\",\"load_skill\",\"shell\",\"subagent\"],\"turn\":1},\"def\":\"llm:generate\"}",
      "kind": "native",
      "op": "spawn"
     }
@@ -5054,12 +6407,12 @@
    "id": {
     "path": [
      0,
-     5
+     6
     ],
     "user": 0
    },
    "life": "active",
-   "next": 2,
+   "next": 3,
    "pin": [],
    "pout": [],
    "rights": [
@@ -5083,13 +6436,14 @@
   },
   "data": {
    "ask_kinds": {
-    "{\"n\":4,\"owner\":{\"exec\":{\"path\":[0],\"user\":0}}}": "ask"
+    "{\"n\":5,\"owner\":{\"exec\":{\"path\":[0],\"user\":0}}}": "ask"
    },
    "context": {
     "instructions": "Use cargo for tests.",
     "loaded": {
      "code-review": "# Review code carefully\nCheck tests first."
     },
+    "memory": "The user prefers small diffs.",
     "skills": [
      {
       "description": "Review code carefully",
@@ -5159,7 +6513,7 @@
       "name": "load_skill",
       "phase": "collected",
       "ref": {
-       "n": 3,
+       "n": 4,
        "owner": {
         "exec": {
          "path": [
@@ -5172,7 +6526,7 @@
       "result": {
        "content": "# Review code carefully\nCheck tests first.",
        "path": ".agents/skills/code-review/SKILL.md",
-       "version": 35048
+       "version": 27129
       }
      },
      {
@@ -5183,7 +6537,7 @@
       "name": "shell",
       "phase": "approval",
       "ref": {
-       "n": 4,
+       "n": 5,
        "owner": {
         "exec": {
          "path": [
@@ -5203,7 +6557,7 @@
       "name": "delegate",
       "phase": "execution",
       "ref": {
-       "n": 5,
+       "n": 6,
        "owner": {
         "exec": {
          "path": [
@@ -5253,7 +6607,7 @@
     "user": 0
    },
    "life": "active",
-   "next": 6,
+   "next": 7,
    "pin": [
     {
      "n": 1,
@@ -5265,7 +6619,7 @@
    "pout": [
     [
      {
-      "n": 4,
+      "n": 5,
       "owner": {
        "exec": {
         "path": [
@@ -5281,7 +6635,7 @@
     ],
     [
      {
-      "n": 5,
+      "n": 6,
       "owner": {
        "exec": {
         "path": [
@@ -5314,6 +6668,7 @@
    "context": {
     "instructions": "Use cargo for tests.",
     "loaded": {},
+    "memory": "The user prefers small diffs.",
     "skills": [
      {
       "description": "Review code carefully",
@@ -5353,12 +6708,12 @@
     },
     "iteration": 1,
     "model_ref": {
-     "n": 2,
+     "n": 3,
      "owner": {
       "exec": {
        "path": [
         0,
-        5
+        6
        ],
        "user": 0
       }
@@ -5378,22 +6733,22 @@
    "id": {
     "path": [
      0,
-     5
+     6
     ],
     "user": 0
    },
    "life": "active",
-   "next": 3,
+   "next": 4,
    "pin": [],
    "pout": [
     [
      {
-      "n": 2,
+      "n": 3,
       "owner": {
        "exec": {
         "path": [
          0,
-         5
+         6
         ],
         "user": 0
        }
@@ -5425,13 +6780,14 @@
   },
   "data": {
    "ask_kinds": {
-    "{\"n\":4,\"owner\":{\"exec\":{\"path\":[0],\"user\":0}}}": "ask"
+    "{\"n\":5,\"owner\":{\"exec\":{\"path\":[0],\"user\":0}}}": "ask"
    },
    "context": {
     "instructions": "Use cargo for tests.",
     "loaded": {
      "code-review": "# Review code carefully\nCheck tests first."
     },
+    "memory": "The user prefers small diffs.",
     "skills": [
      {
       "description": "Review code carefully",
@@ -5501,7 +6857,7 @@
       "name": "load_skill",
       "phase": "collected",
       "ref": {
-       "n": 3,
+       "n": 4,
        "owner": {
         "exec": {
          "path": [
@@ -5514,7 +6870,7 @@
       "result": {
        "content": "# Review code carefully\nCheck tests first.",
        "path": ".agents/skills/code-review/SKILL.md",
-       "version": 35048
+       "version": 27129
       }
      },
      {
@@ -5525,7 +6881,7 @@
       "name": "shell",
       "phase": "approval",
       "ref": {
-       "n": 4,
+       "n": 5,
        "owner": {
         "exec": {
          "path": [
@@ -5545,7 +6901,7 @@
       "name": "delegate",
       "phase": "execution",
       "ref": {
-       "n": 5,
+       "n": 6,
        "owner": {
         "exec": {
          "path": [
@@ -5595,7 +6951,7 @@
     "user": 0
    },
    "life": "active",
-   "next": 6,
+   "next": 7,
    "pin": [
     {
      "n": 1,
@@ -5607,7 +6963,7 @@
    "pout": [
     [
      {
-      "n": 4,
+      "n": 5,
       "owner": {
        "exec": {
         "path": [
@@ -5623,7 +6979,7 @@
     ],
     [
      {
-      "n": 5,
+      "n": 6,
       "owner": {
        "exec": {
         "path": [
@@ -5656,6 +7012,7 @@
    "context": {
     "instructions": "Use cargo for tests.",
     "loaded": {},
+    "memory": "The user prefers small diffs.",
     "skills": [
      {
       "description": "Review code carefully",
@@ -5695,12 +7052,12 @@
     },
     "iteration": 1,
     "model_ref": {
-     "n": 2,
+     "n": 3,
      "owner": {
       "exec": {
        "path": [
         0,
-        5
+        6
        ],
        "user": 0
       }
@@ -5718,6 +7075,7 @@
     "context": {
      "instructions": "Use cargo for tests.",
      "loaded": {},
+     "memory": "The user prefers small diffs.",
      "skills": [
       {
        "description": "Review code carefully",
@@ -5795,12 +7153,12 @@
     {
      "op": "consume",
      "ref": {
-      "n": 2,
+      "n": 3,
       "owner": {
        "exec": {
         "path": [
          0,
-         5
+         6
         ],
         "user": 0
        }
@@ -5816,22 +7174,22 @@
    "id": {
     "path": [
      0,
-     5
+     6
     ],
     "user": 0
    },
    "life": "active",
-   "next": 3,
+   "next": 4,
    "pin": [],
    "pout": [
     [
      {
-      "n": 2,
+      "n": 3,
       "owner": {
        "exec": {
         "path": [
          0,
-         5
+         6
         ],
         "user": 0
        }
@@ -5866,13 +7224,14 @@
   },
   "data": {
    "ask_kinds": {
-    "{\"n\":4,\"owner\":{\"exec\":{\"path\":[0],\"user\":0}}}": "ask"
+    "{\"n\":5,\"owner\":{\"exec\":{\"path\":[0],\"user\":0}}}": "ask"
    },
    "context": {
     "instructions": "Use cargo for tests.",
     "loaded": {
      "code-review": "# Review code carefully\nCheck tests first."
     },
+    "memory": "The user prefers small diffs.",
     "skills": [
      {
       "description": "Review code carefully",
@@ -5942,7 +7301,7 @@
       "name": "load_skill",
       "phase": "collected",
       "ref": {
-       "n": 3,
+       "n": 4,
        "owner": {
         "exec": {
          "path": [
@@ -5955,7 +7314,7 @@
       "result": {
        "content": "# Review code carefully\nCheck tests first.",
        "path": ".agents/skills/code-review/SKILL.md",
-       "version": 35048
+       "version": 27129
       }
      },
      {
@@ -5966,7 +7325,7 @@
       "name": "shell",
       "phase": "approval",
       "ref": {
-       "n": 4,
+       "n": 5,
        "owner": {
         "exec": {
          "path": [
@@ -5986,7 +7345,7 @@
       "name": "delegate",
       "phase": "execution",
       "ref": {
-       "n": 5,
+       "n": 6,
        "owner": {
         "exec": {
          "path": [
@@ -6036,7 +7395,7 @@
     "user": 0
    },
    "life": "active",
-   "next": 6,
+   "next": 7,
    "pin": [
     {
      "n": 1,
@@ -6048,7 +7407,7 @@
    "pout": [
     [
      {
-      "n": 4,
+      "n": 5,
       "owner": {
        "exec": {
         "path": [
@@ -6064,7 +7423,7 @@
     ],
     [
      {
-      "n": 5,
+      "n": 6,
       "owner": {
        "exec": {
         "path": [
@@ -6097,6 +7456,7 @@
    "context": {
     "instructions": "Use cargo for tests.",
     "loaded": {},
+    "memory": "The user prefers small diffs.",
     "skills": [
      {
       "description": "Review code carefully",
@@ -6173,11 +7533,12 @@
   "expect": {
    "data": {
     "ask_kinds": {
-     "{\"n\":3,\"owner\":{\"exec\":{\"path\":[0,5],\"user\":0}}}": "ask"
+     "{\"n\":4,\"owner\":{\"exec\":{\"path\":[0,6],\"user\":0}}}": "ask"
     },
     "context": {
      "instructions": "Use cargo for tests.",
      "loaded": {},
+     "memory": "The user prefers small diffs.",
      "skills": [
       {
        "description": "Review code carefully",
@@ -6229,12 +7590,12 @@
        "name": "shell",
        "phase": "approval",
        "ref": {
-        "n": 3,
+        "n": 4,
         "owner": {
          "exec": {
           "path": [
            0,
-           5
+           6
           ],
           "user": 0
          }
@@ -6284,12 +7645,12 @@
    "id": {
     "path": [
      0,
-     5
+     6
     ],
     "user": 0
    },
    "life": "active",
-   "next": 3,
+   "next": 4,
    "pin": [],
    "pout": [],
    "rights": [
@@ -6301,1612 +7662,6 @@
        ],
        "user": 0
       }
-     },
-     "msg"
-    ]
-   ]
-  }
- },
- {
-  "config": {
-   "mode": "conversational"
-  },
-  "data": {
-   "ask_kinds": {
-    "{\"n\":4,\"owner\":{\"exec\":{\"path\":[0],\"user\":0}}}": "ask"
-   },
-   "context": {
-    "instructions": "Use cargo for tests.",
-    "loaded": {
-     "code-review": "# Review code carefully\nCheck tests first."
-    },
-    "skills": [
-     {
-      "description": "Review code carefully",
-      "name": "code-review",
-      "path": ".agents/skills/code-review/SKILL.md"
-     },
-     {
-      "description": "Write docs",
-      "name": "docs",
-      "path": ".agents/skills/docs/SKILL.md"
-     }
-    ]
-   },
-   "conversation": [
-    {
-     "content": "Fix the failing test",
-     "role": "user"
-    },
-    {
-     "content": null,
-     "role": "assistant",
-     "tool_calls": [
-      {
-       "arguments": {
-        "name": "code-review"
-       },
-       "id": "c1",
-       "name": "load_skill"
-      },
-      {
-       "arguments": {
-        "command": "cargo test"
-       },
-       "id": "c2",
-       "name": "shell"
-      },
-      {
-       "arguments": {
-        "task": "Review the implementation"
-       },
-       "id": "c3",
-       "name": "delegate"
-      }
-     ]
-    }
-   ],
-   "drain": null,
-   "exit": false,
-   "goal": null,
-   "load": null,
-   "pending_commands": [],
-   "pending_inputs": [],
-   "pending_steering": [
-    {
-     "text": "prefer small changes"
-    }
-   ],
-   "questions": [],
-   "sends": [],
-   "tool_batch": {
-    "calls": [
-     {
-      "arguments": {
-       "name": "code-review"
-      },
-      "id": "c1",
-      "name": "load_skill",
-      "phase": "collected",
-      "ref": {
-       "n": 3,
-       "owner": {
-        "exec": {
-         "path": [
-          0
-         ],
-         "user": 0
-        }
-       }
-      },
-      "result": {
-       "content": "# Review code carefully\nCheck tests first.",
-       "path": ".agents/skills/code-review/SKILL.md",
-       "version": 35048
-      }
-     },
-     {
-      "arguments": {
-       "command": "cargo test"
-      },
-      "id": "c2",
-      "name": "shell",
-      "phase": "approval",
-      "ref": {
-       "n": 4,
-       "owner": {
-        "exec": {
-         "path": [
-          0
-         ],
-         "user": 0
-        }
-       }
-      },
-      "result": null
-     },
-     {
-      "arguments": {
-       "task": "Review the implementation"
-      },
-      "id": "c3",
-      "name": "delegate",
-      "phase": "execution",
-      "ref": {
-       "n": 5,
-       "owner": {
-        "exec": {
-         "path": [
-          0
-         ],
-         "user": 0
-        }
-       }
-      },
-      "result": null
-     }
-    ],
-    "turn": 1
-   },
-   "turn": {
-    "compact_ref": null,
-    "id": 1,
-    "input": {
-     "ref": {
-      "n": 1,
-      "owner": {
-       "user": 0
-      }
-     },
-     "sender": {
-      "user": 0
-     },
-     "text": "Fix the failing test"
-    },
-    "iteration": 1,
-    "model_ref": null,
-    "result": null
-   },
-   "turn_seq": 1,
-   "usage": {
-    "turns": 1
-   }
-  },
-  "expect": null,
-  "program": "agent:general",
-  "state": "tools",
-  "view": {
-   "id": {
-    "path": [
-     0
-    ],
-    "user": 0
-   },
-   "life": "active",
-   "next": 7,
-   "pin": [
-    {
-     "n": 1,
-     "owner": {
-      "user": 0
-     }
-    }
-   ],
-   "pout": [
-    [
-     {
-      "n": 4,
-      "owner": {
-       "exec": {
-        "path": [
-         0
-        ],
-        "user": 0
-       }
-      }
-     },
-     {
-      "live": null
-     }
-    ],
-    [
-     {
-      "n": 5,
-      "owner": {
-       "exec": {
-        "path": [
-         0
-        ],
-        "user": 0
-       }
-      }
-     },
-     {
-      "live": null
-     }
-    ]
-   ],
-   "rights": [
-    [
-     {
-      "user": 0
-     },
-     "msg"
-    ]
-   ]
-  }
- },
- {
-  "config": {
-   "mode": "one_shot"
-  },
-  "data": {
-   "ask_kinds": {
-    "{\"n\":3,\"owner\":{\"exec\":{\"path\":[0,5],\"user\":0}}}": "ask"
-   },
-   "context": {
-    "instructions": "Use cargo for tests.",
-    "loaded": {},
-    "skills": [
-     {
-      "description": "Review code carefully",
-      "name": "code-review",
-      "path": ".agents/skills/code-review/SKILL.md"
-     },
-     {
-      "description": "Write docs",
-      "name": "docs",
-      "path": ".agents/skills/docs/SKILL.md"
-     }
-    ]
-   },
-   "conversation": [
-    {
-     "content": "Review the implementation",
-     "role": "user"
-    },
-    {
-     "content": null,
-     "role": "assistant",
-     "tool_calls": [
-      {
-       "arguments": {
-        "command": "git diff"
-       },
-       "id": "s1",
-       "name": "shell"
-      }
-     ]
-    }
-   ],
-   "drain": null,
-   "exit": false,
-   "goal": null,
-   "load": null,
-   "pending_commands": [],
-   "pending_inputs": [],
-   "pending_steering": [],
-   "questions": [],
-   "sends": [],
-   "tool_batch": {
-    "calls": [
-     {
-      "arguments": {
-       "command": "git diff"
-      },
-      "id": "s1",
-      "name": "shell",
-      "phase": "approval",
-      "ref": {
-       "n": 3,
-       "owner": {
-        "exec": {
-         "path": [
-          0,
-          5
-         ],
-         "user": 0
-        }
-       }
-      },
-      "result": null
-     }
-    ],
-    "turn": 1
-   },
-   "turn": {
-    "compact_ref": null,
-    "id": 1,
-    "input": {
-     "ref": null,
-     "sender": null,
-     "text": "Review the implementation"
-    },
-    "iteration": 1,
-    "model_ref": null,
-    "result": null
-   },
-   "turn_seq": 1,
-   "usage": {
-    "turns": 1
-   }
-  },
-  "expect": null,
-  "program": "agent:general",
-  "state": "tools",
-  "view": {
-   "id": {
-    "path": [
-     0,
-     5
-    ],
-    "user": 0
-   },
-   "life": "active",
-   "next": 4,
-   "pin": [],
-   "pout": [
-    [
-     {
-      "n": 3,
-      "owner": {
-       "exec": {
-        "path": [
-         0,
-         5
-        ],
-        "user": 0
-       }
-      }
-     },
-     {
-      "live": null
-     }
-    ]
-   ],
-   "rights": [
-    [
-     {
-      "exec": {
-       "path": [
-        0
-       ],
-       "user": 0
-      }
-     },
-     "msg"
-    ]
-   ]
-  }
- },
- {
-  "config": {
-   "mode": "conversational"
-  },
-  "data": {
-   "ask_kinds": {
-    "{\"n\":4,\"owner\":{\"exec\":{\"path\":[0],\"user\":0}}}": "ask"
-   },
-   "context": {
-    "instructions": "Use cargo for tests.",
-    "loaded": {
-     "code-review": "# Review code carefully\nCheck tests first."
-    },
-    "skills": [
-     {
-      "description": "Review code carefully",
-      "name": "code-review",
-      "path": ".agents/skills/code-review/SKILL.md"
-     },
-     {
-      "description": "Write docs",
-      "name": "docs",
-      "path": ".agents/skills/docs/SKILL.md"
-     }
-    ]
-   },
-   "conversation": [
-    {
-     "content": "Fix the failing test",
-     "role": "user"
-    },
-    {
-     "content": null,
-     "role": "assistant",
-     "tool_calls": [
-      {
-       "arguments": {
-        "name": "code-review"
-       },
-       "id": "c1",
-       "name": "load_skill"
-      },
-      {
-       "arguments": {
-        "command": "cargo test"
-       },
-       "id": "c2",
-       "name": "shell"
-      },
-      {
-       "arguments": {
-        "task": "Review the implementation"
-       },
-       "id": "c3",
-       "name": "delegate"
-      }
-     ]
-    }
-   ],
-   "drain": null,
-   "exit": false,
-   "goal": null,
-   "load": null,
-   "pending_commands": [],
-   "pending_inputs": [],
-   "pending_steering": [
-    {
-     "text": "prefer small changes"
-    }
-   ],
-   "questions": [],
-   "sends": [],
-   "tool_batch": {
-    "calls": [
-     {
-      "arguments": {
-       "name": "code-review"
-      },
-      "id": "c1",
-      "name": "load_skill",
-      "phase": "collected",
-      "ref": {
-       "n": 3,
-       "owner": {
-        "exec": {
-         "path": [
-          0
-         ],
-         "user": 0
-        }
-       }
-      },
-      "result": {
-       "content": "# Review code carefully\nCheck tests first.",
-       "path": ".agents/skills/code-review/SKILL.md",
-       "version": 35048
-      }
-     },
-     {
-      "arguments": {
-       "command": "cargo test"
-      },
-      "id": "c2",
-      "name": "shell",
-      "phase": "approval",
-      "ref": {
-       "n": 4,
-       "owner": {
-        "exec": {
-         "path": [
-          0
-         ],
-         "user": 0
-        }
-       }
-      },
-      "result": null
-     },
-     {
-      "arguments": {
-       "task": "Review the implementation"
-      },
-      "id": "c3",
-      "name": "delegate",
-      "phase": "execution",
-      "ref": {
-       "n": 5,
-       "owner": {
-        "exec": {
-         "path": [
-          0
-         ],
-         "user": 0
-        }
-       }
-      },
-      "result": null
-     }
-    ],
-    "turn": 1
-   },
-   "turn": {
-    "compact_ref": null,
-    "id": 1,
-    "input": {
-     "ref": {
-      "n": 1,
-      "owner": {
-       "user": 0
-      }
-     },
-     "sender": {
-      "user": 0
-     },
-     "text": "Fix the failing test"
-    },
-    "iteration": 1,
-    "model_ref": null,
-    "result": null
-   },
-   "turn_seq": 1,
-   "usage": {
-    "turns": 1
-   }
-  },
-  "expect": {
-   "data": {
-    "ask_kinds": {
-     "{\"n\":4,\"owner\":{\"exec\":{\"path\":[0],\"user\":0}}}": "ask"
-    },
-    "context": {
-     "instructions": "Use cargo for tests.",
-     "loaded": {
-      "code-review": "# Review code carefully\nCheck tests first."
-     },
-     "skills": [
-      {
-       "description": "Review code carefully",
-       "name": "code-review",
-       "path": ".agents/skills/code-review/SKILL.md"
-      },
-      {
-       "description": "Write docs",
-       "name": "docs",
-       "path": ".agents/skills/docs/SKILL.md"
-      }
-     ]
-    },
-    "conversation": [
-     {
-      "content": "Fix the failing test",
-      "role": "user"
-     },
-     {
-      "content": null,
-      "role": "assistant",
-      "tool_calls": [
-       {
-        "arguments": {
-         "name": "code-review"
-        },
-        "id": "c1",
-        "name": "load_skill"
-       },
-       {
-        "arguments": {
-         "command": "cargo test"
-        },
-        "id": "c2",
-        "name": "shell"
-       },
-       {
-        "arguments": {
-         "task": "Review the implementation"
-        },
-        "id": "c3",
-        "name": "delegate"
-       }
-      ]
-     }
-    ],
-    "drain": null,
-    "exit": false,
-    "goal": null,
-    "load": null,
-    "pending_commands": [],
-    "pending_inputs": [],
-    "pending_steering": [
-     {
-      "text": "prefer small changes"
-     }
-    ],
-    "questions": [],
-    "sends": [],
-    "tool_batch": {
-     "calls": [
-      {
-       "arguments": {
-        "name": "code-review"
-       },
-       "id": "c1",
-       "name": "load_skill",
-       "phase": "collected",
-       "ref": {
-        "n": 3,
-        "owner": {
-         "exec": {
-          "path": [
-           0
-          ],
-          "user": 0
-         }
-        }
-       },
-       "result": {
-        "content": "# Review code carefully\nCheck tests first.",
-        "path": ".agents/skills/code-review/SKILL.md",
-        "version": 35048
-       }
-      },
-      {
-       "arguments": {
-        "command": "cargo test"
-       },
-       "id": "c2",
-       "name": "shell",
-       "phase": "execution",
-       "ref": {
-        "n": 7,
-        "owner": {
-         "exec": {
-          "path": [
-           0
-          ],
-          "user": 0
-         }
-        }
-       },
-       "result": null
-      },
-      {
-       "arguments": {
-        "task": "Review the implementation"
-       },
-       "id": "c3",
-       "name": "delegate",
-       "phase": "execution",
-       "ref": {
-        "n": 5,
-        "owner": {
-         "exec": {
-          "path": [
-           0
-          ],
-          "user": 0
-         }
-        }
-       },
-       "result": null
-      }
-     ],
-     "turn": 1
-    },
-    "turn": {
-     "compact_ref": null,
-     "id": 1,
-     "input": {
-      "ref": {
-       "n": 1,
-       "owner": {
-        "user": 0
-       }
-      },
-      "sender": {
-       "user": 0
-      },
-      "text": "Fix the failing test"
-     },
-     "iteration": 1,
-     "model_ref": null,
-     "result": null
-    },
-    "turn_seq": 1,
-    "usage": {
-     "turns": 1
-    }
-   },
-   "requests": [
-    {
-     "op": "consume",
-     "ref": {
-      "n": 4,
-      "owner": {
-       "exec": {
-        "path": [
-         0
-        ],
-        "user": 0
-       }
-      }
-     }
-    },
-    {
-     "intent": "{\"args\":{\"command\":\"cargo test\",\"owner\":\"agent\"},\"def\":\"shell:exec\"}",
-     "kind": "native",
-     "op": "spawn"
-    }
-   ],
-   "to": "tools"
-  },
-  "program": "agent:general",
-  "state": "tools",
-  "view": {
-   "id": {
-    "path": [
-     0
-    ],
-    "user": 0
-   },
-   "life": "active",
-   "next": 7,
-   "pin": [
-    {
-     "n": 1,
-     "owner": {
-      "user": 0
-     }
-    }
-   ],
-   "pout": [
-    [
-     {
-      "n": 4,
-      "owner": {
-       "exec": {
-        "path": [
-         0
-        ],
-        "user": 0
-       }
-      }
-     },
-     {
-      "ready": {
-       "outcome": "ok",
-       "value": "{\"approved\":true,\"digest\":\"54d6bb179a08e5a8\"}"
-      }
-     }
-    ],
-    [
-     {
-      "n": 5,
-      "owner": {
-       "exec": {
-        "path": [
-         0
-        ],
-        "user": 0
-       }
-      }
-     },
-     {
-      "live": null
-     }
-    ]
-   ],
-   "rights": [
-    [
-     {
-      "user": 0
-     },
-     "msg"
-    ]
-   ]
-  }
- },
- {
-  "config": {
-   "mode": "conversational"
-  },
-  "data": {
-   "ask_kinds": {
-    "{\"n\":4,\"owner\":{\"exec\":{\"path\":[0],\"user\":0}}}": "ask"
-   },
-   "context": {
-    "instructions": "Use cargo for tests.",
-    "loaded": {
-     "code-review": "# Review code carefully\nCheck tests first."
-    },
-    "skills": [
-     {
-      "description": "Review code carefully",
-      "name": "code-review",
-      "path": ".agents/skills/code-review/SKILL.md"
-     },
-     {
-      "description": "Write docs",
-      "name": "docs",
-      "path": ".agents/skills/docs/SKILL.md"
-     }
-    ]
-   },
-   "conversation": [
-    {
-     "content": "Fix the failing test",
-     "role": "user"
-    },
-    {
-     "content": null,
-     "role": "assistant",
-     "tool_calls": [
-      {
-       "arguments": {
-        "name": "code-review"
-       },
-       "id": "c1",
-       "name": "load_skill"
-      },
-      {
-       "arguments": {
-        "command": "cargo test"
-       },
-       "id": "c2",
-       "name": "shell"
-      },
-      {
-       "arguments": {
-        "task": "Review the implementation"
-       },
-       "id": "c3",
-       "name": "delegate"
-      }
-     ]
-    }
-   ],
-   "drain": null,
-   "exit": false,
-   "goal": null,
-   "load": null,
-   "pending_commands": [],
-   "pending_inputs": [],
-   "pending_steering": [
-    {
-     "text": "prefer small changes"
-    }
-   ],
-   "questions": [],
-   "sends": [],
-   "tool_batch": {
-    "calls": [
-     {
-      "arguments": {
-       "name": "code-review"
-      },
-      "id": "c1",
-      "name": "load_skill",
-      "phase": "collected",
-      "ref": {
-       "n": 3,
-       "owner": {
-        "exec": {
-         "path": [
-          0
-         ],
-         "user": 0
-        }
-       }
-      },
-      "result": {
-       "content": "# Review code carefully\nCheck tests first.",
-       "path": ".agents/skills/code-review/SKILL.md",
-       "version": 35048
-      }
-     },
-     {
-      "arguments": {
-       "command": "cargo test"
-      },
-      "id": "c2",
-      "name": "shell",
-      "phase": "execution",
-      "ref": {
-       "n": 7,
-       "owner": {
-        "exec": {
-         "path": [
-          0
-         ],
-         "user": 0
-        }
-       }
-      },
-      "result": null
-     },
-     {
-      "arguments": {
-       "task": "Review the implementation"
-      },
-      "id": "c3",
-      "name": "delegate",
-      "phase": "execution",
-      "ref": {
-       "n": 5,
-       "owner": {
-        "exec": {
-         "path": [
-          0
-         ],
-         "user": 0
-        }
-       }
-      },
-      "result": null
-     }
-    ],
-    "turn": 1
-   },
-   "turn": {
-    "compact_ref": null,
-    "id": 1,
-    "input": {
-     "ref": {
-      "n": 1,
-      "owner": {
-       "user": 0
-      }
-     },
-     "sender": {
-      "user": 0
-     },
-     "text": "Fix the failing test"
-    },
-    "iteration": 1,
-    "model_ref": null,
-    "result": null
-   },
-   "turn_seq": 1,
-   "usage": {
-    "turns": 1
-   }
-  },
-  "expect": null,
-  "program": "agent:general",
-  "state": "tools",
-  "view": {
-   "id": {
-    "path": [
-     0
-    ],
-    "user": 0
-   },
-   "life": "active",
-   "next": 8,
-   "pin": [
-    {
-     "n": 1,
-     "owner": {
-      "user": 0
-     }
-    }
-   ],
-   "pout": [
-    [
-     {
-      "n": 5,
-      "owner": {
-       "exec": {
-        "path": [
-         0
-        ],
-        "user": 0
-       }
-      }
-     },
-     {
-      "live": null
-     }
-    ],
-    [
-     {
-      "n": 7,
-      "owner": {
-       "exec": {
-        "path": [
-         0
-        ],
-        "user": 0
-       }
-      }
-     },
-     {
-      "live": null
-     }
-    ]
-   ],
-   "rights": [
-    [
-     {
-      "user": 0
-     },
-     "msg"
-    ]
-   ]
-  }
- },
- {
-  "config": {
-   "mode": "one_shot"
-  },
-  "data": {
-   "ask_kinds": {
-    "{\"n\":3,\"owner\":{\"exec\":{\"path\":[0,5],\"user\":0}}}": "ask"
-   },
-   "context": {
-    "instructions": "Use cargo for tests.",
-    "loaded": {},
-    "skills": [
-     {
-      "description": "Review code carefully",
-      "name": "code-review",
-      "path": ".agents/skills/code-review/SKILL.md"
-     },
-     {
-      "description": "Write docs",
-      "name": "docs",
-      "path": ".agents/skills/docs/SKILL.md"
-     }
-    ]
-   },
-   "conversation": [
-    {
-     "content": "Review the implementation",
-     "role": "user"
-    },
-    {
-     "content": null,
-     "role": "assistant",
-     "tool_calls": [
-      {
-       "arguments": {
-        "command": "git diff"
-       },
-       "id": "s1",
-       "name": "shell"
-      }
-     ]
-    }
-   ],
-   "drain": null,
-   "exit": false,
-   "goal": null,
-   "load": null,
-   "pending_commands": [],
-   "pending_inputs": [],
-   "pending_steering": [],
-   "questions": [],
-   "sends": [],
-   "tool_batch": {
-    "calls": [
-     {
-      "arguments": {
-       "command": "git diff"
-      },
-      "id": "s1",
-      "name": "shell",
-      "phase": "approval",
-      "ref": {
-       "n": 3,
-       "owner": {
-        "exec": {
-         "path": [
-          0,
-          5
-         ],
-         "user": 0
-        }
-       }
-      },
-      "result": null
-     }
-    ],
-    "turn": 1
-   },
-   "turn": {
-    "compact_ref": null,
-    "id": 1,
-    "input": {
-     "ref": null,
-     "sender": null,
-     "text": "Review the implementation"
-    },
-    "iteration": 1,
-    "model_ref": null,
-    "result": null
-   },
-   "turn_seq": 1,
-   "usage": {
-    "turns": 1
-   }
-  },
-  "expect": null,
-  "program": "agent:general",
-  "state": "tools",
-  "view": {
-   "id": {
-    "path": [
-     0,
-     5
-    ],
-    "user": 0
-   },
-   "life": "active",
-   "next": 4,
-   "pin": [],
-   "pout": [
-    [
-     {
-      "n": 3,
-      "owner": {
-       "exec": {
-        "path": [
-         0,
-         5
-        ],
-        "user": 0
-       }
-      }
-     },
-     {
-      "live": null
-     }
-    ]
-   ],
-   "rights": [
-    [
-     {
-      "exec": {
-       "path": [
-        0
-       ],
-       "user": 0
-      }
-     },
-     "msg"
-    ]
-   ]
-  }
- },
- {
-  "config": {
-   "mode": "conversational"
-  },
-  "data": {
-   "ask_kinds": {
-    "{\"n\":4,\"owner\":{\"exec\":{\"path\":[0],\"user\":0}}}": "ask"
-   },
-   "context": {
-    "instructions": "Use cargo for tests.",
-    "loaded": {
-     "code-review": "# Review code carefully\nCheck tests first."
-    },
-    "skills": [
-     {
-      "description": "Review code carefully",
-      "name": "code-review",
-      "path": ".agents/skills/code-review/SKILL.md"
-     },
-     {
-      "description": "Write docs",
-      "name": "docs",
-      "path": ".agents/skills/docs/SKILL.md"
-     }
-    ]
-   },
-   "conversation": [
-    {
-     "content": "Fix the failing test",
-     "role": "user"
-    },
-    {
-     "content": null,
-     "role": "assistant",
-     "tool_calls": [
-      {
-       "arguments": {
-        "name": "code-review"
-       },
-       "id": "c1",
-       "name": "load_skill"
-      },
-      {
-       "arguments": {
-        "command": "cargo test"
-       },
-       "id": "c2",
-       "name": "shell"
-      },
-      {
-       "arguments": {
-        "task": "Review the implementation"
-       },
-       "id": "c3",
-       "name": "delegate"
-      }
-     ]
-    }
-   ],
-   "drain": null,
-   "exit": false,
-   "goal": null,
-   "load": null,
-   "pending_commands": [],
-   "pending_inputs": [
-    {
-     "ref": {
-      "n": 4,
-      "owner": {
-       "user": 0
-      }
-     },
-     "sender": {
-      "user": 0
-     },
-     "text": "Also update docs"
-    }
-   ],
-   "pending_steering": [
-    {
-     "text": "prefer small changes"
-    }
-   ],
-   "questions": [],
-   "sends": [],
-   "tool_batch": {
-    "calls": [
-     {
-      "arguments": {
-       "name": "code-review"
-      },
-      "id": "c1",
-      "name": "load_skill",
-      "phase": "collected",
-      "ref": {
-       "n": 3,
-       "owner": {
-        "exec": {
-         "path": [
-          0
-         ],
-         "user": 0
-        }
-       }
-      },
-      "result": {
-       "content": "# Review code carefully\nCheck tests first.",
-       "path": ".agents/skills/code-review/SKILL.md",
-       "version": 35048
-      }
-     },
-     {
-      "arguments": {
-       "command": "cargo test"
-      },
-      "id": "c2",
-      "name": "shell",
-      "phase": "execution",
-      "ref": {
-       "n": 7,
-       "owner": {
-        "exec": {
-         "path": [
-          0
-         ],
-         "user": 0
-        }
-       }
-      },
-      "result": null
-     },
-     {
-      "arguments": {
-       "task": "Review the implementation"
-      },
-      "id": "c3",
-      "name": "delegate",
-      "phase": "execution",
-      "ref": {
-       "n": 5,
-       "owner": {
-        "exec": {
-         "path": [
-          0
-         ],
-         "user": 0
-        }
-       }
-      },
-      "result": null
-     }
-    ],
-    "turn": 1
-   },
-   "turn": {
-    "compact_ref": null,
-    "id": 1,
-    "input": {
-     "ref": {
-      "n": 1,
-      "owner": {
-       "user": 0
-      }
-     },
-     "sender": {
-      "user": 0
-     },
-     "text": "Fix the failing test"
-    },
-    "iteration": 1,
-    "model_ref": null,
-    "result": null
-   },
-   "turn_seq": 1,
-   "usage": {
-    "turns": 1
-   }
-  },
-  "expect": {
-   "data": {
-    "ask_kinds": {
-     "{\"n\":4,\"owner\":{\"exec\":{\"path\":[0],\"user\":0}}}": "ask"
-    },
-    "context": {
-     "instructions": "Use cargo for tests.",
-     "loaded": {
-      "code-review": "# Review code carefully\nCheck tests first."
-     },
-     "skills": [
-      {
-       "description": "Review code carefully",
-       "name": "code-review",
-       "path": ".agents/skills/code-review/SKILL.md"
-      },
-      {
-       "description": "Write docs",
-       "name": "docs",
-       "path": ".agents/skills/docs/SKILL.md"
-      }
-     ]
-    },
-    "conversation": [
-     {
-      "content": "Fix the failing test",
-      "role": "user"
-     },
-     {
-      "content": null,
-      "role": "assistant",
-      "tool_calls": [
-       {
-        "arguments": {
-         "name": "code-review"
-        },
-        "id": "c1",
-        "name": "load_skill"
-       },
-       {
-        "arguments": {
-         "command": "cargo test"
-        },
-        "id": "c2",
-        "name": "shell"
-       },
-       {
-        "arguments": {
-         "task": "Review the implementation"
-        },
-        "id": "c3",
-        "name": "delegate"
-       }
-      ]
-     }
-    ],
-    "drain": null,
-    "exit": false,
-    "goal": null,
-    "load": null,
-    "pending_commands": [],
-    "pending_inputs": [
-     {
-      "ref": {
-       "n": 4,
-       "owner": {
-        "user": 0
-       }
-      },
-      "sender": {
-       "user": 0
-      },
-      "text": "Also update docs"
-     }
-    ],
-    "pending_steering": [
-     {
-      "text": "prefer small changes"
-     }
-    ],
-    "questions": [],
-    "sends": [],
-    "tool_batch": {
-     "calls": [
-      {
-       "arguments": {
-        "name": "code-review"
-       },
-       "id": "c1",
-       "name": "load_skill",
-       "phase": "collected",
-       "ref": {
-        "n": 3,
-        "owner": {
-         "exec": {
-          "path": [
-           0
-          ],
-          "user": 0
-         }
-        }
-       },
-       "result": {
-        "content": "# Review code carefully\nCheck tests first.",
-        "path": ".agents/skills/code-review/SKILL.md",
-        "version": 35048
-       }
-      },
-      {
-       "arguments": {
-        "command": "cargo test"
-       },
-       "id": "c2",
-       "name": "shell",
-       "phase": "collected",
-       "ref": {
-        "n": 7,
-        "owner": {
-         "exec": {
-          "path": [
-           0
-          ],
-          "user": 0
-         }
-        }
-       },
-       "result": {
-        "mode": "sandbox",
-        "stdout": "ok"
-       }
-      },
-      {
-       "arguments": {
-        "task": "Review the implementation"
-       },
-       "id": "c3",
-       "name": "delegate",
-       "phase": "execution",
-       "ref": {
-        "n": 5,
-        "owner": {
-         "exec": {
-          "path": [
-           0
-          ],
-          "user": 0
-         }
-        }
-       },
-       "result": null
-      }
-     ],
-     "turn": 1
-    },
-    "turn": {
-     "compact_ref": null,
-     "id": 1,
-     "input": {
-      "ref": {
-       "n": 1,
-       "owner": {
-        "user": 0
-       }
-      },
-      "sender": {
-       "user": 0
-      },
-      "text": "Fix the failing test"
-     },
-     "iteration": 1,
-     "model_ref": null,
-     "result": null
-    },
-    "turn_seq": 1,
-    "usage": {
-     "turns": 1
-    }
-   },
-   "requests": [
-    {
-     "op": "consume",
-     "ref": {
-      "n": 7,
-      "owner": {
-       "exec": {
-        "path": [
-         0
-        ],
-        "user": 0
-       }
-      }
-     }
-    }
-   ],
-   "to": "tools"
-  },
-  "program": "agent:general",
-  "state": "tools",
-  "view": {
-   "id": {
-    "path": [
-     0
-    ],
-    "user": 0
-   },
-   "life": "active",
-   "next": 8,
-   "pin": [
-    {
-     "n": 1,
-     "owner": {
-      "user": 0
-     }
-    },
-    {
-     "n": 4,
-     "owner": {
-      "user": 0
-     }
-    }
-   ],
-   "pout": [
-    [
-     {
-      "n": 5,
-      "owner": {
-       "exec": {
-        "path": [
-         0
-        ],
-        "user": 0
-       }
-      }
-     },
-     {
-      "live": null
-     }
-    ],
-    [
-     {
-      "n": 7,
-      "owner": {
-       "exec": {
-        "path": [
-         0
-        ],
-        "user": 0
-       }
-      }
-     },
-     {
-      "ready": {
-       "outcome": "ok",
-       "value": "{\"mode\":\"sandbox\",\"stdout\":\"ok\"}"
-      }
-     }
-    ]
-   ],
-   "rights": [
-    [
-     {
-      "user": 0
      },
      "msg"
     ]

@@ -57,6 +57,7 @@ def bootstrap(x):
     x.data["load"] = {"purpose": "bootstrap",
                       "instructions": x.invoke("workspace_read", {"path": "AGENTS.md"}),
                       "skills": x.invoke("workspace_list", {"prefix": ".agents/skills"}),
+                      "memory": x.invoke("workspace_read", {"path": ".agents/MEMORY.md"}),
                       "reads": []}
     x.goto("context")
 
@@ -65,13 +66,15 @@ def bootstrap(x):
 def context(x):
     d, load = x.data, x.data["load"]
     changed = False
-    for k in ("instructions", "skills"):
+    for k in ("instructions", "skills", "memory"):
         ref = load.get(k)
         if ref and x.observe(ref).ready:
             r = x.consume(ref)
             load[k] = None
             changed = True
-            if k == "instructions":
+            if k == "memory":
+                d["context"]["memory"] = r.value["content"] if r.ok else None
+            elif k == "instructions":
                 d["context"]["instructions"] = r.value["content"] if r.ok else None    # unavailable: recorded
             else:
                 d["context"]["skills"] = r.value["skills"] if r.ok else []
@@ -82,7 +85,7 @@ def context(x):
             if r.ok:
                 d["context"]["loaded"][rd["name"]] = r.value["content"]
             changed = True
-    if load["instructions"] is None and load["skills"] is None and not load["reads"]:
+    if load["instructions"] is None and load["skills"] is None and load.get("memory") is None and not load["reads"]:
         purpose = load["purpose"]
         d["load"] = None
         x.goto("prepare" if purpose == "turn" else "idle")
@@ -143,6 +146,7 @@ def assemble(x):
     d = x.data
     return {"instructions": cfg(x, "instructions", "You are a helpful assistant."),
             "project": d["context"]["instructions"],
+            "memory": d["context"].get("memory"),
             "skills": [s["name"] for s in d["context"]["skills"]],
             "loaded": sorted(d["context"]["loaded"]),
             "active_skills": [{"name": k, "content": v} for k, v in sorted(d["context"]["loaded"].items())],

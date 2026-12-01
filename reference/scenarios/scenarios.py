@@ -14,7 +14,8 @@ from agent_general import agent               # noqa: E402
 
 FILES = {"AGENTS.md": "Use cargo for tests.",
          ".agents/skills/code-review/SKILL.md": "# Review code carefully\nCheck tests first.",
-         ".agents/skills/docs/SKILL.md": "# Write docs\nKeep it short."}
+         ".agents/skills/docs/SKILL.md": "# Write docs\nKeep it short.",
+         ".agents/MEMORY.md": "The user prefers small diffs."}
 
 
 def last_user(msgs):
@@ -167,6 +168,7 @@ def check_trace(eng, user, llm, shell, ag):
     assert any(json.loads(r)["reply"] == "Docs updated" for r in replies), user.results
     final = [json.loads(r)["reply"] for r in replies if "Fixed." in json.loads(r)["reply"]][0]
     assert "code-review" in final and "prefer small changes" in final, final        # skill and steer injected
+    assert all(c.get("memory") == "The user prefers small diffs." for c in llm.calls if "messages" in c)   # memory
     assert len(user.approvals) == 2                                  # cargo test (root) and git diff (subagent)
     assert any(l[0] == "default-forward" for l in eng.log)           # the child's approval went up by default
     assert shell.ran.count("cargo test") == 1 and shell.ran.count("git diff") == 1
