@@ -2,7 +2,9 @@
 by a fresh one that replays the journal (a simulated engine crash: logical state survives, work in flight is lost)."""
 import json, os, subprocess
 
-KERNEL = os.path.join(os.path.dirname(__file__), "..", "kernel", ".lake", "build", "bin", "entelia-kernel")
+KERNEL = os.environ.get("ENTELIA_KERNEL") or os.path.join(os.path.dirname(__file__), "..", "kernel", ".lake", "build", "bin", "entelia-kernel")
+# ENTELIA_KERNEL_TRACE=<file>: append every command sent (refused ones and dumps included) — the Lean–Rust conformance corpus
+TRACE = os.environ.get("ENTELIA_KERNEL_TRACE")
 
 
 def canon(v):
@@ -16,9 +18,15 @@ class Kernel:
         self._start()
 
     def _start(self):
+        if TRACE:  # a fresh kernel process: the corpus resets the state here
+            with open(TRACE, "a") as f:
+                f.write("#reset\n")
         self.proc = subprocess.Popen([KERNEL], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, bufsize=1)
 
     def _send(self, cmd):
+        if TRACE:
+            with open(TRACE, "a") as f:
+                f.write(canon(cmd) + "\n")
         self.proc.stdin.write(canon(cmd) + "\n")
         self.proc.stdin.flush()
         return json.loads(self.proc.stdout.readline())

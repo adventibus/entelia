@@ -93,10 +93,13 @@ class X:
     def _body(v):
         return None if v is None else canon(v)
 
-    def invoke(self, binding, args):
+    def invoke(self, binding, args, caps=None, config=None):
+        """Spawn through a binding. The intent states the capabilities requested (by default, written out: the invoker's
+        own) and the configuration overrides; the Core never fills them in."""
         key = self.bindings[binding] if isinstance(binding, str) else binding
         d = self.env["registry"][key]
-        return self._req("spawn", kind=d["kind"], intent=canon({"def": key, "args": args}))
+        caps = list(self.env["caps"]) if caps is None else list(caps)
+        return self._req("spawn", kind=d["kind"], intent=canon({"def": key, "args": args, "caps": caps, "config": config or {}}))
 
     def ask(self, to, body):
         return self._req("ask", to=to, body=self._body(body))

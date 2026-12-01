@@ -518,6 +518,11 @@ def on_interrupt(x, ev, body):
     x.goto("drain")
 
 
+# ------------------------------------------------------------------ configuration schema
+# The keys a definition of agent:general accepts (Core `ConfigOK`): every override and default must be one of them.
+CONFIG_SCHEMA = ["mode", "instructions", "compact_at", "max_continuations", "max_model_retries", "max_parallel_tools",
+                 "require_approval", "command_senders"]
+
 # ------------------------------------------------------------------ data schema and state requirements (§3)
 KEYS = {"conversation": list, "context": dict, "pending_inputs": list, "pending_commands": list,
         "pending_steering": list, "goal": (dict, type(None)), "drain": (dict, type(None)), "sends": list,

@@ -1,6 +1,6 @@
 name = "entelia-kernel"
 version = "0.0.2"
-defaultTargets = ["entelia-kernel"]
+defaultTargets = ["entelia-kernel", "entelia-core"]
 
 [[require]]
 name = "entelia"
@@ -12,3 +12,13 @@ name = "KernelLib"
 [[lean_exe]]
 name = "entelia-kernel"
 root = "Main"
+
+[[lean_lib]]
+name = "KernelCodec"
+
+[[lean_lib]]
+name = "CoreLib"
+
+[[lean_exe]]
+name = "entelia-core"
+root = "CoreMain"

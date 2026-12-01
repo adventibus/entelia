@@ -1,5 +1,6 @@
 """Scripted providers: native workers that act through the kernel's native operations. Their memory is the outside
 world, so it survives an engine crash (a re-dispatched execution gets the same answer: deduplication by execution)."""
+import zlib
 import json
 
 
@@ -32,7 +33,7 @@ class Workspace:
     def read(self, args, view, env):
         p = args["path"]
         if p in self.files:
-            return [("end", "ok", {"path": p, "content": self.files[p], "version": hash(self.files[p]) & 0xffff})]
+            return [("end", "ok", {"path": p, "content": self.files[p], "version": zlib.crc32(self.files[p].encode()) & 0xffff})]
         return [("end", "failed", {"error": "not_found", "path": p})]
 
     def list(self, args, view, env):

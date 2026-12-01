@@ -70,12 +70,20 @@ class Engine:
         self.log.append(("user", n, req["op"], ok))
         return ok
 
-    def create(self, n, defkey, args, config=None):
-        """Core `create` by a user: spawn with its environment, atomically."""
+    def create(self, n, defkey, args, caps, binds, scope, config=None):
+        """Core `create` by a user (Lean `CoreStep.create`): spawn with its environment, atomically. Capabilities,
+        bindings and scope are stated, never implied; every guard is checked before anything commits."""
         before = set(self.execs())
-        intent = canon({"def": defkey, "args": args, "config": config or {}})
+        if not self.published.get(defkey):
+            raise CoreRefusal(f"{defkey} is not published")
+        if not all(c in self.ucaps.get(n, []) for c in caps):
+            raise CoreRefusal(f"capabilities {list(caps)} beyond user {n}'s {self.ucaps.get(n, [])}")
+        intent = canon({"def": defkey, "args": args, "caps": list(caps), "config": config or {}})
         nxt = [u for u in self.dump()["users"] if u["user"] == n][0]["next"]
-        self._child_env({"user": n, "path": [nxt]}, json.loads(intent), self.registry[defkey]["kind"])   # guards first
+        y = {"user": n, "path": [nxt]}
+        env = self._child_env(y, json.loads(intent), self.registry[defkey]["kind"],
+                              root={"binds": dict(binds), "scope": list(scope)})               # guards first
+        self._root_env[key(y)] = env
         assert self.user_req(n, {"op": "spawn", "kind": self.registry[defkey]["kind"], "intent": intent})
         self._init_children(before)
         return [json.loads(k) for k in set(self.execs()) - before][0]
@@ -85,7 +93,7 @@ class Engine:
             if xk in before or xk in self.env:
                 continue
             intent = json.loads(e["intent"])
-            env = self._child_env(e["id"]["exec"], intent)
+            env = self._root_env.pop(xk, None) or self._child_env(e["id"]["exec"], intent)
             d = self.registry[intent["def"]]
             if e["kind"] == "agent":
                 prog = d["program"]
@@ -105,18 +113,40 @@ class Engine:
             if q["op"] in ("ask", "spawn", "send", "grant", "forward", "resolve", "emit", "withdraw"):
                 n += 1
 
-    def _child_env(self, y, intent, kind=None):
+    def _link_ok(self, d, links, scope, caps):
+        """Lean `LinkOK`: every import bound (once: `links` is a map) to a registered, published definition with the
+        required interface, in scope; every binding for a declared import or slot, to a registered definition whose
+        requirements are within `caps`, in scope; a slot bound to at most its cardinality."""
+        imports, slots = d.get("imports", {}), d.get("slots", {})
+        for imp, req in imports.items():
+            t = links.get(imp)
+            if t is None or t not in self.registry or not self.published.get(t) or self.hist[t][0] != req or t not in scope:
+                raise CoreRefusal(f"import {imp} not bound to a published definition with interface {req} in scope")
+        for name, t in links.items():
+            if name not in imports and name not in slots:
+                raise CoreRefusal(f"binding {name} is neither an import nor a slot")
+            if t not in self.registry or t not in scope:
+                raise CoreRefusal(f"link {name} -> {t}")
+            if not all(r in caps for r in self.registry[t].get("requires", [])):
+                raise CoreRefusal(f"link {name} beyond caps")
+        for name, m in slots.items():
+            if (1 if name in links else 0) > m:
+                raise CoreRefusal(f"slot {name} bound beyond its cardinality {m}")
+
+    def _child_env(self, y, intent, kind=None, root=None):
         """The Core's creation rule (Lean `childEnv`, `LinkOK`), executed: a root takes the definition's links and the
         requested capabilities; a child must be bound by its parent and in its scope, its capabilities are the
         parent's narrowed to the request and must cover the definition's requirements, its data access is within the
         parent's. A violation is an error: the Core refuses such a creation."""
+        if not all(f in intent for f in ("def", "caps", "config")):
+            raise CoreRefusal("an intent states def, caps and config")             # Lean `keyOf`: all three required
         k = intent["def"]
         if k not in self.registry:
             raise CoreRefusal(f"{k} is not registered")
         d = self.registry[k]
         if kind is not None and kind != d["kind"]:
             raise CoreRefusal(f"spawn kind {kind} does not match {k}'s kind {d['kind']}")   # 4.1
-        req_caps = intent.get("caps")
+        req_caps = intent["caps"]
         parent = y["path"][:-1]
         if parent:
             pe = self.env[key({"user": y["user"], "path": parent})]
@@ -124,22 +154,21 @@ class Engine:
                 raise CoreRefusal(f"{k} is not bound by its parent")
             if not (k in pe["scope"]):
                 raise CoreRefusal(f"{k} is outside the parent's scope")
-            caps = [c for c in pe["caps"] if req_caps is None or c in req_caps]
+            caps = [c for c in pe["caps"] if c in req_caps]                    # narrowed to the request
             data = [z for z in d.get("data", []) if z in pe["data"]]
             scope = pe["scope"]
         else:
-            caps = list(req_caps if req_caps is not None else d.get("requires", []))
+            caps = list(req_caps)
             data = list(d.get("data", []))
-            scope = list(self.registry)
+            scope = root["scope"]
         if not (all(r in caps for r in d.get("requires", []))):
             raise CoreRefusal(f"{k} requires {d.get('requires')} beyond {caps}")
-        links = dict(d.get("links", {}))
-        for imp, target in links.items():                       # LinkOK: registered, in scope, within capabilities
-            if not (target in self.registry and target in scope):
-                raise CoreRefusal(f"link {imp} -> {target}")
-            if not (all(r in caps for r in self.registry[target].get("requires", []))):
-                raise CoreRefusal(f"link {imp} beyond caps")
-        return {"def": k, "config": {**d.get("config", {}), **intent.get("config", {})}, "bindings": links,
+        cfg = {**d.get("config", {}), **intent["config"]}
+        if not all(c in d.get("schema", []) for c in cfg):                  # Lean `ConfigOK`: schema keys only
+            raise CoreRefusal(f"configuration {sorted(cfg)} outside {k}'s schema {d.get('schema', [])}")
+        links = root["binds"] if not parent else dict(d.get("links", {}))   # a root's bindings are create's
+        self._link_ok(d, links, scope, caps)
+        return {"def": k, "config": cfg, "bindings": links,
                 "caps": caps, "scope": scope, "data": data,
                 "registry": {kk: {"kind": v["kind"]} for kk, v in self.registry.items()}}
 
@@ -157,7 +186,7 @@ class Engine:
             return g
         return deco
 
-    META = ("registry", "hist", "published", "workers", "assign", "epoch", "grants", "objects", "holders")
+    META = ("registry", "hist", "published", "ucaps", "workers", "assign", "epoch", "grants", "objects", "holders")
 
     def _meta(self):
         """A snapshot; the registry's entries hold providers (the outside world), so they are shared, not copied."""
@@ -166,6 +195,7 @@ class Engine:
     def core_init(self):
         self.hist = {k: (d.get("defHash", k), d.get("implHash", k)) for k, d in self.registry.items()}
         self.published = {k: True for k in self.registry}
+        self.ucaps, self._root_env = {}, {}
         self.workers, self.assign, self.epoch, self.grants, self.objects, self.holders = {}, {}, 0, [], {}, []
 
     @_journaled("core_register")
@@ -174,6 +204,16 @@ class Engine:
         if k in self.hist and self.hist[k] != h:
             return False                                           # C1: a key never changes meaning
         self.registry[k], self.hist[k], self.published[k] = d, h, True
+        return True
+
+    @_journaled("core_deprecate")
+    def core_deprecate(self, k):
+        self.published[k] = False
+        return True
+
+    @_journaled("core_grant_user")
+    def core_grant_user(self, n, caps):
+        self.ucaps[n] = list(caps)
         return True
 
     @_journaled("core_retire")

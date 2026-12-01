@@ -7,6 +7,7 @@ Core is compared against it. It is not a second engine. See [`reference/README.m
 
 | Part | Language | Role |
 |---|---|---|
+| **Core oracle** (`kernel/CoreLib.lean`, binary `entelia-core`) | Lean — the audited Core's definitions (`childEnv`, `afterAct`, every `CoreStep`) with decided guards, proved sound | the authority the production Core (`core/kernel/src/core.rs`) is compared against |
 | **kernel oracle** (`kernel/`) | Lean — the verified definitions themselves (`Sys`, `applyReqs`, the `do*` operations, `holderOf`) compiled to an executable | applies one operation to the state, or refuses it; never decides *which* step happens |
 | **driver** (`driver/`) | Python | the scheduler (which enabled step next: agent evaluation, reflection, default handling, finish, provider work), the journal, crash and restore |
 | **host** | Python, the canonical SDK (`spec/sdk`) | evaluates state functions and handlers on a view; submits `Transition` / `Handled` |
@@ -29,7 +30,10 @@ Core is compared against it. It is not a second engine. See [`reference/README.m
 - **Scope of the reference.** The scheduler is deterministic and priority-ordered: it is not round-robin, and fairness
   is not claimed. A driver commit (kernel batch, context, child environments) is one abstract step of a single-threaded
   driver, not a persistent transaction. Linking, capabilities and worker epochs are proved in the Lean Core
-  (`formal/lean/Entelia/Core`); the driver applies only a simplified linking.
+  (`formal/lean/Entelia/Core`). The driver checks every Core guard before anything commits, uses the Core's explicit
+  intent (`def`, `caps`, `config`, all required) and checks configuration against the definition's `schema`. It checks the
+  whole of `LinkOK` (imports, slots and their cardinality, published interfaces, scope, capabilities), and `create`'s
+  guards: a published definition, capabilities within the user's, and explicit bindings and scope.
 - **Agreement.** Every operation the kernel applies is one of the Lean `Step` / `ActorStep` rules, so the runtime's
   traces are traces of the verified model (`KernelLib.lean` proves each kernel operation a `Step`). The scenarios check
   closure (no open interaction at the end), refusals and results; they do not re-check `Valid` on dumps.

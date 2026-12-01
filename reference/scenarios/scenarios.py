@@ -10,7 +10,7 @@ sys.path[:0] = [os.path.join(HERE, "..", "runtime", "driver"), os.path.join(HERE
 
 from engine import Engine                     # noqa: E402
 from providers import ScriptedLLM, Workspace, Shell   # noqa: E402
-from agent_general import agent               # noqa: E402
+from agent_general import agent, CONFIG_SCHEMA             # noqa: E402
 
 FILES = {"AGENTS.md": "Use cargo for tests.",
          ".agents/skills/code-review/SKILL.md": "# Review code carefully\nCheck tests first.",
@@ -79,8 +79,10 @@ def registry(llm, ws, shell):
     links = {"llm": "llm:generate", "workspace_read": "workspace:read", "workspace_list": "workspace:list",
              "shell": "shell:exec", "subagent": "agent:general.sub"}
     return {
-        "agent:general": {"kind": "agent", "program": agent, "links": links, "config": {"mode": "conversational"}},
-        "agent:general.sub": {"kind": "agent", "program": agent, "links": links, "config": {"mode": "one_shot"}},
+        "agent:general": {"kind": "agent", "program": agent, "links": links, "slots": {i: 1 for i in links}, "config": {"mode": "conversational"},
+                          "schema": CONFIG_SCHEMA},
+        "agent:general.sub": {"kind": "agent", "program": agent, "links": links, "slots": {i: 1 for i in links}, "config": {"mode": "one_shot"},
+                              "schema": CONFIG_SCHEMA},
         "llm:generate": {"kind": "native", "provider": llm},
         "workspace:read": {"kind": "native", "provider": ws.read},
         "workspace:list": {"kind": "native", "provider": ws.list},
@@ -139,7 +141,7 @@ def scenario_trace(crash_at=None):
     eng = Engine(registry(llm, ws, shell))
     user = User()
     eng.join(0, user)
-    ag = eng.create(0, "agent:general", None)
+    ag = eng.create(0, "agent:general", None, caps=[], binds=eng.registry["agent:general"]["links"], scope=list(eng.registry))
     eng.run()                                                        # 1–3: bootstrap, context, idle
     st, d = eng.ctx[json.dumps(ag, sort_keys=True, separators=(",", ":"))]
     assert st == "idle" and [s["name"] for s in d["context"]["skills"]] == ["code-review", "docs"]
@@ -188,7 +190,7 @@ def scenario_interrupt():
     eng = Engine(registry(llm, ws, shell))
     user = User()
     eng.join(0, user)
-    ag = eng.create(0, "agent:general", None)
+    ag = eng.create(0, "agent:general", None, caps=[], binds=eng.registry["agent:general"]["links"], scope=list(eng.registry))
     eng.run()
     ask(eng, 0, ag, {"type": "user.message", "text": "Run the long job"})
     eng.run()                                                        # approved, the shell runs, nothing completes
@@ -220,7 +222,7 @@ def scenario_withdraw():
     eng = Engine(registry(llm, ws, shell))
     user = User(hold_approvals=True)                                 # the user never answers
     eng.join(0, user)
-    ag = eng.create(0, "agent:general", None)
+    ag = eng.create(0, "agent:general", None, caps=[], binds=eng.registry["agent:general"]["links"], scope=list(eng.registry))
     eng.run()
     ask(eng, 0, ag, {"type": "user.message", "text": "Delete the build cache"})
     eng.run()
@@ -248,7 +250,7 @@ def scenario_goal_and_compaction():
     eng = Engine(reg)
     user = User()
     eng.join(0, user)
-    ag = eng.create(0, "agent:general", None)
+    ag = eng.create(0, "agent:general", None, caps=[], binds=eng.registry["agent:general"]["links"], scope=list(eng.registry))
     eng.run()
     send(eng, 0, ag, {"type": "user.command", "command": {"kind": "set_goal", "objective": "three steps"}})
     ask(eng, 0, ag, {"type": "user.message", "text": "Reach the goal"})
@@ -275,10 +277,11 @@ def scenario_counterexamples():
     reg = registry(llm, ws, shell)
     reg["http:get"] = {"kind": "native", "provider": lambda args, view, env: [("end", "ok", {"status": 200})]}
     reg["agent:general"]["links"] = {**reg["agent:general"]["links"], "http": "http:get"}
+    reg["agent:general"]["slots"] = {**reg["agent:general"]["slots"], "http": 1}
     eng = Engine(reg)
     user = User()
     eng.join(0, user)
-    ag = eng.create(0, "agent:general", None)
+    ag = eng.create(0, "agent:general", None, caps=[], binds=eng.registry["agent:general"]["links"], scope=list(eng.registry))
     eng.run()
     ask(eng, 0, ag, {"type": "user.message", "text": "Mixed batch"})
     eng.run()                                                        # skill and http collected; shell still running
@@ -318,7 +321,7 @@ def fresh(config=None):
     eng = Engine(reg)
     user = User()
     eng.join(0, user)
-    ag = eng.create(0, "agent:general", None)
+    ag = eng.create(0, "agent:general", None, caps=[], binds=eng.registry["agent:general"]["links"], scope=list(eng.registry))
     eng.run()
     return eng, user, ag, json.dumps(ag, sort_keys=True, separators=(",", ":"))
 
@@ -375,7 +378,7 @@ def scenario_core_operations():
     eng = Engine(reg)
     user = User()
     eng.join(0, user)
-    ag = eng.create(0, "agent:general", None)
+    ag = eng.create(0, "agent:general", None, caps=[], binds=eng.registry["agent:general"]["links"], scope=list(eng.registry))
     eng.run()
     assert not eng.core_register("llm:generate", {"kind": "native", "implHash": "other"})   # C1: no new meaning
     assert not eng.core_retire("llm:generate")                                              # in use: refused
@@ -404,27 +407,61 @@ def scenario_rejection_atomicity():
     from kernel import canon
     rogue = Agent("rogue", "start")
     rogue.state("start", to=["sent"])(lambda x: (x._req("spawn", kind="native", intent=canon(
-        {"def": "workspace:write", "args": {}})), x.goto("sent")))          # not bound by its parent
+        {"def": "workspace:write", "args": {}, "caps": [], "config": {}})), x.goto("sent")))   # not bound by its parent
     rogue.state("sent", to=[])(lambda x: None)
     kindbad = Agent("kindbad", "start")
     kindbad.state("start", to=["sent"])(lambda x: (x._req("spawn", kind="native", intent=canon(
-        {"def": "agent:general.sub", "args": {}})), x.goto("sent")))        # an agent definition spawned as native
+        {"def": "agent:general.sub", "args": {}, "caps": [], "config": {}})), x.goto("sent")))  # agent def as native
     kindbad.state("sent", to=[])(lambda x: None)
+    nocaps = Agent("nocaps", "start")
+    nocaps.state("start", to=["sent"])(lambda x: (x._req("spawn", kind="agent", intent=canon(
+        {"def": "agent:general.sub", "args": {}, "config": {}})), x.goto("sent")))   # capabilities not stated
+    nocaps.state("sent", to=[])(lambda x: None)
+    badcfg = Agent("badcfg", "start")
+    badcfg.state("start", to=["sent"])(lambda x: (x.invoke("subagent", {}, config={"colour": "red"}), x.goto("sent")))
+    badcfg.state("sent", to=[])(lambda x: None)                              # a key outside the schema
     llm, ws, shell = ScriptedLLM(llm_script), Workspace(FILES), Shell("sandbox", {})
     reg = registry(llm, ws, shell)
     reg["workspace:write"] = {"kind": "native", "provider": ws.write}
     links = dict(reg["agent:general"]["links"])
-    reg["rogue"] = {"kind": "agent", "program": rogue, "links": links}
-    reg["kindbad"] = {"kind": "agent", "program": kindbad, "links": links}
-    for name in ("rogue", "kindbad"):
+    reg["rogue"] = {"kind": "agent", "program": rogue, "links": links, "slots": {i: 1 for i in links}}
+    reg["kindbad"] = {"kind": "agent", "program": kindbad, "links": links, "slots": {i: 1 for i in links}}
+    reg["nocaps"] = {"kind": "agent", "program": nocaps, "links": links, "slots": {i: 1 for i in links}}
+    reg["badcfg"] = {"kind": "agent", "program": badcfg, "links": links, "slots": {i: 1 for i in links}}
+    why = {"rogue": "not bound", "kindbad": "does not match", "nocaps": "states def, caps and config", "badcfg": "schema"}
+    for name in ("rogue", "kindbad", "nocaps", "badcfg"):
         eng = Engine(reg)
         eng.join(0, User())
-        x = eng.create(0, name, None)
+        x = eng.create(0, name, None, caps=[], binds=eng.registry[name]["links"], scope=list(eng.registry))
         xk = json.dumps(x, sort_keys=True, separators=(",", ":"))
         before = (json.dumps(eng.dump(), sort_keys=True), json.dumps(eng.ctx[xk], sort_keys=True))
         eng.run()
         after = (json.dumps(eng.dump(), sort_keys=True), json.dumps(eng.ctx[xk], sort_keys=True))
         assert eng.refusals and after == before, (name, eng.refusals)   # refused, and nothing changed
+        assert any(why[name] in str(r) for r in eng.refusals), (name, eng.refusals)   # for the intended reason
+    from engine import CoreRefusal
+    base = {"kind": "agent", "program": rogue, "links": links, "slots": {i: 1 for i in links}}
+    bad = {
+        "unpublished": (dict(base), {}, "not published"),
+        "user capabilities": (dict(base), {"caps": ["net"]}, "beyond user"),
+        "import interface": ({**base, "imports": {"llm": 999}}, {}, "import llm"),
+        "slot cardinality": ({**base, "slots": {**base["slots"], "llm": 0}}, {}, "cardinality"),
+        "undeclared binding": ({**base, "slots": {}}, {}, "neither an import nor a slot"),
+    }
+    for case, (d, extra, reason) in bad.items():
+        r = dict(reg)
+        r["probe"] = d
+        eng = Engine(r)
+        eng.join(0, User())
+        if case == "unpublished":
+            eng.core_deprecate("probe")
+        before = json.dumps(eng.dump(), sort_keys=True)
+        try:
+            eng.create(0, "probe", None, caps=extra.get("caps", []), binds=d["links"], scope=list(r))
+            raise AssertionError(f"{case}: created")
+        except CoreRefusal as e:
+            assert reason in str(e), (case, str(e))
+        assert json.dumps(eng.dump(), sort_keys=True) == before, case          # nothing committed
 
 
 def record_vectors(path, limit=40):
@@ -474,7 +511,7 @@ if __name__ == "__main__":
     scenario_core_operations()
     print("Core operations (registry, assignment, grants, retention guards): ok")
     scenario_rejection_atomicity()
-    print("rejection atomicity (unbound definition, kind mismatch): ok")
+    print("rejection atomicity (unbound definition, kind mismatch, unstated capabilities, configuration outside the schema; create: unpublished, beyond user capabilities, import interface, slot cardinality, undeclared binding): ok")
     out = os.path.join(HERE, "..", "..", "spec", "sdk", "vectors", "agent-general-trace.json")
     os.makedirs(os.path.dirname(out), exist_ok=True)
     print("SDK vectors recorded:", record_vectors(out))
