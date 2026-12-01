@@ -68,3 +68,18 @@ S=<skill-dir>   # the formal-verify skill of the agent-formal-verify plugin
 bash $S/scripts/tlc-matrix.sh "$PWD/DurableV24.matrix"        # 3 runs, 5 reach witnesses
 python3 $S/scripts/mutate.py "$PWD/DurableV24.mutations"      # 13 of 13 detected
 ```
+
+## Scope after v2.5 (M1, M21)
+
+These models check the **durable, concurrent engine** (T5, T7): leases, epochs, the compare-and-swap on the view
+version, the outbox, idempotent dispatch, fenced reports and alternation. They model native requests only, and no
+values.
+
+- **M1** (end values) changes what an end step carries, not how a step is committed. A value is part of the committed
+  state like any other field.
+- **M21** (withdraw; KILL of an ended target) adds one atomic step on asks, which the models do not contain. It is
+  committed like every other request, under the same compare-and-swap; its view effect (the holder's view changes) is
+  the M4/M21 condition of `independent_commit_keeps_view`, proved in Lean.
+
+So neither item changes a mechanism these models check. Both are proved in Lean for all sizes (`EndValue.lean`,
+`Cancellation.lean`). Adding asks and values here would re-check the same commit mechanism on a larger state space.

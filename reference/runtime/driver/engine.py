@@ -23,6 +23,8 @@ class Engine:
         self.users = {}                   # user n -> User
         self.log, self.refusals = [], []
         self.done_natives = set()
+        self._registry0 = dict(registry)
+        self.mjournal = []
         self.core_init()
         for k, d in registry.items():                               # a default worker per native definition
             if d["kind"] == "native":
@@ -49,6 +51,9 @@ class Engine:
             self.ctx[xk] = (s, copy.deepcopy(d))
             if env is not None:
                 self.env[xk] = env
+        snap = self.mjournal[-1][2]                                # the Core metadata, from its last committed entry
+        for k, v in snap.items():
+            setattr(self, k, dict(v) if k == "registry" else copy.deepcopy(v))
         self.log.append(("crash",))
 
     # ---------------------------------------------------------------- outside principals
@@ -115,11 +120,29 @@ class Engine:
     # ---------------------------------------------------------------- Core metadata operations (Lean `CoreStep`)
     # Each method applies the rule's guard exactly as in formal/lean/Entelia/Core/Core.lean and returns whether the
     # step was taken; refused steps change nothing.
+    def _journaled(name):
+        """A Core metadata operation that is journaled when it succeeds, and replayed after a crash."""
+        def deco(f):
+            def g(self, *args):
+                ok = f(self, *args)
+                if ok:                                             # journal the committed metadata state
+                    self.mjournal.append((name, args, self._meta()))
+                return ok
+            return g
+        return deco
+
+    META = ("registry", "hist", "published", "workers", "assign", "epoch", "grants", "objects", "holders")
+
+    def _meta(self):
+        """A snapshot; the registry's entries hold providers (the outside world), so they are shared, not copied."""
+        return {k: (dict(getattr(self, k)) if k == "registry" else copy.deepcopy(getattr(self, k))) for k in self.META}
+
     def core_init(self):
         self.hist = {k: (d.get("defHash", k), d.get("implHash", k)) for k, d in self.registry.items()}
         self.published = {k: True for k in self.registry}
         self.workers, self.assign, self.epoch, self.grants, self.objects, self.holders = {}, {}, 0, [], {}, []
 
+    @_journaled("core_register")
     def core_register(self, k, d):
         h = (d.get("defHash", k), d.get("implHash", k))
         if k in self.hist and self.hist[k] != h:
@@ -127,18 +150,21 @@ class Engine:
         self.registry[k], self.hist[k], self.published[k] = d, h, True
         return True
 
+    @_journaled("core_retire")
     def core_retire(self, k):
         if any(e.get("def") == k or k in e.get("bindings", {}).values() for e in self.env.values()):
             return False                                           # still in use
         self.registry.pop(k, None); self.published[k] = False
         return True
 
+    @_journaled("core_register_worker")
     def core_register_worker(self, w, offers):
         if w in self.workers:
             return False
         self.workers[w] = list(offers)
         return True
 
+    @_journaled("core_assign")
     def core_assign(self, x, w):
         e, xk = self.env.get(key(x)), key(x)
         ex = self.execs().get(xk)
@@ -150,6 +176,7 @@ class Engine:
         self.grants = [g for g in self.grants if g["exec"] != xk]  # the previous instance's grants are revoked
         return True
 
+    @_journaled("core_grant")
     def core_grant(self, x, w, ep, pre, mode):
         xk, e = key(x), self.env.get(key(x))
         ex = self.execs().get(xk)
@@ -159,24 +186,28 @@ class Engine:
         self.grants.append({"exec": xk, "worker": w, "epoch": ep, "pre": pre, "mode": mode})
         return True
 
+    @_journaled("core_publish")
     def core_publish(self, o, h):
         if o in self.objects:
             return False
         self.objects[o] = h
         return True
 
+    @_journaled("core_reference")
     def core_reference(self, o, holder):
         if o not in self.objects:
             return False
         self.holders.append((o, holder))
         return True
 
+    @_journaled("core_release")
     def core_release(self, o, holder):
         if (o, holder) not in self.holders:
             return False
         self.holders.remove((o, holder))
         return True
 
+    @_journaled("core_gc")
     def core_gc(self, o):
         if any(oo == o for oo, _ in self.holders):
             return False                                           # an object with a holder is never collected
