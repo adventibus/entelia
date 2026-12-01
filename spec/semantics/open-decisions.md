@@ -1,7 +1,7 @@
 # Open Semantic Decisions and Formalization Choices (Non-Normative Register)
 
 Status: **NON-NORMATIVE — TRACKING REGISTER**  
-Rule: Unresolved decisions are kept **strictly outside** approved normative specifications (`spec/semantics/constitution.md`, and future `D1`/`D2` documents). No agent may resolve any item below silently via an implementation default. Each item must be explicitly decided by the designer at its target gate.
+Rule: Unresolved decisions are kept **strictly outside** approved normative specifications (`spec/semantics/D1.0-constitution.md`, and future `D1`/`D2` documents). No agent may resolve any item below silently via an implementation default. Each item must be explicitly decided by the designer at its target gate.
 
 ---
 
@@ -65,15 +65,13 @@ These questions change what a user, agent, worker, host, or administrator can ob
   - **(B) Immediate logical cancellation:** `restrict` transitions affected executions whose own requirements are no longer met into `Ending`/`Ended(Cancelled)` atomically.
   - **(C) Conditional refusal:** `restrict` is refused (`conflict`) if it would violate a live execution's declared baseline requirements unless a forced flag/kill is issued.
 
-### S8. `EngineHandle` SDK Exposure and Runtime Fault Handling
-- **Target gate:** D1.3 (Agent domains) / D2 (Normative operations)
-- **Directions noted:** Retain `EngineHandle` semantics pending explicit review of its SDK exposure; keep runtime fault handling separate from logical lifecycle unless explicitly approved.
-- **Unresolved questions:**
-  - Whether `EngineHandle` is exposed in the 0.0.2 SDK surface or kept engine-internal only (resolving the current contradiction between `spec/sdk/agent-sdk.md` and `docs/plans/0.0.2-implement.md`), and how `EngineHandle` behaves when an agent is `Ending`.
-  - Whether deterministic repeated host evaluation failures remain purely runtime/scheduler backoff & operator visibility (outside logical lifecycle) or gain an explicit logical fault/quarantine transition.
+### S8. `EngineHandle` Removal and Runtime-Only Worker Faults — **RESOLVED AT GATE D1.3**
+- **Resolved in [`D1.3-provider.md`](D1.3-provider.md):**
+  - *S8a:* Removed custom `EngineHandle` ($\Phi_e$). Undeclared events use common `EngineDefault` semantics preserving resource conservation, authority confinement, and settlement finality (no implicit forwarding authority, no silent obligation discard, no bypassed completion reflection; any forwarding destination/authority must be explicitly justified by existing contracts).
+  - *S8b:* Repeated Worker faults, retry scheduling, backoff, health reporting, and operational visibility belong strictly to L4 Runtime; physical failure never terminates an Execution, discards committed Context, or settles outstanding obligations.
 
 ### S9. `Value` Constructors, Numeric/String Canonical Domains, and Schema Compatibility — **RESOLVED AT GATE D1.1**
-- **Resolved in [`domains.md`](domains.md):**
+- **Resolved in [`D1.1-domains.md`](D1.1-domains.md):**
   - *S9a:* Only `Ref(O)` is a primitive constructor of $V$; `FileRef`, `InteractionRef`, and `ExecutionRef` are schema-typed `Record`s.
   - *S9b:* $\mathcal{N} = \mathbb{F}_{64}^{\mathrm{finite}} / (-0 \sim 0)$ (no silent integer precision loss or silent coercion to strings); $\mathcal{S} = \mathrm{UnicodeScalar}^*$ preserves general user strings verbatim (intentional correction vs. historical `types.md:11`; identifier-specific normalization belongs to D1.4).
   - *S9c:* Semantic subtyping is $s \sqsubseteq t \iff \llbracket s \rrbracket \subseteq \llbracket t \rrbracket$; schema `Lit(v)` requires $\mathrm{Refs}(v) = \varnothing$.
@@ -107,11 +105,24 @@ These questions change what a user, agent, worker, host, or administrator can ob
   - **(B) Refuse on `Pending`:** Refuse the batch so the execution re-evaluates after `reflect` makes the result `Ready`.
 
 ### S14. L1 Signals/`Mode` Elimination (Resolved at Gate D1.2) and D2 Event Causality (`AF6`)
-- **Resolved at Gate D1.2 ([`execution.md`](execution.md)):**
+- **Resolved at Gate D1.2 ([`D1.2-execution.md`](D1.2-execution.md)):**
   - *S14a:* Eliminated `Control` and `Mode` from L1 ($\Sigma_X = (N, \mathrm{evN}, \mathcal{I}, Q)$); cooperative `STOP`/`CONT`/`TERM` move to L2 Provider signal handlers via `MsgEv`, and `KILL(x) := CancelAll(R(x)) ; Collect`. *(Intentional semantic change vs. v2.5 engine-enforced `STOP`/`TERM`; hard suspension if ever required belongs to L3/L4 policy.)*
 - **Remaining D2 Event Causality decisions (Target gate: D2):**
   - *S14b — `forward` payload & `sender`:* Whether `forward` preserves or may update payload `body`, and whether `sender` on a forwarded `MsgEv` records the original requester or immediate forwarder.
   - *S14c — Post-`withdraw` remaining `MsgEv` & `ObsEv` reflection order:* Exact handling of a `MsgEv` whose `EventRef` was stripped by `withdraw` (`KeepMsg`), and ordering of multiple queued `ObsEv` reflections.
+
+### S15. Snapshot Validity & Revision Placement — **RESOLVED AT GATE D1.2/D1.3**
+- **Resolved in [`D1.2-execution.md`](D1.2-execution.md) §8:** Universal Engine state stays minimal as $\Sigma_E = (\Sigma_X, \mathcal{K})$ (no independent `rev` component in universal L1/L2 state). Snapshot validity is a **universal Engine commit obligation** (binding computation to execution, input, exact selected Event, and all relevant snapshot dependencies; stale/duplicate/unauthorized submissions never mutate domain state). Concrete per-execution revision counters (`rev`), fencing, receipts, and replay mechanisms live in D1.6 Runtime protocol state (updating atomically with committed state; local `rev` alone is never assumed sufficient for cross-execution or authority dependencies).
+
+### S16. Agent State-Graph Enforcement ($G_A$ / $R_h$) — **RESOLVED AT GATE D1.3 (Option A)**
+- **Resolved in [`D1.3-provider.md`](D1.3-provider.md) §1:** Engine `Commit` enforces declared structural constraints $(S, S') \in G_A$ (`Transition`) and $(S, S') \in R_h$ (`Handler`) via the bound Provider specification (rejecting structurally invalid jumps even from buggy Workers/Controllers, without introducing Agent-specific execution machinery into the universal Kernel or re-executing Worker computation). Semantic correctness of Worker evaluation remains a faithful-Worker refinement obligation.
+
+### S17. Minimality Decisions — **RESOLVED AT GATE D1.2/D1.3**
+- **Resolved in [`D1.2-execution.md`](D1.2-execution.md) & [`D1.3-provider.md`](D1.3-provider.md):**
+  - *S17a:* Zero-payload `Phase.Finished` in $\Sigma_X$; settlement finality proved via proof-only ghost history (excluded from liveness, authority, `Roots(Σ)`, and physical retention; compaction preserves identity, allocation history, and non-resurrection).
+  - *S17b:* Agent `Option(Proposal)` replaces Action ADT (`Transition → None` = Rest, `Handler → None` = Defer committing zero virtual admission/reflection/consumption/context changes).
+  - *S17c:* Auth Provider hosts both authentication and User-proxy execution specifications (no separate User Provider); every User execution obeys identical invariants; API sessions remain independent of logical User execution lifetime.
+  - *S17d:* Multi-effect transaction commits atomically with normative sequential Effect realization and per-boundary logical reachability closure (no externally observable intermediate tentative state; once unreachable at a boundary, an execution cannot issue/receive further Effects, confer authority, or be resurrected; inadmissible subsequent operations refuse the entire transaction atomically; deferred physical collection permitted only when proved equivalent in D2).
 
 ---
 
