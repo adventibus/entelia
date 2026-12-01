@@ -1,6 +1,8 @@
 # Core semantics (step 02)
 
-Status: **formalised and audited** in `formal/lean/Entelia/Core/Core.lean`.
+Status: **formalised and audited twice** in `formal/lean/Entelia/Core/Core.lean`. Each agent runs the program of its own
+environment (`Prog : Env → Program`). Linking checks uniqueness and capabilities. Children narrow capabilities and
+data access. Grants are bound to the current instance. Retention is by holders. See semantics plan §8.
 - **State and steps.** The Core state is the agent system (`AState`) together with 𝓡, 𝓑 (definition, implementation,
   capabilities, bindings, configuration, scope, data access), 𝓒, 𝓦 and 𝓜 (grants, objects, retention).
 - **No bypass.** Execution happens only through `Act`: users' own requests, agents' commits, handlers and engine

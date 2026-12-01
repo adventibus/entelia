@@ -423,7 +423,7 @@
      {
       "ready": {
        "outcome": "ok",
-       "value": "{\"content\":\"Use cargo for tests.\",\"path\":\"AGENTS.md\",\"version\":11689}"
+       "value": "{\"content\":\"Use cargo for tests.\",\"path\":\"AGENTS.md\",\"version\":12331}"
       }
      }
     ],
@@ -992,7 +992,7 @@
      {
       "ready": {
        "outcome": "ok",
-       "value": "{\"content\":\"The user prefers small diffs.\",\"path\":\".agents/MEMORY.md\",\"version\":15453}"
+       "value": "{\"content\":\"The user prefers small diffs.\",\"path\":\".agents/MEMORY.md\",\"version\":48994}"
       }
      }
     ]
@@ -1347,7 +1347,7 @@
    },
    "requests": [
     {
-     "intent": "{\"args\":{\"active_skills\":[],\"goal\":null,\"instructions\":\"You are a helpful assistant.\",\"loaded\":[],\"memory\":\"The user prefers small diffs.\",\"messages\":[{\"content\":\"Fix the failing test\",\"role\":\"user\"}],\"project\":\"Use cargo for tests.\",\"skills\":[\"code-review\",\"docs\"],\"tools\":[\"delegate\",\"load_skill\",\"shell\",\"subagent\"],\"turn\":1},\"def\":\"llm:generate\"}",
+     "intent": "{\"args\":{\"active_skills\":[],\"goal\":null,\"instructions\":\"You are a helpful assistant.\",\"loaded\":[],\"memory\":\"The user prefers small diffs.\",\"messages\":[{\"content\":\"Fix the failing test\",\"role\":\"user\"}],\"project\":\"Use cargo for tests.\",\"skills\":[\"code-review\",\"docs\"],\"tools\":[{\"definition\":\"agent:general.sub\",\"name\":\"delegate\"},{\"definition\":\"internal\",\"name\":\"load_skill\"},{\"definition\":\"shell:exec\",\"name\":\"shell\"},{\"definition\":\"agent:general.sub\",\"name\":\"subagent\"}],\"turn\":1},\"def\":\"llm:generate\"}",
      "kind": "native",
      "op": "spawn"
     }
@@ -3136,7 +3136,7 @@
        "result": {
         "content": "# Review code carefully\nCheck tests first.",
         "path": ".agents/skills/code-review/SKILL.md",
-        "version": 27129
+        "version": 34720
        }
       },
       {
@@ -3259,7 +3259,7 @@
      {
       "ready": {
        "outcome": "ok",
-       "value": "{\"content\":\"# Review code carefully\\nCheck tests first.\",\"path\":\".agents/skills/code-review/SKILL.md\",\"version\":27129}"
+       "value": "{\"content\":\"# Review code carefully\\nCheck tests first.\",\"path\":\".agents/skills/code-review/SKILL.md\",\"version\":34720}"
       }
      }
     ],
@@ -3402,7 +3402,7 @@
       "result": {
        "content": "# Review code carefully\nCheck tests first.",
        "path": ".agents/skills/code-review/SKILL.md",
-       "version": 27129
+       "version": 34720
       }
      },
      {
@@ -3786,7 +3786,7 @@
       "result": {
        "content": "# Review code carefully\nCheck tests first.",
        "path": ".agents/skills/code-review/SKILL.md",
-       "version": 27129
+       "version": 34720
       }
      },
      {
@@ -4099,7 +4099,7 @@
      {
       "ready": {
        "outcome": "ok",
-       "value": "{\"content\":\"Use cargo for tests.\",\"path\":\"AGENTS.md\",\"version\":11689}"
+       "value": "{\"content\":\"Use cargo for tests.\",\"path\":\"AGENTS.md\",\"version\":12331}"
       }
      }
     ],
@@ -4249,7 +4249,7 @@
       "result": {
        "content": "# Review code carefully\nCheck tests first.",
        "path": ".agents/skills/code-review/SKILL.md",
-       "version": 27129
+       "version": 34720
       }
      },
      {
@@ -4605,7 +4605,7 @@
       "result": {
        "content": "# Review code carefully\nCheck tests first.",
        "path": ".agents/skills/code-review/SKILL.md",
-       "version": 27129
+       "version": 34720
       }
      },
      {
@@ -5040,7 +5040,7 @@
       "result": {
        "content": "# Review code carefully\nCheck tests first.",
        "path": ".agents/skills/code-review/SKILL.md",
-       "version": 27129
+       "version": 34720
       }
      },
      {
@@ -5379,7 +5379,7 @@
       "result": {
        "content": "# Review code carefully\nCheck tests first.",
        "path": ".agents/skills/code-review/SKILL.md",
-       "version": 27129
+       "version": 34720
       }
      },
      {
@@ -5665,7 +5665,7 @@
      {
       "ready": {
        "outcome": "ok",
-       "value": "{\"content\":\"The user prefers small diffs.\",\"path\":\".agents/MEMORY.md\",\"version\":15453}"
+       "value": "{\"content\":\"The user prefers small diffs.\",\"path\":\".agents/MEMORY.md\",\"version\":48994}"
       }
      }
     ]
@@ -5781,7 +5781,7 @@
       "result": {
        "content": "# Review code carefully\nCheck tests first.",
        "path": ".agents/skills/code-review/SKILL.md",
-       "version": 27129
+       "version": 34720
       }
      },
      {
@@ -6140,7 +6140,7 @@
       "result": {
        "content": "# Review code carefully\nCheck tests first.",
        "path": ".agents/skills/code-review/SKILL.md",
-       "version": 27129
+       "version": 34720
       }
      },
      {
@@ -6394,7 +6394,7 @@
    },
    "requests": [
     {
-     "intent": "{\"args\":{\"active_skills\":[],\"goal\":null,\"instructions\":\"You are a helpful assistant.\",\"loaded\":[],\"memory\":\"The user prefers small diffs.\",\"messages\":[{\"content\":\"Review the implementation\",\"role\":\"user\"}],\"project\":\"Use cargo for tests.\",\"skills\":[\"code-review\",\"docs\"],\"tools\":[\"delegate\",\"load_skill\",\"shell\",\"subagent\"],\"turn\":1},\"def\":\"llm:generate\"}",
+     "intent": "{\"args\":{\"active_skills\":[],\"goal\":null,\"instructions\":\"You are a helpful assistant.\",\"loaded\":[],\"memory\":\"The user prefers small diffs.\",\"messages\":[{\"content\":\"Review the implementation\",\"role\":\"user\"}],\"project\":\"Use cargo for tests.\",\"skills\":[\"code-review\",\"docs\"],\"tools\":[{\"definition\":\"agent:general.sub\",\"name\":\"delegate\"},{\"definition\":\"internal\",\"name\":\"load_skill\"},{\"definition\":\"shell:exec\",\"name\":\"shell\"},{\"definition\":\"agent:general.sub\",\"name\":\"subagent\"}],\"turn\":1},\"def\":\"llm:generate\"}",
      "kind": "native",
      "op": "spawn"
     }
@@ -6526,7 +6526,7 @@
       "result": {
        "content": "# Review code carefully\nCheck tests first.",
        "path": ".agents/skills/code-review/SKILL.md",
-       "version": 27129
+       "version": 34720
       }
      },
      {
@@ -6870,7 +6870,7 @@
       "result": {
        "content": "# Review code carefully\nCheck tests first.",
        "path": ".agents/skills/code-review/SKILL.md",
-       "version": 27129
+       "version": 34720
       }
      },
      {
@@ -7314,7 +7314,7 @@
       "result": {
        "content": "# Review code carefully\nCheck tests first.",
        "path": ".agents/skills/code-review/SKILL.md",
-       "version": 27129
+       "version": 34720
       }
      },
      {

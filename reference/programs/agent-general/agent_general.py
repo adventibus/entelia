@@ -24,6 +24,10 @@ def _init(env, args):
 agent.init = _init
 
 
+def held(x, ref):
+    return ref is not None and ref in x.held()
+
+
 def cfg(x, k, default=None):
     return x.config.get(k, default)
 
@@ -35,6 +39,11 @@ def prelude(x):
         if not q.get("forwarded"):                                  # behind the turn: forward it to the user
             x.forward(q["ref"], x.parent)
             q["forwarded"] = True
+            return
+    for ev in list(d.get("goal_evals", [])):                        # evaluations of a replaced goal (4.1)
+        if not (d["goal"] and ev["objective"] == d["goal"]["objective"]) and x.observe(ev["ref"]).ready:
+            x.consume(ev["ref"])
+            d["goal_evals"].remove(ev)
             return
     for r in list(d.get("acks", [])):                               # EventRef accountability (§8)
         d["acks"].remove(r)
@@ -116,7 +125,7 @@ def idle(x):
             x.goto("context")
         elif kind == "clear":
             for inp in d["pending_inputs"]:                         # §8.1: held EventRefs are resolved, never dropped
-                if inp["ref"]:
+                if held(x, inp["ref"]):
                     x.resolve(inp["ref"], "cancelled")
             d["pending_inputs"], d["conversation"] = [], []
         elif kind == "compact":
@@ -150,7 +159,7 @@ def assemble(x):
             "skills": [s["name"] for s in d["context"]["skills"]],
             "loaded": sorted(d["context"]["loaded"]),
             "active_skills": [{"name": k, "content": v} for k, v in sorted(d["context"]["loaded"].items())],
-            "tools": tool_names(x),
+            "tools": [{"name": n, "definition": x.bindings.get(ALIASES.get(n, n), "internal")} for n in tool_names(x)],
             "goal": d["goal"]["objective"] if d["goal"] and d["goal"]["active"] else None,
             "turn": d["turn"]["id"],
             "messages": d["conversation"]}
@@ -230,7 +239,9 @@ def tool_names(x):
 
 
 def needs_approval(x, call):
-    return call["name"] in cfg(x, "require_approval", ["shell"])
+    """Approval by the bound definition's identity (4.5), not by the tool's name."""
+    key = x.bindings.get(ALIASES.get(call["name"], call["name"]))
+    return key in cfg(x, "require_approval", ["shell:exec"])
 
 
 def start_tool(x, call):
@@ -310,7 +321,7 @@ def digest(call):
 def reply(x):
     d, t = x.data, x.data["turn"]
     inp = t["input"]
-    if inp.get("ref"):
+    if held(x, inp.get("ref")):
         x.resolve(inp["ref"], "ok", {"reply": t["result"]})
     elif inp.get("sender"):
         d["sends"].append(x.send(inp["sender"], {"type": "agent.reply", "text": t["result"]}))
@@ -319,7 +330,9 @@ def reply(x):
     if cfg(x, "mode") == "one_shot":
         x.goto("close")
     elif d["goal"] and d["goal"]["active"]:
-        d["goal"]["eval_ref"] = x.invoke("llm", {"goal_eval": d["goal"]["objective"], "last": t["result"]})
+        d.setdefault("goal_evals", []).append(
+            {"ref": x.invoke("llm", {"goal_eval": d["goal"]["objective"], "last": t["result"]}),
+             "objective": d["goal"]["objective"]})
         x.goto("goal")
     else:
         x.goto("idle")
@@ -327,12 +340,17 @@ def reply(x):
 
 @agent.state("goal", to=["idle"])
 def goal(x):
-    g = x.data["goal"]
-    r = x.observe(g["eval_ref"])
+    g, evals = x.data["goal"], x.data.get("goal_evals", [])
+    mine = [e for e in evals if g and e["objective"] == g["objective"]]
+    if not mine:                                                   # the goal changed meanwhile: nothing to judge
+        x.goto("idle")
+        return
+    ev = mine[-1]
+    r = x.observe(ev["ref"])
     if not r.ready:
         return
-    x.consume(g["eval_ref"])
-    g["eval_ref"] = None
+    x.consume(ev["ref"])
+    evals.remove(ev)
     g["continuations"] += 1
     if r.ok and not r.value.get("satisfied") and g["continuations"] < cfg(x, "max_continuations", 3):
         g["continue"] = True
@@ -376,7 +394,7 @@ def drain(x):
         settle(x, live, {**x.data.get("ask_kinds", {}), **plan["kinds"]})
         return
     t = d["turn"]                                                  # settled: close the interrupted turn
-    if t and t["input"].get("ref"):
+    if t and held(x, t["input"].get("ref")):
         x.resolve(t["input"]["ref"], "cancelled")
     if d["tool_batch"]:
         for c in d["tool_batch"]["calls"]:                          # history stays well-formed: every call answered
@@ -389,15 +407,13 @@ def drain(x):
 @agent.state("close", to=[])
 def close(x):
     d = x.data
+    for r in x.held():                                             # every held EventRef is answered (from P, not D)
+        x.resolve(r, "cancelled")
+        return
     refs = [r for r, _ in x._view["pout"]]
     kinds = d.get("ask_kinds", {})
     if refs and settle(x, refs, kinds):
         return
-    for inp in d["pending_inputs"]:                                # held EventRefs are resolved before the end
-        if inp["ref"] and inp["ref"] in x.held():
-            x.resolve(inp["ref"], "cancelled")
-            d["pending_inputs"].remove(inp)
-            return
     if x.life == "active":
         x.end("ok", d.get("last_result"))
 
@@ -488,6 +504,9 @@ def on_interrupt(x, ev, body):
     d = x.data
     if body.get("type") == "user.interrupt":
         ack(x, ev)
+    if not allowed(x, ev, "interrupt"):                            # 4.4: same sender check as commands
+        d.setdefault("rejected_commands", []).append("interrupt")
+        return
     if x.state in ("bootstrap", "context", "close"):
         return
     p = plan_of(d)

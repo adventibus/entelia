@@ -300,6 +300,71 @@ def scenario_counterexamples():
     assert all_closed(eng) == [] and not eng.refusals
 
 
+# ------------------------------------------------------------------ scenario F: goal change, TERM, withdraw, interrupt rights
+def run_until(eng, xk, state, limit=200):
+    for _ in range(limit):
+        if eng.ctx[xk][0] == state:
+            return True
+        if not eng.step():
+            return False
+    return False
+
+
+def fresh(config=None):
+    llm, ws, shell = ScriptedLLM(llm_script), Workspace(FILES), Shell("sandbox", {})
+    reg = registry(llm, ws, shell)
+    if config:
+        reg["agent:general"]["config"] = {**reg["agent:general"]["config"], **config}
+    eng = Engine(reg)
+    user = User()
+    eng.join(0, user)
+    ag = eng.create(0, "agent:general", None)
+    eng.run()
+    return eng, user, ag, json.dumps(ag, sort_keys=True, separators=(",", ":"))
+
+
+def scenario_lifecycle_counterexamples():
+    # 4.1: the goal changes while its evaluation is pending; no EffectRef is lost
+    eng, user, ag, xk = fresh({"max_continuations": 1})
+    send(eng, 0, ag, {"type": "user.command", "command": {"kind": "set_goal", "objective": "A"}})
+    ask(eng, 0, ag, {"type": "user.message", "text": "Reach the goal"})
+    assert run_until(eng, xk, "goal")
+    send(eng, 0, ag, {"type": "user.command", "command": {"kind": "set_goal", "objective": "B"}})
+    eng.run()
+    assert not eng.ctx[xk][1].get("goal_evals"), eng.ctx[xk][1].get("goal_evals")
+    send(eng, 0, ag, {"type": "user.command", "command": {"kind": "exit"}})
+    eng.run()
+    assert all_closed(eng) == [] and not eng.refusals
+    # 4.2: TERM in the middle of a turn: every held EventRef is answered, and the agent ends
+    eng, user, ag, xk = fresh()
+    ask(eng, 0, ag, {"type": "user.message", "text": "Also update docs"})
+    assert run_until(eng, xk, "model")
+    assert eng.user_req(0, {"op": "send", "to": {"exec": ag}, "control": "term"})
+    eng.run()
+    root = [e for e in eng.dump()["execs"] if e["id"]["exec"] == ag][0]
+    assert root["life"] == {"ended": "cancelled"}, root["life"]
+    assert all_closed(eng) == [] and not eng.refusals
+    # 4.3: the user withdraws its question while the agent works: the reply never resolves a withdrawn ref
+    eng, user, ag, xk = fresh()
+    ask(eng, 0, ag, {"type": "user.message", "text": "Also update docs"})
+    assert run_until(eng, xk, "model")
+    q = [r for r, st in eng.dump()["users"][0]["box"]["pout"] if "live" in st][-1]
+    assert eng.user_req(0, {"op": "withdraw", "ref": q})
+    eng.run()
+    assert not eng.refusals and ("cancelled" in [o for _, o, _ in user.results])
+    send(eng, 0, ag, {"type": "user.command", "command": {"kind": "exit"}})
+    eng.run()
+    assert all_closed(eng) == [] and not eng.refusals
+    # 4.4: an interrupt from a sender without the right is rejected
+    eng, user, ag, xk = fresh({"command_senders": {"interrupt": []}})
+    ask(eng, 0, ag, {"type": "user.message", "text": "Also update docs"})
+    assert run_until(eng, xk, "model")
+    send(eng, 0, ag, {"type": "user.interrupt"})
+    eng.run()
+    assert "interrupt" in eng.ctx[xk][1].get("rejected_commands", [])
+    assert any(o == "ok" and v and "Docs updated" in v for _, o, v in user.results)
+
+
 def record_vectors(path, limit=40):
     """Canonical SDK vectors (spec/sdk/agent-sdk.md): every state-function evaluation of the trace, view in and exact
     result out. Another SDK conforms when it reproduces every `expect`."""
@@ -342,6 +407,8 @@ if __name__ == "__main__":
     print("goal continuation and compaction: ok")
     scenario_counterexamples()
     print("review counterexamples (partial batch interrupt, steer EventRef, dynamic tool): ok")
+    scenario_lifecycle_counterexamples()
+    print("goal change during evaluation, TERM mid-turn, withdrawn question, interrupt rights: ok")
     out = os.path.join(HERE, "..", "..", "spec", "sdk", "vectors", "agent-general-trace.json")
     os.makedirs(os.path.dirname(out), exist_ok=True)
     print("SDK vectors recorded:", record_vectors(out))
