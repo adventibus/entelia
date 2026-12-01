@@ -6,7 +6,39 @@ This part states the execution model exactly, in words, with a diagram for each 
 model in formal definitions, and \cref{part:props} its properties with their proofs.
 
 % ---------------------------------------------------------------------------------------------------------------------
-\section{Executions and effects}\label{sec:executions}
+\section{An agent and its two channels}\label{sec:channels}
+
+An \textbf{agent} is a durable state machine. It has exactly two channels to the rest of the system:
+\begin{itemize}[leftmargin=1.5em,itemsep=1pt]
+\item \textbf{effects}---its \emph{output channel}: every action of the agent on anything outside itself is a request of
+  an effect;
+\item \textbf{events}---its \emph{input channel}: everything that reaches the agent from outside---results, messages,
+  controls---is an event in its queue.
+\end{itemize}
+There is no other path in or out. Other agents, native work and users are reached only by effects, and are heard only as
+events.
+
+\begin{figure}[H]
+\centering
+\begin{tikzpicture}
+  \tikzset{l/.style={font=\footnotesize, fill=white, inner sep=1.5pt, align=center}}
+  \node[agentbox, minimum width=44mm, minimum height=30mm] (ag) at (0,0) {};
+  \node[font=\small\bfseries, agentc] at (0,1.15) {agent};
+  \node[box, draw=agentc, fill=white, minimum width=34mm] (st) at (0,0.25) {state\\[-1pt]\scriptsize context};
+  \node[box, draw=enginec, fill=white, minimum width=34mm] (q) at (0,-0.85) {queue};
+  \node[worldbox, minimum width=34mm, minimum height=30mm, align=center] (out) at (8.4,0) {\textbf{other executions}\\[2pt]\footnotesize agents\\\footnotesize native work\\\footnotesize users};
+  \draw[->, line width=1.6pt, agentc] ([yshift=7mm]ag.east) -- node[l,above=3pt]{\textbf{effects}} node[l,below=3pt]{output channel} ([yshift=7mm]out.west);
+  \draw[->, line width=1.6pt, enginec] ([yshift=-8mm]out.west) -- node[l,above=3pt]{\textbf{events}} node[l,below=3pt]{input channel} ([yshift=-8mm]ag.east);
+\end{tikzpicture}
+\caption{An agent and its two channels. Effects go out; events come in, into its queue.}
+\label{fig:channels}
+\end{figure}
+
+The rest of this part follows the two channels: what an effect is and what it creates (\cref{sec:executions}), what an
+event is and how the queue works (\cref{sec:events}), then the agent's inside (\cref{sec:agent-overview}).
+
+% ---------------------------------------------------------------------------------------------------------------------
+\section{Effects: the output channel}\label{sec:executions}
 
 Everything that runs is an \textbf{execution}. There are two kinds:
 \begin{itemize}[leftmargin=1.5em,itemsep=1pt]
@@ -50,7 +82,7 @@ completion & one final outcome---$\ok$, $\failed$, $\cancelled$ or $\unknown$---
 \end{center}
 
 % ---------------------------------------------------------------------------------------------------------------------
-\section{Events and the queue}\label{sec:events}
+\section{Events: the input channel}\label{sec:events}
 
 An effect goes \emph{out} of an execution; an \textbf{event} comes \emph{in}. An event has an identity, a source, a target,
 a payload, and optionally a \textbf{callback}: a reference by which the receiver can answer.
@@ -496,34 +528,41 @@ agent's own work starve \\
 an exhaustive model check.
 
 % ---------------------------------------------------------------------------------------------------------------------
-\section{The developer's view: agent space and engine space}\label{sec:spaces}
+\section{The developer's view: agent space inside engine space}\label{sec:spaces}
 
-For someone writing an agent, the model divides into two spaces. In \emph{agent space} lives the program: the transition
-$t$, a pure computation over the context. In \emph{engine space} lives everything asynchronous: the queue, deliveries,
-execution of effects, the lifecycle, durability---reaching the context only through the handler $h$, which a developer
-may extend but only within its validity, never with the engine's authority.
+For someone writing an agent, the model has two nested spaces. \textbf{Engine space} is everything: every agent's context
+and queue, the queues' deliveries, the execution of effects, the lifecycle, durability. Inside it lies \textbf{agent
+space}: the transition $t$, a pure computation over one agent's context. The engine evaluates $t$ itself, so agent space
+is part of engine space---the part a developer writes, cut off from the queue, the engine's records and the world. An
+effect leaves agent space as a new live request and is carried out by the engine; an event reaches the context only
+through the handler $h$, which a developer may extend but only within its validity, never with the engine's authority.
 
 \begin{figure}[H]
 \centering
 \begin{tikzpicture}
   \tikzset{l/.style={font=\footnotesize, fill=white, inner sep=1pt, align=center}}
-  \node[agentbox, minimum width=34mm, minimum height=13mm] (x) at (0,0) {context $x$};
-  \node[agentbox, minimum width=30mm] (t) at (0,2.3) {transition $t$\\[-1pt]\footnotesize compute and act};
-  \node[enginebox, minimum width=30mm] (h) at (-5.2,0) {handler $h$\\[-1pt]\footnotesize receive and observe};
-  \node[enginebox, minimum width=30mm] (q) at (-5.2,-2.2) {queue $q$};
-  \node[worldbox, minimum width=30mm, minimum height=13mm] (w) at (5.6,0) {executions};
+  \node[agentbox, minimum width=28mm] (t) at (0,1.2) {transition $t$\\[-1pt]\scriptsize compute and act};
+  \node[agentbox, minimum width=28mm] (x) at (0,-0.6) {context $x$};
   \draw[->, thick, agentc] ([xshift=-6mm]x.north) -- ([xshift=-6mm]t.south);
-  \draw[->, thick, agentc] ([xshift=6mm]t.south) -- node[l,right=2pt]{commit if valid} ([xshift=6mm]x.north);
+  \draw[->, thick, agentc] ([xshift=6mm]t.south) -- ([xshift=6mm]x.north);
+  \node[enginebox, minimum width=27mm] (h) at (-4.6,-0.6) {handler $h$\\[-1pt]\scriptsize receive and observe};
+  \node[enginebox, minimum width=27mm] (q) at (-4.6,-2.6) {queue $q$};
+  \node[enginebox, minimum width=30mm, align=center] (ex) at (4.6,1.2) {executes effects\\[-1pt]\scriptsize after commit};
+  \node[enginebox, minimum width=30mm, align=center, font=\scriptsize] (rest) at (4.6,-0.7) {lifecycle, memo,\\durability, records};
+  \node[enginebox, minimum width=30mm, align=center] (dl) at (4.6,-2.6) {delivers events};
   \draw[->, thick, enginec] (q) -- node[l,left=2pt]{snapshot} (h);
   \draw[->, thick, enginec] (h) -- node[l,above=2pt]{commit if valid} (x);
-  \draw[->, very thick, agentc] (t.east) -| node[l,above,pos=0.25]{effects} (w.north);
-  \draw[->, very thick, enginec] (w.south) |- node[l,below,pos=0.75]{events} (q.east);
+  \draw[->, line width=1.4pt, agentc] (t.east) -- node[l,above=2pt]{effects} (ex.west);
+  \draw[->, line width=1.4pt, enginec] (dl.west) -- node[l,below=2pt]{events} (q.east);
   \begin{scope}[on background layer]
-    \node[region, draw=agentc, fill=agentc!3, fit=(t)(x), label={[agentc,font=\small\bfseries]above:agent space}] {};
-    \node[region, draw=enginec, fill=enginec!3, fit=(h)(q), label={[enginec,font=\small\bfseries]above:engine space}] {};
+    \node[region, draw=enginec, fill=enginec!3, fit=(t)(h)(q)(ex)(dl), inner sep=16pt, label={[enginec,font=\small\bfseries]above:engine space}] (es) {};
+    \node[region, draw=agentc, very thick, fill=agentc!8, fit=(t)(x), inner sep=9pt, label={[agentc,font=\small\bfseries]below:agent space}] (as) {};
   \end{scope}
+  \node[worldbox, minimum width=22mm, align=center] (w) at (9.0,-0.7) {the world\\[-1pt]\scriptsize native work,\\[-2pt]\scriptsize users};
+  \draw[<->, thick, worldc] (w.west) -- (es.east |- w.west);
 \end{tikzpicture}
-\caption{The developer's view. A developer writes $t$ (and may extend $h$); the engine does the rest.}
+\caption{Agent space lies inside engine space. A developer writes $t$ (and may extend $h$); the engine is everything around
+it.}
 \label{fig:spaces}
 \end{figure}
 

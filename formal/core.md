@@ -7,11 +7,12 @@ semantics, policies, the distributed implementation, the verification plan
 ([docs/plans/0.0.2-formal.md](../docs/plans/0.0.2-formal.md)) — elaborates this model and must **refine** it. Before adding a
 concept anywhere, first ask whether this model already expresses it. §15 lists what v2 and v2.1 changed.
 
-> **Agent space is a pure state computation; engine space is asynchronous interaction. Effects and events are the directed
-> interfaces between the two.** An agent is itself one kind of execution of an effect, so creating, talking to, controlling,
-> answering and completing an agent all follow the one effect–event contract.
+> **An agent has two channels: effects are its output channel, events are its input channel.** Every interaction of an
+> agent goes through them. An agent is itself one kind of execution of an effect, so creating, talking to, controlling,
+> answering and completing an agent all follow the one effect–event contract. **Agent space**—the pure computation of
+> \(t\) over the context—lies **inside engine space**, which contains it and everything asynchronous around it.
 
-- An **effect** is the outgoing pipe; an **event** is the incoming pipe.
+- An **effect** is the agent's output channel; an **event** is its input channel.
 - The **queue** separates an input's arrival from its handling in time.
 - A **promise** is the agent's reference to an external execution it requested, alive until its final result is consumed.
 - A **user** is a free subject outside the system who may start interactions at will.
@@ -106,7 +107,12 @@ results**:
 
 ## 5. Agent space and engine space — the authority boundary
 
-| | Agent space \(T \times X\) | Engine space \(H \times Q\) |
+**Engine space contains agent space.** The engine holds every context and queue and evaluates \(t\) itself; agent space is
+the part of it that is a pure computation over one agent's context—the program—cut off from the queue, the engine's
+records and the world. Effects leave agent space as new live promises; events enter the agent through the queue and the
+handler. Everything else in engine space—queues, delivery, execution of effects, lifecycle, durability—surrounds it.
+
+| | Agent space \(T \times X\) (inside engine space) | The rest of engine space (\(H \times Q\) and the engine) |
 |---|---|---|
 | function | \(t : X \to X\) | \(h : Q \times X \to Q \times X\) |
 | does | business computation; requests effects; consumes results; progresses frames | delivers and handles events; executes effects; records results; manages lifecycle and durability; changes the context only within a handler's validity |
