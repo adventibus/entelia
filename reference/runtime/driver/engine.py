@@ -70,16 +70,43 @@ class Engine:
             if xk in before or xk in self.env:
                 continue
             intent = json.loads(e["intent"])
+            env = self._child_env(e["id"]["exec"], intent)
             d = self.registry[intent["def"]]
-            config = {**d.get("config", {}), **intent.get("config", {})}
-            env = {"def": intent["def"], "config": config, "bindings": dict(d.get("links", {})),
-                   "registry": {k: {"kind": v["kind"]} for k, v in self.registry.items()}}
             if e["kind"] == "agent":
                 prog = d["program"]
                 self._commit_ctx(xk, prog.initial_state, prog.init(env, intent.get("args")), env)
             else:
                 self.env[xk] = env
                 self.cjournal.append((xk, None, None, env))
+
+    def _child_env(self, y, intent):
+        """The Core's creation rule (Lean `childEnv`, `LinkOK`), executed: a root takes the definition's links and the
+        requested capabilities; a child must be bound by its parent and in its scope, its capabilities are the
+        parent's narrowed to the request and must cover the definition's requirements, its data access is within the
+        parent's. A violation is an error: the Core refuses such a creation."""
+        k = intent["def"]
+        d = self.registry[k]
+        req_caps = intent.get("caps")
+        parent = y["path"][:-1]
+        if parent:
+            pe = self.env[key({"user": y["user"], "path": parent})]
+            assert k in pe["bindings"].values(), f"{k} is not bound by its parent"
+            assert k in pe["scope"], f"{k} is outside the parent's scope"
+            caps = [c for c in pe["caps"] if req_caps is None or c in req_caps]
+            data = [z for z in d.get("data", []) if z in pe["data"]]
+            scope = pe["scope"]
+        else:
+            caps = list(req_caps if req_caps is not None else d.get("requires", []))
+            data = list(d.get("data", []))
+            scope = list(self.registry)
+        assert all(r in caps for r in d.get("requires", [])), f"{k} requires {d.get('requires')} beyond {caps}"
+        links = dict(d.get("links", {}))
+        for imp, target in links.items():                       # LinkOK: registered, in scope, within capabilities
+            assert target in self.registry and target in scope, f"link {imp} -> {target}"
+            assert all(r in caps for r in self.registry[target].get("requires", [])), f"link {imp} beyond caps"
+        return {"def": k, "config": {**d.get("config", {}), **intent.get("config", {})}, "bindings": links,
+                "caps": caps, "scope": scope, "data": data,
+                "registry": {kk: {"kind": v["kind"]} for kk, v in self.registry.items()}}
 
     # ---------------------------------------------------------------- views
     def view(self, e):

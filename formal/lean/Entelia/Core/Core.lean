@@ -37,6 +37,8 @@ structure Def where
   kind     : XKind
   requires : List Nat
   imports  : List (Nat × Nat)
+  /-- slots: name ↦ the most targets it may be bound to -/
+  slots    : List (Nat × Nat)
   schema   : List Nat
   defaults : List (Nat × Nat)
   links    : List (Nat × Nat)
@@ -85,14 +87,15 @@ def Core.init : Core V S D :=
 def Sub (a b : List Nat) : Prop := ∀ z ∈ a, z ∈ b
 
 /-- **Linking** (C3): every import is bound exactly once, to a registered, published definition with the required
-    interface, inside the scope; every binding is for a declared import, to a definition whose required capabilities
-    are within `caps`. -/
+    interface, inside the scope; every binding is for a declared import or slot, to a definition whose required
+    capabilities are within `caps`; a slot is bound to at most its cardinality. -/
 def LinkOK (c : Core V S D) (d : Def) (binds : List (Nat × Nat)) (scope caps : List Nat) : Prop :=
   (∀ i req, (i, req) ∈ d.imports → ∃ k t, (i, k) ∈ binds ∧ c.defs k = some t ∧ c.published k = true ∧
     t.defHash = req ∧ k ∈ scope) ∧
-  (∀ i k, (i, k) ∈ binds → (∃ req, (i, req) ∈ d.imports) ∧ (∃ t, c.defs k = some t ∧ Sub t.requires caps) ∧
-    k ∈ scope) ∧
-  (∀ i k k', (i, k) ∈ binds → (i, k') ∈ binds → k = k')
+  (∀ i k, (i, k) ∈ binds → ((∃ req, (i, req) ∈ d.imports) ∨ (∃ m, (i, m) ∈ d.slots)) ∧
+    (∃ t, c.defs k = some t ∧ Sub t.requires caps) ∧ k ∈ scope) ∧
+  (∀ i k k', (i, k) ∈ binds → (i, k') ∈ binds → (∃ req, (i, req) ∈ d.imports) → k = k') ∧
+  (∀ i m, (i, m) ∈ d.slots → (binds.filter (·.1 == i)).length ≤ m)
 
 /-- **Configuration**: only keys of the definition's schema. -/
 def ConfigOK (d : Def) (cfg : List (Nat × Nat)) : Prop := ∀ kv ∈ cfg, kv.1 ∈ d.schema
@@ -120,6 +123,64 @@ def childEnv (keyOf : KeyOf V) (c : Core V S D) (σ' : Sys V) (y : ExecId) : Opt
 def NoNativeEnd (a : AState V S D) (σ' : Sys V) : Prop :=
   ∀ x i, a.sys.xi x = some i → i.kind = .native → i.life.isEnded = false →
     ∃ j, σ'.xi x = some j ∧ j.life.isEnded = false
+
+/-- **The engine's own protocol steps in the Core**: those of `ProtoStep` without a native's end, and with `finish`
+    only for agents. A native ends only by its fenced report (`Act.nativeEnd`) or by a KILL. -/
+inductive EngineStep (agent : ExecId → Prop) (endOk : ExecId → Option V → Prop) : Sys V → Sys V → Prop where
+  | join (σ : Sys V) (n : Nat) :
+      σ.node (.user n) = none → EngineStep agent endOk σ { σ with node := upd σ.node (.user n) (some ⟨Box.empty, none⟩) }
+  | reflect (σ : Sys V) (p : Principal) (e : Event V) (u : IxId) (o : Outcome) (b : Box V) :
+      σ.receives p = true → σ.box p = some b → e ∈ b.inbox → e.kind = .completion o → e.about = some u →
+      σ.liveAt p u = true → EngineStep agent endOk σ (σ.doReflect p e u o)
+  | observe (σ : Sys V) (p : Principal) (e : Event V) (u : IxId) (b : Box V) :
+      σ.receives p = true → σ.box p = some b → e ∈ b.inbox → e.kind = .observation → e.about = some u →
+      σ.liveAt p u = true → EngineStep agent endOk σ (σ.doObserve p e u)
+  | ignore (σ : Sys V) (p : Principal) (e : Event V) (b : Box V) :
+      σ.receives p = true → σ.box p = some b → e ∈ b.inbox → Droppable σ p e →
+      (e.kind ≠ .message ∨ ∀ x, p = .exec x → ¬ agent x) → EngineStep agent endOk σ (σ.doIgnore p e)
+  | control (σ : Sys V) (x : ExecId) (nd : Node V) (i : XInfo) (e : Event V) (c : Control) (l : Life) :
+      σ.node (.exec x) = some nd → nd.x = some i → e ∈ nd.box.inbox → e.kind = .control c →
+      c.apply i.life = some l → EngineStep agent endOk σ (σ.doControl x nd i e l)
+  | finish (σ : Sys V) (x : ExecId) (nd : Node V) (i : XInfo) (o : Outcome) (v : Option V) :
+      σ.node (.exec x) = some nd → nd.x = some i → i.kind = .agent → i.life = .ending o → nd.box.pout = [] →
+      nd.box.pin = [] → (∀ e ∈ nd.box.inbox, e.ref = none) → endOk x v → EngineStep agent endOk σ (σ.doFinish x i o v)
+
+theorem EngineStep.toProto {ag : ExecId → Prop} {eo : ExecId → Option V → Prop} {σ σ' : Sys V}
+    (h : EngineStep ag eo σ σ') : ProtoStep ag eo σ σ' := by
+  cases h with
+  | join n h1 => exact ProtoStep.join _ n h1
+  | reflect p e u o b h1 h2 h3 h4 h5 h6 => exact ProtoStep.reflect _ p e u o b h1 h2 h3 h4 h5 h6
+  | observe p e u b h1 h2 h3 h4 h5 h6 => exact ProtoStep.observe _ p e u b h1 h2 h3 h4 h5 h6
+  | ignore p e b h1 h2 h3 h4 h5 => exact ProtoStep.ignore _ p e b h1 h2 h3 h4 h5
+  | control x nd i e c l h1 h2 h3 h4 h5 => exact ProtoStep.control _ x nd i e c l h1 h2 h3 h4 h5
+  | finish x nd i o v h1 h2 _ h3 h4 h5 h6 h7 => exact ProtoStep.finish _ x nd i o v h1 h2 h3 h4 h5 h6 h7
+
+theorem control_not_ended {c : Control} {l l' : Life} (h : c.apply l = some l') : l'.isEnded = false := by
+  cases c <;> cases l <;> simp [Control.apply] at h <;> subst h <;> rfl
+
+/-- **M2 — no engine step ends a native.** A live native execution stays live through every engine step; it ends only
+    by its fenced report or by a KILL. -/
+theorem engine_keeps_natives {eo : ExecId → Option V → Prop} {σ σ' : Sys V} (h : EngineStep (isAgent σ) eo σ σ')
+    {x : ExecId} {i : XInfo} (hi : σ.xi x = some i) (hk : i.kind = .native) (hl : i.life.isEnded = false) :
+    ∃ j, σ'.xi x = some j ∧ j.life.isEnded = false := by
+  cases h with
+  | join n _ => exact ⟨i, by simp [Sys.xi, upd] at hi ⊢; exact hi, hl⟩
+  | reflect p e u o b => exact ⟨i, by simp [Sys.doReflect, Sys.xi_modBox] at hi ⊢; first | exact hi | simp_all, hl⟩
+  | observe p e u b => exact ⟨i, by simp [Sys.doObserve, Sys.xi_modBox] at hi ⊢; first | exact hi | simp_all, hl⟩
+  | ignore p e b => exact ⟨i, by simp [Sys.doIgnore, Sys.xi_modBox] at hi ⊢; first | exact hi | simp_all, hl⟩
+  | control y nd j e c l hn hj _ _ hc =>
+    by_cases hxy : x = y
+    · subst hxy
+      refine ⟨{ j with life := l }, ?_, control_not_ended hc⟩
+      simp [Sys.doControl, Sys.xi, upd]
+    · refine ⟨i, ?_, hl⟩
+      simp [Sys.doControl, Sys.xi, upd, hxy] at hi ⊢; exact hi
+  | finish y nd j o v hn hj hka _ _ _ _ _ =>
+    have hxy : x ≠ y := fun e => by
+      subst e; simp [Sys.xi, hn, hj] at hi; rw [← hi] at hk; rw [hk] at hka; cases hka
+    refine ⟨i, ?_, hl⟩
+    unfold Sys.doFinish; dsimp only
+    rw [Sys.xi_recRes, xi_complete]; simp [Sys.xi, upd, hxy] at hi ⊢; exact hi
 
 /-- The end value an agent finishes with: its own program's, read from its context. -/
 def MultiEnd (Prog : Env → Program V S D) (c : Core V S D) (x : ExecId) (v : Option V) : Prop :=
@@ -149,7 +210,7 @@ inductive Act (Prog : Env → Program V S D) (c : Core V S D) : AState V S D →
       c.env x = some en → EngineHandle (Prog en) x c.st a' → Act Prog c a'
   | engineDefault (x : ExecId) (en : Env) (a' : AState V S D) :
       c.env x = some en → EngineDefault (Prog en) x c.st a' → Act Prog c a'
-  | engine (σ' : Sys V) : ProtoStep (isAgent c.st.sys) (MultiEnd Prog c) c.st.sys σ' → NoNativeEnd c.st σ' →
+  | engine (σ' : Sys V) : EngineStep (isAgent c.st.sys) (MultiEnd Prog c) c.st.sys σ' →
       Act Prog c ⟨σ', c.st.ctx, c.st.rev⟩
 
 /-- Environments after an `Act`: existing executions keep theirs; new ones get their linked environment. -/
@@ -265,7 +326,7 @@ theorem act_reach {c : Core V S D} {a' : AState V S D} (h : Act Prog c a') : Rea
   | engineHandle x en a' _ hh => exact agent_refines_execution (AgentStep.internal _ _ (Internal.engineHandle x _ _ hh))
   | engineDefault x en a' _ hd =>
     exact agent_refines_execution (AgentStep.internal _ _ (Internal.engineDefault x _ _ hd))
-  | engine σ' hp _ => exact Reach.tail (Reach.refl _) hp.step
+  | engine σ' hp => exact Reach.tail (Reach.refl _) hp.toProto.step
 
 theorem core_step_reach {c c' : Core V S D} (hs : CoreStep Prog keyOf c c') : Reach c.st.sys c'.st.sys := by
   cases hs with
@@ -733,6 +794,6 @@ theorem native_progress_fenced {c : Core V S D} {a' : AState V S D} (ha : Act Pr
     | fail ev w b hag _ _ hr hb he hk' hu _ =>
       have hxy : x ≠ y := fun e => by subst e; exact isAgent_not_native hag hi hk
       exact absurd ((ActorStep.resolveQ _ ev w .failed b hr hb he hk' hu).ctr_other (q := .exec x) (by simp [hxy])) hc
-  | engine σ' hp _ => exact absurd (by rw [hp.ctr_eq]) hc
+  | engine σ' hp => exact absurd (by rw [hp.toProto.ctr_eq]) hc
 
 end Entelia.Core

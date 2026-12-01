@@ -37,9 +37,9 @@ M = [
  ("an ended execution keeps its grants (𝓜)",
   "grants := c.grants.filter (fun g => liveIn a'.sys g.exec) }",
   "grants := c.grants }"),
- ("an engine step may end a native (M2)",
-  "(MultiEnd Prog c) c.st.sys σ' → NoNativeEnd c.st σ' →",
-  "(MultiEnd Prog c) c.st.sys σ' → True →"),
+ ("the engine finishes a native (M2)",
+  "σ.node (.exec x) = some nd → nd.x = some i → i.kind = .agent → i.life = .ending o → nd.box.pout = [] →",
+  "σ.node (.exec x) = some nd → nd.x = some i → True → i.life = .ending o → nd.box.pout = [] →"),
 ]
 src = open(F).read()
 caught = survived = invalid = 0
@@ -58,6 +58,4 @@ try:
 finally:
     open(F, "w").write(src)
 print(f"caught by proof {caught}, survived {survived}, invalid {invalid}")
-# Known survivor: "an engine step may end a native" — the restriction is structural (the shape of `Act.engine`); a
-# native end and a KILL change the state alike, so no step-local theorem separates them. Recorded, not hidden.
-sys.exit(0 if invalid == 0 else 1)
+sys.exit(0 if survived == 0 and invalid == 0 else 1)
