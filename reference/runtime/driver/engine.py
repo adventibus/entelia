@@ -108,6 +108,77 @@ class Engine:
                 "caps": caps, "scope": scope, "data": data,
                 "registry": {kk: {"kind": v["kind"]} for kk, v in self.registry.items()}}
 
+    # ---------------------------------------------------------------- Core metadata operations (Lean `CoreStep`)
+    # Each method applies the rule's guard exactly as in formal/lean/Entelia/Core/Core.lean and returns whether the
+    # step was taken; refused steps change nothing.
+    def core_init(self):
+        self.hist = {k: (d.get("defHash", k), d.get("implHash", k)) for k, d in self.registry.items()}
+        self.published = {k: True for k in self.registry}
+        self.workers, self.assign, self.epoch, self.grants, self.objects, self.holders = {}, {}, 0, [], {}, []
+
+    def core_register(self, k, d):
+        h = (d.get("defHash", k), d.get("implHash", k))
+        if k in self.hist and self.hist[k] != h:
+            return False                                           # C1: a key never changes meaning
+        self.registry[k], self.hist[k], self.published[k] = d, h, True
+        return True
+
+    def core_retire(self, k):
+        if any(e.get("def") == k or k in e.get("bindings", {}).values() for e in self.env.values()):
+            return False                                           # still in use
+        self.registry.pop(k, None); self.published[k] = False
+        return True
+
+    def core_register_worker(self, w, offers):
+        if w in self.workers:
+            return False
+        self.workers[w] = list(offers)
+        return True
+
+    def core_assign(self, x, w):
+        e, xk = self.env.get(key(x)), key(x)
+        ex = self.execs().get(xk)
+        if not (e and w in self.workers and self.registry[e["def"]].get("implHash", e["def"]) in self.workers[w]
+                and ex and ex["kind"] == "native" and ex["life"] == "active"):
+            return False                                           # C7: exact implementation, live native
+        self.epoch += 1
+        self.assign[xk] = (w, self.epoch)
+        self.grants = [g for g in self.grants if g["exec"] != xk]  # the previous instance's grants are revoked
+        return True
+
+    def core_grant(self, x, w, ep, pre, mode):
+        xk, e = key(x), self.env.get(key(x))
+        ex = self.execs().get(xk)
+        if self.assign.get(xk) != (w, ep) or not e or [pre, mode] not in [list(z) for z in e.get("data", [])] \
+                or not ex or not (ex["life"] == "active" or ex["life"] == "stopped"):
+            return False
+        self.grants.append({"exec": xk, "worker": w, "epoch": ep, "pre": pre, "mode": mode})
+        return True
+
+    def core_publish(self, o, h):
+        if o in self.objects:
+            return False
+        self.objects[o] = h
+        return True
+
+    def core_reference(self, o, holder):
+        if o not in self.objects:
+            return False
+        self.holders.append((o, holder))
+        return True
+
+    def core_release(self, o, holder):
+        if (o, holder) not in self.holders:
+            return False
+        self.holders.remove((o, holder))
+        return True
+
+    def core_gc(self, o):
+        if any(oo == o for oo, _ in self.holders):
+            return False                                           # an object with a holder is never collected
+        self.objects.pop(o, None)
+        return True
+
     # ---------------------------------------------------------------- views
     def view(self, e):
         b = e["box"]

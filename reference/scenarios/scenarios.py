@@ -365,6 +365,38 @@ def scenario_lifecycle_counterexamples():
     assert any(o == "ok" and v and "Docs updated" in v for _, o, v in user.results)
 
 
+# ------------------------------------------------------------------ scenario G: Core metadata operations (guards)
+def scenario_core_operations():
+    llm, ws = ScriptedLLM(llm_script), Workspace(FILES)
+    shell = Shell("sandbox", {}, hold=["long job"])
+    reg = registry(llm, ws, shell)
+    reg["shell:exec"]["data"] = [["/work", "rw"]]
+    reg["agent:general"]["data"] = [["/work", "rw"]]
+    eng = Engine(reg)
+    eng.core_init()
+    user = User()
+    eng.join(0, user)
+    ag = eng.create(0, "agent:general", None)
+    eng.run()
+    assert not eng.core_register("llm:generate", {"kind": "native", "implHash": "other"})   # C1: no new meaning
+    assert not eng.core_retire("llm:generate")                                              # in use: refused
+    ask(eng, 0, ag, {"type": "user.message", "text": "Run the long job"})
+    eng.run()                                                                               # the shell runs (held)
+    sh = [e for e in eng.dump()["execs"] if e["kind"] == "native" and e["life"] == "active"
+          and json.loads(e["intent"])["def"] == "shell:exec"][0]["id"]["exec"]
+    assert not eng.core_assign(sh, "w1")                                                    # no such worker
+    assert eng.core_register_worker("w1", ["shell:exec"]) and eng.core_assign(sh, "w1")
+    ep1 = eng.assign[json.dumps(sh, sort_keys=True, separators=(",", ":"))][1]
+    assert not eng.core_grant(sh, "w1", ep1, "/etc", "rw")                                 # outside its data access
+    assert eng.core_grant(sh, "w1", ep1, "/work", "rw")
+    assert eng.core_register_worker("w2", ["shell:exec"]) and eng.core_assign(sh, "w2")     # reassigned
+    assert eng.grants == []                                                                 # the old grant is revoked
+    assert not eng.core_grant(sh, "w1", ep1, "/work", "rw")                                # stale instance refused
+    assert eng.core_publish("o1", "h") and eng.core_reference("o1", "ctx")
+    assert not eng.core_gc("o1")                                                            # held: never collected
+    assert eng.core_release("o1", "ctx") and eng.core_gc("o1")
+
+
 def record_vectors(path, limit=40):
     """Canonical SDK vectors (spec/sdk/agent-sdk.md): every state-function evaluation of the trace, view in and exact
     result out. Another SDK conforms when it reproduces every `expect`."""
@@ -409,6 +441,8 @@ if __name__ == "__main__":
     print("review counterexamples (partial batch interrupt, steer EventRef, dynamic tool): ok")
     scenario_lifecycle_counterexamples()
     print("goal change during evaluation, TERM mid-turn, withdrawn question, interrupt rights: ok")
+    scenario_core_operations()
+    print("Core operations (registry, assignment, grants, retention guards): ok")
     out = os.path.join(HERE, "..", "..", "spec", "sdk", "vectors", "agent-general-trace.json")
     os.makedirs(os.path.dirname(out), exist_ok=True)
     print("SDK vectors recorded:", record_vectors(out))
