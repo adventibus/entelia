@@ -1,152 +1,107 @@
 # Open Semantic Decisions and Formalization Choices (Non-Normative Register)
 
 Status: **NON-NORMATIVE — TRACKING REGISTER**  
-Rule: Unresolved decisions are kept **strictly outside** approved normative specifications (`spec/semantics/D1.0-constitution.md`, and future `D1`/`D2` documents). No agent may resolve any item below silently via an implementation default. Each item must be explicitly decided by the designer at its target gate.
+Rule: Unresolved decisions are kept **strictly outside** approved normative specifications (`spec/semantics/D1.0-constitution.md`–`D1.6-runtime.md`, and `D2`). No agent may resolve any item below silently via an implementation default. Each item must be explicitly decided by the designer at its target gate.
 
 ---
 
-## Part A — Unresolved Semantic Decisions (Product & Observable Behavior)
+## Part A — Semantic Decisions (`S1–S19`: Product & Observable Behavior)
 
-These questions change what a user, agent, worker, host, or administrator can observe. Each requires an explicit designer decision before the relevant D1/D2 specification is frozen.
+> **Phase D1 Status (COMPLETE — APPROVED):** All structural semantic decisions across `D1.1–D1.6` (`S1–S9`, `S11–S19`) are **RESOLVED**; `S10` is cleanly deferred to Phase R. Zero unresolved semantic decisions block Phase D2.
 
 ### S1. Visibility of Current `Authority` in Program Evaluation (`View`) — **RESOLVED AT GATE D1.5 (Option A)**
-- **Resolved in [`D1.5-composition.md`](D1.5-composition.md) §3.2:** Dynamic $A_x$ is excluded from `View_agent`. Narrowing $A_x$ alone does not invalidate a computation snapshot when authority is not part of its observable input; however, every submitted Effect and authority-dependent operation MUST validate against **current** $A_x$ at `Commit` (never authorizing on stale authority).
+- **Resolved in [`D1.5-composition.md`](D1.5-composition.md) §3.2 & [`D1.6-runtime.md`](D1.6-runtime.md) §3:** Dynamic $A_x$ is excluded from `View_agent`. Narrowing $A_x$ alone does not invalidate a computation snapshot (`rev(x)` does not advance on authority-only `restrict`), while every submitted Effect and authority-dependent operation MUST validate against **current** $A_x$ at `Commit`.
 
 ### S2. Registry Status Set and Transition Monotonicity — **RESOLVED AT GATE D1.4**
-- **Resolved in [`D1.4-registry.md`](D1.4-registry.md):**
-  - *S2a:* `RegStatus = Registered | Published | Deprecated | Retired` (registration and publication distinct; no `Disabled` state—emergency restriction/revocation belongs to Engine authority semantics).
-  - *S2b:* Strictly monotonic transitions (`Registered → Published → Deprecated → Retired`, plus `Registered → Retired`); `Deprecated` never returns to `Published`; `Retired` keys can never be re-registered even with identical content; identical re-registration of non-retired keys is idempotent without status change; different content under an allocated `DefKey` is always forbidden.
+- **Resolved in [`D1.4-registry.md`](D1.4-registry.md):** `RegStatus = Registered | Published | Deprecated | Retired` (no `Disabled`); strictly monotonic transitions (`Registered → Published → Deprecated → Retired`, plus `Registered → Retired`); `Retired` keys never re-register; identical non-retired re-registration is idempotent without status change; different content under an allocated `DefKey` is forbidden.
 
-### S3. Rejection Precedence, Replay Recognition, Authentication, and Fencing
-- **Target gate:** D1.6 (Core Data, Policy & Runtime) / D2 (Normative operations)
-- **Constitutional invariant already set in D0:** A reused `RequestId` with different operation content MUST NOT be treated as a successful replay of the original request.
-- **Unresolved questions & competing options:**
-  - *Total rejection priority order:* Exact precedence among `unauthenticated`, `forbidden`, `stale` (epoch/fencing), `invalid` (structural/schema), `unknown` (missing target), `conflict`, `in_use`, and `not_dispatchable` (e.g., whether an unauthenticated caller or stale worker sees `stale` before `invalid`, and how existence leakage across users is prevented).
-  - *Replay recognition order:* **(A) Check replay after authentication/actor authorization** (prevents unauthorized callers from probing another principal's receipts) vs. **(B) Check replay before domain guards** (ensures an already-committed request still returns its cached reply even if domain state later changed).
-  - *Payload mismatch on reused `RequestId`:* Exact rejection reason (`conflict` vs. `invalid`) and whether the mismatch attempt itself alters any protocol state.
+### S3. Authenticated Replay, Rejection Integrity & Receipt Boundary — **RESOLVED AT GATE D1.6 (`S3-b` Option A)**
+- **Resolved in [`D1.6-runtime.md`](D1.6-runtime.md) §3:**
+  - Use authenticated replay followed by ordinary Engine `Commit` for fresh requests (**no global rejection-priority calculus**).
+  - A `RequestKey` identifies a completed request evaluation (`S3-b` Option A): both **accepted commits** and **authenticated domain refusals** are durably recorded in `Receipts` (refusals preserve $\Sigma_{\mathrm{dom}}$ identically; retrying a completed refusal under changed conditions requires a new `RequestId`).
+  - **Never recorded:** authentication failures and fresh stale-worker submissions.
+  - **Mismatch / replay:** existing `RequestKey` with identical `ReqContent` (binding acting Execution + all semantically relevant content) replays cached `Reply`; mismatched `ReqContent` is refused `conflict` without overwriting its `Receipt`. Current authentication and response confidentiality govern all receipt access.
+  - Permanent receipts without compaction in 0.0.2; `CommittedKeys := dom(Receipts)` derived. `Roots_J(Receipts)` retains only live reference-bearing response values (excluding `ReqContent` and refusal diagnostics, preserving `Valid_data`).
 
-### S4. Retention Root Membership, Object Opacity, Receipts, and Defaults
-- **Target gate:** D1.4 (Definition defaults) / D1.6 (Core Data, Receipts & Runtime)
-- **Fixed by Gate D1.1:** $\mathrm{Retained}(\Sigma) = \bigcup_{v \in \mathrm{Roots}(\Sigma)} \mathrm{Refs}(v) \cup \mathrm{Pins}(\Sigma)$, $\mathrm{Valid}_{\mathrm{data}}(\Sigma) \iff \mathrm{Retained}(\Sigma) \subseteq \mathrm{dom}(\mathrm{Objects}_\Sigma)$, proof-only ghost history excluded, and schema $\mathrm{Lit}(v)$ forbids `Ref(O)` ($\mathrm{Refs}(v) = \varnothing$).
-- **Unresolved questions & competing options:**
-  - *S4a — Ended/archived execution records:* Explicit retention policy for queryable ended-execution archives (whether archived records remain in $\mathrm{Roots}(\Sigma)$ until explicit retention cleanup `G-ret-9`, or require explicit `Pins`).
-  - *S4b — Receipts and object retention:* Governed by replay guarantees — if a receipt promises verbatim replay of a past reply payload carrying $\mathrm{Ref}(o)$, define whether receipts retain referenced objects until receipt expiry or whether replayed replies may point to GC'd objects.
-  - *S4c — Definition defaults & registered $S_p$ (**RESOLVED AT GATE D1.4 — Option A**):* Runtime `Ref(O)` is forbidden ($\mathrm{Refs}(v) = \varnothing$) in registered `ConfigContract.defaults` and registered $S_p$ (`D1.4-registry.md` §2), keeping Registry completely independent of runtime `Objects`. Concrete execution configuration and Context may contain `Ref(O)` subject to D1.1 retention and D1.2 authority. (Saved configuration profiles remain to be confirmed in D1.6.)
-  - *S4d — Opaque objects vs. structured object graphs:* Recommended for minimality that objects store opaque immutable byte content (no automatic recursive tracking of inner `Ref(O)`); if structured object graphs are required, `Retained(Σ)` must close transitively over object contents.
+### S4. Structural Object Retention, Receipts, Archives & Opacity — **RESOLVED AT GATES D1.4 & D1.6 (`DERIVED` + `NORMALIZE`)**
+- **Resolved in [`D1.1-domains.md`](D1.1-domains.md), [`D1.4-registry.md`](D1.4-registry.md) & [`D1.6-runtime.md`](D1.6-runtime.md) Part I:**
+  - Reuse structural retention $\mathrm{Retained}(\Sigma) = \bigcup_{v \in \mathrm{Roots}(\Sigma)} \mathrm{Refs}(v) \cup \mathrm{Pins}$ with $\mathrm{Roots}(\Sigma) = \mathrm{Roots}_C(\Sigma_C) \cup \mathrm{Roots}_{\mathcal{J}}(\mathrm{Receipts})$ (retaining actual durable payloads including replayable receipt references).
+  - No mandatory archive domain in Engine state (external archives or external templates retain objects via ordinary `Pins`).
+  - Registry definitions (`ConfigContract.defaults` and registered $S_p$) remain strictly free of runtime `Ref(O)` ($\mathrm{Refs} = \varnothing$). Runtime data follows ordinary retention rules.
+  - Objects are **opaque** to the Engine (immutable byte blobs stored externally in $\Omega$; no recursive inner-`Ref(O)` graph GC).
 
-### S5. Authorization and Outcome Scope for Settling Uncertain External Effects
-- **Target gate:** D1.6 (Core Data, Policy & Runtime) / D2 (Normative operations)
-- **Direction noted:** Keep external uncertainty outside terminal interaction outcomes for now; distinguish assignment state, delivery knowledge, and recovery state.
-- **Unresolved questions & competing options:**
-  - *Who may settle an `Uncertain` non-repeatable execution:*
-    - **(A)** Either a provider/reconciler (via fenced `reconcile`) or an authorized administrator (via `decide`) may settle with any terminal outcome (`Ok(v)`, `Failed`, `Cancelled`).
-    - **(B)** Only `reconcile` may report `Ok(v)` / `Failed`, while administrator `decide` is restricted to `Failed` / `Cancelled` (unless explicitly granted override authority with provenance recorded).
-  - *Interaction with concurrent late worker report:* Precedence and fencing rules when a lost worker reconnects and reports after uncertainty or reconciliation has begun.
+### S5. External Delivery Uncertainty, Provider Reconciliation & Administrative Cancellation — **RESOLVED AT GATE D1.6 (`NORMALIZE` + `DERIVED`)**
+- **Resolved in [`D1.6-runtime.md`](D1.6-runtime.md) §2:**
+  - **No independent `reconcile` or `decide` Engine semantics.** Reconciliation is Provider recovery computation verifying external status in $\Omega$ and submitting the verified outcome through existing authorized and fenced `Resolve(i, r)`. Administrative termination uses existing authorized cancellation (`Kill` / `Cancel` / Scope Revocation). Successful external outcomes (`Ok(v)`) are never fabricated administratively.
+  - External uncertainty stays outside logical `Outcome`/`Phase`. `Settled` (`Phase ≠ Open`) and `NotSent` (`Phase = Open ∧ i ∉ dom(Delivery)`) are derived; `Delivery : I ⇀ (Dispatched(x, w, ep) | Uncertain)` stores only exact 4-tuple active dispatch bindings and durable `Uncertain` marks for crashed `NonRepeatable` external effects.
+  - Recovery computation (leaving `Delivery(i) = Uncertain`) is strictly distinguished from re-executing a non-repeatable external operation (blocked by `Dispatchable`).
 
-### S6. Resource Policy and Mutable Accounting State
-- **Target gate:** D1.6 (Core Data, Policy & Runtime) / D2 (Normative operations)
-- **Unresolved questions & competing options:**
-  - *Logical vs. runtime-only limits:* Which policy limits affect logical operation admissibility (`FailedToCreate` in L3, e.g., live child execution limit) vs. scheduling/backpressure delays only (e.g., rate limits)?
-  - *Mutable accounting state (budgets, quotas, counters):* **(A) Durable domain state** (persisted atomically with transactions so crash recovery preserves exact budget accounting) vs. **(B) Runtime/provider-tracked accounting** outside L3 domain invariants.
+### S6. Resource Policy, Quotas & Mutable Accounting State — **RESOLVED AT GATE D1.6 (`CONTRACT`)**
+- **Resolved in [`D1.6-runtime.md`](D1.6-runtime.md) §4:** Concrete resource accounting, budgets, rate limits, and quotas are **Provider/Runtime contracts**. No universal logical budget calculus is introduced into Engine state.
 
 ### S7. Effect of `restrict` Below a Live Execution's Declared Requirements — **RESOLVED AT GATE D1.5 (Option A)**
-- **Resolved in [`D1.5-composition.md`](D1.5-composition.md) §1.2:** `restrict` is permitted even when $A'_x$ drops below $x$'s own declared `requires`, without automatically terminating $x$ or refusing the restriction. Subsequent operations and new physical dispatches whose requirements are no longer met are blocked, while authorized settlement, cleanup, and result-reporting remain permitted. Already-dispatched physical work is not auto-stopped; explicit Scope Revocation remains distinct (`CancelAll ; Collect`).
+- **Resolved in [`D1.5-composition.md`](D1.5-composition.md) §1.2 & [`D1.6-runtime.md`](D1.6-runtime.md) §2:** `restrict` is permitted without auto-killing $x$ or refusing the restriction; subsequent disallowed operations and new physical dispatches are blocked (`Dispatchable` fails), while authorized settlement/cleanup remains permitted.
 
 ### S8. `EngineHandle` Removal and Runtime-Only Worker Faults — **RESOLVED AT GATE D1.3**
-- **Resolved in [`D1.3-provider.md`](D1.3-provider.md):**
-  - *S8a:* Removed custom `EngineHandle` ($\Phi_e$). Undeclared events use common `EngineDefault` semantics preserving resource conservation, authority confinement, and settlement finality (no implicit forwarding authority, no silent obligation discard, no bypassed completion reflection; any forwarding destination/authority must be explicitly justified by existing contracts).
-  - *S8b:* Repeated Worker faults, retry scheduling, backoff, health reporting, and operational visibility belong strictly to L4 Runtime; physical failure never terminates an Execution, discards committed Context, or settles outstanding obligations.
+- **Resolved in [`D1.3-provider.md`](D1.3-provider.md):** Removed custom `EngineHandle` ($\Phi_e$) in favor of `EngineDefault`; repeated Worker faults, retries, and backoff belong strictly to L4 Runtime without terminating logical executions or discarding committed Context.
 
 ### S9. `Value` Constructors, Numeric/String Canonical Domains, and Schema Compatibility — **RESOLVED AT GATE D1.1**
-- **Resolved in [`D1.1-domains.md`](D1.1-domains.md):**
-  - *S9a:* Only `Ref(O)` is a primitive constructor of $V$; `FileRef`, `InteractionRef`, and `ExecutionRef` are schema-typed `Record`s.
-  - *S9b:* $\mathcal{N} = \mathbb{F}_{64}^{\mathrm{finite}} / (-0 \sim 0)$ (no silent integer precision loss or silent coercion to strings); $\mathcal{S} = \mathrm{UnicodeScalar}^*$ preserves general user strings verbatim (intentional correction vs. historical `types.md:11`; identifier-specific normalization belongs to D1.4).
-  - *S9c:* Semantic subtyping is $s \sqsubseteq t \iff \llbracket s \rrbracket \subseteq \llbracket t \rrbracket$; schema `Lit(v)` requires $\mathrm{Refs}(v) = \varnothing$.
-- **Remaining follow-ups (owned by later gates):**
-  - Wire decoder rejection policy for unsafe JSON integers (`spec/types/`).
-  - Executable subtyping checker $\le_{\mathrm{check}}$ soundness ($s \le_{\mathrm{check}} t \implies s \sqsubseteq t$) and completeness policy (D1.5 / Phase C).
+- **Resolved in [`D1.1-domains.md`](D1.1-domains.md):** Only `Ref(O)` is primitive in $V$; $\mathcal{N} = \mathbb{F}_{64}^{\mathrm{finite}} / (-0 \sim 0)$; $\mathcal{S} = \mathrm{UnicodeScalar}^*$; semantic subtyping $s \sqsubseteq t \iff \llbracket s \rrbracket \subseteq \llbracket t \rrbracket$; `Lit(v)` forbids `Ref(O)`. *(Wire decoder unsafe-integer policy remains in `spec/types/`.)*
 
-### S10. Theorem Reuse & Intentional Divergence from Historical v2.5 (`6593c1d`)
-- **Target gate:** D2 (Normative operations) / Phase R (Obligation matrix)
-- **Context (D0/D1.1 Amendment 1):** Because the Obligation-Driven Execution Calculus replaces `Principal`, `CreationRef`, `Life`/`Control`, and subtree mortality with root-reachability existence ($L = \mathrm{Reach}(\rho)$), strict v2.5 trace inclusion is no longer assumed.
-- **Unresolved question:** Exact list of historical v2.5 invariants and theorems to preserve/adapt (conservation, linearity, ownership, queue semantics, fencing, recovery) vs. superseded v2.5 guarantees explicitly retired or moved to Core Authority Scope / Provider contracts.
+### S10. Theorem Reuse & Intentional Divergence from Historical v2.5 (`6593c1d`) — **DEFERRED TO PHASE R (`DEFER`)**
+- **Deferred to Phase R (Guarantee & Obligation Matrix Freeze):** Theorem-by-theorem historical v2.5 reconciliation (mapping preserved/adapted theorems vs. explicitly retired v2.5 rules under the Obligation-Driven Execution Calculus) will be frozen in Phase R after D2 operational semantics.
 
 ### S11. `Definition` Equality, Versioning, and `DepSpec` — **RESOLVED AT GATE D1.4**
-- **Resolved in [`D1.4-registry.md`](D1.4-registry.md):**
-  - *S11a (Option A):* Syntactic schema equality $=_{\mathrm{syn}}$ inside `Definition` content equality; semantic subtyping $\sqsubseteq$ for compatibility; explicit stable equality representation required on registered $S_p$ (never assuming decidable equality of arbitrary executable functions).
-  - *S11b:* Each `DefKey` identifies at most one immutable `Definition`; multiple `DefKey`s may share the same `Interface`.
-  - *S11c (Option A):* `DepSpec = CallContract × Cardinality` (no separate `Import`/`Slot` primitives; selection filtering/pinning/exclusion live in D1.5 `LinkSpec`; compatibility is not authority).
+- **Resolved in [`D1.4-registry.md`](D1.4-registry.md):** Syntactic schema equality $=_{\mathrm{syn}}$ + explicit stable equality on $S_p$; unique immutable `Definition` per `DefKey`; unified `DepSpec = CallContract × Cardinality`.
 
-### S12. `KILL` Authorization on a `Dead` Target (`AF1`)
-- **Target gate:** D1.2 (Execution domains) / D2 (Normative operations)
-- **Unresolved questions & competing options:**
-  - **(A) Always require current `CanAccess(Σ, x, y, kill)` (Recommended):** On a `Dead` target ($y \notin L$), `KILL` succeeds as an authorized benign no-op **only** while $x$ still holds live authorization (e.g., an unreflected `Pending` interaction to $y$). Otherwise refused (`forbidden`), closing cross-execution existence oracles (`AF1`).
-  - **(B) Require live target strictly:** Refuse `KILL(x, y)` whenever $y \notin L$, even on unreflected `Pending` races.
+### S12. Dead-Target Behavior & `KILL` — **RESOLVED AT GATE D1.6 (`DERIVED`)**
+- **Resolved (for D2 formalization):** Derived directly from `Destination` (`Existing(y)`) liveness ($y \in L(\Sigma_X)$) and permanent identity death (`Dead` is permanent, [`D1.2-execution.md`](D1.2-execution.md)). `Fresh` realization creates a new identity only when permitted by the Effect contract; `KILL` never creates executions and cannot target dead executions (preventing cross-execution existence leaks under `S3` confidentiality).
 
-### S13. `withdraw` Racing an Unreflected Resolution (`Pending`, `AF2`)
-- **Target gate:** D1.2 (Execution domains) / D2 (Normative operations)
-- **Unresolved questions & competing options:**
-  - **(A) Benign no-op on `Pending` (Recommended):** When requester `x` withdraws `i` while $\mathcal{I}(i) = \mathrm{Pending}$ (already settled before `reflect`), accept as a no-op (sequence-number handling finalized in D2) so an execution batch is not spuriously refused on a race invisible in its `View`.
-  - **(B) Refuse on `Pending`:** Refuse the batch so the execution re-evaluates after `reflect` makes the result `Ready`.
+### S13. `Withdraw` Over Live `EffectRef` Domain (`Open` vs. `Pending`) — **RESOLVED AT GATE D1.6 (`NORMALIZE`)**
+- **Resolved (for D2 formalization):** Normalized over the existing live `EffectRef` domain $E_{\mathrm{live}}(x)$ (`Open ∪ Pending`): `Open` settles the original interaction as `Cancelled`; `Pending` preserves its already-settled result and accepts the withdrawal without modifying the original interaction, while applying ordinary Engine Effect semantics to the withdrawal Effect itself (`AF2`).
 
-### S14. L1 Signals/`Mode` Elimination (Resolved at Gate D1.2) and D2 Event Causality (`AF6`)
-- **Resolved at Gate D1.2 ([`D1.2-execution.md`](D1.2-execution.md)):**
-  - *S14a:* Eliminated `Control` and `Mode` from L1 ($\Sigma_X = (N, \mathrm{evN}, \mathcal{I}, Q)$); cooperative `STOP`/`CONT`/`TERM` move to L2 Provider signal handlers via `MsgEv`, and `KILL(x) := CancelAll(R(x)) ; Collect`. *(Intentional semantic change vs. v2.5 engine-enforced `STOP`/`TERM`; hard suspension if ever required belongs to L3/L4 policy.)*
-- **Remaining D2 Event Causality decisions (Target gate: D2):**
-  - *S14b — `forward` payload & `sender`:* Whether `forward` preserves or may update payload `body`, and whether `sender` on a forwarded `MsgEv` records the original requester or immediate forwarder.
-  - *S14c — Post-`withdraw` remaining `MsgEv` & `ObsEv` reflection order:* Exact handling of a `MsgEv` whose `EventRef` was stripped by `withdraw` (`KeepMsg`), and ordering of multiple queued `ObsEv` reflections.
+### S14. L1 Signals Elimination, `Forward`, Post-`Withdraw` Messages & Event Causality — **RESOLVED AT GATES D1.2 & D1.6 (`NORMALIZE` + `DERIVED`)**
+- **Resolved in [`D1.2-execution.md`](D1.2-execution.md) (Gate D1.2):** Eliminated `Control` and `Mode` from L1; cooperative signals use `MsgEv` handlers; `KILL(x) := CancelAll(R(x)) ; Collect`.
+- **Resolved at Gate D1.6 (for D2 formalization):**
+  - *Forward (`NORMALIZE`):* Expressed via existing `Transfer` + `Deliver` transformations; preserves interaction identity `i` and original requester `owner(i)`; permits an explicitly supplied forwarded payload subject to the target contract; records the **immediate sender** in `MsgEv`; retains **no** independent forwarding history.
+  - *Post-withdraw `KeepMsg` (`DERIVED`):* Preserves already-queued `MsgEv` according to the approved frame condition; former `EventRef` authority disappears automatically through ordinary `Phase` semantics (`refOf = none`).
+  - *Event causality (`DERIVED`):* Derived from existing Queue ($Q$) and `EvId` identities; D2 specifies only explicit ordering constraints not already implied by queue selection semantics.
 
-### S15. Snapshot Validity & Revision Placement — **RESOLVED AT GATE D1.2/D1.3**
-- **Resolved in [`D1.2-execution.md`](D1.2-execution.md) §8:** Universal Engine state stays minimal as $\Sigma_E = (\Sigma_X, \mathcal{K})$ (no independent `rev` component in universal L1/L2 state). Snapshot validity is a **universal Engine commit obligation** (binding computation to execution, input, exact selected Event, and all relevant snapshot dependencies; stale/duplicate/unauthorized submissions never mutate domain state). Concrete per-execution revision counters (`rev`), fencing, receipts, and replay mechanisms live in D1.6 Runtime protocol state (updating atomically with committed state; local `rev` alone is never assumed sufficient for cross-execution or authority dependencies).
+### S15. Snapshot Validity & Revision Witness Placement — **RESOLVED AT GATES D1.2/D1.3 & D1.6**
+- **Resolved in [`D1.2-execution.md`](D1.2-execution.md) §8 & [`D1.6-runtime.md`](D1.6-runtime.md) §3:** Universal Engine state stays minimal ($\Sigma_E = (\Sigma_X, \mathcal{K})$). `rev : X ⇀ ℕ` (`dom = L`) in D1.6 $\mathcal{J}$ is a snapshot-validation witness for observable execution state (`View(x)`/queue) only, preserving `S1` (unchanged by authority-only `restrict`); Engine validates current authority and cross-execution dependencies independently at `Commit`.
 
 ### S16. Agent State-Graph Enforcement ($G_A$ / $R_h$) — **RESOLVED AT GATE D1.3 (Option A)**
-- **Resolved in [`D1.3-provider.md`](D1.3-provider.md) §1:** Engine `Commit` enforces declared structural constraints $(S, S') \in G_A$ (`Transition`) and $(S, S') \in R_h$ (`Handler`) via the bound Provider specification (rejecting structurally invalid jumps even from buggy Workers/Controllers, without introducing Agent-specific execution machinery into the universal Kernel or re-executing Worker computation). Semantic correctness of Worker evaluation remains a faithful-Worker refinement obligation.
+- **Resolved in [`D1.3-provider.md`](D1.3-provider.md) §1:** Engine `Commit` enforces declared structural constraints $(S, S') \in G_A$ / $R_h$ via the bound Provider specification without re-executing Worker computation.
 
-### S17. Minimality Decisions — **RESOLVED AT GATE D1.2/D1.3**
-- **Resolved in [`D1.2-execution.md`](D1.2-execution.md) & [`D1.3-provider.md`](D1.3-provider.md):**
-  - *S17a:* Zero-payload `Phase.Finished` in $\Sigma_X$; settlement finality proved via proof-only ghost history (excluded from liveness, authority, `Roots(Σ)`, and physical retention; compaction preserves identity, allocation history, and non-resurrection).
-  - *S17b:* Agent `Option(Proposal)` replaces Action ADT (`Transition → None` = Rest, `Handler → None` = Defer committing zero virtual admission/reflection/consumption/context changes).
-  - *S17c:* Auth Provider hosts both authentication and User-proxy execution specifications (no separate User Provider); every User execution obeys identical invariants; API sessions remain independent of logical User execution lifetime.
-  - *S17d:* Multi-effect transaction commits atomically with normative sequential Effect realization and per-boundary logical reachability closure (no externally observable intermediate tentative state; once unreachable at a boundary, an execution cannot issue/receive further Effects, confer authority, or be resurrected; inadmissible subsequent operations refuse the entire transaction atomically; deferred physical collection permitted only when proved equivalent in D2).
+### S17. Minimality Decisions — **RESOLVED AT GATES D1.2/D1.3**
+- **Resolved in [`D1.2-execution.md`](D1.2-execution.md) & [`D1.3-provider.md`](D1.3-provider.md):** Zero-payload `Phase.Finished` + proof-only ghost history (`S17a`); Agent `Option(Proposal)` (`S17b`); Auth Provider hosts authentication & User-proxy specs (`S17c`); atomic multi-effect transactions with per-boundary reachability closure (`S17d`, deferred physical collection only if proved equivalent in D2).
 
 ### S18. Linking Ambiguity & Executable Subtyping Checker — **RESOLVED AT GATE D1.5**
-- **Resolved in [`D1.5-composition.md`](D1.5-composition.md) §2:**
-  - *S18a:* Reject ambiguous single-target dependency matches unless `LinkSpec` explicitly resolves the ambiguity (zero implicit tie-breaking by registry order, worker availability, or arbitrary version ordering).
-  - *S18b:* Approve a sound, potentially incomplete structural compatibility checker ($s \le_{\mathrm{check}} t \implies s \sqsubseteq t$) for 0.0.2; negative checker output is not proof of semantic incompatibility; checker soundness, checker completeness, and operational completeness remain distinct proof obligations.
+- **Resolved in [`D1.5-composition.md`](D1.5-composition.md) §2:** Reject ambiguous single-target matches unless `LinkSpec` resolves them (`S18a`); sound, potentially incomplete checker $s \le_{\mathrm{check}} t \implies s \sqsubseteq t$ for 0.0.2 (`S18b`).
 
 ### S19. Minimal Dynamic Cross-Execution Access Relation (`G`) — **RESOLVED AT GATE D1.5**
-- **Resolved in [`D1.2-execution.md`](D1.2-execution.md) §1/§5 & [`D1.5-composition.md`](D1.5-composition.md) §1.2:** Single canonical revocable relation $G \subseteq_{\mathrm{fin}} X \times X \times \mathrm{AccessRight}$ inside D1.2 Engine state $\Sigma_X$ (no `GrantId`, `SendRef`, grant lifecycle, global binding registry, or grant provenance; interaction-derived rights remain derived, never duplicated in $G$; bounded by recipient ceiling & grantor authority; ineffective under revoked scopes or dead endpoints; pruned by `Collect`). Exact grant/revoke authorization rules defined in D2.
+- **Resolved in [`D1.2-execution.md`](D1.2-execution.md) & [`D1.5-composition.md`](D1.5-composition.md) §1.2:** Single revocable $G \subseteq_{\mathrm{fin}} X \times X \times \mathrm{AccessRight}$ in $\Sigma_X$, bounded by recipient ceiling and grantor authority, pruned on `Collect`.
 
 ---
 
-## Part B — Open Representation, Compression & Formalization Choices (Non-Observable)
+## Part B — Open Non-Observable Formalization & Encoding Choices (Deferred to Phases E / C / X)
 
-These items concern mathematical representation, minimality compression candidates, and Lean/TLA+/oracle encoding. They MUST faithfully preserve the observable semantics approved in `spec/semantics/`—if a compression candidate would alter any observable behavior, refusal, or guarantee, that semantic change MUST be promoted to Part A for explicit designer approval before adoption. (Prefix `FC` is kept disjoint from historical audit findings `AF1–AF17`.)
+These items concern proof engineering and Lean/TLA+/oracle representation only. They MUST faithfully preserve the observable semantics approved in `spec/semantics/`. *(Obsolete `FC7` D1 compression candidates have been removed—all adopted or superseded in `D1.1–D1.6`.)*
 
-### FC1. Representation of Atomic Transactions vs. Primitive Steps
-- **Decision:** Whether to formalize multi-request agent commits and atomic Core creations via (a) an explicit big-step `Transaction` relation over L1, (b) a small-step `Step*` reduction paired with an explicit observability/commit boundary, or (c) both linked by a refinement theorem.
-- **Constraint (from D0):** Mandatory atomic transaction semantics (no observable intermediate domain state) must hold regardless of representation.
+### FC1. Representation of Atomic Transactions vs. Primitive Steps *(Target: Phase E)*
+- Whether to formalize multi-effect transactions via big-step `Transaction`, small-step `Step*` with commit boundary, or both linked by refinement (must preserve mandatory atomic commit and `S17d` per-boundary closure).
 
-### FC2. Separation of `Σ_domain` and `Σ_protocol` in Lean
-- **Decision:** Whether to encode `Σ_Core = Σ_domain × Σ_protocol` as two explicit Lean structures with a projection `π_domain`, or as separate layered state machines linked by a refinement mapping.
+### FC2. Separation of `Σ_dom` and `Σ_proto` in Lean *(Target: Phase C)*
+- Whether to encode $\Sigma_{\mathrm{full}} = \Sigma_{\mathrm{dom}} \times \Sigma_{\mathrm{proto}}$ as two paired Lean structures with projection $\pi_{\mathrm{dom}}$, or layered state machines linked by refinement.
 
-### FC3. Multi-Program Agent Model Parameterization
-- **Decision:** How to lift the historical single-program `Agent.lean` / `Concurrent.lean` / `Durability.lean` theorems to heterogeneous multi-program `Prog : FrozenEnv → Program` systems without duplicating proofs.
+### FC3. Multi-Program Provider Parameterization *(Target: Phase E / C)*
+- How to lift heterogeneous multi-Provider/multi-program runs (`K(x) = (p_x, s_x, c_x)`) without duplicating single-program theorems (`AF7`).
 
-### FC4. Encoding of `Legal`, `Admissible`, Replies, Nondeterminism, and Executable Oracles
-- **Decision:** How to structure independent `Legal(Σ, op)` and relational `Admissible(Σ, op, Σ', reply)` predicates in Lean so specification totality, soundness, acceptance completeness, refusal correctness, and determinacy (where specified) remain non-circular and maintainable across both deterministic and nondeterministic operations.
+### FC4. Encoding of `Legal`, `Admissible`, Replies, Nondeterminism & Executable Oracles *(Target: Phase C / X)*
+- Structuring independent `Legal(Σ, op)` and relational `Admissible(Σ, op, Σ', reply)` in Lean for non-circular soundness, acceptance completeness, refusal correctness, and determinacy where specified.
 
-### FC5. TLA+ Abstraction Boundaries for Concurrent/Distributed Engine (Phase E / Post-X)
-- **Decision:** Exact finite state-space bounds, worker/crash/expiry parameters, and multi-engine store abstractions for TLA+ models so live epoch fencing, real retried dispatch, and context-mutating handlers (M5) are exercised non-vacuously within tractable TLC runtime.
+### FC5. TLA+ Abstraction Boundaries for Concurrent/Distributed Engine *(Target: Phase E / Post-X)*
+- Exact finite bounds, worker/crash parameters, and store abstractions so live epoch fencing (`AF14`), retried dispatch, `NonRepeatable` crash recovery (`AF8`), and handler mutation (`M5`) are exercised non-vacuously within tractable TLC runtime.
 
-### FC6. Single Acceptance Relation vs. Dual Transition Systems for Kernel Safety and Program Refinement
-- **Decision:** Whether to state Kernel Safety and Program Refinement as two distinct proof obligations over one shared `Accept(Σ, q, Σ')` relation, or via two separate transition systems linked by refinement.
-- **Constraint (from D0):** Both obligations MUST remain explicitly distinguished regardless of representation.
-
-### FC7. Minimal-Calculus Compression Candidates (Investigated Incrementally in D1.1–D1.6)
-- **Candidate normalizations/derivations to test (not pre-approved semantic decisions):**
-  - `D1.1`: Derive `Parent`, `Root`, `CreationIx`, and `Subtree` from non-empty `ExecId = UserId × List⁺(ℕ)`.
-  - `D1.2`: Canonical `Interaction` `Phase` map (`Open(Loc) | Pending | Ready | Finished`) from which `EventRef`, `EffectRef`, `P_in`, `P_out`, and `holdsOwn` are derived, plus common resource transformations (`Allocate`/`Transfer`/`Settle`/`Release`/`Immediate`) and unified `Close(T, r)` closure.
-  - `D1.3`: Shared `View → Eval → Proposal → Commit` structure covering transitions, handlers, and `EngineHandle`.
-  - `D1.5`: Unified `Dependency = (Name, Constraint, Cardinality)` covering both `Import` and `Slot`, declarative `Link(d, C, λ, a, B)`, local `Bindings` inside `Env`, `Create := BuildEnv ; AtomicSpawn`, and authority meet (`∧`).
-  - `D1.6`: Structural object retention (`Retained(Σ) = Refs(DurableRoots(Σ)) ∪ Pins`) deriving/eliminating `holders`/`retainCount`, worker availability derived from worker/assignment state, and unified `Commit`/`Receipt` protocol.
+### FC6. Single Acceptance Relation vs. Dual Transition Systems for Kernel Safety and Provider Refinement *(Target: Phase E)*
+- Whether to express Kernel Safety ($\forall$ requests) and Provider/Worker Refinement over one shared `Commit` relation or two transition systems linked by refinement (both obligations MUST remain explicitly distinguished per D1.0).
