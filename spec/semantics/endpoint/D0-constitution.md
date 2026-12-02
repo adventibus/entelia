@@ -1,67 +1,61 @@
-# Entelia Semantic Constitution (D0) — Endpoint Revision
+# Entelia Semantic Constitution (D0) — Endpoint Resource Algebra
 
-Status: **CANDIDATE — PHASE D**  
-Supersedes on approval: [`../D1.0-constitution.md`](../D1.0-constitution.md) (Gate D0 Amendment 1). Sections 1, 3, 6 and 7 of the approved constitution are retained verbatim in meaning; Sections 2, 4 and 5 are restated below over complementary endpoints.
+Status: **CANDIDATE — PHASE D, revision 2**  
+Supersedes on approval: [`../D1.0-constitution.md`](../D1.0-constitution.md).
 
 ---
 
-## 1. World (unchanged)
+## 1. World
 
-$\mathcal{U} = \Sigma \times \Omega$. The logical system $\Sigma$ is changed only by atomic Engine transactions; the external world $\Omega$ is unmanaged. Physical failure is not logical termination.
+$\mathcal{U} = \Sigma \times \Omega$. The logical system $\Sigma$ changes only by atomic Engine transactions; the external world $\Omega$ is unmanaged. Physical failure is never logical termination. *(Unchanged.)*
 
-## 2. Execution and Effects
+## 2. Executions, Effects and endpoints
 
-All logical participants share one Execution calculus rooted at the bootstrap execution $\rho$. Except for $\rho$, every execution is created by an accepted Effect.
+**Every logical participant is an Execution** — users' sessions, agents, external-effect performers, authentication services and the root alike. Executions differ only by their Provider binding, specification, environment and context; there are no specialized execution types.
 
-**Effects are requests for operations external to the issuing execution.** An execution never asks itself to do work: there are no ordinary self-calls (a self-call would place both endpoints at one execution, which is a Join, not a pipe). An Effect is either *delegated* (another execution, strictly above the issuer, performs the work) or *Engine-realized* (the Engine performs it immediately: its endpoints are created at one place and joined at once).
+**Executions request; the Engine issues.** An Effect is a request by an execution for an operation *external to itself*; ordinary self-calls do not exist. The Engine validates the request and realizes it. The Engine's authority to create identities and endpoints is represented logically by the root execution $\rho$: every endpoint pair is issued at $\rho$ and reaches the executions involved by transfer. $\rho$ is not a service that other executions converse with asynchronously; it is the logical place of issuance, and it is the least execution in management order.
 
-**Every accepted Effect allocates exactly one fresh Effect identity** $e$, including Effects the Engine completes immediately. A refused request allocates nothing.
+Six notions are distinct: an **Effect request** (may be refused, has no identity), an **Effect identity** $e$ (allocated only when an operation needs a new endpoint pair), **creation provenance** (who requested $e$ — immutable), **endpoint resources** $e^+ = \mathrm{EffectRef}(e)$ and $e^- = \mathrm{EventRef}(e)$, **event identities**, and **result data**. No fixed cardinality links accepted Effects, allocated identities, created executions and created pipes: one accepted operation may allocate several identities and perform several internal transformations atomically; some accepted Effects allocate nothing.
 
-**Every Effect identity has two complementary endpoints**, created together and never otherwise:
-- $e^+ = \mathrm{EffectRef}(e)$ — the requester side (awaits the answer);
-- $e^- = \mathrm{EventRef}(e)$ — the performer side (the obligation to answer).
+**Both endpoints are transferable linear resources.** Each exists exactly once, at exactly one execution, and moves only by Engine transfer, keeping its identity. A **pipe** is the relation between the two endpoints of one identity while both exist — not an independent managed object. The holder of $e^+$ awaits an answer; the holder of $e^-$ owes it. Data flows in **both** directions through a pipe.
 
-Both endpoints are **transferable linear resources**: each is at exactly one location at a time and moves only by Engine `Transfer`, keeping its identity. An **Interaction** (an *open pipe*) is not an independent object: it is the relation formed by $e^+$ and $e^-$ while both exist.
+**Complementary endpoints that meet annihilate:** $e^+_x + e^-_x = 0$. Completion is a final response followed by this annihilation; cancellation and cleanup are the same law with an explicit outcome. Annihilating the endpoints never destroys data already delivered: a final response stays with its receiver until processed.
 
-**Execution order.** Executions carry a strict partial order $(X, \prec)$: irreflexive, transitive, with $\rho$ least and every fresh child strictly above its creator. Arbitrary executions need not be comparable, and the order is not creation ancestry. Every committed open pipe satisfies
-$$\mathrm{loc}(e^+) \prec \mathrm{loc}(e^-).$$
-The order constrains which executions an endpoint *relationship* may connect, never the direction of data: both sides may send through an open pipe. After any tentative transfer, strictly ordered endpoints keep the pipe, endpoints at the same execution are joined (annihilated), and reversed or incomparable endpoints make the whole transaction refused.
+**Polarity decides the computation.** Data arriving through an `EffectRef` is a response to something the execution asked for and drives its *Transition*; data arriving through an `EventRef` is a request or control input (including root signals) and drives its *Handler*. Each endpoint has its own received-data sequence; data is the responsibility of whoever held the endpoint when it was delivered.
 
-Execution existence is obligation-driven: an execution is alive iff it is reachable from $\rho$ along "the holder of $e^+$ supports the holder of $e^-$". Because every support edge goes strictly up in $\prec$, the support graph has no cycles (a consequence of irreflexivity and transitivity — no separate cycle detection exists). Death is permanent; death and revocation close all remaining endpoints atomically.
+## 3. Management order
 
-Four structural relations remain distinct: **creation provenance** (derived from identity, immutable, independent of where endpoints currently are), **execution order** $\prec$, **support graph** (derived from open pipes), **authority scope** (Core environments). Results belong to Effect identities, not to executions. Identifiers never confer authority.
+A dynamic **strict partial order** $\prec$ over live executions records management relationships: irreflexive, transitive, $\rho$ least. Every open pipe satisfies $\mathrm{loc}(e^+) \prec \mathrm{loc}(e^-)$. The order is distinct from creation ancestry, from the direction of communication and from access authority; it is extended atomically when a legitimate relationship joins two incomparable executions, and a relationship that would reverse it is refused. Acyclicity of management is a consequence of the order's laws.
 
-## 3. Composition (unchanged)
+## 4. Root connectivity, existence and termination
 
-Frozen environments, monotone narrowing of ceilings, scope revocation, distinction between interaction resources and delegated access rights, and between reporting a result and initiating new work — as in the approved constitution §3.
+**Every live non-root execution holds at least one `EventRef` whose `EffectRef` is held by $\rho$** — an ordinary pipe, established atomically when the execution is born. Signals are ordinary data sent by $\rho$ through such pipes.
 
-## 4. Computation and Commit
+Let $P(x)$ be the endpoints (of either polarity) that $x$ holds and $P_\rho(x) \subseteq P(x)$ those whose counterpart is held by $\rho$. A non-root execution is **terminated** exactly when it holds nothing but root connections:
+$$\mathrm{Terminated}(x) \iff x \neq \rho \land P(x) = P_\rho(x).$$
+A terminated execution's remaining root connections are joined and it is collected; an execution whose root connections are gone (killed, revoked) is collected and its remaining endpoints are closed with explicit outcomes. Death is permanent. Because management is acyclic, no cycle of executions can keep itself alive. An execution meant to run long must therefore hold some non-root endpoint — an obligation it owes or a request it awaits.
 
-The Provider architecture $(\mathrm{Register}, \mathrm{Controller}, \mathrm{Worker})$ and the Engine's sole ownership of logical state are unchanged.
+## 5. Composition, authority and attribution
 
-> **Endpoints, Events and logical resources are created, transferred and annihilated exclusively by the Engine.** Providers request operations; they never hold, forge, copy, move or destroy an endpoint, and they introduce no transport of their own.
+Frozen environments, monotone narrowing of ceilings, scopes and revocation are unchanged. Every execution operates under an authorization that records its **attribution** (the authenticated subject it acts for, or the system) and its **rights** (ceilings); derivation preserves attribution and attenuates rights. Execution identity confers no authority; endpoint possession confers only the rights over that endpoint; management order confers no authority at all.
 
-Trust boundaries (Kernel safety, Provider refinement, Agent replay equivalence), durability independent of Provider robustness, refusal integrity and replay integrity are unchanged.
+## 6. Computation and commit
 
-Every committed transaction is atomic and leaves the system in **committed normal form** (D1.2 §6): no observable state contains a half-performed algebra step.
+The Provider architecture `(Register, Controller, Worker)` and the Engine's sole ownership of logical state are unchanged. Providers never hold, forge, copy, move or destroy endpoints and have no transport of their own.
 
-## 5. Fundamental Laws
+Semantics has two layers over one state space: the **algebra** — state transformations with their own preconditions, postconditions and frames, composed into operations that each close (normalize and collect) at their own boundary — and the **operational semantics** — the atomic commit of a proposal, which applies its operations in order and is accepted wholly or refused wholly. Commit atomicity does not substitute for the correctness of each operation.
 
-1. **Identity integrity** — execution, Effect, event and object identities are uniquely allocated, never reused, never re-meant. Every accepted Effect allocates one fresh Effect identity.
-2. **Endpoint conservation, order and settlement finality** — endpoints exist only in complementary pairs created by one Engine `Split`; at every committed state each open pipe has exactly one $e^+$ and exactly one $e^-$, each at one location, with $\mathrm{loc}(e^+) \prec \mathrm{loc}(e^-)$; endpoints change location only by Engine `Transfer`, preserving identity; they disappear only by Engine `Join` (when a transfer brings them to the same execution) or by collection of a dead $e^+$ holder. Settlement is a Join carrying a result; it happens at most once and is irreversible. Settled result data is neither lost, duplicated nor forged until consumed.
-3. **Authority confinement** — unchanged: no operation takes effect without required authority; delegation only attenuates; ceilings never widen; scope revocation stops execution under the revoked scope.
-4. **Existence, finality and closure integrity** — live executions are exactly those reachable from $\rho$ along open pipes; support cycles cannot exist (derived from the order law); dead executions are never resurrected and do nothing further; death closes every remaining endpoint atomically.
-5. **Atomic transactions and normalization** — every operation and multi-Effect transaction commits wholly or not at all, and every committed state is in normal form.
-6. **Environment integrity** — unchanged.
-7. **Referential integrity** — unchanged: every object referenced by a retention root exists.
-8. **Execution isolation** — unchanged: no computation mutates another execution's context or acts in another execution's name without an authorized interaction or authentication. Endpoint communication is the only cross-execution data path.
-9. **Recovery and replay integrity** — unchanged.
-10. **Conditional progress** — unchanged.
+## 7. Fundamental laws
 
-## 6. Mathematical Minimality (unchanged)
+1. **Identity integrity** — every identity is allocated fresh, never reused, never re-meant; provenance is immutable.
+2. **Endpoint linearity and conservation** — an endpoint exists only in a complementary pair issued by the Engine; each endpoint is at one place; transfer preserves identity; annihilation is irreversible and only by `Join`.
+3. **Order** — every committed open pipe is strictly ordered; management relationships are acyclic.
+4. **Root connectivity, existence and termination** — every live non-root execution is root-connected and holds at least one non-root endpoint; an execution holding only root connections is terminated; dead executions are never resurrected and hold nothing.
+5. **Settlement finality** — every pipe is joined at most once, with exactly one explicit final outcome delivered to the requester side; a delivered outcome is never changed or lost by annihilation.
+6. **Authority confinement** — no operation without required authority; derivation attenuates rights and preserves attribution; transfer never amplifies authority or changes attribution.
+7. **Atomic transactions and committed normal form** — a transaction commits wholly or not at all; every committed state satisfies all invariants.
+8. **Environment integrity**, 9. **Referential integrity**, 10. **Execution isolation**, 11. **Recovery and replay integrity**, 12. **Conditional progress** — unchanged in meaning (isolation: endpoint communication is the only cross-execution data path).
 
-Applied here as: endpoints are not independent objects (they are the two sides of one table entry); interaction phases that can be derived from the event queue are derived; immediate completion uses the same algebra as delegation (a Split at equal locations); acyclicity is derived from the order law, not checked.
+## 8. Mathematical minimality and authority of documents
 
-## 7. Semantic Authority and Layering (unchanged)
-
-The four layers (Execution, Provider, Core, Runtime) and the gate order D → R → E → C → X are retained.
+Unchanged principles. Applied here: endpoints are entries of one table; phases that queues already determine are derived; one annihilation law covers completion, cancellation and cleanup; signals and user interaction use ordinary pipes and births.

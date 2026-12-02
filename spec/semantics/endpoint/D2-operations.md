@@ -1,166 +1,159 @@
-# D2 — Operational Semantics over the Endpoint Algebra
+# D2 — Operational Semantics — Endpoint Resource Algebra
 
-Status: **CANDIDATE — PHASE D**  
-Supersedes on approval: [`../D2-operations.md`](../D2-operations.md).  
-Depends on: [`D1.2-execution.md`](D1.2-execution.md) (algebra: `Split`, `Send`, `Transfer`, `Join`; `ProcessEvent`; `Collect`) and the deltas of D1.3–D1.6.
+Status: **CANDIDATE — PHASE D, revision 2**  
+Supersedes on approval: [`../D2-operations.md`](../D2-operations.md). Depends on the algebra of [`D1.2-execution.md`](D1.2-execution.md) Part II and the D1.3–D1.6 deltas.
 
-Notation: $x$ is the acting execution ($x_{\mathrm{act}}$ of the request); $j$ is the identity allocated for the Effect itself; $e$ is the identity an Effect acts upon. "**Elide**" abbreviates $\mathrm{Split}(x, x, \mathrm{none}, \mathrm{none})$ — allocate $j$ and finish it at once (result-free immediate success). $\mathrm{at}^\pm(e)$ is the execution of $e^\pm$.
-
----
-
-## Part 1 — Common structure
-
-### 1.1 Pipeline
-
-Every request is evaluated as
-
-**Validate → Realize → Normalize → Collect → Commit**
-
-| Stage | Content |
-|---|---|
-| Validate | `AuthOK`, receipt lookup, worker fencing, `Legal` (staged; §1.3) |
-| Realize | the operation's algebra script (Part 2–5), applied to a tentative state |
-| Normalize | each `Split`/`Transfer` classifies its tentative positions: strictly ordered → keep; equal → `Join`; reversed/incomparable → the whole request is refused |
-| Collect | `Collect` (D1.2 §7) after every Effect of a batch (`S17d`) |
-| Commit | atomic commit of $\Sigma_{\mathrm{dom}}$, `rev` update once per transaction (D1.6 Δ3), receipt if keyed |
-
-A refused request (any stage) leaves $\Sigma_{\mathrm{dom}}$ unchanged and allocates nothing; protocol recording follows `S3-b` exactly as in the approved D2 §1.0–§1.2.
-
-### 1.2 Relations (unchanged)
-
-`AuthOK`, `Legal` (non-circular, per operation), `Admissible` (four cases), `Step`, the reply domain $\mathrm{Reply} ::= \mathrm{Accepted}(\mathrm{Option}(V)) \mid \mathrm{Refused}(\mathrm{RefusalReason})$ and the seven proof obligations (normative/operational totality, soundness, completeness, refusal integrity, preservation, Worker refinement) are those of the approved D2 §1.0.
-
-### 1.3 Staged refusal (unchanged order, two new reasons in stage 5)
-
-(1) `unauthenticated` → (2) replay/`conflict` → (3) fencing `stale` → (4) authority & liveness `forbidden`/`unknown` → (5) operation guards: `stale`, `invalid`, `conflict`, `in_use`, `not_assignable`. New stage-5 conditions:
-
-- **order violation** — a `Split` or keeping `Transfer` whose tentative positions are reversed or incomparable: `invalid`;
-- **undrained endpoint** — a voluntary move or join of an endpoint while events of that Effect delivered to the mover are still unprocessed (§2.4, §2.6): `conflict`.
-
-### 1.4 Atomicity and determinacy
-
-Every operation is atomic. All operations are deterministic given the request except: `CreateRoot`, `InvokeBinding` and fresh `Forward` (relational `BuildEnv`/`Link`, unchanged), and the scheduling choices outside the Engine. `CancelAll` and `Collect` use canonical $\le_E$ order.
+Notation: $x$ is the acting execution; $\mathrm{hold}^\pm(e)$ the holder of $e^\pm$; "forced cancel of $e$ at $z$" is $\mathrm{Transfer}(e, -, z, \mathrm{none}, \mathrm{some}(\mathrm{Cancelled}, \mathrm{none}))$ performed by the Engine.
 
 ---
 
-## Part 2 — Class E: Effects
+## Part 1 — Two layers
 
-Every accepted Effect performs exactly one `Split` (allocating $j$ or the delegated $e$).
+### 1.1 Algebra layer: operations
 
-| # | Effect | Realization (algebra script) | Reply |
-|---|---|---|---|
-| 2.1 | `Call(x, Existing(y), b)` | $e := \mathrm{Split}(x, y, b)$ | `Some(enc(e))` |
-| 2.2 | `CreateRoot(x, k, …, b)` | birth $y := \mathrm{child}(e)$; $e := \mathrm{Split}(x, y, b)$ | `Some(Record{exec: y, interaction: e})` |
-| 2.3a | `InvokeBinding` — created | birth $y := \mathrm{child}(e)$; $e := \mathrm{Split}(x, y, b)$ | `Some(enc(e))` |
-| 2.3b | `InvokeBinding` — dynamic failure | $e := \mathrm{Split}(x, x, \mathrm{none}, \mathrm{some}(\mathrm{Failed}, \mathrm{some}(\mathit{err})))$ | `Some(enc(e))` |
-| 2.4 | `Forward(x, e, σ, dest, b)` | Elide; [birth $y := \mathrm{child}(j)$ if `Fresh`]; $\mathrm{Transfer}(x, e, \sigma, y, b, \mathrm{none})$ — must **keep** | `none` / `Some(enc(y))` if `Fresh` |
-| 2.5 | `Send(x, e, v)` | Elide; $\mathrm{Send}(x, e, v)$ | `none` |
-| 2.6 | `Resolve(x, e, r)` | Elide; $\mathrm{Transfer}(x, e, -, \mathrm{at}^+(e), \mathrm{none}, \mathrm{some}(r))$ — **Joins** | `none` |
-| 2.7 | `Withdraw(x, e)` | Elide; if open: forced $\mathrm{Transfer}(e, -, x, \mathrm{some}(\mathrm{Cancelled}, \mathrm{none}))$ — **Joins** at $x$ | `none` |
-| 2.8 | `Consume(x, e)` | Elide; remove $\mathcal{I}(e) = \mathrm{Settled}(x, r)$ | `Some(enc(r))` |
-| 2.9 | `Kill(x, Existing(y))` | Elide; for $e \in R(y)$ in $\le_E$: forced return of $e^-$ to $\mathrm{at}^+(e)$ with $(\mathrm{Cancelled}, \mathrm{none})$ — each **Joins** | `none` |
+An **operation** $a$ is a fixed composition of algebra functions (D1.2 Part II). Its meaning is a partial function
+$$\llbracket a \rrbracket_x : \Sigma \rightharpoonup \Sigma \qquad \text{(with a reply value)}$$
+defined exactly when its legality holds and every algebra function in it is defined. Every operation ends with **`Collect`** (D1.2 §7), so its result satisfies $\mathrm{Valid}_X$ — this is per-Effect closure. Inside an operation only $\mathrm{WF}$ is required and `Collect` never runs (so, e.g., a Birth's intermediate states may hold an unconnected execution).
 
-Common legality for every Effect: $x \in L$; if $x \in \mathrm{dom}(\mathcal{E})$, its scope is active; every value carried satisfies `ValidRetainedRefs` and transfer authorization; the issuer is never the target of its own delegated Effect ($y \neq x$, so ordinary self-calls do not exist).
+Each operation's contract below gives: request domain · authority & legality · identity allocation · exact transformation · deliveries · result · order effect · collection · refusal · frame · determinacy.
 
-### 2.1 `Call(x, Existing(y), b)`
-- **Legal:** $y \in \mathrm{dom}(\mathcal{E})$ live; $x \prec y$; $x = \rho \lor \mathrm{GrantOK}(x, y, \mathrm{call})$; $b \models \mathrm{in}(y)$.
-- **Frame:** $N(x)$, `evN`, $\mathcal{I}(e)$, $Q(y)$ (one `Arrive`). Live set unchanged ($y$ already live; edge $x \to y$ added).
-- **Refusals:** unauthorized or $y$ not live without grant → `forbidden`; $y \notin L$ for $\rho$ → `unknown`; not $x \prec y$ → `invalid`; schema/ref → `invalid`.
+### 1.2 Operational layer: commit
 
-### 2.2 `CreateRoot` and 2.3 `InvokeBinding`
-Legality, `BuildEnv`, attenuation, structural-vs-dynamic distinction, and the coupled birth of $y$ ($N(y) = 0$, $Q(y) = []$, $\mathcal{K}(y)$, $\mathcal{E}(y)$, `NextEpoch(y) = 0`, `rev(y) = 0`) are **unchanged** from the approved D2 §4.4–§4.5. $x \prec \mathrm{child}(e)$ holds by the order law, so the Split always keeps. The dynamic-failure case is a Split at the issuer with a result: `Settled(x, (Failed, Some(err)))` + `Comp(e)` in $Q(x)$, no child born, never elided (`TF-19`). Unauthorized or structurally invalid invocation is refused (no identity allocated).
+$$\Sigma \xrightarrow{\;\mathrm{Commit}(x, p)\;} \Sigma'$$
 
-### 2.4 `Forward(x, e, σ, dest, b)` — handover of either endpoint
-- **Common legal:** $x \in \mathrm{dom}(\mathcal{E})$; $x$ holds $e^\sigma$ ($l^\sigma = \mathrm{Held}(x)$); **drained**: no event with $\mathrm{subj} = e$ in $Q(x)$; the tentative positions after moving $e^\sigma$ to $y$ are strictly ordered (`Forward` never joins: a handover that would reunite the endpoints is refused `invalid` — settling is `Resolve`, cancelling is `Withdraw`).
-- **$\sigma = -$ (hand over the obligation):** $e \notin \mathrm{dom}(\mathrm{Delivery})$ (`conflict`); `Existing(y)`: $(x, y, \mathrm{call}) \in G$ within $A_x$; `Fresh(bid, …)`: frozen binding and `BuildEnv` as in the approved D2 §2.2 Case B; contracts per D1.5 Δ3. For `Fresh`, $\mathrm{at}^+(e) \prec x \prec \mathrm{child}(j)$, so it always keeps.
-- **$\sigma = +$ (hand over the request):** `Existing(z)`: $(x, z, \mathrm{call}) \in G$; $z \prec \mathrm{at}^-(e)$ required (else `invalid`). `Fresh`: allowed by the algebra only if $\mathrm{child}(j) \prec \mathrm{at}^-(e)$ — whether this can ever hold depends on `O-1`.
-- **Postconditions:** $e$, its provenance and the other endpoint are unchanged; $e^\sigma$ becomes `Queued(y, m)` with `Arrive(m, x, e, σ, b)` in $Q(y)$; $j$ is finished. `Collect` may then collect $x$ (tail call) — the moved endpoint keeps $y$ supported (for $\sigma = -$) or keeps the performer supported through $y$ (for $\sigma = +$).
-- **Creation provenance vs. moved endpoint:** a fresh destination is $\mathrm{child}(j)$, never derived from $e$.
+for a proposal $p = (c', a_1, \ldots, a_n)$ (from a Transition or Handler, D1.3) or a single external/management request ($n = 1$, no context change):
 
-### 2.5 `Send(x, e, v)` — bidirectional data
-- **Legal:** $e \in P_{\mathrm{in}}(x) \cup P_{\mathrm{out}}(x)$; $v \models \mathrm{up}(d)$ if $x$ holds $e^-$, $v \models \mathrm{down}(d)$ if $x$ holds $e^+$, where $d$ is the definition of the current $e^-$ holder.
-- **Postconditions:** one `Data(m, x, e, v)` in the queue of the other side's execution; no endpoint change; $j$ finished. Repeated sends never consume the endpoint (multiple messages over one relation).
-- The former `Emit(x, i, v)` is `Send` by the $e^-$ holder; downstream `Send` by the $e^+$ holder is new.
+$$\Sigma' = \llbracket a_n \rrbracket_x \circ \cdots \circ \llbracket a_1 \rrbracket_x (\Sigma_c)$$
 
-### 2.6 `Resolve(x, e, r)` — settlement
-- **Legal:** $e \in P_{\mathrm{in}}(x)$; **drained**; result validation as in the approved D2 §2.4 (Ok values against `out(x)`, references under every outcome). Permitted after `Restrict` below `requires(x)` (`S7`).
-- **Postconditions:** the Transfer of $e^-$ to $\mathrm{at}^+(e)$ has equal positions → `Join`: $\mathcal{I}(e) := \mathrm{Settled}(\mathrm{at}^+(e), r)$, `Comp(e)` appended to that execution's queue (after any earlier events of $e$ there, e.g. an unadmitted `Arrive` of $e^+$); `Delivery(e)` removed; ghost records $r$; $j$ finished. `Collect` may collect $x$.
+where $\Sigma_c$ is $\Sigma$ with the consumed items removed and $c_x := c'$ (after fencing, snapshot and `G_A`/`R_h` checks). If every $\llbracket a_i \rrbracket$ is defined the commit is **accepted** and `rev` is updated once (D1.6 Δ4); otherwise it is **refused** and the domain state is exactly $\Sigma$. Because each $\llbracket a_i \rrbracket$ ends with `Collect`, an execution terminated by $a_i$ cannot act in $a_{i+1}$ (it is no longer live): e.g. in `Transfer(e); Invoke(f)` by an execution whose last non-root endpoint was $e$, the `Invoke` is undefined and the whole commit is refused.
 
-### 2.7 `Withdraw(x, e)` — owner-initiated cancellation (`S13`)
-- **Legal:** $e \in P_{\mathrm{out}}(x)$, or $\mathcal{I}(e) = \mathrm{Settled}(x, \cdot) \land \mathrm{Pending}(e)$.
-- **Open:** forced return of $e^-$ (queued or held, no drain requirement for the forced side) → `Join` at $x$ with $(\mathrm{Cancelled}, \mathrm{none})$: `Settled(x, (Cancelled, none))` + `Comp(e)`; `Delivery(e)` removed. Events of $e$ already delivered to the former holder stay there as data-only (`KeepMsg`), including an unadmitted `Arrive`.
-- **Pending:** nothing besides eliding $j$; the settled result and its `Comp` are untouched (`TR-6`, `TF-16`).
+### 1.3 Relations (structure unchanged)
 
-### 2.8 `Consume(x, e)` — result consumption
-- **Legal:** $(e, r) \in E_{\mathrm{ready}}(x)$ (the `Comp` was processed).
-- **Postconditions:** $e$ becomes finished; reply carries $r$. Delayed consumption is allowed indefinitely while $x$ lives.
+`AuthOK` (D1.6 Δ1 for external ingress; worker authentication; Engine-internal), receipt lookup, fencing, **`Legal`** (per operation, defined below directly — never as existence of a step), **`Admissible`** (the four cases: unauthenticated / replay / fresh-legal / fresh-illegal with the staged refusal reason) and **`Step`** (= `Commit` above, plus receipt recording) keep the approved D2 §1.0–§1.2 shape and proof obligations (totality, soundness, completeness, refusal integrity, preservation).
 
-### 2.9 `Kill(x, Existing(y))`
-- **Legal:** unchanged ($y \in L \setminus \{\rho\}$; $\rho$, grant within $A_x$, or `Authorized`).
-- **Postconditions:** every obligation at $y$ (queued or held) is cancelled into its requester's side; $y$ loses all support and is collected together with everything only it supported. Results already settled at $y$ are discarded with $y$; pipes whose $e^+$ was at $y$ are annihilated by `Collect` (their performers lose that support).
+**Staged refusal reasons** (stage 4 authority/liveness, stage 5 operation guards), additions:
+- reaching an execution without $\mathrm{Conn}$, or an unknown or dead execution: `forbidden` (never `unknown`: identity probing must not reveal existence);
+- a `reversed` order classification, a reunion without explicit outcome, moving a root connection, a self-call: `invalid`;
+- moving an obligation with recorded delivery state: `conflict`.
 
-### 2.10 Derived pattern: elevation (not an operation)
+### 1.4 Determinacy
 
-When $U \prec A \prec B$ with pipes $U \to A$ ($e_1$) and $A \to B$ ($e_2$), $B$ can reach $U$ without a reverse pipe:
-
-1. $B$: `Send(B, e_2, v)` with payload `{target: U-identity, corr: k, body: …}` → `Data` in $Q(A)$.
-2. $A$'s Handler, seeing `target ≠ A`, relays: `Send(A, e_1, v')` → `Data` in $Q(U)$.
-3. $U$ answers downstream along the same pipes: `Send(U, e_1, w)` → $Q(A)$; $A$ relays `Send(A, e_2, w')` → $Q(B)$.
-
-Properties: no new pipe, order and support unchanged, every hop is an ordinary authorized `Send` checked against `up`/`down` schemas. Normative constraints: `target` is routing **data**, never authority; a reply is linked to its question only by a correlation value carried in the payload (`O-6`); $U \prec B$ does **not** imply a pipe chain exists — elevation is possible only along actual open pipes. Whether relaying is done by the Engine automatically or by each Handler explicitly is open (`O-5`); this candidate specifies only the explicit form, which needs nothing beyond `Send`.
+Deterministic given the request, except relational `BuildEnv`/`Link` choices in births (unchanged) and scheduling outside the Engine. Forced cancellations run in $\le_E$ order.
 
 ---
 
-## Part 3 — Class I: internal transformations and the transaction envelope
+## Part 2 — Birth (shared operation)
 
-### 3.1 `ProviderCommit(w, x, ep, snapRev, mode, c', ē)` (structure unchanged)
-Validation as in the approved D2 §3.1 (fencing, strict `snapRev = rev(x)`, exact view and event binding, context typing, $G_A$/$R_h$). With `mode = Event(ev)`, `ProcessEvent(x, ev)` runs **once** (admitting an arriving endpoint, making a result Ready); then $c'$; then each $e_m \in ē$ with Normalize + `Collect` at each boundary (`S17d`). Any refused step refuses the whole batch atomically.
+### 2.1 `Birth(x, init, open, place)` → $(y, c, f)$
 
-### 3.2 `EngineDefault(x, ev)` — undeclared event
-- **Legal:** $x \in L$, `Selectable(Q(x), ev)`, $\mathit{ev} \notin \mathrm{Declared}_{s_x}$.
-- **Realization:** `ProcessEvent(x, ev)` once; then
-  - `Arrive` that admitted $e^-$: forced return with $(\mathrm{Rejected}, \mathrm{none})$ → `Join` at $\mathrm{at}^+(e)$;
-  - `Arrive` that admitted $e^+$: forced return of $e^-$ to $x$ with $(\mathrm{Cancelled}, \mathrm{none})$ → `Join` at $x$;
-  - anything else: nothing more.
-  Then `Collect`. No identity is allocated (internal), no forwarding authority is invented, no obligation is silently dropped, completion reflection is never skipped (`S8a`, `TF-13`).
+Used by `CreateRoot`, `InvokeBinding` and fresh `Forward`.
 
-### 3.3 `ProcessEvent` alone is not submittable
-It is applied only inside `ProviderCommit` and `EngineDefault` (Gate C decision P-1, retained).
-
----
-
-## Part 4 — Registry and composition operations
-
-`Register`, `Publish`, `Deprecate`, `Retire`, `Preview` — **unchanged** (approved D2 §4.1–§4.3), with `CallContract` per the D1.4 delta.
-
-## Part 5 — Authority and data operations
-
-- `CreateScope` — unchanged.
-- `RevokeScope(x, s)` — unchanged legality; realization: remove $s$; for $e \in \bigcup_{F_y.\mathrm{scope} = s} R(y)$ in $\le_E$: forced return of $e^-$ to $\mathrm{at}^+(e)$ with $(\mathrm{Cancelled}, \mathrm{none})$ (each Joins); `Collect`. No identity allocated (management op).
-- `Restrict`, `GrantAccess`, `RevokeAccess` — unchanged (they touch $G$ and $\mathcal{E}$ only; no endpoint changes).
-- `PutObject`, `PinObject`, `UnpinObject`, `GCObject`, `AccessObject` — unchanged.
-
-## Part 6 — Runtime and recovery operations
-
-`Authenticate`, `RevokeSession`, `RegisterWorker`, `DisconnectWorker`, `AssignWorker`, `ReleaseAssignment`, `BeginExternalDispatch`, `RecoverCrash` — **unchanged**, with `Delivery` keyed by $E$ and aligned to $P_{\mathrm{in}}$ (D1.6 Δ2). `AssignWorker` recovery mode requires $R(x) \ne \varnothing$.
+- **Domain:** $x$ live; `init` = the child's $(p, s, c_0)$, environment, ceiling and attribution (computed by `BuildEnv`, D1.5); `open` = the opening body if the creation identity becomes the request pipe; `place` ∈ {`request`, `identity-only`}.
+- **Allocation:** $c := \mathrm{Allocate}(x)$, $f := \mathrm{Allocate}(x)$ (so $f = \mathrm{rc}(y)$); $y := \mathrm{child}(c)$. Additional pipes, if an operation needs them, are allocated the same way — there is no one-pipe-per-birth rule.
+- **Transformation (no `Collect` in between):**
+  1. `Initialize(y, init)`;
+  2. `Split(f, y, none)` — the root connection, registered silently;
+  3. if `place = request`: `Split(c, y, some(open))` then, unless $x = \rho$, `Transfer(c, +, x, none, none)` — $\mathrm{classify}(x, y)$ is `incomparable` ($y$ is new), so $\mathrm{Ord}$ is extended with $x \prec y$;
+  4. if `place = identity-only`: $c$ stays allocated and unused (finished).
+- **Postcondition (the semantic promise of Birth):** $y \notin \mathrm{Born}(\Sigma)$; $y$ initialized (context, environment, attribution, queue, `NextEpoch(y) = 0`, `rev(y) = 0`); $\mathcal{I}(f) = (\rho, y)$; with `request`, $\mathcal{I}(c) = (x, y)$ and $Q(y)(c^-) = [\mathrm{Arrive}(m, x, \mathit{open})]$. None of "an execution without its root connection", "a pipe without its execution", "an uninitialized execution" or "a request `EffectRef` still at $\rho$" exists after Birth.
+- **Consequence:** for $x = \rho$ with `place = request`, $y$ holds only $c^-$ and $f^-$, both root-connected, so the closing `Collect` of the enclosing Effect terminates $y$ (open decision `D-1`).
 
 ---
 
-## Part 7 — Operation table (summary)
+## Part 3 — Effects (requested by executions)
 
-| Operation | Class | Allocates $E$ | Algebra | Endpoint effect | Events | Collect |
+Common legality: $x$ live; if $x$ has an environment, its scope is active; every carried value satisfies `ValidRetainedRefs` and transfer authorization.
+
+### 3.1 `CreateRoot(x, k, c_prof, c_ov, λ, scope, A_req, att?, b)`
+- **Legal:** typed `Authorized`; scope active; $k$ `Published`; `BuildEnv` succeeds (unchanged); $b \models \mathrm{in}(k)$; attribution: inherited from $x$, or `User(a)` only if $x$ is an authorized Auth-Provider execution and $a \in \mathrm{Sessions}$ (D1.5 Δ1).
+- **Realization:** `Birth(x, init, b, request)`; `Collect`.
+- **Reply:** `Some(Record{exec: y, interaction: c})`. **Order:** $x \prec y$ added. **Refusal:** any failure → refused, nothing allocated (`G-link-14`). **Frame:** only $y$'s entries, $N(x)$, `evN`, $\mathcal{I}(c), \mathcal{I}(f)$, $\mathrm{Ord}$ change.
+
+### 3.2 `InvokeBinding(x, bid, c_ov, λ_ov, A_req, b)`
+- **Legal (structural, else refused):** $x$ has an environment with binding `bid` (`unknown`), invocation `Authorized` (`forbidden`), $b \models \mathrm{in}(\mathrm{target})$ and valid references (`invalid`).
+- **Realization — created:** `Birth(x, init, b, request)` with the frozen binding target, attenuated ceiling, child links, inherited attribution; `Collect`. Reply `Some(enc(c))`.
+- **Realization — authorized dynamic creation failure** (`BuildEnv` fails or the attenuated ceiling lacks `requires`): $c := \mathrm{Allocate}(x)$; `Split(c, x, none)`; `Transfer(c, +, x, none, some(Failed, Some(enc(reason))))` — `equal` → `Join`: $\mathrm{End}(\mathrm{Failed}, \ldots)$ in $Q(x)(c^+)$; no child; reply `Some(enc(c))`. Accepted failure and refusal stay distinct.
+- **Order:** $x \prec y$ added when created; nothing otherwise.
+
+### 3.3 `Call(x, Existing(y), b)`
+- **Legal:** $y \neq x$ (no self-call, `invalid`); $\mathrm{Conn}(x, y)$ (`forbidden`, also for unknown/dead $y$); $b \models \mathrm{in}(y)$.
+- **Realization:** $e := \mathrm{Allocate}(x)$; `Split(e, y, some(b))`; `Transfer(e, +, x, none, none)`; `Collect`.
+- **Order:** `keep` if $x \prec y$; `incomparable` cannot occur for a $\mathrm{Conn}$ target (an existing pipe already orders $x \prec y$, or $x = \rho$); `reversed` impossible likewise. *(If `D-4` admits further ways to reach existing executions, `incomparable` → extend and `reversed` → refuse apply.)*
+- **Reply:** `Some(enc(e))`. **Frame:** $N(x)$, `evN`, $\mathcal{I}(e)$, $Q(y)(e^-)$.
+
+### 3.4 `Send(x, e, σ, v)`
+- **Legal:** $e^\sigma \in P(x)$; $v \models \mathrm{in}(d)$ if $\sigma = +$, $v \models \mathrm{out}(d)$ if $\sigma = -$, with $d$ the definition of $\mathrm{hold}^-(e)$.
+- **Realization:** `Send(e, σ, v)`; `Collect` (no change). No allocation. **Reply:** `none`. **Frame:** `evN` and one partition of the counterpart.
+- Root signals are `Send` by $\rho$ through a root connection.
+
+### 3.5 `Forward(x, e, σ, dest, b, onJoin?)` — hand over either endpoint
+- **Legal:** $e^\sigma \in P(x)$; not a root connection (`invalid`); for $\sigma = -$: $e \notin \mathrm{dom}(\mathrm{Delivery})$ (`conflict`) and the contract rule of D1.5 Δ4; `dest`:
+  - `Existing(y)`: $y \neq x$; $\mathrm{Conn}(x, y)$ (`forbidden`);
+  - `Fresh(bid, …)`: frozen binding and `BuildEnv` (as `InvokeBinding`, but failure → refused `invalid`: a handover cannot produce a `Failed` interaction).
+- **Realization:** `Existing(y)`: `Transfer(e, σ, y, some(b), onJoin)`. `Fresh`: `Birth(x, init, —, identity-only)` then `Transfer(e, σ, y, some(b), onJoin)`. Then `Collect` — $x$ is terminated if this was its last non-root endpoint (tail call).
+- **Order:** by classification: `keep`; `incomparable` → extend (e.g. handing $e^+$ to an execution unrelated to the performer); `reversed` → refused; `equal` (handing $e^-$ to $\mathrm{hold}^+(e)$, or $e^+$ to $\mathrm{hold}^-(e)$) → `Join` with the request's explicit `onJoin`, refused if absent. A transfer payload is never taken as a result.
+- **Reply:** `none`, or `Some(enc(y))` for `Fresh`. **Provenance:** a fresh destination is $\mathrm{child}(c)$ of the forwarding operation's own allocation; $e$ and $\mathrm{req}(e)$ never change.
+
+### 3.6 `Resolve(x, e, r)` — final response
+- **Legal:** $e^- \in P(x)$; result validation unchanged (an `Ok` value against `out`; references under every outcome); permitted below `requires` after `Restrict` (`S7`).
+- **Realization:** `Transfer(e, −, hold⁺(e), none, some(r))` → `equal` → `Join`: $\mathrm{End}(r)$ appended to $Q(\mathrm{hold}^+(e))(e^+)$ after any earlier data; `Delivery(e)` removed; `Collect` (may terminate $x$).
+- **Reply:** `none`. No allocation.
+
+### 3.7 `Withdraw(x, e)` — cancellation by the requester side
+- **Legal:** $e^+ \in P(x)$; or $e$ already joined with its `End` still in $Q(x)(e^+)$ (`S13`: accepted, nothing changes).
+- **Realization:** forced cancel of $e$ at $x$ (whatever $\mathrm{hold}^-(e)$ is): `equal` → `Join` at $x$: $\mathrm{End}(\mathrm{Cancelled}, \mathrm{none})$ in $Q(x)(e^+)$; `Delivery(e)` removed; data already delivered to the former performer stays there; `Collect` (the performer may terminate).
+- **Reply:** `none`.
+
+### 3.8 `Kill(x, Existing(y))`
+- **Legal (unchanged):** $y$ live, $y \neq \rho$; $x = \rho$, a `kill` grant within $A_x$, or `Authorized`; otherwise `forbidden` (also for unknown/dead $y$).
+- **Realization:** for every $e^- \in P(y)$ in $\le_E$ order — root connections included — forced cancel of $e$ at $\mathrm{hold}^+(e)$; then `Collect`: $P_\rho(y) = \varnothing$, so $y$ is released, its awaited requests are cancelled at $y$, and executions left holding only root connections terminate in cascade.
+- **Reply:** `none`.
+
+### 3.9 Result consumption is not an Effect
+Consuming a result is processing its `End` item inside a commit (D1.3 §2). The former `Consume` Effect does not exist.
+
+---
+
+## Part 4 — Engine operations (internal; not Effects)
+
+### 4.1 `ProviderCommit(w, x, ep, snapRev, mode, c', ā)`
+`Commit(x, p)` of §1.2 with: worker authentication and fencing (`stale`), `snapRev = rev(x)` (`stale`), `mode = Transition(prefix)` consuming exactly that prefix of each $e^+$ partition or `Handle(e, m)` consuming exactly that head item of an $e^-$ partition, context typing, `G_A`/`R_h`. Any refused operation refuses all.
+
+### 4.2 `EngineDefault(x, e, m)`
+Legal: $x$ live; $(e, -, m)$ is the head of $Q(x)(e^-)$ and not in `Declared_s`. Consumes it; if it is an `Arrive` and $e^- \in P(x)$: `Transfer(e, −, hold⁺(e), none, some(Rejected, none))` → `Join`. Then `Collect`. No allocation.
+
+### 4.3 `Collect`
+D1.2 §7, at the end of every operation.
+
+---
+
+## Part 5 — Registry, authority and data operations
+
+- `Register`, `Publish`, `Deprecate`, `Retire`, `Preview` — unchanged (contracts per D1.4 Δ1).
+- `CreateScope`, `Restrict`, `PutObject`, `PinObject`, `UnpinObject`, `GCObject`, `AccessObject` — unchanged.
+- `GrantAccess` / `RevokeAccess` — unchanged, for `kill` and `restrict` only (D1.5 Δ3).
+- `RevokeScope(x, s)` — unchanged legality; realization: remove $s$; for every live $y$ with scope $s$, as `Kill` (forced cancel of every $e^- \in P(y)$); `Collect`.
+
+## Part 6 — Runtime operations
+
+- `Authenticate(x, a)` — legal iff $x$ live, $p_x = \mathrm{Auth}$, `Authorized`; $\mathrm{Sessions}' := \mathrm{Sessions} \cup \{a\}$. Creates no execution.
+- `RevokeSession(x, a)` — legal iff $x$ attributed `User(a)` acting through external ingress, or `Authorized`; removes $a$. Ends no execution.
+- `RegisterWorker`, `DisconnectWorker`, `AssignWorker`, `ReleaseAssignment`, `BeginExternalDispatch`, `RecoverCrash` — unchanged, with `Delivery` aligned to $P^-$ (D1.6 Δ3); `AssignWorker` recovery mode requires $P^-(x) \neq \varnothing$ beyond root connections.
+- External requests follow D1.6 Δ1.
+
+---
+
+## Part 7 — Summary
+
+| Operation | Allocates | Algebra | Order | Deliveries | Result | Collect effect |
 |---|---|---|---|---|---|---|
-| Call | E | $e$ | Split keep | new pipe $x \to y$ | Arrive@y | no change |
-| CreateRoot / InvokeBinding ok | E | $e$ | birth; Split keep | new pipe $x \to \mathrm{child}(e)$ | Arrive@child | no change |
-| InvokeBinding fail | E | $e$ | Split join(result) | none (Settled at $x$) | Comp@x | no change |
-| Forward | E | $j$ | elide; Transfer keep | one endpoint moved | Arrive@dest | may collect $x$ |
-| Send | E | $j$ | elide; Send | none | Data@other side | no change |
-| Resolve | E | $j$ | elide; Transfer join(r) | pipe closed | Comp@$e^+$ side | may collect $x$ |
-| Withdraw (open) | E | $j$ | elide; forced Transfer join(Cancelled) | pipe closed | Comp@x | may collect former holder |
-| Withdraw (pending) | E | $j$ | elide | none | none | no change |
-| Consume | E | $j$ | elide; remove result | none | none | no change |
-| Kill | E | $j$ | elide; forced Transfers join(Cancelled) | all pipes into $y$ closed | Comp@requesters | collects $y$ |
-| ProviderCommit | envelope | per Effect | per Effect | per Effect | per Effect | per boundary |
-| EngineDefault | I | none | ProcessEvent; maybe forced Transfer join | maybe pipe closed | maybe Comp | yes |
-| RevokeScope | M | none | forced Transfers join(Cancelled) | pipes into scope closed | Comp@requesters | yes |
-| other M/P | M/P | none | none | none | none | no |
+| CreateRoot / InvokeBinding ok | $c$, $f$ | Initialize; Split $f$; Split $c$; Transfer $c^+$ | $x \prec y$ | `Arrive` at $y$ | reply | none (except `D-1` for $x = \rho$) |
+| InvokeBinding fail | $c$ | Split; Transfer → Join | — | `End(Failed)` at $x$ | reply + End | none |
+| Call | $e$ | Split; Transfer $e^+$ | keep | `Arrive` at $y$ | reply | none |
+| Send | — | Send | — | `Data` at counterpart | — | none |
+| Forward | ($c$, $f$ if fresh) | [Birth]; Transfer | keep / extend / join / refuse | `Arrive` at dest | — | may terminate $x$ |
+| Resolve | — | Transfer → Join | — | `End(r)` at requester side | End | may terminate $x$ |
+| Withdraw | — | forced Transfer → Join | — | `End(Cancelled)` at $x$ | End | may terminate performer |
+| Kill / RevokeScope | — | forced Transfers → Join | — | `End(Cancelled)` at requesters | End | releases $y$, cascades |
+| EngineDefault | — | maybe Transfer → Join | — | maybe `End(Rejected)` | End | may terminate |
+| other M/P | — | — | — | — | — | none |

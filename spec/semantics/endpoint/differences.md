@@ -1,50 +1,56 @@
 # Semantic Differences from Baseline `c0bed1e`
 
-Status: **CANDIDATE — PHASE D**. Three categories are kept strictly apart. Nothing in the first category is claimed for anything in the second or third. Phase R reconciles guarantees row by row; this is the input to it.
+Status: **CANDIDATE — PHASE D, revision 2**. Three categories are kept strictly apart. A row in A states a *candidate correspondence* that Phase R must prove; it is not claimed as proven. Nothing in A is claimed for any row of B or C.
 
 ---
 
-## A. Semantically equivalent (representation change only)
+## A. Representational simplifications (candidate correspondences)
 
-| Baseline | Revision | Correspondence (Phase R must prove) |
+| Baseline | Revision 2 | Candidate correspondence |
 |---|---|---|
-| $I = X \times \mathbb{N}$ interaction identity | $E = X \times \mathbb{N}$ Effect identity | identity map; every baseline accepted Effect also allocated $(x, N(x))$ |
-| `Phase = Open(l, obs) \| Pending(r, obs) \| Ready(r) \| Finished` | `Link = Open(l⁺, l⁻) \| Settled(x, r)`; Finished = absent | `Open(l, ·)` ↔ `Open(Held(owner(i)), l)`; `Pending(r, ·)` ↔ `Settled(owner, r)` ∧ `Comp ∈ Q`; `Ready(r)` ↔ `Settled(owner, r)` ∧ `Comp ∉ Q`; `Finished` ↔ allocated ∧ absent |
-| `MsgEv(n, s, b)` with `refOf` | `Arrive(n, s, e, −, b)` | the event names its endpoint; `refOf` becomes "this arrival's endpoint is still queued here" |
-| `ObsEv(n, s, i, b)` | upstream `Data(n, s, e, v)` | identical routing to the owner; same causal rule |
-| `CompEv(s, i)` | `Comp(e)` | sender field was derivable |
-| `ObsEv ≺ CompEv` selectability rule | per-relation FIFO | the baseline rule is the restriction of per-relation FIFO to the owner's queue |
-| `RealizeOpen`, `RealizeImmediateResult`, `RealizeImmediateElided` | `Split` keep / `Split` at issuer with result / `Split` at issuer without result | case analysis of one transformation |
-| `Settle(i, r)`, `Cancel(i)` | `Transfer` of $e^-$ to the $e^+$ side → `Join` | same post-state under the correspondence above |
-| `Admit` (Queued → Held) | in-place `Transfer` on processing `Arrive` | same |
-| `Kill`, `RevokeScope`, `Collect`, `EngineDefault`, `ProviderCommit`, `S17d` | same, over the algebra | same observable outcomes |
-| Reachability $x \to y$ via $R(y)$ | support edge `at(e⁺) → at(e⁻)` | identical while $e^+$ stays at its issuer |
-| `Delivery : I ⇀ DispatchState` | `Delivery : E ⇀ DispatchState` | same carrier |
+| $I = X \times \mathbb{N}$, $\mathrm{owner}(i)$ | $E = X \times \mathbb{N}$, $\mathrm{req}(e)$ | identity map; `owner` renamed because it never meant the current holder |
+| `Phase = Open(l, obs)` | $e \in \mathrm{dom}(\mathcal{I})$ | open ↔ present in $\mathcal{I}$ with both endpoints placed (no `obs`: see B-6) |
+| `Pending(r, obs)` / `Ready(r)` / `Finished` | $\mathrm{End}(r)$ queued at the requester side / processed | `Pending` ↔ `End` queued and unprocessed; `Finished` ↔ allocated, absent from $\mathcal{I}$, no queued item. `Ready` has no counterpart (B-5) |
+| `MsgEv`, `ObsEv`, `CompEv` | `Arrive`, `Data`, `End` in the partition of the receiving endpoint | same payloads, the receiving endpoint is explicit; ordering differs (B-4) |
+| `RealizeOpen`, `RealizeImmediateResult` (failed dynamic creation) | Birth (`Split`, `Split`, `Transfer`) / `Split` + `Transfer` → `Join` with `Failed` | same reply and same queued outcome; intermediate states differ and are not observable |
+| `Settle(i, r)`, `Cancel(i)` | `Transfer` of $e^-$ to the $e^+$ holder → `Join` | same post-state under the rows above |
+| `Delivery : I ⇀ DispatchState` | `Delivery : E ⇀ DispatchState` | same carrier; aligned with $P^-$ |
+| execution order of births (creator before child) | $\mathrm{Ord} \ni$ creator ${<}$ child via `Extend` on `incomparable` | for creation-only histories $\prec$ is ancestry restricted to live pipes; diverges as soon as endpoints move (C-3) |
 
 ## B. Intentional semantic changes (observable)
 
-| # | Change | Baseline behaviour | New behaviour | Reason |
-|---|---|---|---|---|
-| C-1 | **Execution order on pipes** | any live target could be called if authorized; a target could even be the caller's ancestor | a pipe may exist only if $\mathrm{loc}(e^+) \prec \mathrm{loc}(e^-)$; reversed/incomparable Split or handover is refused `invalid` | acyclicity becomes a structural law; mutual open calls (callbacks) are excluded and replaced by data on the existing pipe |
-| C-2 | **No stored observation** | `Open(l, obs)` / `Pending(r, obs)` kept the latest observation; `View` exposed it | observations are only `Data` events; the requester records what it needs in its context | fewer state components; observations were already delivered as events (open decision `O-2` lets the designer keep it) |
-| C-3 | **No ordinary self-call** | `Call(x, Existing(x))` was not excluded by D2 | refused (`y ≠ x`); a Split at the issuer is by definition an immediate Engine completion | Effects are requests external to the issuer |
-| C-4 | **Drain before voluntary move/settle** | `Forward`/`Resolve` regardless of unprocessed events of that interaction | refused `conflict` while events of $e$ delivered to the mover are unprocessed | no data silently stranded by the performer; only the requester can send downstream, so no third party can block (`O-3`) |
-| C-5 | **Forward never settles** | n/a (forward to owner was not distinguished) | a handover that would reunite the endpoints is refused | settlement must carry an explicit answer (`O-4`) |
-| C-6 | **Call contract gains `up`/`down`** | observations unchecked; no downstream data | `up` defaults to `Any`, `down` to `Never` | typing of bidirectional data; defaults keep every old definition's meaning |
-| C-7 | **`rev` covers $P_{\mathrm{out}}$ and handed-over endpoints** | `View` = context, `P_in`, `E_live`, `E_ready` | adds $P_{\mathrm{out}}$ | a request can now move between executions |
+| # | Change | Baseline | Revision 2 |
+|---|---|---|---|
+| B-1 | **Reaching existing executions** | `Call(Existing(y))` for any live $y$ with `call` grant or typed authorization | only with $\mathrm{Conn}(x, y)$ (holding an `EffectRef` whose `EventRef` is at $y$); `call` grant removed; unknown, dead and unconnected targets all refuse `forbidden` (`D-4`) |
+| B-2 | **Management order** | no order constraint on pipes | every open pipe satisfies $\mathrm{loc}(e^+) \prec \mathrm{loc}(e^-)$; `reversed` relationships refused `invalid`; incomparable ones extend the order |
+| B-3 | **Existence and termination** | liveness by support from requesters; collection when unsupported | root connectivity; terminated iff only root connections are held; executions created by $\rho$'s own request terminate at birth under the literal rule (`D-1`); a terminated execution's unprocessed data is discarded (`D-3`) |
+| B-4 | **Ordering of received data** | one queue per execution with the `ObsEv ≺ CompEv` selectability rule | one queue per execution, FIFO **per receiving endpoint**; no order between partitions |
+| B-5 | **Result consumption** | `Reflect` (Pending → Ready) then the `Consume` Effect | processing the `End` item inside a commit is consumption; no `Consume` Effect, no `Ready` state |
+| B-6 | **No stored observation** | `obs` kept on open/pending interactions and shown in `View` | observations are `Data` items only; the receiver keeps in its context what it needs |
+| B-7 | **No admission** | an arrived request was `Queued` until admitted (`Held`) | registration is atomic with delivery; arrival changes the view and advances `rev` |
+| B-8 | **Polarity decides the computation** | events handled by the Handler; Transition driven by the context | items on $e^+$ partitions (responses) → Transition; items on $e^-$ partitions (requests, control, root signals) → Handler; commit contracts per D1.3 §2 |
+| B-9 | **Data across a move** | n/a | data received before a transfer stays with the former holder; nothing migrates or is re-delivered |
+| B-10 | **No self-call** | `Call(x, Existing(x))` not excluded | refused `invalid` |
+| B-11 | **Call contract read bidirectionally** | `in` = request body, `out` = result value | `in` also governs all data and root signals sent to the performer, `out` all data it sends back; definitions whose `in` admits no signal cannot be signalled |
+| B-12 | **Sessions and external ingress** | sessions bound to an execution | $\mathrm{Sessions} \subseteq \mathrm{ActorId}$; external requests only to Auth-bound executions attributed to the actor |
+| B-13 | **Kill cascade outcome** | killed subtree cancelled | executions that lose their last work through a kill terminate and report `Ok` on their root pipe (T15.2) |
+| B-14 | **Forced cancellation of dispatched work** | as baseline `Cancel` | not blocked by `Delivery`; voluntary `Forward` of a dispatched obligation refused `conflict` |
 
 ## C. New expressive capabilities
 
 | # | Capability | Enabled by |
 |---|---|---|
-| N-1 | downstream data from requester to performer through the same relation (streaming input, cooperative signals to a callee, mid-task instructions) | `Send` by the $e^+$ holder |
-| N-2 | multi-turn conversations over one relation without new identities per turn | bidirectional `Send` + endpoint persistence |
-| N-3 | handover of the **request** side ($e^+$): an execution can delegate waiting for an answer, and the result is delivered to and consumable by the new holder | `Transfer` of $e^+$ |
-| N-4 | elevation: a deep performer reaches an upper execution (e.g. a User) through existing pipes without reverse pipes | composition of `Send` (D2 §2.10) |
+| C-1 | data from requester to performer and back through one pipe; multi-turn exchanges without new identities | `Send` in both directions |
+| C-2 | handing over the **request** side: delegating the wait for an answer | `Transfer` of $e^+$ |
+| C-3 | handover between unrelated executions, with the management order extended atomically | `Extend` on `incomparable` |
+| C-4 | tail calls and refresh (an execution hands its obligation to a fresh copy of itself and terminates) | fresh `Forward` + termination rule |
+| C-5 | root signals to every live execution | root connection + `Send` by $\rho$ |
+| C-6 | any number of concurrent user interactions per actor, without routing state | ordinary births of Auth-bound Definitions with inherited attribution |
 
 ## D. Guarantees that must not be claimed as preserved without Phase R work
 
-- Any guarantee quantifying over "every live target may be called" (affected by C-1).
-- Any guarantee or trace mentioning stored observations (`obs` in `View`, `Forward` preserving `obs`): affected by C-2 (`TR-2` expectation must be restated over `Data` events).
-- `TR-7`, `TR-15`, `TR-17` step 2: admissible only under an instantiation of $\prec$ that orders those executions (see `O-1`).
-- Termination behaviour where a performer's pipe has its $e^+$ handed over (new: the supporting execution changes).
+- any guarantee quantifying over callable live targets or relying on the `call` grant (B-1);
+- liveness, collection timing and the fate of unprocessed results (B-3, `D-1`, `D-3`);
+- anything about `Ready`, `Consume`, `obs` or admission (B-5, B-6, B-7);
+- global event order within one execution's queue (B-4);
+- baseline traces that call siblings or ancestors by identity, or rely on a Forward to an arbitrary live execution.
