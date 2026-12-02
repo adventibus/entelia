@@ -9,21 +9,13 @@ Rule: Unresolved decisions are kept **strictly outside** approved normative spec
 
 These questions change what a user, agent, worker, host, or administrator can observe. Each requires an explicit designer decision before the relevant D1/D2 specification is frozen.
 
-### S1. Visibility of Current `Authority` in Program Evaluation (`View` / Snapshot)
-- **Target gate:** D1.3 (Agent domains) / D1.5 (Core Environment & Authority)
-- **Option A — Excluded from `View`:** `View` exposes frozen environment metadata (e.g., bindings) but not dynamically narrowed `Authority`.
-  - *Observable consequence:* A concurrent `restrict` does not invalidate an in-flight transition evaluation snapshot; narrowed authority takes effect when a proposed spawn or grant is validated (`FailedToCreate` or `Refused(forbidden)`).
-- **Option B — Included in `View`:** Current `Authority` is part of the evaluation snapshot.
-  - *Observable consequence:* Any `restrict` changes `View` and invalidates in-flight transition snapshots, forcing re-evaluation so program logic can inspect reduced rights before proposing requests.
+### S1. Visibility of Current `Authority` in Program Evaluation (`View`) — **RESOLVED AT GATE D1.5 (Option A)**
+- **Resolved in [`D1.5-composition.md`](D1.5-composition.md) §3.2:** Dynamic $A_x$ is excluded from `View_agent`. Narrowing $A_x$ alone does not invalidate a computation snapshot when authority is not part of its observable input; however, every submitted Effect and authority-dependent operation MUST validate against **current** $A_x$ at `Commit` (never authorizing on stale authority).
 
-### S2. Registry Lifecycle Transitions: Re-Publication, Disabling, and Retirement
-- **Target gate:** D1.4 (Core Definition & Registry) / D2 (Normative operations)
-- **Direction noted:** Prefer `Published / Deprecated / Disabled / Retired` and separate definition registration from publication.
-- **Unresolved questions & competing options:**
-  - *Re-publication:* **(A) Monotonic deprecation** (`Deprecated` can never return to `Published`) vs. **(B) Reversible publication** (explicit `republish` permitted while content matches immutable history).
-  - *Re-enabling:* Whether `Disabled` can transition back to `Deprecated`/`Published` or is terminal prior to `Retired`.
-  - *Re-registration after `Retired`:* **(A) Permanently barred** even for identical content vs. **(B) Permitted only for identical content** (matching immutable history), while different content under the same key is always forbidden.
-  - *Effect of `Disabled` on frozen bindings:* Whether invoking a frozen binding to a `Disabled` definition produces `FailedToCreate` (accepted interaction settling `Failed`) or `Refused` (batch refusal).
+### S2. Registry Status Set and Transition Monotonicity — **RESOLVED AT GATE D1.4**
+- **Resolved in [`D1.4-registry.md`](D1.4-registry.md):**
+  - *S2a:* `RegStatus = Registered | Published | Deprecated | Retired` (registration and publication distinct; no `Disabled` state—emergency restriction/revocation belongs to Engine authority semantics).
+  - *S2b:* Strictly monotonic transitions (`Registered → Published → Deprecated → Retired`, plus `Registered → Retired`); `Deprecated` never returns to `Published`; `Retired` keys can never be re-registered even with identical content; identical re-registration of non-retired keys is idempotent without status change; different content under an allocated `DefKey` is always forbidden.
 
 ### S3. Rejection Precedence, Replay Recognition, Authentication, and Fencing
 - **Target gate:** D1.6 (Core Data, Policy & Runtime) / D2 (Normative operations)
@@ -39,7 +31,7 @@ These questions change what a user, agent, worker, host, or administrator can ob
 - **Unresolved questions & competing options:**
   - *S4a — Ended/archived execution records:* Explicit retention policy for queryable ended-execution archives (whether archived records remain in $\mathrm{Roots}(\Sigma)$ until explicit retention cleanup `G-ret-9`, or require explicit `Pins`).
   - *S4b — Receipts and object retention:* Governed by replay guarantees — if a receipt promises verbatim replay of a past reply payload carrying $\mathrm{Ref}(o)$, define whether receipts retain referenced objects until receipt expiry or whether replayed replies may point to GC'd objects.
-  - *S4c — Definition defaults & saved profiles:* Recommended for 0.0.2 to forbid `Ref(O)` ($\mathrm{Refs}(v) = \varnothing$) in definition defaults and saved profiles so `Registry` stays decoupled from `Objects`; otherwise include them in $\mathrm{Roots}(\Sigma)$.
+  - *S4c — Definition defaults & registered $S_p$ (**RESOLVED AT GATE D1.4 — Option A**):* Runtime `Ref(O)` is forbidden ($\mathrm{Refs}(v) = \varnothing$) in registered `ConfigContract.defaults` and registered $S_p$ (`D1.4-registry.md` §2), keeping Registry completely independent of runtime `Objects`. Concrete execution configuration and Context may contain `Ref(O)` subject to D1.1 retention and D1.2 authority. (Saved configuration profiles remain to be confirmed in D1.6.)
   - *S4d — Opaque objects vs. structured object graphs:* Recommended for minimality that objects store opaque immutable byte content (no automatic recursive tracking of inner `Ref(O)`); if structured object graphs are required, `Retained(Σ)` must close transitively over object contents.
 
 ### S5. Authorization and Outcome Scope for Settling Uncertain External Effects
@@ -57,13 +49,8 @@ These questions change what a user, agent, worker, host, or administrator can ob
   - *Logical vs. runtime-only limits:* Which policy limits affect logical operation admissibility (`FailedToCreate` in L3, e.g., live child execution limit) vs. scheduling/backpressure delays only (e.g., rate limits)?
   - *Mutable accounting state (budgets, quotas, counters):* **(A) Durable domain state** (persisted atomically with transactions so crash recovery preserves exact budget accounting) vs. **(B) Runtime/provider-tracked accounting** outside L3 domain invariants.
 
-### S7. Effect of `restrict` When Narrowed Authority Drops Below a Live Execution's Declared Requirements
-- **Target gate:** D1.5 (Core Linking, Environment & Authority) / D2 (Normative operations)
-- **Direction noted:** `restrict` narrows logical authority immediately and revokes incompatible logical grants, without claiming to stop external physical work automatically; reporting an existing result is distinct from initiating new work.
-- **Unresolved questions & competing options:**
-  - **(A) Forward-blocking only:** `restrict` succeeds; existing execution remains open (and may still report/settle existing work), while any new child spawn, grant, or unassigned dispatch requiring stripped capabilities fails (`FailedToCreate` / `Refused(forbidden)`).
-  - **(B) Immediate logical cancellation:** `restrict` transitions affected executions whose own requirements are no longer met into `Ending`/`Ended(Cancelled)` atomically.
-  - **(C) Conditional refusal:** `restrict` is refused (`conflict`) if it would violate a live execution's declared baseline requirements unless a forced flag/kill is issued.
+### S7. Effect of `restrict` Below a Live Execution's Declared Requirements — **RESOLVED AT GATE D1.5 (Option A)**
+- **Resolved in [`D1.5-composition.md`](D1.5-composition.md) §1.2:** `restrict` is permitted even when $A'_x$ drops below $x$'s own declared `requires`, without automatically terminating $x$ or refusing the restriction. Subsequent operations and new physical dispatches whose requirements are no longer met are blocked, while authorized settlement, cleanup, and result-reporting remain permitted. Already-dispatched physical work is not auto-stopped; explicit Scope Revocation remains distinct (`CancelAll ; Collect`).
 
 ### S8. `EngineHandle` Removal and Runtime-Only Worker Faults — **RESOLVED AT GATE D1.3**
 - **Resolved in [`D1.3-provider.md`](D1.3-provider.md):**
@@ -84,13 +71,11 @@ These questions change what a user, agent, worker, host, or administrator can ob
 - **Context (D0/D1.1 Amendment 1):** Because the Obligation-Driven Execution Calculus replaces `Principal`, `CreationRef`, `Life`/`Control`, and subtree mortality with root-reachability existence ($L = \mathrm{Reach}(\rho)$), strict v2.5 trace inclusion is no longer assumed.
 - **Unresolved question:** Exact list of historical v2.5 invariants and theorems to preserve/adapt (conservation, linearity, ownership, queue semantics, fencing, recovery) vs. superseded v2.5 guarantees explicitly retired or moved to Core Authority Scope / Provider contracts.
 
-### S11. `Definition`, `Interface`, `Implementation`, Versioning, and Composition Boundaries
-- **Target gate:** D1.4 (Core Definition & Registry) / D1.5 (Core Linking)
-- **Unresolved questions & competing options:**
-  - *Multi-implementation per interface:* Can multiple `Implementation`s satisfy the same `Interface` under distinct `DefKey`s, or under one `(Name, Version)`?
-  - *Versioning target:* Does `Version` in `DefKey = Name × Version` version the `Interface`, the `Implementation`, or the `(Interface, Implementation)` pair (i.e., whether changing implementation code alone requires a new `DefKey` version)?
-  - *Common vs. kind-specific `Interface`:* Exact fields shared by `Agent` and `Native` interfaces vs. kind-specific declarations (state graph `G_A`, declared business events, effect policy, worker requirements).
-  - *`Import` / `Slot` placement:* Whether `Import`s and `Slot`s are intrinsic to `Interface` identity or separate composition metadata, and the structural definition of `Compatible(I_provided, I_required)` (beyond hash equality).
+### S11. `Definition` Equality, Versioning, and `DepSpec` — **RESOLVED AT GATE D1.4**
+- **Resolved in [`D1.4-registry.md`](D1.4-registry.md):**
+  - *S11a (Option A):* Syntactic schema equality $=_{\mathrm{syn}}$ inside `Definition` content equality; semantic subtyping $\sqsubseteq$ for compatibility; explicit stable equality representation required on registered $S_p$ (never assuming decidable equality of arbitrary executable functions).
+  - *S11b:* Each `DefKey` identifies at most one immutable `Definition`; multiple `DefKey`s may share the same `Interface`.
+  - *S11c (Option A):* `DepSpec = CallContract × Cardinality` (no separate `Import`/`Slot` primitives; selection filtering/pinning/exclusion live in D1.5 `LinkSpec`; compatibility is not authority).
 
 ### S12. `KILL` Authorization on a `Dead` Target (`AF1`)
 - **Target gate:** D1.2 (Execution domains) / D2 (Normative operations)
@@ -123,6 +108,14 @@ These questions change what a user, agent, worker, host, or administrator can ob
   - *S17b:* Agent `Option(Proposal)` replaces Action ADT (`Transition → None` = Rest, `Handler → None` = Defer committing zero virtual admission/reflection/consumption/context changes).
   - *S17c:* Auth Provider hosts both authentication and User-proxy execution specifications (no separate User Provider); every User execution obeys identical invariants; API sessions remain independent of logical User execution lifetime.
   - *S17d:* Multi-effect transaction commits atomically with normative sequential Effect realization and per-boundary logical reachability closure (no externally observable intermediate tentative state; once unreachable at a boundary, an execution cannot issue/receive further Effects, confer authority, or be resurrected; inadmissible subsequent operations refuse the entire transaction atomically; deferred physical collection permitted only when proved equivalent in D2).
+
+### S18. Linking Ambiguity & Executable Subtyping Checker — **RESOLVED AT GATE D1.5**
+- **Resolved in [`D1.5-composition.md`](D1.5-composition.md) §2:**
+  - *S18a:* Reject ambiguous single-target dependency matches unless `LinkSpec` explicitly resolves the ambiguity (zero implicit tie-breaking by registry order, worker availability, or arbitrary version ordering).
+  - *S18b:* Approve a sound, potentially incomplete structural compatibility checker ($s \le_{\mathrm{check}} t \implies s \sqsubseteq t$) for 0.0.2; negative checker output is not proof of semantic incompatibility; checker soundness, checker completeness, and operational completeness remain distinct proof obligations.
+
+### S19. Minimal Dynamic Cross-Execution Access Relation (`G`) — **RESOLVED AT GATE D1.5**
+- **Resolved in [`D1.2-execution.md`](D1.2-execution.md) §1/§5 & [`D1.5-composition.md`](D1.5-composition.md) §1.2:** Single canonical revocable relation $G \subseteq_{\mathrm{fin}} X \times X \times \mathrm{AccessRight}$ inside D1.2 Engine state $\Sigma_X$ (no `GrantId`, `SendRef`, grant lifecycle, global binding registry, or grant provenance; interaction-derived rights remain derived, never duplicated in $G$; bounded by recipient ceiling & grantor authority; ineffective under revoked scopes or dead endpoints; pruned by `Collect`). Exact grant/revoke authorization rules defined in D2.
 
 ---
 
