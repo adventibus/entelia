@@ -85,27 +85,99 @@ theorem Authority.hasCaps_mono {a b : Authority} {req : List CapId}
 
 /-! ### 2. Frozen Bindings, Frozen Environment `F_x`, `ExecEnv`, Scopes & `InUse` (`D1.5` §2–§4) -/
 
-/-- Declarative LinkSpec `λ` (`D1.5` §2.1, Gate C decision L-1): parameterized selection constraints.
-    - `eligible dep k`: filtering / exclusion — `k` may be bound for dependency `dep`;
-    - `pinned dep k`: explicit selection — under single-target ambiguity (`S18a`) the bound target
-      MUST be the unique feasible candidate with `pinned dep k`.
-    Both predicates only ever NARROW the candidates admitted by compatibility, publication,
-    frozen child candidates and ceilings (`LinkRel` checks those independently): `λ` can never
-    bypass compatibility or authorization. -/
-structure LinkSpec where
-  eligible : DepName → DefKey → Prop
-  pinned   : DepName → DefKey → Prop
+/-! ### 2b. Configuration Resolution `merge` (`D1.5` §3.1, `G-cfg-1`–`G-cfg-3`, Gate C decision M-1)
 
-/-- Unconstrained LinkSpec: everything eligible, no explicit pin preference (an ambiguity stays unresolved). -/
-def LinkSpec.top : LinkSpec where
-  eligible := fun _ _ => True
-  pinned   := fun _ _ => True
+`cfg = defaults ⊕ profile ⊕ overrides`: top-level, key-wise, right-biased merge of `record` values.
+Nested field values are replaced, never merged recursively. A non-record right operand replaces the
+left operand; `none` is the identity. -/
 
-/-- Conjunctive composition of LinkSpecs (child propagation: the request's `λ_ov`, the binding's
-    `childLink` and the parent's frozen `childLink_x` all constrain the child's linking). -/
-def LinkSpec.meet (a b : LinkSpec) : LinkSpec where
-  eligible := fun d k => a.eligible d k ∧ b.eligible d k
-  pinned   := fun d k => a.pinned d k ∧ b.pinned d k
+/-- Field lookup in a record field list (first occurrence). -/
+def fieldGet : List (String × Value) → String → Option Value
+  | [], _ => none
+  | (k, v) :: fs, key => if k = key then some v else fieldGet fs key
+
+/-- Top-level key-wise right-biased record merge: keys of `a` keep their position and take `b`'s value
+    when `b` defines them; keys only in `b` are appended in `b`'s order. -/
+def mergeFields (a b : List (String × Value)) : List (String × Value) :=
+  a.map (fun kv => (kv.1, (fieldGet b kv.1).getD kv.2)) ++
+  b.filter (fun kv => (fieldGet a kv.1).isNone)
+
+def mergeVal : Value → Value → Value
+  | .record a, .record b => .record (mergeFields a b)
+  | _, b => b
+
+def mergeOpt : Option Value → Option Value → Option Value
+  | none, b => b
+  | some a, none => some a
+  | some a, some b => some (mergeVal a b)
+
+/-- Absent configuration is the empty record (Gate C, config validation): schema validation is never skipped. -/
+def cfgValue (cfg : Option Value) : Value := cfg.getD (.record [])
+
+/-- `c_resolved := merge(defaults, c_prof, c_ov)` (`D1.5` §3.1). -/
+def resolveCfg (defaults cProf cOv : Option Value) : Option Value :=
+  mergeOpt (mergeOpt defaults cProf) cOv
+
+/-- Declarative LinkSpec `λ` (`D1.5` §2.1, Gate C decision L-1): parameterized constraints over the COMPLETE
+    binding `(dep, target, cfgOverride, capLimit, childLink)`.
+    - `spec eligible pinned cfgFor capFor childFor`: for dependency `dep`, the target must be `eligible` and
+      `pinned` (explicit selection; `fun _ _ => True` = no pin), the binding's config override is `cfgFor dep`,
+      its ceiling limit is bounded by `capFor dep` when given, and its child propagation rule is `childFor dep`
+      (`none` = unconstrained);
+    - `both a b`: conjunction (meet) — used to combine a request's `λ_ov`, a binding's `childLink` and a parent's
+      frozen `childLink_x`;
+    - `top`: unconstrained.
+    `λ` only narrows what `LinkRel` admits by compatibility, publication, candidate pool and ceilings
+    independently: it can never bypass compatibility or authorization. -/
+inductive LinkSpec where
+  | spec (eligible : DepName → DefKey → Prop) (pinned : DepName → DefKey → Prop)
+         (cfgFor : DepName → Option Value) (capFor : DepName → Option Authority)
+         (childFor : DepName → Option LinkSpec)
+  | both (a b : LinkSpec)
+  | top
+
+namespace LinkSpec
+
+/-- Conjunctive composition (meet) of LinkSpecs. -/
+def meet (a b : LinkSpec) : LinkSpec := .both a b
+
+/-- Target filtering / exclusion. -/
+def Eligible : LinkSpec → DepName → DefKey → Prop
+  | .spec el _ _ _ _, d, k => el d k
+  | .both a b, d, k => a.Eligible d k ∧ b.Eligible d k
+  | .top, _, _ => True
+
+/-- Explicit selection (pins). -/
+def Pinned : LinkSpec → DepName → DefKey → Prop
+  | .spec _ pin _ _ _, d, k => pin d k
+  | .both a b, d, k => a.Pinned d k ∧ b.Pinned d k
+  | .top, _, _ => True
+
+/-- Ceiling-limit constraints: the binding's `capLimit` lies below every limit `λ` gives for `dep`. -/
+def CapOK : LinkSpec → DepName → Authority → Prop
+  | .spec _ _ _ cap _, d, a => ∀ lim, cap d = some lim → a.le lim
+  | .both l r, d, a => l.CapOK d a ∧ r.CapOK d a
+  | .top, _, _ => True
+
+/-- Some limit admitted by `λ` for `dep` can carry `requires` (used for candidate feasibility). -/
+def CapsFit : LinkSpec → DepName → List CapId → Prop
+  | .spec _ _ _ cap _, d, req => ∀ lim, cap d = some lim → lim.hasCaps req
+  | .both l r, d, req => l.CapsFit d req ∧ r.CapsFit d req
+  | .top, _, _ => True
+
+/-- Config override prescribed for `dep` (conjunction composes right-biased, `D1.5` §3.1 merge). -/
+def cfgOf : LinkSpec → DepName → Option Value
+  | .spec _ _ cf _ _, d => cf d
+  | .both a b, d => mergeOpt (a.cfgOf d) (b.cfgOf d)
+  | .top, _ => none
+
+/-- Child propagation rule prescribed for `dep`. -/
+def childOf : LinkSpec → DepName → LinkSpec
+  | .spec _ _ _ _ ch, d => (ch d).getD .top
+  | .both a b, d => .both (a.childOf d) (b.childOf d)
+  | .top, _ => .top
+
+end LinkSpec
 
 /-- First-class frozen creation binding (`D1.5` §2.1, `G-link-18`: distinct from dynamic `G`):
     `(dep, target, cfgOverride, capLimit, childLink)`. -/
@@ -115,6 +187,12 @@ structure FrozenBinding where
   capLimit  : Authority
   cfgOv     : Option Value
   childLink : LinkSpec
+
+/-- `b ⊨ λ` (`D1.5` §2.2 clause 3): the complete binding satisfies `λ` — target eligible and pinned,
+    `capLimit` within every prescribed limit, `cfgOverride` and `childLink` exactly as prescribed. -/
+def LinkSpec.Admits (lam : LinkSpec) (b : FrozenBinding) : Prop :=
+  lam.Eligible b.depName b.target ∧ lam.Pinned b.depName b.target ∧ lam.CapOK b.depName b.capLimit ∧
+  b.cfgOv = lam.cfgOf b.depName ∧ b.childLink = lam.childOf b.depName
 
 /-- Immutable execution creation metadata `F_x` (`D1.5` §3.1, `G-link-1`, `G-link-2`). -/
 structure FrozenEnv where
@@ -160,8 +238,9 @@ def ValidFrozenBindings {PM : ProviderModel Value} (r : Registry PM)
       (∀ bid, bid ∈ bids ↔ ∃ b, bs bid = some b ∧ b.depName = name) ∧
       card.satisfied bids.length)
 
-/-- Structural composition validity `ValidComp` (`D1.5` §5, `G-reg-9`, `G-reg-10`, `G-link-2`–`G-link-4`). -/
-structure ValidComp {PM : ProviderModel Value} (r : Registry PM)
+/-- Composition validity `ValidComp` (`D1.5` §5, `G-reg-9`, `G-reg-10`, `G-link-2`–`G-link-4`), parameterized by the
+    ceiling interpretation `RW` of dynamic access rights (`CoreAuthPolicy.rightWithin`, Gate C decision A-1). -/
+structure ValidComp {PM : ProviderModel Value} (RW : Authority → ExecId → AccessRight → Prop) (r : Registry PM)
     (σE : SigmaE Value PM) (env : EnvMap) (scopes : ScopeSet) : Prop where
   /-- `dom(ℰ) = L(Σ_X) \ {ρ}` (`G-link-2`). -/
   env_dom        : ∀ x, (env x).isSome ↔ (Live σE.x.ix x ∧ x ≠ root)
@@ -177,14 +256,18 @@ structure ValidComp {PM : ProviderModel Value} (r : Registry PM)
   /-- Every `childCandidate` in a live `F_x` is registered and non-retired (`G-reg-9`, `G-reg-16`). -/
   env_cands_live : ∀ x e k, env x = some e → e.frozen.childCandidates k →
     ∃ d st, r.history k = some d ∧ r.status k = some st ∧ st ≠ .retired
-  /-- Every frozen config value validates against `H(F_x.key).iface.config.schema` (`G-cfg-1`). -/
+  /-- Every frozen config (absent = empty record) validates against `H(F_x.key).iface.config.schema` (`G-cfg-1`). -/
   env_cfg_valid  : ∀ x e d, env x = some e → r.history e.frozen.key = some d →
-    ∀ v, e.frozen.cfg = some v → ValModels v d.iface.config.schema
+    ValModels (cfgValue e.frozen.cfg) d.iface.config.schema
+  /-- Authority confinement (`D1.5` §1.2, §5): every existing grant held by `x ∈ dom(ℰ)` lies within `x`'s
+      CURRENT ceiling (`ρ` has no finite ceiling). -/
+  grants_within  : ∀ x y rt, (x, y, rt) ∈ σE.x.grants → ∀ e, env x = some e → RW e.ceiling y rt
 
 /-- `G-reg-9` / `G-reg-16`: Under `ValidComp`, `InUse env k` implies `k ∈ dom(H)` and `Status(k) ≠ Retired`! -/
 theorem inUse_registered_not_retired {PM : ProviderModel Value} {r : Registry PM}
+    {RW : Authority → ExecId → AccessRight → Prop}
     {σE : SigmaE Value PM} {env : EnvMap} {scopes : ScopeSet}
-    (hc : ValidComp r σE env scopes) {k : DefKey} (hin : InUse env k) :
+    (hc : ValidComp RW r σE env scopes) {k : DefKey} (hin : InUse env k) :
     ∃ d st, r.history k = some d ∧ r.status k = some st ∧ st ≠ .retired := by
   rcases hin with ⟨x, e, hx, h1 | ⟨bid, b, hb, htk⟩ | hcand⟩
   · subst h1
@@ -195,36 +278,6 @@ theorem inUse_registered_not_retired {PM : ProviderModel Value} {r : Registry PM
     rcases (hc.env_bindings x e d hx hd).1 bid b hb with ⟨dt, st, hdt, hst, hne, _⟩
     exact ⟨dt, st, hdt, hst, hne⟩
   · exact hc.env_cands_live x e k hx hcand
-
-/-! ### 2b. Configuration Resolution `merge` (`D1.5` §3.1, `G-cfg-1`–`G-cfg-3`, Gate C decision M-1)
-
-`cfg = defaults ⊕ profile ⊕ overrides`: top-level, key-wise, right-biased merge of `record` values.
-Nested field values are replaced, never merged recursively. A non-record right operand replaces the
-left operand; `none` is the identity. -/
-
-/-- Field lookup in a record field list (first occurrence). -/
-def fieldGet : List (String × Value) → String → Option Value
-  | [], _ => none
-  | (k, v) :: fs, key => if k = key then some v else fieldGet fs key
-
-/-- Top-level key-wise right-biased record merge: keys of `a` keep their position and take `b`'s value
-    when `b` defines them; keys only in `b` are appended in `b`'s order. -/
-def mergeFields (a b : List (String × Value)) : List (String × Value) :=
-  a.map (fun kv => (kv.1, (fieldGet b kv.1).getD kv.2)) ++
-  b.filter (fun kv => (fieldGet a kv.1).isNone)
-
-def mergeVal : Value → Value → Value
-  | .record a, .record b => .record (mergeFields a b)
-  | _, b => b
-
-def mergeOpt : Option Value → Option Value → Option Value
-  | none, b => b
-  | some a, none => some a
-  | some a, some b => some (mergeVal a b)
-
-/-- `c_resolved := merge(defaults, c_prof, c_ov)` (`D1.5` §3.1). -/
-def resolveCfg (defaults cProf cOv : Option Value) : Option Value :=
-  mergeOpt (mergeOpt defaults cProf) cOv
 
 theorem refsFields_mem {o : ObjectId} : ∀ {fs : List (String × Value)},
     o ∈ Value.refsFields fs ↔ ∃ kv ∈ fs, o ∈ kv.2.refs
@@ -289,26 +342,30 @@ theorem resolveCfg_refs {dflt cProf cOv : Option Value} {v : Value} {o : ObjectI
 
 /-! ### 3. Relational `Link` & `BuildEnv` (`D1.5` §2 & §4, `S18a/b`, `G-link-5`, `G-link-9`, `G-link-10`) -/
 
-/-- A candidate `k` is *feasible* for dependency `(name, cc)` under `λ`, candidate pool and ceiling
-    (`D1.5` §2.2 clauses 1–3): in the pool, `Published`, `λ`-eligible, contract-compatible, and its
-    `requires` fit within the ceiling (so some `capLimit ⪯ ceil` can admit it). -/
+/-- A candidate `k` is *feasible* for dependency `(name, cc)` (`D1.5` §2.2 clauses 1–3 under `λ`): in the pool,
+    `Published`, eligible and pinned by `λ`, contract-compatible, and its `requires` fit within the ceiling and
+    every limit `λ` prescribes. -/
 def LinkFeasible {PM : ProviderModel Value} (r : Registry PM) (cands : DefKey → Prop)
     (lam : LinkSpec) (ceil : Authority) (name : DepName) (cc : CallContract) (k : DefKey) : Prop :=
-  cands k ∧ r.inCatalogue k ∧ lam.eligible name k ∧
-  ∃ dt, r.history k = some dt ∧ callContractCompatCheck dt.iface.call cc = true ∧ ceil.hasCaps dt.iface.requires
+  cands k ∧ r.inCatalogue k ∧ lam.Eligible name k ∧ lam.Pinned name k ∧
+  ∃ dt, r.history k = some dt ∧ callContractCompatCheck dt.iface.call cc = true ∧
+    ceil.hasCaps dt.iface.requires ∧ lam.CapsFit name dt.iface.requires
 
 /-- Relational `Link(R, d, C, λ, A_ceil, B)` (`D1.5` §2.2, `G-link-4`, `G-link-5`, `G-link-9`, `S18a`):
     1. every binding names a declared dependency and a `Published`, compatible candidate in `C`;
-    2. every binding satisfies `λ`, `b.capLimit ⪯ A_ceil`, `requires ⊆ b.capLimit.caps`;
+    2. every binding satisfies `b ⊨ λ`, `b.capLimit ⪯ A_ceil`, `requires ⊆ b.capLimit.caps`, and its config
+       override has valid references (`D2` §1.3);
     3. cardinality;
-    4. `S18a`: a single-target dependency (`max = some 1`) with two distinct feasible candidates is
-       linked only when `λ` explicitly pins exactly one feasible candidate, and the binding targets it
-       (no implicit tie-breaking). -/
-def LinkRel {PM : ProviderModel Value} (r : Registry PM) (cands : DefKey → Prop) (lam : LinkSpec)
+    4. `S18a`: a single-target dependency (`max = some 1`) with two distinct feasible candidates under `λ` is
+       REJECTED, independently of which bindings are produced (an optional dependency cannot escape by binding
+       nothing): only pins in `λ` that leave a unique feasible candidate resolve the ambiguity. -/
+def LinkRel {PM : ProviderModel Value} (r : Registry PM) (objs : ObjectId → Option Unit)
+    (cands : DefKey → Prop) (lam : LinkSpec)
     (ceil : Authority) (d : Definition PM) (bs : BindingId → Option FrozenBinding) : Prop :=
   (∀ bid b, bs bid = some b →
-    cands b.target ∧ r.inCatalogue b.target ∧ lam.eligible b.depName b.target ∧
+    cands b.target ∧ r.inCatalogue b.target ∧ lam.Admits b ∧
     b.capLimit.le ceil ∧
+    (∀ v, b.cfgOv = some v → ∀ o ∈ v.refs, (objs o).isSome) ∧
     ∃ dt, r.history b.target = some dt ∧
       b.capLimit.hasCaps dt.iface.requires ∧
       ∃ cc card, (b.depName, cc, card) ∈ d.iface.deps ∧ callContractCompatCheck dt.iface.call cc = true) ∧
@@ -318,19 +375,16 @@ def LinkRel {PM : ProviderModel Value} (r : Registry PM) (cands : DefKey → Pro
       (∀ bid, bid ∈ bids ↔ ∃ b, bs bid = some b ∧ b.depName = name) ∧
       card.satisfied bids.length) ∧
   (∀ name cc card, (name, cc, card) ∈ d.iface.deps → card.max = some 1 →
-    (∃ k₁ k₂, k₁ ≠ k₂ ∧ LinkFeasible r cands lam ceil name cc k₁ ∧ LinkFeasible r cands lam ceil name cc k₂) →
-    ∀ bid b, bs bid = some b → b.depName = name →
-      lam.pinned name b.target ∧
-      ∀ k, LinkFeasible r cands lam ceil name cc k → lam.pinned name k → k = b.target)
+    ¬ ∃ k₁ k₂, k₁ ≠ k₂ ∧ LinkFeasible r cands lam ceil name cc k₁ ∧ LinkFeasible r cands lam ceil name cc k₂)
 
 /-- Linking soundness (`G-link-5`, `G-link-3`): any `LinkRel` output is a valid `ValidFrozenBindings`! -/
 theorem linkRel_implies_validFrozenBindings {PM : ProviderModel Value} {r : Registry PM}
-    {cands : DefKey → Prop} {lam : LinkSpec} {ceil : Authority} {d : Definition PM}
-    {bs : BindingId → Option FrozenBinding}
-    (hl : LinkRel r cands lam ceil d bs) : ValidFrozenBindings r d bs := by
+    {objs : ObjectId → Option Unit} {cands : DefKey → Prop} {lam : LinkSpec} {ceil : Authority}
+    {d : Definition PM} {bs : BindingId → Option FrozenBinding}
+    (hl : LinkRel r objs cands lam ceil d bs) : ValidFrozenBindings r d bs := by
   refine ⟨?_, hl.2.1⟩
   intro bid b hb
-  rcases hl.1 bid b hb with ⟨_, hpub, _, _, dt, hdt, _, cc, card, hdep, hchk⟩
+  rcases hl.1 bid b hb with ⟨_, hpub, _, _, _, dt, hdt, _, cc, card, hdep, hchk⟩
   exact ⟨dt, .published, hdt, hpub, by decide, cc, card, hdep, callContractCompatCheck_sound hchk⟩
 
 /-- Relational `BuildEnv` (`D1.5` §4, `D2` §4.3–§4.5, `G-sec-1`, `G-sec-2`, `G-link-9`, `G-link-10`):
@@ -340,7 +394,7 @@ theorem linkRel_implies_validFrozenBindings {PM : ProviderModel Value} {r : Regi
     - profile `c_prof` and override `c_ov`, resolved as `cfg_y := merge(defaults, c_prof, c_ov)`,
     - `A_y := A_parent ∧ A_scope ∧ A_binding ∧ A_req` (guaranteed `A_y ⪯ A_parent`!),
     - `A_y.hasCaps d.iface.requires`,
-    - `Map(cfg_y) ⊨ schema`, `ValidRetainedRefs(cfg_y)`, pure `H.initCtx d cfg_y = some c0`,
+    - `Map(cfg_y) ⊨ schema` (absent = empty record), `ValidRetainedRefs(cfg_y)`, pure `H.initCtx d cfg_y = some c0`,
     - `B_y` linked by `Link(R, d, C_y, λ_y, A_y, B_y)`; `childLink_y := λ_y` frozen. -/
 structure BuildEnvRes {PM : ProviderModel Value} (H : CoreProviderHooks PM)
     (r : Registry PM) (objs : ObjectId → Option Unit)
@@ -351,10 +405,10 @@ structure BuildEnvRes {PM : ProviderModel Value} (H : CoreProviderHooks PM)
   def_exists  : ∃ d st, r.history k_y = some d ∧ r.status k_y = some st ∧ st ≠ .retired ∧
                   bChild.kind = d.impl.kind ∧ HEq bChild.spec d.impl.spec ∧
                   eChild.frozen.cfg = resolveCfg d.iface.config.defaults cProf cOv ∧
-                  (∀ v, eChild.frozen.cfg = some v → ValModels v d.iface.config.schema ∧
-                    ∀ o ∈ v.refs, (objs o).isSome) ∧
+                  ValModels (cfgValue eChild.frozen.cfg) d.iface.config.schema ∧
+                  (∀ v, eChild.frozen.cfg = some v → ∀ o ∈ v.refs, (objs o).isSome) ∧
                   (∃ c0, H.initCtx d eChild.frozen.cfg = some c0 ∧ HEq bChild.ctx c0) ∧
-                  LinkRel r cands lam eChild.ceiling d eChild.frozen.bindings ∧
+                  LinkRel r objs cands lam eChild.ceiling d eChild.frozen.bindings ∧
                   eChild.ceiling.hasCaps d.iface.requires
   key_eq      : eChild.frozen.key = k_y
   scope_eq    : eChild.frozen.scope = scope

@@ -117,10 +117,11 @@ structure ValidProto {PM : ProviderModel Value} {C : Type}
 
 /-- Complete non-circular state validity `ValidFull(Σ_full)` (`D1.2` §9, `D1.4` §4, `D1.5` §5, `D1.6` §1–§4). -/
 structure ValidFull {PM : ProviderModel Value} {C : Type} (H : CoreProviderHooks PM)
-    (σ : SigmaFull PM C) : Prop where
+    (RW : Authority → ExecId → AccessRight → Prop) (σ : SigmaFull PM C) : Prop where
   ve     : ValidE σ.dom.e
   vreg   : ValidRegistry H σ.dom.reg
-  vcomp  : ValidComp σ.dom.reg σ.dom.e σ.dom.env σ.dom.scopes
+  /-- Composition validity incl. authority confinement of existing grants under ceiling interpretation `RW`. -/
+  vcomp  : ValidComp RW σ.dom.reg σ.dom.e σ.dom.env σ.dom.scopes
   vdata  : ValidData H σ.dom.e σ.dom.env σ.dom.objs σ.dom.allocO σ.dom.pins σ.proto.receipts
   vproto : ValidProto σ
 
@@ -149,13 +150,13 @@ def SigmaFull.init {PM : ProviderModel Value} (C : Type) (kBoot : Binding Value 
     receipts  := fun _ => none
   }
 
-/-- **Full Genesis Validity Theorem**: `ValidFull H (SigmaFull.init C kBoot)` holds whenever
-    `kBoot` has a valid ref-free bootstrap context! -/
+/-- **Full Genesis Validity Theorem**: `ValidFull H RW (SigmaFull.init C kBoot)` holds whenever
+    `kBoot` has a valid ref-free bootstrap context (genesis has no grants, so confinement holds for every `RW`). -/
 theorem validFull_init {PM : ProviderModel Value} {C : Type} (H : CoreProviderHooks PM)
-    (kBoot : Binding Value PM)
+    (RW : Authority → ExecId → AccessRight → Prop) (kBoot : Binding Value PM)
     (hboot : PM.CtxValid kBoot.kind kBoot.spec kBoot.ctx)
     (hbootRefs : H.ctxRefs kBoot.kind kBoot.ctx = []) :
-    ValidFull H (SigmaFull.init C kBoot) where
+    ValidFull H RW (SigmaFull.init C kBoot) where
   ve    := validE_init kBoot hboot
   vreg  := validRegistry_init H
   vcomp := {
@@ -166,6 +167,7 @@ theorem validFull_init {PM : ProviderModel Value} {C : Type} (H : CoreProviderHo
     env_bindings   := fun _ _ _ h => by cases h
     env_cands_live := fun _ _ _ h => by cases h
     env_cfg_valid  := fun _ _ _ h => by cases h
+    grants_within  := fun _ _ _ h => by simp [SigmaFull.init, SigmaE.init, SigmaX.init] at h
   }
   vdata := {
     objs_sub_alloc := fun _ h => by simp [SigmaFull.init] at h
@@ -328,7 +330,7 @@ theorem rootsLive_collectFull_sub {PM : ProviderModel Value} {C : Type} (H : Cor
 /-- Pre-collection full validity: exact minimal premise for `collectFull_of_preCollect` so every
     Class E / Class I / `RevokeScope` operation proves `ValidFull (collectFull σ)` cleanly in one step. -/
 structure PreCollectValidFull {PM : ProviderModel Value} {C : Type} (H : CoreProviderHooks PM)
-    (σ : SigmaFull PM C) : Prop where
+    (RW : Authority → ExecId → AccessRight → Prop) (σ : SigmaFull PM C) : Prop where
   vePre          : PreCollectValidE σ.dom.e
   vreg           : ValidRegistry H σ.dom.reg
   env_dom_live   : ∀ x, Live σ.dom.e.x.ix x → ((σ.dom.env x).isSome ↔ x ≠ root)
@@ -343,7 +345,9 @@ structure PreCollectValidFull {PM : ProviderModel Value} {C : Type} (H : CorePro
     ∃ d st, σ.dom.reg.history k = some d ∧ σ.dom.reg.status k = some st ∧ st ≠ .retired
   env_cfg_valid  : ∀ x e d, Live σ.dom.e.x.ix x → σ.dom.env x = some e →
     σ.dom.reg.history e.frozen.key = some d →
-    ∀ v, e.frozen.cfg = some v → ValModels v d.iface.config.schema
+    ValModels (cfgValue e.frozen.cfg) d.iface.config.schema
+  grants_within  : ∀ x y rt, (x, y, rt) ∈ σ.dom.e.x.grants → Live σ.dom.e.x.ix x →
+    ∀ e, σ.dom.env x = some e → RW e.ceiling y rt
   vdata          : ValidData H σ.dom.e σ.dom.env σ.dom.objs σ.dom.allocO σ.dom.pins σ.proto.receipts
   sessions_auth  : ∀ a u, Live σ.dom.e.x.ix u → σ.proto.sessions a u →
     ∃ b, σ.dom.e.k u = some b ∧ b.kind = .auth
@@ -382,9 +386,9 @@ theorem collectX_ix_open_iff {V : Type} (σ : SigmaX V) (i : IxId) (l : Loc) (ob
 
 /-- `collectFull` establishes full `ValidFull` from `PreCollectValidFull`! -/
 theorem collectFull_of_preCollect {PM : ProviderModel Value} {C : Type}
-    {H : CoreProviderHooks PM} {σ : SigmaFull PM C}
-    (hp : PreCollectValidFull H σ) :
-    ValidFull H (collectFull σ) := by
+    {H : CoreProviderHooks PM} {RW : Authority → ExecId → AccessRight → Prop} {σ : SigmaFull PM C}
+    (hp : PreCollectValidFull H RW σ) :
+    ValidFull H RW (collectFull σ) := by
   have hL : ∀ x, Live (collectE σ.dom.e).x.ix x ↔ Live σ.dom.e.x.ix x :=
     live_collect_iff σ.dom.e.x
   refine {
@@ -422,11 +426,18 @@ theorem collectFull_of_preCollect {PM : ProviderModel Value} {C : Type}
         split at he
         · next hl => exact hp.env_cands_live x e k hl he hc
         · cases he
-      env_cfg_valid := fun x e d he hd v hcfg => by
+      env_cfg_valid := fun x e d he hd => by
         dsimp only [collectFull] at he
         split at he
-        · next hl => exact hp.env_cfg_valid x e d hl he hd v hcfg
+        · next hl => exact hp.env_cfg_valid x e d hl he hd
         · cases he
+      grants_within := fun x y rt hm e he => by
+        dsimp only [collectFull, collectE, collectX] at hm he
+        rcases List.mem_filter.mp hm with ⟨hm0, hlive⟩
+        have hlx : Live σ.dom.e.x.ix x := by
+          simp only [decide_eq_true_eq] at hlive; exact hlive.1
+        simp only [hlx, ↓reduceIte] at he
+        exact hp.grants_within x y rt hm0 hlx e he
     }
     vdata := {
       objs_sub_alloc := hp.vdata.objs_sub_alloc
@@ -531,8 +542,9 @@ theorem applyRevUpdate_rev_isSome {PM : ProviderModel Value} {C : Type}
     split <;> simp
 
 theorem applyRevUpdate_preserves_validFull {PM : ProviderModel Value} {C : Type}
-    {H : CoreProviderHooks PM} {σOld σNew : SigmaFull PM C} (hv : ValidFull H σNew) :
-    ValidFull H (applyRevUpdate σOld σNew) where
+    {H : CoreProviderHooks PM} {RW : Authority → ExecId → AccessRight → Prop}
+    {σOld σNew : SigmaFull PM C} (hv : ValidFull H RW σNew) :
+    ValidFull H RW (applyRevUpdate σOld σNew) where
   ve    := hv.ve
   vreg  := hv.vreg
   vcomp := hv.vcomp
@@ -573,13 +585,14 @@ theorem applyRevUpdate_unchanged_of_projE_eq {PM : ProviderModel Value} {C : Typ
 /-- Parameterized Core authorization contract instantiating D1.2 `Authorized(Σ, x, op)` using
     existing D1.5 ceilings `A_x`, active scopes, dynamic grants `G`, and bootstrap `ρ`.
     NEVER treats ceiling possession as an automatic target-specific grant (`D2` §1.3)! -/
-structure CoreAuthPolicy (PM : ProviderModel Value) (C : Type) where
-  /-- External/Provider access contract predicate for management & domain actions. -/
-  authorized : SigmaFull PM C → ExecId → String → Prop
+structure CoreAuthPolicy (PM : ProviderModel Value) (C : Type) (Op : Type) where
+  /-- Request-specific `Authorized(Σ, x, op)` (`D1.2` §5): decided on the ACTUAL typed operation with all of its
+      parameters (target execution, scope, key, object, …) — `Op` is instantiated with the existing `CoreOp`. -/
+  authorized : SigmaFull PM C → ExecId → Op → Prop
   /-- Bootstrap `ρ` is always authorized for system operations. -/
-  root_auth  : ∀ σ tag, authorized σ root tag
+  root_auth  : ∀ σ op, authorized σ root op
   /-- Every non-root execution `x ∈ dom(ℰ)` requires its scope to be active to hold authorization. -/
-  active_scope_req : ∀ σ x tag e, σ.dom.env x = some e → authorized σ x tag → σ.dom.scopes e.frozen.scope
+  active_scope_req : ∀ σ x op e, σ.dom.env x = some e → authorized σ x op → σ.dom.scopes e.frozen.scope
   /-- `AccessObject(x, o, mode)` requires `A_x.data o mode` when `x ∈ dom(ℰ)`. -/
   accessObj_auth : SigmaFull PM C → ExecId → ObjectId → DataMode → Prop
   accessObj_within_ceiling : ∀ σ x o m e, σ.dom.env x = some e →
@@ -603,9 +616,11 @@ structure CoreAuthPolicy (PM : ProviderModel Value) (C : Type) where
   /-- Every non-root recipient `x_rec` of `GrantAccess` must stay within its active scope. -/
   delegate_rec_scope : ∀ σ xg xr y r er, σ.dom.env xr = some er →
     delegate_auth σ xg xr y r → σ.dom.scopes er.frozen.scope
-  /-- Non-amplification (`D2` §5.3, `D1.2` §5.3): a grantor other than `ρ` can only delegate a right it
-      itself holds as a grant on `y` within its own current ceiling — mere ceiling possession is insufficient. -/
+  /-- Non-amplification (`D2` §5.3, `D1.2` §5.3): a grantor delegates only authority it owns or holds —
+      `ρ`; the target `y` itself granting access to its own Provider-owned service; or a right the grantor holds as
+      a grant on `y` within its own current ceiling. Mere ceiling possession is insufficient. -/
   delegate_nonamp : ∀ σ xg xr y r, delegate_auth σ xg xr y r →
-    xg = root ∨ ((xg, y, r) ∈ σ.dom.e.x.grants ∧ ∀ eg, σ.dom.env xg = some eg → rightWithin eg.ceiling y r)
+    xg = root ∨ xg = y ∨
+    ((xg, y, r) ∈ σ.dom.e.x.grants ∧ ∀ eg, σ.dom.env xg = some eg → rightWithin eg.ceiling y r)
 
 end Entelia.Core
