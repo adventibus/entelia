@@ -1,91 +1,64 @@
 # Decisions — Endpoint Resource Algebra
 
-Status: **CANDIDATE — PHASE D, revision 3**. Part A: choices this candidate makes, for designer confirmation. Part B: open decisions with competing outcomes or counterexamples; the candidate is written so each can be settled without restructuring it. Part C: earlier items now closed.
+Status: **CANDIDATE — PHASE D, revision 4**. Part A: choices, with the designer's review of revision 3 applied. Part B: decisions still open. Part C: closed items. Part D: the main remaining work.
 
 ---
 
-## Part A — Choices made (confirm or revise)
+## Part A — Choices
 
-| # | Choice | Alternative | Why |
-|---|---|---|---|
-| A-1 | $\Sigma_{\mathrm{execution}} = (X, \mathrm{loc}, Q, C, A)$; pipes, order, Effect facts and liveness derived | store order or Effect states | designer note; nothing derivable is stored |
-| A-2 | `NF` once at the end of each commit; inside a commit redexes are **inert** (no `Send` or move on a co-located pair) | `NF` after each operation | follows $\mathrm{Commit}(a) \to \mathrm{NF}(\llbracket a \rrbracket \Sigma)$; inertness stops a returned ref from being reused in the same commit (T19.2) |
-| A-3 | creation order: place $e^-$, then $e^+$, then issue and place the root pair, then the first event | issue both pairs first | with pair uniqueness, the root pair can only be placed after $e^+$ left $\rho$ |
-| A-4 | one event kind `Data(m, s, v)` | separate kinds | requests, responses and signals are payloads |
-| A-5 | Handler: `Handle(r, m, c')` removes exactly one head; Transition: `Step(c', ā)` removes nothing | Transition consumes responses | designer note (Handler receives, Transition sends) |
-| A-6 | handover reach is $\mathrm{Conn}(x, y) :\iff x \mathrel{R} y$ | either direction; authorization only | possession is the only reach (also gives the forest property, T6) |
-| A-7 | root rule: $\rho$ never moves a committed root `EffectRef`; the root `EventRef` only returns to $\rho$, and only as the last ref (`O-5`) | — | keeps root connectivity an invariant |
-| A-8 | `Kill` = forced return of every ref of $y$; no cascade | cascade to executors left idle | executors live on their root connection; see `O-6` |
-| A-9 | `Collect` discards events still queued | keep until handled | an executor collected after voluntary exit chose to leave them; after `Kill` they are lost |
-| A-10 | refusal mapping of D2 §1.2 (unknown/dead/unconnected all `forbidden`) | distinct reasons | no existence leak |
-| A-11 | forced return is not blocked by `Delivery` | block | `Kill` must always succeed; $\Omega$ is unmanaged |
-| A-12 | fresh handover is a composition, not an operation | `Forward(Fresh)` | pairs come only from `Create` |
+| # | Choice | Status |
+|---|---|---|
+| A-1 | $\Sigma_{\mathrm{execution}} = (X, \mathrm{loc}, Q, C, A)$; pipes, order, Effect facts and liveness derived | designer: agreed |
+| A-2 | $\Sigma' = \mathrm{NF}(\llbracket a \rrbracket \Sigma)$; normal form, acyclicity, uniqueness and root connectivity are conditions on $\Sigma'$ only; intermediate states are constrained only by each primitive's precondition. Revision 3's uniform inertness of co-located pairs is **removed** (it would have forbidden the first placement of an issued pair). Using a returned ref later in the same commit is excluded by ownership (commit locality, D1.2 §4.8), not by a special rule | designer: revised as directed |
+| A-3 | creation order: place $e^-$, then $e^+$, then issue and place the root pair, then the first event | designer: agreed |
+| A-4 | one event kind `Data(m, s, v)` | designer: agreed |
+| A-5 | Handler receives and computes internally (`Handle`); Transition acts externally (`Step`) | designer: agreed |
+| A-6 | handover reach $\mathrm{Conn}(x, y) :\iff x \mathrel{R} y \lor y \mathrel{R} x$; legality decided by the transfer judgement and the committed placement | designer: revised as directed (revision 3 restricted it to $x \mathrel{R} y$ without justification) |
+| A-7 | $\rho$ never moves a placed root `EffectRef`; a root `EventRef` moves only by return to $\rho$; root connectivity is a condition on the commit result ($P_x \ne \varnothing \implies \rho \mathrel{R} x$), so returns may come in any order | designer: agreed, last-ref condition judged on the result |
+| A-8 | `Kill` = forced return of every ref of $y$, no cascade | designer: agreed with this composition |
+| A-9 | `Collect` discards still-queued events; data never decides survival | designer: agreed |
+| A-10 | unknown, dead and unconnected targets all refuse `forbidden` | designer: agreed |
+| A-11 | forced return is not blocked by `Delivery`; logical termination and physical termination of work are distinct (D1.6 Δ3) | designer: agreed with that distinction |
+| A-12 | new pairs only with executor creation; fresh handover is a composition | designer: agreed |
 
 ## Part B — Open decisions
 
-### O-1 — Observing the end of communication
-**Case (T15.1, T17.3):** $B$ returns $c^-$ without a final datum, or $B$ is killed. $A$'s queue gets nothing; only $c^+$ leaves $A$'s view.
+### O-1 — Handler designation while already handling
+The Handler is always runnable (D1.3 §2), and while in $\mathrm{handling}(s_h, s)$ it updates the context without changing the return state. Open: may it designate further handler work at that point?
 | Option | Outcome |
 |---|---|
-| (a) the view is enough (current) | the Transition sees the ref gone; a Handler-only design cannot react; no cause is known (completion, cancellation, kill look alike) |
-| (b) `Join` appends an Engine event `Closed(m, cause)` to the survivor's queue | the Handler is told, with a cause; reintroduces an Engine-made event kind |
-| (c) only forced returns append such an event | normal completion stays data-only; kill is distinguishable |
+| (a) no: further events only update the context; the current Transitions react to it | no stack; one level of handler work |
+| (b) yes, nested: a stack of return states | arbitrary nesting; restoration is per level |
+| (c) yes, replacing $s_h$ but keeping the original return state $s$ | no stack; the newest handler work wins |
+The designer noted that a stack or nesting model is not yet shown to be necessary.
 
-### O-2 — Handler scheduling
-While the executor runs Transitions from a handler-designated state $s_h$, a new event arrives. (a) it waits until control returns to $s$ (no nesting); (b) Handlers nest (a stack of return states); (c) the Handler may always run, and designating a new $s_h$ replaces the current one.
+### O-2 — Result of a failed creation
+Settled: the failed placement is cleaned up explicitly (the Engine force-returns $e^-$ from $y$ to $\rho$), and $\mathrm{NF}$ then joins $e$ and collects $y$ (D2 Part 2). Open:
+- are $y$ and $e$ consumed (allocation history advanced) or is the whole commit refused with nothing allocated?
+- what the requester receives — a failure reply only (it never owned $e^+$), or something else?
 
-### O-3 — Restoration contract
-After `Handler` designates $s_h$, must the Transitions return to $s$? (a) required and checked (Transitions from $s_h$ must reach $s$ within a bound — a termination obligation); (b) a convention of the Definition, not enforced; (c) no restoration: $s_h$ simply becomes the new control state.
+### O-3 — Connecting different non-root trees
+If the forest conjecture holds (D1.2 Part III), operations never connect executors in different non-root trees; e.g. two executors created directly by $\rho$ can never communicate, and neither can their descendants. Pairs only with fresh executors stays settled; open is whether any operation should ever join two trees (it would need a rule beyond moving existing refs), or whether all cooperating executors must come from one tree.
 
-### O-4 — Transfer authorization and acceptance at commit
-**Case:** $\mathrm{Authorize}_{p_D}$ is computed by $D$'s Provider runtime before commit; $D$'s scope is revoked in between.
-| Option | Outcome |
-|---|---|
-| (a) the judgements are pure functions of $(A, R)$ evaluated by the Engine at commit (current text) | always current; Providers must supply deterministic predicates |
-| (b) the runtime returns a verdict with a witness (authorization version); commit checks the witness unchanged | asynchronous checks allowed; one more version per authorization |
-Also open: whether Definitions may declare acceptance conditions beyond contract compatibility (D1.4 Δ2), and whether a ref may move between executors of different user attributions.
-
-### O-5 — Returning the root connection while other refs remain
-**Case:** $B$ owns $c^-$ and $f_B^-$ and commits `Return(f_B⁻)` alone.
-| Option | Outcome |
-|---|---|
-| (a) refused unless it is the last ref (current) | root connectivity is an invariant |
-| (b) allowed and acts as self-kill: all other refs are force-returned | one operation to leave; obligations end without a final datum |
-| (c) allowed; $B$ lives disconnected from $\rho$ | drops root connectivity; signals can no longer reach $B$ |
-
-### O-6 — Executors that never give their refs back
-**Case (T15.2):** after `Kill(D)`, $F$ owns only $f_F^-$ and nothing will ever reach it except signals.
-| Option | Outcome |
-|---|---|
-| (a) only `Kill` by an authority (current) | orphans persist until someone kills them |
-| (b) $\rho$'s Bootstrap signals idle executors and kills on policy | policy outside the core semantics |
-| (c) an executor owning only its root connection and an empty queue is collected | no orphans; but every long-running executor waiting only for signals dies (the revision-2 bootstrap problem returns) |
-
-### O-7 — Failure during creation
-**Case (T19.3):** the requester's authorization or the child's acceptance rejects placing $e^+$ at the requester.
-| Option | Outcome |
-|---|---|
-| (a) the commit is refused; nothing allocated | simplest; failure is indistinguishable from any refusal |
-| (b) accepted: $e^-$ returns to $\rho$, $y$ collected, reply reports failure; identities consumed | the designer's earlier sketch; the requester learns only through the reply (it never owned $e^+$) |
-
-### O-8 — Reaching executors one did not create
-**Consequence of B-1/A-6:** pipes into an executor $S$ come only from $S$'s creation and from obligations handed along existing pipes; the non-root pipe graph stays a forest (T6). A long-lived service $S$ can therefore serve executors outside its creator's tree only if the creator hands them its single pipe.
-| Option | Outcome |
-|---|---|
-| (a) accept (current) | no shared services; order and uniqueness checks never fail |
-| (b) frozen environment links to existing executors, realized as a creation-like operation that issues a pair to an existing executor | shared services; violates "pairs only with fresh executors"; order/uniqueness checks become live |
-| (c) services as factories: each client creates its own child of the service Definition | no new rule; state sharing goes through objects or $\Omega$ |
+### O-4 — Distinguishing normal and forced endings
+Settled: ending is observed through the view; `Join` creates no event; information needed at the end is sent before returning. Open only **if** a requirement appears to tell completion, cancellation and `Kill` apart at the survivor; then an Engine-made notice would have to be added deliberately.
 
 ## Part C — Closed
 
-| Earlier item | Closed by |
+| Item | Closed by |
 |---|---|
-| rev 2 D-1 (executors created by $\rho$ die at birth) | termination is $P_x = \varnothing$; life on the root connection |
-| rev 2 D-2 (order lifetime) | $\prec = R^+$ over current pipes (designer recommendation) |
-| rev 2 D-3 (results discarded by implicit termination) | executors end only by returning refs or by `Kill` (A-9 remains) |
-| rev 2 D-4 (reach beyond Conn) | becomes `O-8` |
-| rev 2 D-5 (reunion with invented outcome) | no outcomes exist; `Return` only |
-| rev 2 D-6 (outcome in kill cascades) | no cascade; becomes `O-1`/`O-6` |
-| Issue vs Join distinction | `NF` at commit; creation places pairs before normalization; redexes inert |
-| completed-data space | none: `Join` leaves $Q$ untouched |
-| rev 1 O-1…O-7 | closed in revision 2 |
+| rev 3 O-1 (observing the end) | view change; no Engine event (D1.3 §1) |
+| rev 3 O-2 (Handler scheduling) | Handler always runnable, updates the context; Transition decides from it (D1.3 §2); nesting → O-1 |
+| rev 3 O-3 (restoration) | structural restoration as safety; no termination requirement (D1.3 §4) |
+| rev 3 O-4 (authorization at commit) | Provider runtime judgement $\Sigma \vdash_p$, valid for the commit; mechanism is implementation; cross-attribution moves per Provider contract (D1.5 Δ1) |
+| rev 3 O-5 (root return) | root connectivity on the commit result (D2 §3.4) |
+| rev 3 O-6 (orphans) | core provides `Kill`; selection is Bootstrap/Provider policy |
+| rev 3 O-7 (creation failure) | explicit cleanup then `NF`; remainder → O-2 |
+| rev 3 O-8 (shared services) | withdrawn: revision 3's conclusion was wrong. Moving existing refs lets one executor serve several requesters (T4.1). The forest is a structural conjecture only; its real consequence is O-3 |
+| rev 2 D-1…D-6, rev 1 O-1…O-7 | closed in revisions 2 and 3 |
+
+## Part D — Main remaining work
+
+1. **Transfer algebra:** both-direction handover, the Provider judgement, return, and their contracts stated precisely enough to prove commit locality and the forest conjecture.
+2. **Commit normalization:** separation of composition and normal form; termination and uniqueness of $\mathrm{NF}$ (D1.2 §4.7).
+3. **Handler–Transition composition:** a pure Handler with external action and control-state restoration expressed through the Transition (D1.3 §4, O-1).

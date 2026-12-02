@@ -1,6 +1,6 @@
 # Entelia Semantic Constitution (D0) — Endpoint Resource Algebra
 
-Status: **CANDIDATE — PHASE D, revision 3**  
+Status: **CANDIDATE — PHASE D, revision 4**  
 Supersedes on approval: [`../D1.0-constitution.md`](../D1.0-constitution.md).
 
 > **Creation is the Root's authority, a relationship is a placement of owned refs, communication is the exercise of ownership, and termination is giving the refs back.**
@@ -52,12 +52,12 @@ Per operation: creating a fresh executor +2 pairs (+1 when the requester is $\rh
 
 Like reduction in a functional language:
 $$\Sigma \xrightarrow{\mathrm{Commit}(a)} \mathrm{NF}(\llbracket a \rrbracket(\Sigma))$$
-$\llbracket a \rrbracket$ applies primitives in the operation's defined order; $\mathrm{NF}$ performs the reductions `Join` (of every co-located pair) and `Collect` (of every non-root executor owning nothing). That no reducible pair exists is a property of **committed** states, not of intermediate ones: $(e^+_\rho, e^-_\rho) \to (e^+_\rho, e^-_B) \to (e^+_A, e^-_B)$ is internal and violates nothing. No `Issued`/`Initialized` state is needed; operations are composed so that a freshly issued pair is placed before normalization. A commit is accepted wholly or refused wholly; there is no public working state or transaction life cycle.
+$\llbracket a \rrbracket$ applies primitives in the operation's defined order; $\mathrm{NF}$ performs the reductions `Join` (of every co-located pair) and `Collect` (of every non-root executor owning nothing). That no reducible pair exists — like acyclicity, uniqueness and root connectivity — is a property of **committed** states, not of intermediate ones; intermediate states are constrained only by each primitive's precondition: $(e^+_\rho, e^-_\rho) \to (e^+_\rho, e^-_B) \to (e^+_A, e^-_B)$ is internal and violates nothing. No `Issued`/`Initialized` state is needed; operations are composed so that a freshly issued pair is placed before normalization. A commit is accepted wholly or refused wholly; there is no public working state or transaction life cycle.
 
 ## 6. Transfer carries the semantics of relationships
 
 $$\frac{\mathrm{Owns}_\Sigma(x, e^\sigma) \qquad \Sigma \vdash e^\sigma : x \mapsto y}{\Sigma \xrightarrow{\mathrm{Transfer}(e^\sigma, x, y)} \Sigma'}$$
-The judgement holds when the relationship after the move is lawful: the new owner's authorization admits it, the counterpart's Provider accepts it, the pipe relation stays acyclic, and no second pipe between the same two executors arises. A committed root connection's `EffectRef` never moves. The same law governs initial placement and handover.
+The judgement $\Sigma \vdash_p \mathrm{Transfer}(e^\sigma, x, y)$ is the Provider runtime's verdict — the new owner's authorization admits holding the ref, the counterpart's Provider accepts the new partner — and must be valid for the commit. A handover goes along an existing pipe, in either direction. Acyclicity and pair uniqueness are conditions on the committed result, not on each step. A placed root `EffectRef` never moves. The same law governs initial placement and handover.
 
 ## 7. Structural laws of committed states
 
@@ -72,7 +72,7 @@ The judgement holds when the relationship after the move is lawful: the new owne
 
 Both refs communicate identically. Whatever the polarity, the sender's **Transition** sends and the receiver's **Handler** receives. Requests, responses and signals are payload distinctions; there is no separate signal channel.
 
-- **Handler** — a pure internal function $\mathrm{Handler}_s : C \times \mathrm{Event} \to C$: it updates the context and designates the control state from which the executor continues. It performs no external action.
+- **Handler** — a pure internal function $\mathrm{Handler}_s : \mathrm{View} \times \mathrm{Event} \to \mathrm{Context}$, runnable at any time: it updates the context and may designate handler work $s_h$, after which Transitions return to the original control state $s$ — return is a structural safety contract, its occurrence a liveness matter. It performs no external action.
 - **Transition** — $\mathrm{Transition}_s : \mathrm{View} \to \mathrm{Option}(\mathrm{Proposal})$: the only computation that asks the Engine for external operations (creation, `Send`, `Transfer`).
 
 Data delivered before a transfer stays with the former owner: in $\mathrm{Send}(v_1); \mathrm{Transfer}; \mathrm{Send}(v_2)$ the new owner receives only $v_2$. No migration, no drain; received data never confers a ref.
@@ -80,7 +80,7 @@ Data delivered before a transfer stays with the former owner: in $\mathrm{Send}(
 ## 9. Existence and termination
 
 $$x \ne \rho \land P_x = \varnothing \implies \mathrm{Collect}(x)$$
-An executor can live on its root connection alone; it ends by giving back every ref, the root `EventRef` included ($f^+_\rho + f^-_x \to f^+_\rho + f^-_\rho \to \varnothing$). An executor whose initial placement fails never receives a root connection and is collected by the same law. Executors that never give their refs back are ended only by forced return.
+An executor can live on its root connection alone; it ends by giving back every ref, the root `EventRef` included ($f^+_\rho + f^-_x \to f^+_\rho + f^-_\rho \to \varnothing$). An executor whose initial placement fails never receives a root connection and is collected by the same law. Executors that never give their refs back are ended only by forced return (`Kill`); which executors to end is policy of the Bootstrap or a Provider, not of the core semantics.
 
 ## 10. Authorization
 
@@ -94,7 +94,7 @@ $$\mathrm{Authorize}_p(A_x, R) \in \mathbb{B}.$$
 | Engine | state transformation according to valid verification results |
 | Executor | requests according to its own authorization |
 
-A verdict must hold at commit time; a Provider's approval never changes Engine state by itself. A User Effect is an ordinary Effect of the Auth Provider; the new executor's authorization determines which actual user it interacts with. No elevation, reverse pipe or root relay.
+For transfers the judgement is $\Sigma \vdash_p \mathrm{Transfer}(e^\sigma, x, y)$. A verdict must hold at commit time; a Provider's approval never changes Engine state by itself. Whether a ref may move between executors of different attributions is decided by the Provider's authorization contract. A User Effect is an ordinary Effect of the Auth Provider; the new executor's authorization determines which actual user it interacts with. No elevation, reverse pipe or root relay.
 
 ## 11. Fundamental laws
 

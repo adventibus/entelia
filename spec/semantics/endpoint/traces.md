@@ -1,6 +1,6 @@
 # Representative Complete State Traces — Endpoint Resource Algebra
 
-Status: **CANDIDATE — PHASE D, revision 3**. Every step follows from [`D1.2-execution.md`](D1.2-execution.md) Part II and [`D2-operations.md`](D2-operations.md); where an open decision changes the outcome, the trace shows each outcome.
+Status: **CANDIDATE — PHASE D, revision 4**. Every step follows from [`D1.2-execution.md`](D1.2-execution.md) Part II and [`D2-operations.md`](D2-operations.md); where an open decision changes the outcome, the trace shows each outcome.
 
 **Notation.** $e: a \to c$ means $\mathrm{loc}(e^+) = a$, $\mathrm{loc}(e^-) = c$. $Q_x(e^\pm) = [\ldots]$ lists a queue. $f_y$ is $\mathrm{rc}(y)$. `NF` is shown only when it changes something. Every commit's result is checked against $\mathrm{Valid}$ (normal form, acyclic $R$, pair uniqueness, root connectivity).
 
@@ -9,21 +9,21 @@ Status: **CANDIDATE — PHASE D, revision 3**. Every step follows from [`D1.2-ex
 ## Setup S — bootstrap
 Genesis: $X = \{\rho\}$, $N = \{\rho \mapsto 0\}$. $\rho$'s Bootstrap commits `Create(ρ, Main, v₀)`:
 1. `Create(ρ, init)`: $A := [0]$, $N(\rho) = 1$.
-2. `Issue(ρ)`: $f_A := (\rho, 1)$ at $\rho$ (inert); `Transfer(f_A⁻, ρ, A)`: $f_A: \rho \to A$.
+2. `Issue(ρ)`: $f_A := (\rho, 1)$, both refs at $\rho$ (an intermediate state, allowed); `Transfer(f_A⁻, ρ, A)`: $f_A: \rho \to A$.
 3. `Send(f_A⁺, v₀)` by $\rho$: $Q_A(f_A^-) = [\mathrm{Data}(1, \rho, v_0)]$.
 4. `NF`: no redex. $A$ lives on its root connection alone; it is a long-running system agent.
 
 ## T1 — Fresh creation with root connectivity
 $A$ commits `Step(c', [Create(A, "worker", b)])`; $N(A) = 0$.
 1. `Create`: $B := [0, 0]$; `Issue`: $c := (A, 1)$ at $\rho$; `Transfer(c⁻, ρ, B)`: $c: \rho \to B$.
-2. `Transfer(c⁺, ρ, A)`: judgement — $\mathrm{Authorize}_{p_A}(A_A, \mathrm{Hold}(c^+, B))$, $\mathrm{Accept}_{p_B}(A_B, \mathrm{Partner}(c^-, A))$ hold; $B$ is fresh, so acyclic and unique. $c: A \to B$.
+2. `Transfer(c⁺, ρ, A)`: $\Sigma \vdash_p \mathrm{Transfer}(c^+, \rho, A)$ holds ($A$ may hold it; $B$'s Provider accepts $A$). $c: A \to B$.
 3. `Issue`: $f_B := (A, 2)$; `Transfer(f_B⁻, ρ, B)`: $f_B: \rho \to B$ (unique: $c^+$ already left $\rho$).
 4. `Send(c⁺, b)` by $A$: $Q_B(c^-) = [\mathrm{Data}(2, A, b)]$.
 5. `NF`: nothing. Reply `{exec: B, pipe: c}`. $R = \{\rho A, \rho B, AB\}$, so $\rho \prec A \prec B$. Pairs +2.
 
 ## T2 — Bidirectional communication
 From T1.
-1. $B$ commits `Handle(c⁻, 2, c_B')`: its Handler takes $b$ into its context and designates control state $s_h$.
+1. $B$ commits `Handle(c⁻, 2, c_B')`: its Handler takes $b$ into its context and designates handler work: control state $\mathrm{handling}(s_h, s)$.
 2. $B$'s Transition (from $s_h$) commits `Step(·, [Send(c⁻, "50%")])`: $Q_A(c^+) = [\mathrm{Data}(3, B, \text{"50\%"})]$.
 3. $A$: `Handle(c⁺, 3, ·)`, then `Step(·, [Send(c⁺, "fast")])`: $Q_B(c^-) = [\mathrm{Data}(4, A, \text{"fast"})]$.
 One pipe carried data both ways with the same rule; no reverse pipe; no ref moved.
@@ -35,20 +35,22 @@ $\rho$ commits `Step(·, [Send(f_B⁺, Pause)])` with $\mathrm{Pause} \models \m
 
 ## T4 — Transfer of either ref
 From T1. $B$ creates $D$: $d: B \to D$, $f_D: \rho \to D$.
-1. **`EventRef`.** $B$ commits `Transfer(B, c⁻, D)`: $\mathrm{Conn}(B, D)$ by $d$; no `Delivery`; judgement: $R' = \{\ldots, AD, BD\}$ acyclic; no other $A \to D$ pipe; $\mathrm{Authorize}_{p_D}(A_D, \mathrm{Hold}(c^-, A))$; $\mathrm{Accept}_{p_A}(A_A, \mathrm{Partner}(c^+, D))$ with $\mathrm{in}(B) \le \mathrm{in}(D)$, $\mathrm{out}(D) \le \mathrm{out}(B)$. Now $c: A \to D$. Anything still in $Q_B(c^-)$ stays with $B$.
+1. **`EventRef`.** $B$ commits `Transfer(B, c⁻, D)`: $\mathrm{Conn}(B, D)$ by $d$; no `Delivery`; $\Sigma \vdash_p \mathrm{Transfer}(c^-, B, D)$ ($D$ may hold it; $A$'s side accepts $D$, with $\mathrm{in}(B) \le \mathrm{in}(D)$, $\mathrm{out}(D) \le \mathrm{out}(B)$). Now $c: A \to D$; the committed result $R = \{\ldots, AD, BD\}$ is acyclic and unique. **$D$ now serves two requesters ($A$ through $c$, $B$ through $d$) without any new pair** — a shared service. Anything still in $Q_B(c^-)$ stays with $B$.
 2. **`EffectRef`.** $A$ also created $E$ ($g: A \to E$). $A$ commits `Transfer(A, c⁺, E)`: $\mathrm{Conn}(A, E)$ by $g$; $R'$ gains $ED$, loses $AD$; acyclic, unique → $c: E \to D$.
 
 ## T5 — Transfer between incomparable executors
 Before T4.2, $E$ and $D$ are incomparable ($E$ is not reachable from $D$ nor $D$ from $E$). After it, $E \mathrel{R} D$, so $E \prec D$ — derived, nothing stored. When $c$ is later returned and joined, the edge disappears and $E$, $D$ are incomparable again (the order keeps no memory).
 
-## T6 — Cycles and the forest property
-Consider any non-root executors. **Observation (to be proven in Phase E, not claimed):** the non-root pipe graph is always an undirected forest — creation adds a leaf; a handover of $e^-$ from $x$ to $y$ with $x \mathrel{R} y$ replaces edge $\{a, x\}$ by $\{a, y\}$ while $\{x, y\}$ remains; a handover of $e^+$ from $x$ to $y$ replaces $\{x, c\}$ by $\{y, c\}$ while $\{x, y\}$ remains; return and kill only remove edges. A forest has neither cycles nor parallel edges, so the cycle and uniqueness conditions of the transfer judgement **cannot fail under the current reach rule**. What they would exclude if reach were wider (`O-8`): with $A \to B$ and $B \to D$, any move giving $D \mathrel{R} A$ would close $A \to B \to D \to A$ and is refused `invalid`; under the current rule $D$ can never obtain a ref connecting it to $A$ that way.
+## T6 — Cycles, uniqueness and the forest conjecture
+1. **What is checked.** Acyclicity and pair uniqueness are conditions on the committed result. Example of a refused result if it were reachable: $A \to B$, $B \to D$ and a move giving $D \mathrel{R} A$ would close $A \to B \to D \to A$ → commit refused `invalid`.
+2. **Conjecture (Phase E, not claimed).** The non-root pipe graph, taken undirected, stays a forest: creation adds a leaf; moving the ref of pipe $\{a, x\}$ from $x$ to $y$ along an existing edge $\{x, y\}$ (either direction, $\mathrm{Conn}$) replaces $\{a, x\}$ by $\{a, y\}$ inside the same tree; return and `Kill` only remove edges. If it holds, no reachable commit violates acyclicity or uniqueness.
+3. **What it does not mean.** It does not bound an executor's requesters (T4.1: $D$ has two) and does not forbid shared services. It does mean that executors in **different** non-root trees — e.g. two executors created directly by $\rho$ — are never connected by current operations (`O-3`).
 
 ## T7 — Reunion and Join
 State: $c: E \to D$.
 1. **Completion.** $D$ commits `Step(·, [Send(c⁻, w), Return(c⁻)])`: $Q_E(c^+) \mathrel{+\!+}= [\mathrm{Data}(m, D, w)]$; $c^-$ moves to $E$ → redex → `NF`: `Join(c)`. $Q_E(c^+) = [\ldots, \mathrm{Data}(m, D, w)]$ **remains**; $E$'s view no longer contains $c^+$.
 2. **Cancellation.** Instead, $E$ commits `Return(E, c⁺)`: $c^+$ moves to $D$ → `Join`. $D$'s view loses $c^-$; events in $Q_D(c^-)$ stay for its Handler.
-3. After the join neither side can send through $c$ (no ref): inert data only.
+3. After the join neither side can send through $c$ (no ref); queued events are data only.
 
 ## T8 — Creator termination after transfer
 After T4.1: $P_B = \{d^+, f_B^-\}$. $B$ has nothing left to do for $A$.
@@ -61,7 +63,7 @@ $B$ owns $c^-$ ($A \to B$) and $f_B^-$; its context is large. One commit:
 1. `Create`: $B' := \mathrm{child}$, $g: B \to B'$, $f_{B'}: \rho \to B'$, $Q_{B'}(g^-) = [\mathrm{Data}(v_{compact})]$.
 2. `Transfer(c⁻, B, B')`: Conn by $g$; $A \to B'$ is new; acyclic, unique; contract checks.
 3. `Return(g⁺)`: $g^+$ to $B'$ → redex; `Return(f_B⁻)`: last ref → redex.
-4. `NF`: `Join(g)`, `Join(f_B)`, `Collect(B)`. $B'$ keeps $Q_{B'}(g^-)$ with $v_{compact}$ and owns $c^-$, $f_{B'}^-$. $A$ notices nothing; data $A$ sent before step 2 stays in $Q_B(c^-)$ and is discarded with $B$ (choice A-9).
+4. `NF`: `Join(g)`, `Join(f_B)`, `Collect(B)`. The order of the two returns does not matter: root connectivity is judged on the result, where $B$ is gone. $B'$ keeps $Q_{B'}(g^-)$ with $v_{compact}$ and owns $c^-$, $f_{B'}^-$. $A$ notices nothing; data $A$ sent before step 2 stays in $Q_B(c^-)$ and is discarded with $B$ (choice A-9).
 
 ## T10 — User Effect via an Auth-Provider Definition
 1. System Auth executor $S$ (created like $A$) verifies credentials in $\Omega$ and commits `Authenticate(S, a)`: $\mathrm{Sessions} = \{a\}$.
@@ -93,8 +95,8 @@ $c: A \to B$, $Q_B(c^-) = [\mathrm{Data}(b), \mathrm{Data}(v_1)]$.
 
 ## T15 — Kill, cancellation, scope revocation
 State: $c: A \to D$, $d: B \to D$, $h: D \to F$, roots for all.
-1. `Kill(ρ, D)`: forced returns of $c^-$ (to $A$), $d^-$ (to $B$), $h^+$ (to $F$), $f_D^-$ (to $\rho$) → four joins, `Collect(D)`. $A$, $B$ see their `EffectRef`s disappear (`O-1`: no event says why); $F$ sees $h^-$ disappear.
-2. **Orphan.** $F$ still owns $f_F^-$ and lives, idle, until it returns $f_F^-$ itself or is killed (`O-6`).
+1. `Kill(ρ, D)`: forced returns of $c^-$ (to $A$), $d^-$ (to $B$), $h^+$ (to $F$), $f_D^-$ (to $\rho$) → four joins, `Collect(D)`. $A$, $B$ see their `EffectRef`s disappear (observed through the view; no event says why — see `O-4`); $F$ sees $h^-$ disappear.
+2. **Orphan.** $F$ still owns $f_F^-$ and lives, idle, until it returns $f_F^-$ itself or is killed. The core provides `Kill`; whether to kill idle executors is Bootstrap or Provider policy.
 3. `RevokeScope(x, s)`: as step 1 for every live executor of scope $s$, in one commit.
 4. If $\mathrm{Delivery}(d) = \mathrm{Dispatched}$, the forced return is not blocked; the entry is removed.
 
@@ -111,7 +113,7 @@ A root connection is an ordinary pair; $\rho$ needs none, so creation never recu
 ## T17 — Delayed handling of data after the pipe is gone
 1. $c: A \to B$; $B$ completes (T14.1). $Q_A(c^+) = [\mathrm{Data}(\mathit{result})]$; $c^+ \notin P_A$.
 2. $A$'s Transition sees $c^+$ gone from its view; the result is still queued.
-3. $A$ handles it whenever its Handler is scheduled; nothing expires. A completion without final datum leaves only the view change (`O-1`).
+3. $A$ handles it whenever its Handler is scheduled; nothing expires. A completion without final datum leaves only the view change; no event is created.
 
 ## T18 — Crash, uncertainty, replay
 $D$ is an Effect-Provider executor with $\mathrm{Delivery}(d) = \mathrm{Dispatched}(D, w, ep)$.
@@ -122,8 +124,9 @@ $D$ is an Effect-Provider executor with $\mathrm{Delivery}(d) = \mathrm{Dispatch
 
 ## T19 — Atomic refusal
 1. $A$ commits `Step(c', [Create(A, "w", b), Transfer(A, c⁺, Z)])` with no $\mathrm{Conn}(A, Z)$: the second operation is undefined → whole commit refused: $N(A)$, $X$, $\mathrm{loc}$, $Q$, $C_A$ and `rev` unchanged; no identity consumed.
-2. **Inert redex.** $D$ commits `[Return(c⁻), Send(c⁻, v)]`: after the return, $c$ is a redex; `Send` on it is undefined → refused.
-3. **Creation failure** (`O-7`): if $\mathrm{Accept}_{p_y}$ rejects $A$ as partner, (a) the commit is refused with nothing allocated, or (b) it is accepted: $e^-$ returns to $\rho$, `NF` joins $e$ and collects $y$; the reply reports failure; $N(A)$ advanced by 2.
+2. **Locality.** $D$ commits `[Return(c⁻), Send(c⁻, v)]`: after the return $D$ no longer owns $c^-$, so `Send` is undefined → refused. No special rule about co-located pairs is involved.
+3. **Root connectivity on the result.** $B$ owning $c^-$ and $f_B^-$ commits `[Return(f_B⁻)]` → the result has $B$ live without root connection → refused `invalid`. `[Return(f_B⁻), Return(c⁻)]` → accepted; $B$ is collected.
+4. **Creation failure.** The judgement for placing $e^+$ at $A$ is negative: the Engine force-returns $e^-$ from $y$ to $\rho$; no root connection is placed; `NF` joins $e$ at $\rho$ and collects $y$. Whether $y$ and $e$ stay allocated and what $A$ receives is open (`O-2`).
 
 ---
 
@@ -135,13 +138,13 @@ $D$ is an Effect-Provider executor with $\mathrm{Delivery}(d) = \mathrm{Dispatch
 ### N2 — Duplicate refs and pipes
 1. `[Transfer(B, c⁻, D), Transfer(B, c⁻, E)]`: after the first, $B$ does not own $c^-$ → refused. $\mathrm{loc}$ is a function: no state holds a ref twice.
 2. $D$ owning `enc(c)` in data commits `Send(c⁺, v)` → `invalid` (not owned).
-3. A second pipe between the same executors cannot be issued (pairs come only with fresh executors) and, by the forest observation (T6), cannot arise by transfer.
+3. A second pipe between the same executors cannot be issued (pairs come only with fresh executors) and, by the forest conjecture (T6), is not expected to arise by transfer; a result with one is refused regardless.
 
 ### N3 — Invalid transfers
-Moving a root `EventRef` to anyone but $\rho$ → `invalid`; returning it while other refs remain → `invalid` (`O-5`); $\rho$ moving a root `EffectRef` → `invalid`; handing over a dispatched obligation → `conflict`; contract violation → `forbidden` (acceptance); moving an inert ref → `invalid`.
+Moving a root `EventRef` to anyone but $\rho$ → `invalid`; leaving a live executor without root connection in the result → `invalid`; $\rho$ moving a root `EffectRef` → `invalid`; handing over a dispatched obligation → `conflict`; contract violation → `forbidden` (judgement); moving a ref not owned → `invalid`.
 
 ### N4 — Cyclic management
-Unreachable under the current reach rule (T6). The judgement still rejects any move whose $R'$ has a cycle, so the property does not depend on the forest observation.
+Conjectured unreachable (T6). A commit whose result has a cycle is refused regardless, so acyclicity does not depend on the conjecture.
 
 ### N5 — Stale submissions
 1. $B$ evaluates at $\mathrm{rev}(B) = 7$; a ref arrives at $B$ (view change) → $\mathrm{rev}(B) = 8$; the `Step` with `snapRev = 7` → `stale`.

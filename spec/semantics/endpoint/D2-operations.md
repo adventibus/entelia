@@ -1,6 +1,6 @@
 # D2 — Operational Semantics — Endpoint Resource Algebra
 
-Status: **CANDIDATE — PHASE D, revision 3**  
+Status: **CANDIDATE — PHASE D, revision 4**  
 Supersedes on approval: [`../D2-operations.md`](../D2-operations.md). Depends on the primitives of [`D1.2-execution.md`](D1.2-execution.md) Part II and the D1.3–D1.6 deltas.
 
 ---
@@ -9,19 +9,19 @@ Supersedes on approval: [`../D2-operations.md`](../D2-operations.md). Depends on
 
 ### 1.1 Operations and commit
 
-An **operation** $a$ is a fixed composition of primitives; $\llbracket a \rrbracket_x : \Sigma \rightharpoonup \Sigma$ (with a reply value) is defined exactly when its legality holds and each primitive in it is defined. A proposal $p = (c', a_1, \ldots, a_n)$ (a Transition `Step`, D1.3 §4) or a single external or management request ($n = 1$) commits as
+An **operation** $a$ is a fixed composition of primitives; $\llbracket a \rrbracket_x : \Sigma \rightharpoonup \Sigma$ (with a reply value) is defined exactly when its legality holds and each primitive in it is defined. A proposal $p = (c', a_1, \ldots, a_n)$ (a Transition `Step`, D1.3 §5) or a single external or management request ($n = 1$) commits as
 
-$$\Sigma \xrightarrow{\mathrm{Commit}(x, p)} \mathrm{NF}\big(\llbracket a_n \rrbracket_x \circ \cdots \circ \llbracket a_1 \rrbracket_x (\Sigma_c)\big)$$
+$$\Sigma \xrightarrow{\mathrm{Commit}(x, p)} \Sigma' := \mathrm{NF}\big(\llbracket a_n \rrbracket_x \circ \cdots \circ \llbracket a_1 \rrbracket_x (\Sigma_c)\big)$$
 
-where $\Sigma_c$ is $\Sigma$ with $C_x := c'$ after fencing, snapshot and `G_A` checks. If every $\llbracket a_i \rrbracket$ is defined and the result of $\mathrm{NF}$ satisfies $\mathrm{Valid}$, the commit is **accepted** (`rev` updated once, receipt recorded); otherwise it is **refused** and the state is exactly $\Sigma$. A `Handle` commit removes one event and installs a context; it contains no operation.
+where $\Sigma_c$ is $\Sigma$ with $C_x := c'$ after fencing, snapshot, control-state (D1.3 §4) and `G_A` checks. The commit is **accepted** iff every $\llbracket a_i \rrbracket$ is defined and $\Sigma'$ satisfies $\mathrm{Valid}$ (D1.2 §3: normal form, acyclicity, uniqueness, root connectivity, initialization); then `rev` is updated once and the receipt recorded. Otherwise it is **refused** and the state is exactly $\Sigma$. A `Handle` commit removes one event and installs a context; it contains no operation.
 
-Normalization happens **once, at the end of the commit**. Inside the commit, redexes are inert: a ref returned by $a_i$ cannot be sent through or moved by $a_{i+1}$, and an executor that has given everything back is still present but owns nothing to act with.
+Conditions on normal form, order, uniqueness and root connectivity are judged **on $\Sigma'$ only**. Intermediate states are constrained only by each primitive's own precondition; operations need no uniform restriction on co-located pairs (commit locality, D1.2 §4.8).
 
 ### 1.2 Relations (structure unchanged)
 
-`AuthOK` (worker authentication, external ingress D1.6 Δ1, Engine-internal), receipt lookup, fencing, **`Legal`** (per operation, defined directly below), **`Admissible`** (unauthenticated / replay / fresh-legal / fresh-illegal with staged refusal reason) and **`Step`** (= `Commit` plus receipt recording) keep the approved D2 §1.0–§1.2 shape and proof obligations (totality, soundness, completeness, refusal integrity, preservation).
+`AuthOK` (worker authentication, external ingress D1.6 Δ1, Engine-internal), receipt lookup, fencing, **`Legal`** (per operation, below), **`Admissible`** (unauthenticated / replay / fresh-legal / fresh-illegal with staged refusal reason) and **`Step`** (= `Commit` plus receipt recording) keep the approved D2 §1.0–§1.2 shape and proof obligations (totality, soundness, completeness, refusal integrity, preservation).
 
-**Refusal reasons:** a target that is unknown, dead or not reachable by $\mathrm{Conn}$ → `forbidden` (identical in all three cases: no existence leak); a negative authorization or acceptance verdict → `forbidden`; a cyclic or duplicate placement, a moved root connection, a self-transfer, a ref not owned or inert → `invalid`; handover of a dispatched obligation → `conflict`; snapshot or fence mismatch → `stale`.
+**Refusal reasons:** a target that is unknown, dead or not connected → `forbidden` (identical in all three cases: no existence leak); a negative or no longer valid transfer judgement → `forbidden`; a committed result violating $\mathrm{Valid}$ (cycle, duplicate pipe, live executor without root connection), a moved root `EffectRef`, a root `EventRef` moved to anyone but $\rho$, a ref not owned, a control state violating restoration → `invalid`; handover of a dispatched obligation → `conflict`; snapshot or fence mismatch → `stale`.
 
 ### 1.3 Determinacy
 
@@ -33,19 +33,17 @@ Deterministic given the request, except relational `BuildEnv`/`Link` choices in 
 
 ### `Create(r, target, v)` → $(y, e)$
 
-- **Legal:** $r \in X$; the target is a `Published` Definition reached by typed authorization (former `CreateRoot`) or by a frozen binding of $r$ (former `InvokeBinding`); $\mathrm{Authorize}_{p_r}(A_r, \mathrm{Create}(\mathit{target}))$; `BuildEnv` succeeds; attribution inherited, or `User(a)` only per D1.5 Δ1; $v \models \mathrm{in}(\mathit{target})$. Otherwise refused, nothing allocated.
-- **Realization, $r \ne \rho$** (in this order; no normalization in between):
+- **Legal:** $r \in X$; the target is a `Published` Definition reached by typed authorization (former `CreateRoot`) or by a frozen binding of $r$ (former `InvokeBinding`); authorization of $r$ for the creation (Provider judgement); `BuildEnv` succeeds; attribution inherited, or `User(a)` only per D1.5 Δ1; $v \models \mathrm{in}(\mathit{target})$. Otherwise refused, nothing allocated.
+- **Realization, $r \ne \rho$** (in this order):
   1. $y := \mathrm{Create}(r, \mathit{init})$;
   2. $e := \mathrm{Issue}(r)$; $\mathrm{Transfer}(e^-, \rho, y)$;
-  3. $\mathrm{Transfer}(e^+, \rho, r)$ — the judgement checks $\mathrm{Authorize}_{p_r}(A_r, \mathrm{Hold}(e^+, y))$ and $\mathrm{Accept}_{p_y}(A_y, \mathrm{Partner}(e^-, r))$; acyclicity and uniqueness hold because $y$ is fresh;
-  4. $f := \mathrm{Issue}(r)$; $\mathrm{Transfer}(f^-, \rho, y)$ — the root connection ($f^+$ stays at $\rho$; unique because $e^+$ has already left $\rho$);
+  3. $\mathrm{Transfer}(e^+, \rho, r)$ — judgement $\Sigma \vdash_p \mathrm{Transfer}(e^+, \rho, r)$ (the requester may hold it; the child accepts the requester);
+  4. $f := \mathrm{Issue}(r)$; $\mathrm{Transfer}(f^-, \rho, y)$ — the root connection; $f^+$ stays at $\rho$. Placing it after step 3 keeps one pipe per pair of executors;
   5. $\mathrm{Send}(e^+, v)$ by $r$ — the first event: $Q_y(e^-) = [\mathrm{Data}(m, r, v)]$.
-- **Realization, $r = \rho$:** step 1, then $f := \mathrm{Issue}(\rho)$; $\mathrm{Transfer}(f^-, \rho, y)$; $\mathrm{Send}(f^+, v)$ by $\rho$. One pipe is both the requester connection and the root connection.
-- **Failure of step 3** (the judgement is false) — open decision `O-7`:
-  (a) step 3 is undefined, the whole commit is refused, nothing is allocated; or
-  (b) cleanup: $e^-$ is returned from $y$ to $\rho$ and no root connection is made; $\mathrm{NF}$ joins $e$ at $\rho$ and collects $y$; the reply reports failure; $y$ and $e$ stay allocated.
+- **Realization, $r = \rho$:** step 1; $f := \mathrm{Issue}(\rho)$; $\mathrm{Transfer}(f^-, \rho, y)$; $\mathrm{Send}(f^+, v)$ by $\rho$. One pipe is both the requester connection and the root connection.
+- **Failure of step 3** (the judgement is negative): steps 4–5 are skipped and the Engine makes $y$ own nothing by an explicit forced return $\mathrm{Transfer}(e^-, y, \rho)$; $e$ is then co-located at $\rho$, and $\mathrm{NF}$ joins $e$ and collects $y$ (no root connection was ever placed). Open decision `O-2`: whether $y$ and $e$ stay allocated or the commit is refused outright, and what the requester receives.
 - **Reply:** `Some(Record{exec: y, pipe: e})` (for $\rho$: `pipe: f`).
-- **Pairs:** +2 (+1 for $\rho$). **Allocation:** $y$, $e$, $f$ from $N(r)$ (two for $\rho$). **Order:** $r \mathrel{R} y$ and $\rho \mathrel{R} y$. **Frame:** $X$, $N(r)$, $N(y)$, `evN`, the new refs, $Q_y$, $C_y$, $A_y$, runtime entries of $y$.
+- **Pairs:** +2 (+1 for $\rho$). **Allocation:** $y$, $e$, $f$ from $N(r)$ (two for $\rho$). **Order:** $r \mathrel{R} y$, $\rho \mathrel{R} y$. **Frame:** $X$, $N(r)$, $N(y)$, `evN`, the new refs, $Q_y$, $C_y$, $A_y$, runtime entries of $y$.
 
 ---
 
@@ -54,38 +52,39 @@ Deterministic given the request, except relational `BuildEnv`/`Link` choices in 
 Common legality: $x \in X$; if $x$ has an environment its scope is active; carried values satisfy `ValidRetainedRefs` and transfer authorization.
 
 ### 3.1 `Send(x, r, v)`
-- **Legal:** $\mathrm{loc}(r) = x$; $r$ not inert; $v$ satisfies the contract (`in` toward a performer, `out` from it).
+- **Legal:** $\mathrm{loc}(r) = x$; the complement is owned by another executor; $v$ satisfies the contract (`in` toward a performer, `out` from it).
 - **Effect:** `Send(r, v)`. No allocation; reply `none`. Root signals are `Send(ρ, f⁺, v)`.
 
 ### 3.2 `Transfer(x, r, y)` — handover
-- **Legal:** $\mathrm{loc}(r) = x$, $r$ not inert; $y \ne x$ and $y \ne \mathrm{loc}(\bar r)$ (otherwise it is `Return`); $\mathrm{Conn}(x, y)$ (`forbidden`, also for unknown or dead $y$); $r$ is not a root `EventRef` (`invalid`); for $r = e^-$: $e \notin \mathrm{dom}(\mathrm{Delivery})$ (`conflict`); the judgement of D1.2 §4.3 (`invalid` for cycle or duplicate, `forbidden` for authorization or acceptance).
-- **Effect:** `Transfer(r, x, y)`. Events $x$ already received through $r$ stay in $Q_x(r)$.
-- A handover to a **fresh** executor is a composition in one commit: `[Create(x, b, v), Transfer(x, r, y), …]`, where $\mathrm{Conn}(x, y)$ comes from the new pipe.
+- **Legal:** $\mathrm{loc}(r) = x$; $y \ne x$ and $y \ne \mathrm{loc}(\bar r)$ (otherwise it is `Return`); $\mathrm{Conn}(x, y)$ — an existing pipe between $x$ and $y$ **in either direction** (`forbidden`, also for unknown or dead $y$); $r$ is not a root ref (`invalid`); for $r = e^-$: $e \notin \mathrm{dom}(\mathrm{Delivery})$ (`conflict`); the transfer judgement $\Sigma \vdash_p \mathrm{Transfer}(r, x, y)$ (`forbidden`).
+- **Effect:** `Transfer(r, x, y)`. Events $x$ already received through $r$ stay in $Q_x(r)$. Acyclicity and uniqueness are checked on the commit's result.
+- A handover to a **fresh** executor is a composition in one commit: `[Create(x, b, v), Transfer(x, r, y), …]`, connected by the new pipe.
 
 ### 3.3 `Return(x, r)` — give a ref back to its complement
-- **Legal:** $\mathrm{loc}(r) = x$, $r$ not inert; for a root `EventRef`, the root rule of §3.4.
-- **Effect:** `Transfer(r, x, loc(r̄))` → redex → joined by $\mathrm{NF}$. The counterpart's queue keeps every event already delivered.
-- **Common compositions:** completion `[Send(x, e⁻, v), Return(x, e⁻)]` — the final datum is in the requester's queue after the pipe is gone; cancellation `Return(x, e⁺)` — the performer sees $e^-$ disappear from its view; exit `Return(x, rc(x)⁻)`.
+- **Legal:** $\mathrm{loc}(r) = x$; a root `EventRef` may be returned (to $\rho$) at any point of the commit.
+- **Effect:** `Transfer(r, x, loc(r̄))`; $\mathrm{NF}$ joins the pair. The counterpart's queue keeps every event already delivered; no event is created.
+- **Compositions:** completion `[Send(x, e⁻, v), Return(x, e⁻)]`; cancellation `Return(x, e⁺)`; exit — return every ref, the root `EventRef` included, in any order.
 
-### 3.4 Root rule
-- $\rho$ never moves a committed root connection's $f^+$ (neither `Transfer` nor `Return`; only `Kill` ends a root connection by force).
-- $x$ may `Return` its root `EventRef` **only when it is the last ref $x$ owns** at that point of the commit (`invalid` otherwise). Open decision `O-5` lists the alternatives.
+### 3.4 Root connectivity at commit
+- $\rho$ never moves a placed root `EffectRef`; only `Kill` ends a root connection by force.
+- Root connectivity is judged on the commit's result (D1.2 §3 inv. 7): `[Return(f⁻), Return(e⁻)]` and `[Return(e⁻), Return(f⁻)]` are both accepted if $x$ ends owning nothing; `[Return(f⁻)]` while $x$ keeps $e^-$ is refused (`invalid`) because $x$ would be live without a root connection.
 
-### 3.5 `Kill(x, y)`
-- **Legal (unchanged):** $y \in X$, $y \ne \rho$; $x = \rho$, a `kill` grant, or $\mathrm{Authorize}$; otherwise `forbidden` (also for unknown or dead $y$).
-- **Effect:** for every $r \in P_y$, in order: forced `Transfer(r, y, loc(r̄))` (no root rule, no `Delivery` block). $\mathrm{NF}$ joins every pipe of $y$ and collects $y$. Counterparts keep their queues and stay alive; performers of $y$'s requests see their `EventRef` disappear, requesters see their `EffectRef` disappear. Nothing cascades.
+### 3.5 `Kill(x, y)` — logical forced termination
+- **Legal (unchanged):** $y \in X$, $y \ne \rho$; $x = \rho$, a `kill` grant, or authorization; otherwise `forbidden` (also for unknown or dead $y$).
+- **Effect:** for every $r \in P_y$, in order: forced `Transfer(r, y, loc(r̄))` (no root rule, no `Delivery` block). $\mathrm{NF}$ joins every pipe of $y$ and collects $y$. Counterparts keep their queues and stay alive. No cascade.
+- `Kill` ends the executor **logically**; physical work already dispatched to a worker or to $\Omega$ is stopped, or not, by the runtime (D1.6 Δ3) and is never reported as a logical result. Which executors to kill (e.g. idle ones) is policy of the Bootstrap or a Provider, not core semantics.
 
 ### 3.6 `RevokeScope(x, s)`
 Unchanged legality; removes $s$; then `Kill` of every live executor whose scope is $s$, in one commit.
 
 ### 3.7 Not operations
-`Call(Existing)` (use `Send` on the existing pipe), `Forward(Fresh)` (a composition, §3.2), `Resolve`/`Withdraw` (compositions, §3.3), `Consume` and `Reflect` (events are simply processed by the Handler).
+`Call(Existing)` (use `Send` on the existing pipe), `Forward(Fresh)` (a composition, §3.2), `Resolve`/`Withdraw` (compositions, §3.3), `Consume` and `Reflect` (events are simply handled).
 
 ---
 
 ## Part 4 — Engine operations
 
-- **`ProviderCommit(w, x, ep, snapRev, mode)`** — D1.3 §4: `Handle(r, m, c')` removes the head event $m$ of $Q_x(r)$; `Step(c', ā)` commits per §1.1.
+- **`ProviderCommit(w, x, ep, snapRev, mode)`** — D1.3 §5.
 - **`EngineDefault(x, r, m)`** — $m$ is the head of $Q_x(r)$ and undeclared: remove it. Nothing else.
 - **`NF`** — at the end of every commit (D1.2 §4.7).
 
@@ -101,7 +100,7 @@ Unchanged legality; removes $s$; then `Kill` of every live executor whose scope 
 
 ## Part 7 — Summary
 
-| Operation | Allocates | Pairs | Order ($R$) | Queues |
+| Operation | Allocates | Pairs | Pipe relation $R$ | Queues |
 |---|---|---|---|---|
 | `Create` ($r \ne \rho$) | $y$, $e$, $f$ | +2 | $r \mathrel{R} y$, $\rho \mathrel{R} y$ | first event at $y$ |
 | `Create` ($r = \rho$) | $y$, $f$ | +1 | $\rho \mathrel{R} y$ | first event at $y$ |
