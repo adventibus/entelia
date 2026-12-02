@@ -1,183 +1,298 @@
-# Entelia 0.0.2 guarantees catalogue
+# Entelia 0.0.2 — Phase R Master Guarantee & Obligation Matrix
 
-Sources: WP = docs/plans/0.0.2-whitepaper.md (line numbers), SEM = formal/core/semantics.md (line numbers). "(liveness)" = progress promise; "(assumption)" = boundary on the external world or on program/host behaviour.
+Status: **APPROVED — GATE R (Master Obligation Matrix Frozen Against D1.0–D2 `66ad643`)**  
+Normative authority: [`spec/semantics/D1.0-constitution.md`](../../spec/semantics/D1.0-constitution.md)–[`D1.6-runtime.md`](../../spec/semantics/D1.6-runtime.md), [`D2-operations.md`](../../spec/semantics/D2-operations.md), [`traces/required.md`](../../spec/semantics/traces/required.md), and [`traces/forbidden.md`](../../spec/semantics/traces/forbidden.md).  
+Historical v2.5 theorem reconciliation (`S10`): [`spec/semantics/annex/R-v25-compatibility.md`](../../spec/semantics/annex/R-v25-compatibility.md).
 
-| ID | Area | Guarantee | Quantifies over | Source |
-|---|---|---|---|---|
-| G-exec-1 | execution | Every Core step projects (via pi_Exec) to a step of the verified execution model (no Core behaviour outside the 23 rules). | every Core step, every reachable Core state | WP 106,1368; SEM 140-142 |
-| G-exec-2 | execution | Valid_Exec holds in every reachable Core state (global validity, system safety). | every reachable state | WP 74,112 |
-| G-exec-3 | execution | Ref conservation: every effect creates exactly one EffectRef/EventRef pair; every EventRef is held by exactly one holder and settled at most once (linear). | all EffectRefs, EventRefs in all reachable states | WP 68,74,501 |
-| G-exec-4 | execution | SendRefs are copyable but only attenuating: a derived SendRef never carries more rights than its source. | every SendRef | WP 69 |
-| G-exec-5 | execution | Management operations (register, deprecate, retire, discover, worker connect/disconnect, profile save, restrict/revoke, object ops) leave pi_Exec unchanged. | every management operation | WP 104; SEM 61,139 |
-| G-exec-6 | execution | Execution operations (create, invoke, request an effect, report) refine verified execution rules; create and invoke project to spawn; report projects to the named execution operation. | every execution operation | WP 106; SEM 140-141 |
-| G-exec-7 | execution | Execution only occurs through Act (users' requests, agents' commits, handlers/engine handling, protocol steps, native requests/ends under current assignment); nothing else changes execution state. | every state change | SEM 8-9; WP 1376 |
-| G-exec-8 | execution | Agents and natives are executions of one uniform kind: create is one rule whatever the definition kind; natives may invoke agents and effects. | every execution, create rule | WP 130,667,1363,1388 |
-| G-exec-9 | execution | invoke is not a kernel primitive: it resolves a registered definition and then applies existing spawn. | every invoke | WP 157 |
-| G-exec-10 | execution | Lifecycle is Active/Stopped/Ending/Ended; Ended means no logical change. | every execution | WP 70,519 |
-| G-exec-11 | execution | Subtree close: KILL/native end closes the execution's existing interactions; no on_exit/on_destroy hook bypasses the kernel end rules. | every ending execution | WP 70,512,519 |
-| G-exec-12 | execution | Engine steps cannot end natives; native requests and ends occur only under the current assignment and epoch. | every native execution, engine step | WP 1377; SEM 9,16 |
-| G-exec-13 | execution | A returned/future request id equals the id the request will have (from next and creation order) and carries no rights before the commit. | every request id stored in data | WP 601 |
-| G-exec-14 | execution | Definitions and bindings are not refs: registering a definition creates no interaction; a ref exists only once a request commits. | definitions, bindings, refs | WP 180 |
-| G-exec-15 | execution | Failed linking/creation leaves no partly created agent and no orphaned ref. | every failed create | WP 436; SEM 83,149 |
-| G-exec-16 | execution | Operations are atomic: success is one commit, rejection changes nothing (typed rejections invalid/conflict/unknown/forbidden/in_use/stale/not_dispatchable). | every Core operation | SEM 58-59,150 |
-| G-exec-17 | execution | Conditional progress holds under weak fairness (T7 kept). (liveness) | fair runs | WP 75 |
-| G-exec-18 | execution | A send, grant, forward or resolve that cannot be registered leaves Ready(Failed) in P_out, consumed by a later call; it never silently disappears. | every failed such request | WP 604 |
-| G-exec-19 | execution | While Ending, invoke/ask/send/control are refused; grant, resolve/forward/emit, consume, kill, withdraw, end are allowed. | every Ending execution | WP 588-599 |
-| G-exec-20 | execution | kill of an already-ended target is a no-op; withdraw revokes the EventRef at its holder and resolves the interaction Cancelled. | kill, withdraw | WP 596-597 |
-| G-exec-21 | execution | Core execution functions (Init) are pure and fixed with creation; initialisation needing files, connections or model calls happens as effects in the first transition. | Init of every execution | WP 510-512 |
-| G-prog-1 | program/agent | Every agent step is an AgentStep of that agent's own program (Prog : Env -> Program); no agent runs another's program. | every agent step | WP 1373-1375; SEM 3,12 |
-| G-prog-2 | program/agent | Each agent result is submitted as exactly ((S',D'),Req*) committed atomically (next state, next data, every request) or not at all. | every agent commit | WP 528-530,564 |
-| G-prog-3 | program/agent | An invalid request refuses the whole batch commit; a refused commit is discarded and re-evaluated on the current view. | every batch | WP 603,566 |
-| G-prog-4 | program/agent | Within a call nothing reaches the engine; an exception discards everything and submits nothing. | every evaluation | WP 558,563 |
-| G-prog-5 | program/agent | A call that changes nothing and requests nothing is Rest and submits nothing. | state functions | WP 561 |
-| G-prog-6 | program/agent | A handler's normal return, even with no change, admits the event (Q and reference space change); x.defer leaves it queued; exception submits nothing. | every handler call | WP 609-614 |
-| G-prog-7 | program/agent | After a commit the evaluation is finished: no continuation, callback or resumption survives; the next evaluation is a fresh call on the new view. | every evaluation | WP 565 |
-| G-prog-8 | program/agent | Requests in a batch are ordered by call order. | every batch | WP 559,602 |
-| G-prog-9 | program/agent | Every result's next state is a declared edge of G_A (handlers: of R_h); state requirements are checked on every result. | every result | WP 633-634 |
-| G-prog-10 | program/agent | Layers (prelude, ending function, helpers, typed data) never add an operation; they translate into the single-transaction form. | every SDK layer | WP 629,640 |
-| G-prog-11 | program/agent | The view contains identity, lifecycle, (S,D), held EventRefs, EffectRefs with status, next, immutable environment; it never contains the queue. | every view | WP 576-578 |
-| G-prog-12 | program/agent | Agent input/output isolation: an agent observes only its view and its outputs affect others only via requests. | every agent | WP 74,503 |
-| G-prog-13 | program/agent | A transition never queries the live registry; Env_x = (ProgramVersion, Bindings, Capabilities) is part of the evaluation input. | every transition | WP 451-452 |
-| G-prog-14 | program/agent | Host-side validation failures (lifecycle permissions, consume of non-ready ref, resolve/forward/emit of non-held ref, ref used twice, invalid data) are program errors, never submitted. | every host result | WP 622-623 |
-| G-prog-15 | program/agent | The engine validates every result against the store; an invalid result is never committed, whatever a host returns. | every host proposal | WP 507,624 |
-| G-prog-16 | program/agent | Resource safety (conservation, authority, lifecycle) holds whatever proposal a host returns. | every host proposal | WP 507,573 |
-| G-prog-17 | program/agent | All SDKs submit the same value Transition(to,data,requests) for the same (view,event). | every SDK, shared vectors | WP 616-618 |
-| G-prog-18 | program/agent | Reading an event is not taking it; retries are idempotent by request identity. | read, retry | WP 494 |
-| G-prog-19 | program/agent | Reading the environment is pure; fetching configuration from an outside server is an effect. | environment reads | WP 295 |
-| G-prog-20 | program/agent | (assumption) Transitions are deterministic and pure: result depends on the view only (no clock, randomness, I/O, unordered iteration); time and randomness are effects. | every program t,h | WP 504,571 |
-| G-prog-21 | program/agent | (assumption) Hosts honour the program contract; the engine cannot check the host evaluated the declared t. Full agent refinement holds only under this assumption. | every host | WP 507-508 |
-| G-prog-22 | program/agent | (assumption) Re-evaluation of a view after a crash gives the same result (purity plus program-version contract). | recovered evaluations | WP 505,572 |
-| G-prog-23 | program/agent | Program code that breaks determinism cannot break resource safety (only refinement/recovery guarantees are lost). | non-deterministic programs | WP 573 |
-| G-reg-1 | registry/definition | A (name,version) has at most one definition hash and one implementation hash. | every DefKey | WP 119; SEM 65,130 |
-| G-reg-2 | registry/definition | register of an existing key with different hash is rejected (conflict); with the same hashes it is idempotent. | register | SEM 65 |
-| G-reg-3 | registry/definition | Definition identity never changes meaning (C1): defs[k] is never overwritten with a different definition. | every key, every step | WP 1362; SEM 68 |
-| G-reg-4 | registry/definition | Registration validates schema, version, imports and state graph before publishing; invalid definitions are rejected. | register | WP 190-192; SEM 65 |
-| G-reg-5 | registry/definition | Definition hash covers the public interface, implementation hash covers the code; same interface with different transition code is a different program for recovery. | every definition | WP 183-184 |
-| G-reg-6 | registry/definition | A changed discovery result never overwrites an existing version; a changed schema is a new version and hash. | discover | WP 244; SEM 68 |
-| G-reg-7 | registry/definition | Registration requires registry.write; unauthorised registration is rejected (forbidden). | register | SEM 65 |
-| G-reg-8 | registry/definition | Deprecate restricts new links only; existing executions continue unaffected. | deprecate | WP 198; SEM 66 |
-| G-reg-9 | registry/definition | A definition referenced by a live execution is retained: retire is rejected (in_use) while any live env names the key. | every live env | WP 119,199-200; SEM 67 |
-| G-reg-10 | registry/definition | Every env names a registered key. | every execution env | SEM 130 |
-| G-reg-11 | registry/definition | Remove deletes only definitions nothing references. | remove | WP 200 |
-| G-reg-12 | registry/definition | Existence, permission and availability are separate: registered does not imply a worker connected; connected worker does not imply the right to use. | definitions, workers | WP 202-204 |
-| G-reg-13 | registry/definition | A worker losing its connection never removes a registered definition or an existing binding. | disconnect | WP 214; SEM 104 |
-| G-reg-14 | registry/definition | Registry changes never change the meaning of existing executions (C8). | every registry operation | WP 1369; SEM 15 |
-| G-reg-15 | registry/definition | New versions can be deployed while existing executions keep theirs; no two implementations under one version. | versions | WP 274-276 |
-| G-reg-16 | registry/definition | Implementations needed by recovering executions are retained. | live executions | WP 276 |
-| G-reg-17 | registry/definition | Agents and native effects present the same call interface to callers (C2). | every definition | WP 130,150,1363 |
-| G-reg-18 | registry/definition | Definition types, schemas and hashing (numbers, optionals/null, Unicode, binary, JSON canonicalisation) are fixed so Rust, Python, TypeScript compute identical definition hashes and program inputs. | every hash computation | WP 824-825 |
-| G-reg-19 | registry/definition | A configured agent is a creation specification (Definition+Config+LinkSpec), not a new execution kind. | configured agents | WP 278 |
-| G-link-1 | environment/linking | Bindings(x,t) = Bindings(x,creation): bindings never change after creation (C5). | every execution, every step | WP 257,1368; SEM 131 |
-| G-link-2 | environment/linking | env[x] exists iff x exists in Sigma_Exec; written once at creation, never altered afterwards. | every execution | SEM 36,131 |
-| G-link-3 | environment/linking | Every live execution's bindings name registered definitions satisfying its imports and slots (type/schema compatible, published at link time). | every live binding | WP 120,1364; SEM 131 |
-| G-link-4 | environment/linking | Imports are bound exactly once; slots stay within cardinality, scope and capabilities (C3). | every import/slot | WP 1378 |
-| G-link-5 | environment/linking | Each link target is published, schema-compatible, and within the execution's caps. | every bound target | SEM 76-77 |
-| G-link-6 | environment/linking | An existing binding is never silently moved to another tool or version. | every binding | WP 245 |
-| G-link-7 | environment/linking | Binding freeze: bindings fix exact targets and versions (impl hash) at creation, reused on recovery. | every execution | WP 393,381,1403 |
-| G-link-8 | environment/linking | New tools discovered or new versions published after creation do not change an existing agent's bindings; acquiring tools during execution is not a behaviour of 0.0.2. | every live agent | WP 249-259 |
-| G-link-9 | environment/linking | Root agents link against the current catalogue snapshot; children link within their scope's frozen candidates and their parent's rights. | every create | WP 257-258,381 |
-| G-link-10 | environment/linking | Link-spec propagation: a child inherits the scope and the narrowed capabilities of the link spec. | every child | WP 1384 |
-| G-link-11 | environment/linking | Invoking through a frozen binding cannot fail linking; invoke requires binding in env[x].bindings. | every agent invoke | SEM 86-89 |
-| G-link-12 | environment/linking | invoke with an invalid (non-bound) target fails as a request: the batch is refused. | agent invoke | SEM 85-86 |
-| G-link-13 | environment/linking | Creation fixes together in one atomic commit: identity, parent, program version/hash, configuration, bindings, capabilities, workspace access range, initial state/data, refs (C6). | every create | WP 425-434,1367; SEM 148 |
-| G-link-14 | environment/linking | A failed root creation (steps resolve/configure/link/restrict) changes nothing and is rejected. | root create | SEM 83-84 |
-| G-link-15 | environment/linking | Link preview/dry run checks linking without creating anything. | preview | WP 394,891 |
-| G-link-16 | environment/linking | Requirements checkable at linking are checked at linking; only temporary provider unavailability is deferred to dispatch. | workspace/provider requirements | WP 791 |
-| G-link-17 | environment/linking | If the provider disappeared, executions wait or fail explicitly; they never run something with a different meaning. | executions of vanished providers | WP 246 |
-| G-link-18 | environment/linking | Bindings restrict effect targets; SendRefs are rights between principals; the two authority systems are separate. | bindings, SendRefs | WP 437-438 |
-| G-link-19 | environment/linking | The agent environment (bindings with descriptions and schemas) is observable to the agent. | every agent view | WP 440,451 |
-| G-link-20 | environment/linking | Deployment configuration changes (adding or restarting workers) never change a running agent's program version or bindings. | every running agent | WP 370 |
-| G-cfg-1 | configuration | Every execution's resolved configuration validates against its definition's schema. | every execution | WP 122; SEM 75 |
-| G-cfg-2 | configuration | Resolved configuration is fixed at creation and never changes afterwards. | every execution | WP 122,303,342 |
-| G-cfg-3 | configuration | Resolution order: definition defaults, then profile, then spawn overrides, then validation/authorisation; ordinary values merge by precedence. | every create | WP 338-339; SEM 75 |
-| G-cfg-4 | configuration | Changing a saved profile never changes existing executions. | profile save | WP 341-342 |
-| G-cfg-5 | configuration | Definition (program, graph, imports, schemas) is immutable per version. | every definition version | WP 301 |
-| G-cfg-6 | configuration | Configuration, input and data are distinct: configuration fixed at creation, input becomes initial context, data changes only by transitions and handlers. | every execution | WP 301-313 |
-| G-cfg-7 | configuration | Runtime metadata (lease, epoch, worker) is engine-managed, not program-writable. | every execution | WP 310 |
-| G-cfg-8 | configuration | Schemas (config, input, output, effect args/results, event/observation/error payloads) share one schema system. | all payloads | WP 822-823 |
-| G-cfg-9 | configuration | Resource policy limits and retry budget are an explicit contract fixed at creation. | every execution | WP 308,872 |
-| G-sec-1 | authority/capabilities | Rights never override: child capabilities, workspace range, resource limits and usable effects only narrow: caps(child) is a subset of caps(parent) (C4, Valid_Capabilities). | every execution with a parent | WP 121,341,470,1365; SEM 78,132 |
-| G-sec-2 | authority/capabilities | caps := request ∩ caps(creator) ∩ scope.caps at creation. | every create | SEM 78 |
-| G-sec-3 | authority/capabilities | Capabilities are fixed at creation; restrict only ever narrows; revoke does not retroactively change frozen caps unless restricted. | every env.caps, restrict, revoke | WP 306; SEM 93-97 |
-| G-sec-4 | authority/capabilities | restrict and revoke require management authority. | restrict, revoke | SEM 96-97 |
-| G-sec-5 | authority/capabilities | Authority layers (interaction, definition, invocation, capability, management, infrastructure, data, execution credential) are not interchangeable: a SendRef to an agent grants none of the effects the agent may run. | all rights | WP 458-469 |
-| G-sec-6 | authority/capabilities | An application acting for a user is limited to its delegation; an authenticated application does not get every user's refs. | application principals | WP 485-486 |
-| G-sec-7 | authority/capabilities | Reading an execution's state, killing it and resolving its EventRefs are separate rights. | those operations | WP 486 |
-| G-sec-8 | authority/capabilities | Agents never hold secrets in their context; agent hosts never receive provider configuration. | agent context, host input | WP 355 |
-| G-sec-9 | authority/capabilities | API keys live only in the provider's secret environment; workspace credentials only in the data interface of an authorised native effect. | secrets | WP 349-352 |
-| G-sec-10 | authority/capabilities | Workers' execution capabilities are distinct from agent rights (GPU worker does not give right to run GPU work). | worker caps vs agent caps | WP 696-697 |
-| G-sec-11 | authority/capabilities | (assumption) A provider declaring an effect read_only is a contract by the provider: the engine enforces bindings and dispatch accordingly, actual external behaviour is not verified. | read_only effects | WP 470-472 |
-| G-sec-12 | authority/capabilities | Process isolation: workers never exceed their environment's rights. | every worker | WP 1404 |
-| G-sec-13 | authority/capabilities | Worker identity must be authenticated for registerWorker. | registerWorker | SEM 102 |
-| G-sec-14 | authority/capabilities | External triggers enter only through an authenticated user or native execution under the existing interaction rules, never by inserting into engine queues. | trigger inputs | WP 853-855 |
-| G-disp-1 | assignment/worker | Every assignment is of a committed intent to a registered worker offering the bound implementation hash (C7, Valid_Dispatch). | every assign | WP 124,1368; SEM 105 |
-| G-disp-2 | assignment/worker | Dispatchable(x,w) requires Committed(x), not Ended(x), ImplHash(x) in Offers(w), Requirements(x) subset of Capabilities(w), ValidAssignment. | every assign | WP 689-691; SEM 105 |
-| G-disp-3 | assignment/worker | Dispatch matches the exact implementation hash, not just name and version. | every assign | WP 694 |
-| G-disp-4 | assignment/worker | assign[x]=(w,e) implies x is not ended and env[x].implHash in offers(w). | every assignment | SEM 133 |
-| G-disp-5 | assignment/worker | Epochs only grow; each assign issues a new epoch. | every execution's epoch | SEM 105,133 |
-| G-disp-6 | assignment/worker | Fencing: report(w,e,x,op) is applied iff assign[x]=(w,e); a stale-epoch report is rejected (stale) and changes nothing. | every worker report | WP 1401; SEM 106,156 |
-| G-disp-7 | assignment/worker | Native progress (emit, resolve, forward, end) is fenced by the current assignment and epoch. | native steps | WP 1377 |
-| G-disp-8 | assignment/worker | recover(x) clears the assignment of an execution on a gone worker; x stays open and is dispatched again. | execution on gone worker | SEM 107 |
-| G-disp-9 | assignment/worker | After a restart/crash, unassigned committed intents are dispatched again and assignments to gone workers recovered. (liveness) | committed intents | SEM 153-154 |
-| G-disp-10 | assignment/worker | A committed intent goes only to the exact bound implementation (never an alternative). | every intent | WP 1368 |
-| G-disp-11 | assignment/worker | State fencing and data fencing are separate: the engine rejecting a stale worker's report does not stop writes made with an unexpired credential. | stale workers | WP 808-809; SEM 156-157 |
-| G-disp-12 | assignment/worker | disconnect leaves definitions and bindings unchanged. | disconnect | SEM 104 |
-| G-disp-13 | assignment/worker | The route is chosen among hosts/workers offering the exact version, runtime requirements and availability. | routing | WP 674-675,683 |
-| G-disp-14 | assignment/worker | Native effect failure policy: read-only may be re-executed, idempotent repeatable, deduplicated duplicates prevented by execution identity, non-repeatable not re-executed automatically unless safety is established. | native effects | WP 701-706 |
-| G-disp-15 | assignment/worker | Uncertainty after a worker crash is kept as runtime metadata while the logical native execution stays open; no new EffectRef state. | native effects after crash | WP 708-712 |
-| G-disp-16 | assignment/worker | (assumption) After a crash or lost reply, external work may have succeeded, failed or still be running; the engine cannot tell without reconcile. | external work | WP 708 |
-| G-data-1 | workspace/data | Every workspace grant is within its execution's authorised access: W_grant = W_scope ∩ W_caller ∩ W_binding ∩ W_target. | every grant | WP 123,795-797; SEM 116,134 |
-| G-data-2 | workspace/data | Workspace rights are fixed at creation (logical access range immutable) and only narrow. | every execution | WP 307,341,432 |
-| G-data-3 | workspace/data | Every grant names the current epoch of its execution instance; grants of live executions belong to the current instance. | every grant | WP 123; SEM 116,1380 |
-| G-data-4 | workspace/data | Grants of an ended execution expire. | ended executions | SEM 117 |
-| G-data-5 | workspace/data | The logical grant is fixed in the creation commit; short-lived credentials are issued after the commit. | create | WP 436 |
-| G-data-6 | workspace/data | The engine never reads or relays bytes of files/objects; bytes live in providers, outside Sigma_Core. | engine | WP 731-732; SEM 51-52 |
-| G-data-7 | workspace/data | Agents see workspace metadata and FileRefs only, never file I/O; only native effects use the data interface. | agents | WP 731 |
-| G-data-8 | workspace/data | A workspace path in agent data does not fix file contents; reproducibility requires an object or version-pinned FileRef. | workspace paths | WP 726 |
-| G-data-9 | workspace/data | Workspace write is atomic per file; create never overwrites; write(if_version) and delete(if_version) are compare-and-set; publish is atomic per file and each file version-checked, not a multi-file transaction. | workspace operations | WP 753-765 |
-| G-data-10 | workspace/data | Objects are immutable once published (ObjectId maps to one value). | every object | WP 723; SEM 113 |
-| G-data-11 | workspace/data | Object references are stable: an ObjectRef denotes the same value for as long as it exists. | every ObjectRef | WP 1390 |
-| G-data-12 | workspace/data | (assumption) Path traversal, symlink escape, cross-workspace access and expired-credential rejection are provider contract, not engine guarantee. | providers | WP 807-808 |
-| G-data-13 | workspace/data | (assumption) File contents, external API behaviour and providers' physical computation are not claimed. | providers | WP 1391 |
-| G-data-14 | workspace/data | Workspace and effect-declared access method requirements are checked against the grant. | definitions with WorkspaceRequirement | WP 779,791 |
-| G-ret-1 | objects/retention | Every object referenced from Sigma_Core (contexts, queues, snapshots, intents, configurations) exists. | every reference | WP 123,913; SEM 134 |
-| G-ret-2 | objects/retention | retain[o] equals the number of references (holders) to o. | every object | SEM 114,134 |
-| G-ret-3 | objects/retention | Delete(o) implies not Referenced(o); gc(o) only when retain[o]=0. | every GC | WP 913; SEM 115 |
-| G-ret-4 | objects/retention | A ref ending is not data deletion: a consumed result's object may stay referenced elsewhere. | refs, objects | WP 914 |
-| G-ret-5 | objects/retention | Deleting a receipt never lets an old request id be committed again. | receipt retention | WP 915 |
-| G-ret-6 | objects/retention | Definition GC removes only unused versions; definitions of live executions and implementations for recovery are kept. | definition GC | WP 907,119 |
-| G-ret-7 | objects/retention | Event retention keeps stream cursors and observation history needed by subscribers. | event retention | WP 909 |
-| G-ret-8 | objects/retention | Backup/restore covers the logical state and the objects it needs. | backup | WP 904 |
-| G-ret-9 | objects/retention | Retention cleanup is a separate management operation; ended executions allow no logical change. | cleanup | WP 520-521 |
-| G-dur-1 | durability/recovery | Every operation is either committed or not across a crash (no partial state). | every operation | SEM 152 |
-| G-dur-2 | durability/recovery | After recovery, environments, bindings and caps are as committed (C5, C8). | every recovered execution | SEM 155 |
-| G-dur-3 | durability/recovery | Version integrity: recovery keeps the fixed implementation version of each execution. | recovered executions | WP 1403 |
-| G-dur-4 | durability/recovery | Restart safety: restarts never duplicate interactions. | restarts | WP 1400 |
-| G-dur-5 | durability/recovery | Shutdown safety: stopping the runtime never ends executions logically. | shutdown | WP 1402 |
-| G-dur-6 | durability/recovery | Process independence: a PID change never changes an execution identity. | processes | WP 1399 |
-| G-dur-7 | durability/recovery | Deployment independence: the same logical rules in every distribution. | deployments | WP 1398 |
-| G-dur-8 | durability/recovery | Recovery safety (T6): recovery from a crash reaches a valid state refining the pre-crash state (kept). | crash/recovery | WP 75 |
-| G-dur-9 | durability/recovery | Durable refinement: abstract store, per-execution leases, no ABA. | store | WP 75 |
-| G-dur-10 | durability/recovery | Commit persists execution, refs, intent and outbox together before routing. | commit | WP 674 |
-| G-dur-11 | durability/recovery | Replay reproduces pure computation from recorded inputs and results and never re-runs past external effects. | replay | WP 895 |
-| G-dur-12 | durability/recovery | Upgrade and recovery of a running 0.0.2 system is specified (0.0.2 incompatible with 0.0.1). | upgrade | WP 915-916 |
-| G-conc-1 | concurrency | An evaluation commit is refused when the view changed (compare against current view); the retry sees the new view. | commits | WP 566 |
-| G-conc-2 | concurrency | Races invisible in the view (kill of child that ended but not reflected) are rejected, not applied. | requests | WP 625-627 |
-| G-conc-3 | concurrency | One store transaction per operation; commit atomicity by engine and store. | operations | WP 494,502 |
-| G-conc-4 | concurrency | Per-file workspace compare-and-set prevents lost updates (if_version). | files | WP 758 |
-| G-conc-5 | concurrency | Handled by assignment: at most one current (worker,epoch) per execution. | assign | SEM 38,106 |
-| G-conc-6 | concurrency | Stale epoch reports are rejected even when concurrent with a newer assignment. | reports | SEM 106 |
-| G-conc-7 | concurrency | Resolved Ready results are listed in id order (x.ready()). | views | WP 584 |
-| G-ev-1 | events/streams | Logical stream (events/observations that can affect computation) is durable and follows execution rules. | logical stream | WP 840-841 |
-| G-ev-2 | events/streams | Telemetry stream may be lost without affecting semantics; subscribers always know which they read. | telemetry | WP 841-842 |
-| G-ev-3 | events/streams | Logs and traces record the system and never create effects or EventRefs. | logs/traces | WP 880 |
-| G-ev-4 | events/streams | A client disconnecting never ends an agent; another client may reconnect and continue. | sessions | WP 851 |
-| G-ev-5 | events/streams | Final result is completion into a Ready EffectRef; intermediate results are observation events. | results | WP 833-834 |
-| G-ev-6 | events/streams | Trigger deduplication and retry contracts are specified. | triggers | WP 855 |
-| G-ev-7 | events/streams | Correlation is by execution id, interaction id, request id. | observability | WP 880 |
-| G-sched-1 | scheduling/resources | Global validity guarantees logical conservation, not bounded resource use. | resource usage | WP 872 |
-| G-sched-2 | scheduling/resources | The engine enforces the resource policy fixed at creation (concurrency, rate, budget, deadline, queue limit, execution limit, backpressure). | every execution | WP 861-872 |
-| G-sched-3 | scheduling/resources | Waiting for a rate limit and rejecting for budget/rights violation are different outcomes and both follow existing ref creation and failure rules. | policy outcomes | WP 873-874 |
-| G-sched-4 | scheduling/resources | The range of child executions is bounded by the execution limit. | spawn | WP 868 |
-| G-sched-5 | scheduling/resources | A committed dispatchable intent is eventually assigned when a capable worker is connected. (liveness) | committed intents | WP 686-697 |
-| G-sched-6 | scheduling/resources | Scheduling policy (priority, load balancing) never changes logical outcomes of rules. | scheduling | WP 683,872 |
+Every row of the historical 177-row whitepaper/Core inventory (`G-exec-1`–`G-sched-6`) is preserved by ID and reconciled without contradiction against approved D1–D2, alongside 10 newly isolated D1/D2 operational & relation obligations (`G-d2-1`–`G-d2-10`) (**187 total rows**).
+
+### Legend
+- **Status:** `PRESERVED` (unchanged fundamental guarantee), `NORMALIZED` (fundamental guarantee preserved under approved D1–D2 minimal calculus), `RE-SCOPED` (boundary moved to Provider/Runtime contract or corrected semantics), `RETIRED` (obsolete v2.5 representation intentionally superseded by D1–D2), `NEW` (D1/D2 obligation absent from historical catalogue).
+- **Kind:** `definitional`, `invariant`, `transition`, `trace`, `liveness`, `refinement`, `contract`, `assumption`.
+- **Verification Status (unambiguous — never labels unproved work `PROVED`):** `PENDING (Lean Proof)`, `PENDING (TLA+ Bounded)`, `PENDING (Test)`, `CONTRACT (Evidence Pending)`, `ASSUMED (Boundary)`, `RETIRED` *(transitions to `PROVED`, `MODEL_CHECKED (Bounded)`, `TESTED`, or `CONTRACT (Evidence Verified)` only after verification succeeds in owning phase)*.
+- **Tier:** `P0-Blocker` (blocks owning phase & release), `P1-Release` (required for 0.0.2 release), `P2-PostX` (Post-Phase X platform/ecosystem), `—` (retired).
+
+---
+
+## 1. Execution (`G-exec-1`–`G-exec-21`)
+
+| ID | Class | Kind | Verification Status | Owner | Tier | Normative Source | Assumptions / Deps | Exact Proposition / Contract & Justification |
+|---|---|---|---|---|---|---|---|---|
+| G-exec-1 | NORMALIZED | refinement | PENDING (Lean Proof) | Phase C | P0-Blocker | D1.2 §8, D2 §1.0–§6.5 | Valid_full | Single-model projection & stuttering refinement: every `Step_full` projects via `π_E` to `Step_E` or stutters (`π_E(Σ') = π_E(Σ)`); no incompatible E vs C semantics (replaces 23-rule v2.5 wording). |
+| G-exec-2 | PRESERVED | invariant | PENDING (Lean Proof) | Phase E | P0-Blocker | D1.2 §9 | Valid_E | Execution-kernel structural validity `Valid_E(Σ_E)` holds at genesis `Σ_{E,0}` and across every reachable `Step_E` state (extended to `Valid_full(Σ_full)` in Phase C via `G-exec-1`). |
+| G-exec-3 | PRESERVED | invariant | PENDING (Lean Proof) | Phase E | P0-Blocker | D1.2 §3, §9; D2 §1.5 | Valid_E | Substantive resource conservation across `Step`: allocation integrity (`dom(I) = {(x,n) : x ∈ Born ∧ n < N(x)}`), interaction linearity (unique `Open` holder, fixed `owner(i)`, zero ref duplication), queue–phase correspondence, settlement finality (ghost), and `Collect_full` integrity (distinct from definitional 4-way `Phase` partition `r+c+d+z=1`). |
+| G-exec-4 | RE-SCOPED | invariant | PENDING (Lean Proof) | Phase C | P0-Blocker | D1.2, D1.5 | Valid_E / Valid_full | `SendRef` primitive retired (`D1.2`); non-amplifying attenuation holds algebraically via D1.5 ceiling meet $A_{\mathrm{child}} \preceq A_{\mathrm{parent}}$ and ceiling-bounded $G$ (`D1.5` §1, `S19`). |
+| G-exec-5 | NORMALIZED | transition | PENDING (Lean Proof) | Phase C | P0-Blocker | D1.4 §4.2, D2 §1.1 | Valid_full | Stuttering projection for non-execution Class M/P ops: Registry, Data, Runtime, `CreateScope`, and non-pruning `Restrict` preserve `π_E(Σ') = π_E(Σ)` identically; `RevokeScope` explicitly invokes `CancelAll ; Collect_full`. |
+| G-exec-6 | NORMALIZED | refinement | PENDING (Lean Proof) | Phase C | P0-Blocker | D2 | Valid_E / Valid_full | `CreateRoot`, `InvokeBinding`, and `Fresh` `Forward` compose `BuildEnv` with D1.2 `RealizeOpen`/`Transfer`/`Deliver`; worker submissions pass through `ProviderCommit` (`D2` §2.2, §3.1, §4.4–4.5). |
+| G-exec-7 | NORMALIZED | transition | PENDING (Lean Proof) | Phase C | P0-Blocker | D1.2, D2 | Valid_E / Valid_full | All logical state mutations occur solely through the single Engine `Step` relation (`D1.2` §8, `D2` §1.0–§1.2, `TF-18`). |
+| G-exec-8 | PRESERVED | invariant | PENDING (Lean Proof) | Phase E | P0-Blocker | D1.2, D1.3, D2 | Valid_E | All Providers (`Agent`, `Effect`, `Auth`, `Bootstrap`) share one uniform Execution kind, interaction calculus, and `ProviderCommit` envelope (`D1.2` §6–§7, `D1.3`, `D2` §3.1, `TR-1`, `TR-21`). |
+| G-exec-9 | PRESERVED | transition | PENDING (Lean Proof) | Phase C | P0-Blocker | D1.5, D2 | Valid_E / Valid_full | `InvokeBinding` is not a separate Kernel primitive: it resolves frozen $F_x.B_x(\mathrm{bid})$, runs `BuildEnv`, and executes `RealizeOpen` (or `RealizeImmediateResult` on dynamic failure) (`D1.5` §4, `D2` §4.5). |
+| G-exec-10 | NORMALIZED | invariant | PENDING (Lean Proof) | Phase E | P0-Blocker | D1.2 | Valid_E | L1 `Active`/`Stopped`/`Ending`/`Ended` modes retired (`S14a`); existence is $L(\Sigma_X) = \mathrm{Reach}_\to(\rho)$ vs permanent `Dead = Born \ L`; `Dead` executions allow zero logical mutation (`D1.2` §5, `TF-9`). |
+| G-exec-11 | NORMALIZED | transition | PENDING (Lean Proof) | Phase E | P0-Blocker | D1.2 §5, D2 §1.5 | Valid_E | Subtree close normalized to 1-step idempotent reachability `Collect` (`Kill(y) := CancelAll(R(y)) ; Collect`) over `Σ_E` (extended to `Collect_full` in Phase C); no hook bypasses Engine commit (`TR-8`, `TR-22`). |
+| G-exec-12 | NORMALIZED | transition | PENDING (Lean Proof) | Phase C | P0-Blocker | D1.2, D2 Part 2 | Valid_E / Valid_full | Physical worker crashes/disconnects never end logical Effect executions (`S8b`, `TR-9`); worker submissions require authenticated $w$ and fencing `Assign(x) = (w, ep)` (`TF-8`); authorized `Kill`/`RevokeScope`/`Collect_full` apply uniformly to all non-root executions. |
+| G-exec-13 | PRESERVED | invariant | PENDING (Lean Proof) | Phase E | P1-Release | D1.2, D2 | Valid_E | Allocated interaction IDs equal $(x, N(x))$ in sequential order and confer zero authority prior to atomic commit (`D1.2` §1–§2, `D2` §1.5). |
+| G-exec-14 | PRESERVED | invariant | PENDING (Lean Proof) | Phase C | P0-Blocker | D1.4, D2 | Valid_E / Valid_full | Definitions and local `Bindings` create zero interactions or refs (`D1.4` §4.2, `D2` §4.1–§4.2). |
+| G-exec-15 | PRESERVED | transition | PENDING (Lean Proof) | Phase C | P0-Blocker | D2 | Valid_E / Valid_full | Failed `CreateRoot` is refused with zero partial state (`D2` §4.4); dynamic `InvokeBinding` failure allocates no child execution and records `Pending((Failed, err))` via `RealizeImmediateResult` (`D2` §4.5, `TR-19`, `TF-19`). |
+| G-exec-16 | PRESERVED | transition | PENDING (Lean Proof) | Phase C | P0-Blocker | D1.0, D2 | Valid_E / Valid_full | Every `Step` is atomic; every `Refused(reason)` preserves $\Sigma'_{\mathrm{dom}} = \Sigma_{\mathrm{dom}}$ identically (`D1.0` §4, `D2` §1.0). |
+| G-exec-17 | NORMALIZED | liveness | PENDING (Lean Proof) | Phase E | P1-Release | D2 §1.5, §3.1–§3.2 | WeakFair, Provider enabledness | 5-stage conditional progress (queue removal, actual reflection `Pending → Ready` under `ObsEv < CompEv`, result availability `Ready → Consume`, settlement `Open → Pending`, and `Collect_full` pruning) proved only under explicit D2 enabledness, Provider behavior, and weak-fairness `ASSUMED` hypotheses wired to `IsRun`/`IsCRun` (`AF5`). |
+| G-exec-18 | NORMALIZED | transition | PENDING (Lean Proof) | Phase C | P1-Release | D1.2, D2 Part 2 | Valid_E / Valid_full | Unauthorized/invalid Effects are refused atomically ($\Sigma'_{\mathrm{dom}} = \Sigma_{\mathrm{dom}}$); authorized dynamic creation failure in `InvokeBinding` settles via `RealizeImmediateResult` (`Pending` → `Ready` → `Consume`, never silently disappearing, `TR-19`). |
+| G-exec-19 | RETIRED | compatibility | RETIRED | — | — | D1.2, D2 Part 2 | None (Retired) | Retired (`S14a`): L1 `Ending` lifecycle mode eliminated; cooperative shutdown belongs to Provider `Handler`s, and unreachable issuers are blocked at every batch boundary by `S17d` (`TF-14`). |
+| G-exec-20 | RE-SCOPED | transition | PENDING (Lean Proof) | Phase E | P0-Blocker | D1.2, D2 Part 2 | Valid_E | Corrected (`S12`/`AF1`): `Kill` on `Dead` target is **refused** (`forbidden` when unauthorized, never a no-op existence oracle, `TF-9`); `Withdraw` normalized over `E_live(x)` (`Open → Cancelled`, `Pending` preserves settled result, `S13`, `TR-6`, `TF-16`). |
+| G-exec-21 | PRESERVED | contract | CONTRACT (Evidence Pending) | Phase C | P1-Release | D1.3, D1.5 | Provider / Runtime / Host Contract | Provider `Init_s` is pure and fixed with creation (`D1.3` §1, `D1.5` §4); external I/O occurs strictly via Effects after birth. |
+
+---
+
+## 2. Program & Agent Computation (`G-prog-1`–`G-prog-23`)
+
+| ID | Class | Kind | Verification Status | Owner | Tier | Normative Source | Assumptions / Deps | Exact Proposition / Contract & Justification |
+|---|---|---|---|---|---|---|---|---|
+| G-prog-1 | NORMALIZED | refinement | PENDING (Lean Proof) | Phase E | P0-Blocker | D1.2, D1.3 | Valid_E | Every live execution $x$ runs strictly its immutable bound $(p_x, s_x)$ in $\mathcal{K}(x)$ (`D1.2` §7, `D1.3` §1, `AF7`, `FC3`). |
+| G-prog-2 | PRESERVED | transition | PENDING (Lean Proof) | Phase E | P0-Blocker | D1.2, D2 | Valid_E | Every `ProviderCommit` commits context update $c'$, optional `ProcessEvent(e)`, and Effect batch $\vec{e}$ atomically or not at all (`D1.2` §8, `D2` §3.1). |
+| G-prog-3 | PRESERVED | transition | PENDING (Lean Proof) | Phase E | P0-Blocker | D2 | Valid_E | Any illegal Effect (including post-unreachability `S17d` boundary failure) refuses the entire `ProviderCommit` batch atomically with $\Sigma'_{\mathrm{dom}} = \Sigma_{\mathrm{dom}}$ (`D2` §1.5, §3.1, `TF-14`). |
+| G-prog-4 | PRESERVED | contract | CONTRACT (Evidence Pending) | Post-X | P2-PostX | D1.2, D1.3 | Persistent Store ACID | Worker computation occurs outside Engine ACID transactions; uncommitted exceptions submit nothing and discard volatile results (`D1.2` §8, `D1.3` §1). |
+| G-prog-5 | NORMALIZED | transition | PENDING (Lean Proof) | Phase E | P1-Release | D1.3, D2 | Valid_E | `Transition_s(v) = None` (`Option(Proposal)`, `S17b`) denotes Rest and submits no Engine commit (`D1.3` §1, `D2` §3.1). |
+| G-prog-6 | NORMALIZED | transition | PENDING (Lean Proof) | Phase E | P0-Blocker | D1.3 §1, D2 §1.5, §3.1 | Valid_E | Committed `Handler(e)` consumes `e` from `Q(x)` via `ProcessEvent` once even when `c' = c, e⃗ = []` (`TR-5`); `Defer` (`None`) leaves `e ∈ Q(x)` untouched (`S17b`). (Runtime `rev(x)` increment proved in Phase C under `G-conc-1`.) |
+| G-prog-7 | PRESERVED | contract | CONTRACT (Evidence Pending) | Post-X | P2-PostX | D1.2, D1.3 | Provider / Runtime / Host Contract | Stateless Agent Worker contract: no recovery-essential continuation or callback survives outside durable Engine Context `c_x` (`D1.2` §8, `D1.3` §1). |
+| G-prog-8 | PRESERVED | transition | PENDING (Lean Proof) | Phase E | P0-Blocker | D2 | Valid_E | Batch Effects $\vec{e} = [e_1, \dots, e_k]$ execute strictly in list order with per-boundary `Collect_full` (`S17d`, `D2` §1.5, `TR-5`). |
+| G-prog-9 | PRESERVED | transition | PENDING (Lean Proof) | Phase E | P0-Blocker | D2 | Valid_E | Engine `ProviderCommit` enforces $(c_x.S, c'.S) \in G_A(s_x)$ (for `Step`) and $(c_x.S, c'.S) \in R_h(s_x)$ (for `Event(e)`) unconditionally (`S16`, `D2` §3.1, `TF-12`). |
+| G-prog-10 | PRESERVED | contract | PENDING (Test) | Post-X | P2-PostX | D1.3 §1, D2 Part 3 | Valid_full | SDK helpers/prelude/typed-data layers compile strictly to single `ProviderCommit` submissions without adding Engine primitives. |
+| G-prog-11 | NORMALIZED | invariant | PENDING (Lean Proof) | Phase C | P0-Blocker | D1.3 §1, D1.5 §3.2 | Valid_full | `View_agent(x)` exposes `View_E(x) = (c_x, P_in(x), E_live(x), E_ready(x)), x, N(x)` plus immutable `F_x` metadata; it NEVER exposes queue `Q(x)` or dynamic authority `A_x` (`S1`). (`View_E` queue-independence proved in Phase E; `F_x`/`A_x` split proved in Phase C.) |
+| G-prog-12 | PRESERVED | invariant | PENDING (Lean Proof) | Phase E | P0-Blocker | D1.0, D1.2 | Valid_E | Execution isolation: an Agent observes only `View_agent(x)` (plus selected `e` on virtual post-`ProcessEvent` view) and affects other executions solely through accepted Engine Effects (`D1.0` Law 8, `D1.2` §8). |
+| G-prog-13 | NORMALIZED | invariant | PENDING (Lean Proof) | Phase C | P0-Blocker | D1.5 | Valid_E / Valid_full | Agent evaluation never queries live Registry $\mathcal{R}$; immutable $F_x$ (key, bindings, schemas) is visible while dynamic $A_x$ is excluded from `View_agent` and checked at `Commit` (`S1`, `D1.5` §3.2, `TR-3`, `TF-11`). |
+| G-prog-14 | PRESERVED | contract | PENDING (Test) | Post-X | P2-PostX | D1.3 §1, D2 Part 3 | Valid_full | SDK host-side pre-validation rejects malformed proposals locally before submission (defense-in-depth; never relied upon for Kernel safety). |
+| G-prog-15 | PRESERVED | transition | PENDING (Lean Proof) | Phase E | P0-Blocker | D1.0, D1.2, D2 | Valid_E | Engine `ProviderCommit` validates every submission against current state regardless of Worker/Controller honesty (`D1.0` §6, `D1.2` §6, `D2` §3.1, `TF-11`, `TF-12`). |
+| G-prog-16 | PRESERVED | invariant | PENDING (Lean Proof) | Phase E | P0-Blocker | D1.0 §6, D1.2 §8, D2 §3.1 | Valid_E (zero Worker honesty/purity assumptions) | Kernel structural & resource safety (conservation, linearity, `Valid_E`, structural `G_A`/`R_h`, settlement finality) holds unconditionally for arbitrary Worker submissions (`∀ q`) without faithful-Worker or purity assumptions (extended to `Valid_full` in Phase C). |
+| G-prog-17 | PRESERVED | trace | PENDING (Test) | Post-X | P2-PostX | D1.3 §1, D2 Part 3 | Valid_E / Valid_full | Cross-language SDK conformance: Rust, Python, TypeScript SDKs produce identical canonical proposals on shared deterministic replay vectors. |
+| G-prog-18 | PRESERVED | transition | PENDING (Lean Proof) | Phase C | P0-Blocker | D2 | Valid_E / Valid_full | Snapshotting `View_eval(x)` / selecting `e` does not consume `e` until `ProviderCommit` commits; keyed retries are idempotent via `Receipts` (`D2` §1.2, §3.1, `TR-11`). |
+| G-prog-19 | PRESERVED | contract | CONTRACT (Evidence Pending) | Post-X | P2-PostX | D1.5 | Provider / Runtime / Host Contract | Reading frozen $F_x$ is pure; fetching external configuration is an Effect (`D1.5` §3). |
+| G-prog-20 | PRESERVED | assumption | ASSUMED (Boundary) | Phase E | P0-Blocker | D1.3 | External / TCB Assumption | Faithful Agent Worker assumption: `Transition_s` and `Handler_s` are pure, deterministic, and terminating functions of their inputs (`D1.3` §1). |
+| G-prog-21 | PRESERVED | assumption | ASSUMED (Boundary) | Phase E | P0-Blocker | D1.0, D1.3 | External / TCB Assumption | Faithful Host assumption: full Agent program refinement (beyond Kernel safety) is conditioned on Worker honestly evaluating the bound `s_x` (`D1.0` §6, `D1.3` §1). |
+| G-prog-22 | PRESERVED | refinement | PENDING (Lean Proof) | Phase E | P1-Release | D1.3 §1, D2 §1.4, §3.1 | G-prog-20, G-prog-21, identical evaluation input | Deterministic Agent replay: for identical evaluation inputs (`View_eval`, selected event `e`) under the same immutable bound specification `(p_x, s_x)` and honest pure Worker evaluation (`G-prog-20`/`G-prog-21`), re-evaluation produces identical proposals. |
+| G-prog-23 | PRESERVED | invariant | PENDING (Lean Proof) | Phase E | P0-Blocker | D1.0 §6, D1.3 §1 | Valid_E (zero Worker honesty/purity assumptions) | Engine trust boundary: non-deterministic, impure, or buggy Worker code cannot violate Kernel structural safety (`G-prog-16`); only Provider refinement and replay guarantees depend on `G-prog-20`/`G-prog-21`. |
+
+---
+
+## 3. Registry & Definitions (`G-reg-1`–`G-reg-19`)
+
+| ID | Class | Kind | Verification Status | Owner | Tier | Normative Source | Assumptions / Deps | Exact Proposition / Contract & Justification |
+|---|---|---|---|---|---|---|---|---|
+| G-reg-1 | NORMALIZED | invariant | PENDING (Lean Proof) | Phase C | P0-Blocker | D1.4 | Valid_full | Each `DefKey` $k \in \mathrm{dom}(H)$ maps to at most one immutable `Definition` (`D1.4` §2.3, §4.1, `S11b`; physical hashes are witnesses, not logical identity). |
+| G-reg-2 | NORMALIZED | transition | PENDING (Lean Proof) | Phase C | P0-Blocker | D2 | Valid_full | `Register` with mismatched content on existing $k$ is refused `conflict`; identical content on non-retired $k$ is idempotent without status change; any `Register` on `Retired` $k$ is refused `conflict` (`S2b`, `D2` §4.1, `TR-13`, `TF-15`). |
+| G-reg-3 | PRESERVED | transition | PENDING (Lean Proof) | Phase C | P0-Blocker | D1.4 | Valid_full | Key immutability (C1): $k \in \mathrm{dom}(H) \implies H'(k) =_{\mathrm{Def}} H(k)$ across all transitions (`D1.4` §4.1). |
+| G-reg-4 | PRESERVED | transition | PENDING (Lean Proof) | Phase C | P0-Blocker | D1.4, D2 | Valid_full | `Register` validates `Interface`, `ConfigContract` (zero runtime `Ref(O)`), `Register_p`, and `Consistent_p` before entering `Registered`; invalid definitions are refused `invalid` (`D1.4` §2–§3, `D2` §4.1, `TF-15`). |
+| G-reg-5 | NORMALIZED | invariant | PENDING (Lean Proof) | Phase C | P1-Release | D1.4 | Valid_full | Canonical Definition equality $=_{\mathrm{Def}}$ covers both `Interface` ($=_{\mathrm{syn}}$) and `(p, s)` (`S11a`); two implementations sharing an `Interface` with distinct `(p, s)` are distinct Definitions (`D1.4` §2.3). |
+| G-reg-6 | PRESERVED | transition | PENDING (Lean Proof) | Phase C | P1-Release | D1.4, D2 | Valid_full | Discovery submits via `Register` (`D1.4` §3); changed content under an existing `DefKey` is refused `conflict` and never overwrites (`D2` §4.1, `TF-15`). |
+| G-reg-7 | PRESERVED | transition | PENDING (Lean Proof) | Phase C | P0-Blocker | D2 | Valid_full | `Register`, `Publish`, `Deprecate`, `Retire` require D1.2 `Authorized(Σ, x, op)`; unauthorized callers are refused `forbidden` (`D2` §4.1–§4.2). |
+| G-reg-8 | PRESERVED | transition | PENDING (Lean Proof) | Phase C | P0-Blocker | D1.4, D2 | Valid_full | `Deprecate` transitions `Published → Deprecated` blocking only new linking; existing frozen bindings remain invocable (`D1.4` §4.1, `D2` §4.2, §4.5, `TR-14`, `TF-15`). |
+| G-reg-9 | PRESERVED | invariant | PENDING (Lean Proof) | Phase C | P0-Blocker | D1.4, D1.5, D2 | Valid_full | $\mathrm{InUse}(k) \implies k \in \mathrm{dom}(H) \land \mathrm{Status}(k) \ne \mathrm{Retired}$; `Retire(k)` while $\mathrm{InUse}(k)$ is refused `in_use` (`D1.4` §4.2, `D1.5` §3.2, `D2` §4.2, `TR-14`, `TF-15`). |
+| G-reg-10 | PRESERVED | invariant | PENDING (Lean Proof) | Phase C | P0-Blocker | D1.5 | Valid_full | $\forall x \in \mathrm{dom}(\mathcal{E}),\; F_x.k_x \in \mathrm{dom}(H)$ (`D1.5` §5 `Valid_C`). |
+| G-reg-11 | NORMALIZED | transition | PENDING (Lean Proof) | Phase C | P1-Release | D1.4, D2 | Valid_full | `Retire(k)` retires only unused (`¬ InUse(k)`) `Registered`/`Deprecated` keys while permanently preserving historical key→content-identity non-reuse (`D1.4` §4.1, `D2` §4.2). |
+| G-reg-12 | PRESERVED | invariant | PENDING (Lean Proof) | Phase C | P0-Blocker | D1.4, D1.6 | Valid_full | Registry $\mathcal{R}$, Worker availability `Workers`, and execution authority $\mathcal{A}$/$G$ are strictly separate components (`D1.4` §4.2, `D1.6` §2). |
+| G-reg-13 | PRESERVED | transition | PENDING (Lean Proof) | Phase C | P0-Blocker | D2 | Valid_full | `DisconnectWorker` leaves $\mathcal{R}$ and $\mathcal{E}$ completely unchanged (`D2` §6.2, `TR-10`). |
+| G-reg-14 | PRESERVED | transition | PENDING (Lean Proof) | Phase C | P0-Blocker | D1.4, D2 | Valid_full | All Registry operations (`Register`, `Publish`, `Deprecate`, `Retire`, `Preview`) leave $\Sigma_E$ and $\mathcal{E}$ completely unchanged (`D1.4` §4.2, `D2` §4.1–§4.3). |
+| G-reg-15 | PRESERVED | invariant | PENDING (Lean Proof) | Phase C | P0-Blocker | D1.4, D1.5 | Valid_full | Distinct versions coexist in $H$ while live executions retain immutable $F_x.k_x$; each `DefKey` has at most one `Definition` (`D1.4` §2.3, `D1.5` §3.2). |
+| G-reg-16 | PRESERVED | invariant | PENDING (Lean Proof) | Phase C | P0-Blocker | D1.4, D1.5 | Valid_full | Because `InUse(k)` covers `k_x`, `ran(B_x).target`, and `childCandidates_x`, definitions needed by live/recovering executions cannot be retired (`D1.4` §4.2, `D1.5` §3.2). |
+| G-reg-17 | PRESERVED | definitional | PENDING (Lean Proof) | Phase C | P1-Release | D1.4 §2.2 | None (Definitional) | Uniform caller interface: `Interface = (call, config, deps, requires)` is structurally identical across all Providers (definitional property of `Definition`). |
+| G-reg-18 | NORMALIZED | contract | PENDING (Test) | Phase X | P1-Release | D1.1 | Valid_full | Canonical Value/JSON/schema encoding (`D1.1` §2–§3) and physical artifact hashing are fixed consistently across Rust/Python/TypeScript (`spec/types/`). |
+| G-reg-19 | PRESERVED | definitional | PENDING (Lean Proof) | Phase C | P1-Release | D1.5 §3.1 | None (Definitional) | Configured agent `(k, c_prof, λ)` is a creation template consumed by `BuildEnv`, not a distinct execution kind (definitional). |
+
+---
+
+## 4. Environment & Linking (`G-link-1`–`G-link-20`)
+
+| ID | Class | Kind | Verification Status | Owner | Tier | Normative Source | Assumptions / Deps | Exact Proposition / Contract & Justification |
+|---|---|---|---|---|---|---|---|---|
+| G-link-1 | PRESERVED | transition | PENDING (Lean Proof) | Phase C | P0-Blocker | D1.5 | Valid_full | Binding immutability (C5): $x \in \mathrm{dom}(\mathcal{E}) \cap \mathrm{dom}(\mathcal{E}') \implies F'_x.B_x = F_x.B_x$ (`D1.5` §5). |
+| G-link-2 | PRESERVED | invariant | PENDING (Lean Proof) | Phase C | P0-Blocker | D1.5, D1.6 | Valid_full | $\mathrm{dom}(\mathcal{E}) = L(\Sigma_X) \setminus \{\rho\}$; $F_x$ is initialized atomically at `Fresh` birth and immutable until `Collect_full` (`D1.5` §3.2, `D1.6` Part IV §2). |
+| G-link-3 | PRESERVED | invariant | PENDING (Lean Proof) | Phase C | P0-Blocker | D1.5 | Valid_full | Every binding $b \in \mathrm{ran}(F_x.B_x)$ names a registered non-retired key satisfying `Compatible` (`s ≤_check t ⟹ s ⊑ t`, `S18b`, `D1.5` §2.2, §5). |
+| G-link-4 | NORMALIZED | invariant | PENDING (Lean Proof) | Phase C | P0-Blocker | D1.5 | Valid_full | Unified `Deps : Name ⇀ CallContract × Cardinality` (`S11c`): every bound dependency satisfies `(min, max)` cardinality, `λ`, and `b.capLimit ⪯ A_ceil`, with unambiguous single-target selection (`S18a`, `D1.5` §2.2). |
+| G-link-5 | PRESERVED | transition | PENDING (Lean Proof) | Phase C | P0-Blocker | D1.5 | Valid_full | Every **newly constructed** binding in `Link` targets `Published` (`Catalogue(R)`), satisfies `Compatible`, and obeys `requires ⊆ b.capLimit.caps ⊆ A_ceil` (`D1.5` §2.2, `TF-15`). |
+| G-link-6 | PRESERVED | transition | PENDING (Lean Proof) | Phase C | P0-Blocker | D1.5, D2 §4.3–§4.5 | Valid_full | No operation mutates an existing execution's `F_x.B_x` (`G-link-1`). |
+| G-link-7 | PRESERVED | invariant | PENDING (Lean Proof) | Phase C | P0-Blocker | D2 | Valid_full, Store ACID (G-dur-1) | Frozen `F_x.k_x` and `F_x.B_x` survive `RecoverCrash` and worker replacement unchanged (`D2` §6.5, `TR-18`). |
+| G-link-8 | PRESERVED | transition | PENDING (Lean Proof) | Phase C | P0-Blocker | D2 | Valid_full | Subsequent `Register`/`Publish` never mutates any existing $F_x.B_x$ or $F_x.\mathrm{childCandidates}_x$ (`D2` §4.1–§4.2). |
+| G-link-9 | PRESERVED | transition | PENDING (Lean Proof) | Phase C | P0-Blocker | D1.5, D2 | Valid_full | `CreateRoot` links against `Catalogue(R)`; child creation restricts candidates to $F_x.\mathrm{childCandidates}_x \cap \mathrm{Catalogue}(\mathcal{R})$ (`D1.5` §2.2, `D2` §4.4–§4.5). |
+| G-link-10 | PRESERVED | transition | PENDING (Lean Proof) | Phase C | P0-Blocker | D1.5 | Valid_full | Child `BuildEnv` attenuates $A_y := A_x \wedge A_{\mathrm{scope}} \wedge b.\mathrm{capLimit} \wedge A_{\mathrm{req}}$ and propagates `b.childLink` (`D1.5` §1.1, §4). |
+| G-link-11 | PRESERVED | transition | PENDING (Lean Proof) | Phase C | P0-Blocker | D1.5, D2 §4.3–§4.5 | Valid_full | Invoking a frozen binding `bid ∈ dom(F_x.B_x)` resolves `b.target` directly without re-linking `k_y` (surviving `Deprecate(k_y)`, `TR-14`). |
+| G-link-12 | PRESERVED | transition | PENDING (Lean Proof) | Phase C | P0-Blocker | D2 | Valid_full | `InvokeBinding` with `bid ∉ dom(F_x.B_x)` is refused `unknown` (refusing the whole `ProviderCommit` batch atomically, `D2` §4.5). |
+| G-link-13 | NORMALIZED | transition | PENDING (Lean Proof) | Phase C | P0-Blocker | D1.6, D2 | Valid_full | `Fresh` birth commits $N'(y), Q'(y), \mathcal{I}'(i), \mathcal{K}'(y), \mathcal{E}'(y), \mathrm{NextEpoch}'(y), \mathrm{rev}'(y)$ together in one atomic Engine commit (`D1.6` Part IV §2, `D2` §1.5; Workspace rights live uniformly inside $A_y$). |
+| G-link-14 | PRESERVED | transition | PENDING (Lean Proof) | Phase C | P0-Blocker | D2 | Valid_full | Failed `CreateRoot` is refused with $\Sigma'_{\mathrm{dom}} = \Sigma_{\mathrm{dom}}$ and zero partial state (`D2` §4.4). |
+| G-link-15 | PRESERVED | transition | PENDING (Lean Proof) | Phase C | P1-Release | D2 | Valid_full | `Preview` evaluates `BuildEnv` purely with $\Sigma'_{\mathrm{dom}} = \Sigma_{\mathrm{dom}}$ (`D2` §4.3, `TR-13`). |
+| G-link-16 | PRESERVED | transition | PENDING (Lean Proof) | Phase C | P1-Release | D1.5, D2 | Valid_full | Static schema/capability/linking checks run at `BuildEnv`; temporary worker unavailability defers cleanly to `AssignWorker` (`D1.5` §4, `D2` §6.3). |
+| G-link-17 | PRESERVED | invariant | PENDING (Lean Proof) | Phase C | P0-Blocker | D2 | Valid_full | `AssignWorker` requires exact `impl(x) ∈ Workers(w).Offers`; if no matching worker is connected, $x$ waits unassigned and never runs an alternative implementation (`D2` §6.3). |
+| G-link-18 | NORMALIZED | invariant | PENDING (Lean Proof) | Phase C | P0-Blocker | D1.5, D2 §4.3–§4.5 | Valid_full | Frozen creation `Bindings` ($F_x.B_x$) and dynamic cross-execution access grants ($G$) remain distinct, non-interchangeable structures within D1.2/D1.5 (`S19`). |
+| G-link-19 | PRESERVED | invariant | PENDING (Lean Proof) | Phase C | P1-Release | D1.5 | Valid_full | Immutable $F_x$ metadata (bindings and schemas) is observable in `View_agent(x)` (`D1.5` §3.2). |
+| G-link-20 | PRESERVED | transition | PENDING (Lean Proof) | Phase C | P0-Blocker | D2 | Valid_full | `RegisterWorker`/`DisconnectWorker`/`AssignWorker`/`ReleaseAssignment` leave $\Sigma_{\mathrm{dom}}$ (incl. $\mathcal{K}$ and $\mathcal{E}$) unchanged (`D2` Part 6). |
+
+---
+
+## 5. Configuration (`G-cfg-1`–`G-cfg-9`)
+
+| ID | Class | Kind | Verification Status | Owner | Tier | Normative Source | Assumptions / Deps | Exact Proposition / Contract & Justification |
+|---|---|---|---|---|---|---|---|---|
+| G-cfg-1 | PRESERVED | invariant | PENDING (Lean Proof) | Phase C | P0-Blocker | D1.5 | Valid_full | $\forall x \in \mathrm{dom}(\mathcal{E}),\; F_x.\mathrm{cfg}_x \models H(F_x.k_x).\mathrm{iface}.\mathrm{config}.\mathrm{schema}$ (`D1.5` §5 `Valid_C`). |
+| G-cfg-2 | PRESERVED | transition | PENDING (Lean Proof) | Phase C | P0-Blocker | D1.5 | Valid_full | $F_x.\mathrm{cfg}_x$ is immutable across $x$'s entire lifetime (`D1.5` §5). |
+| G-cfg-3 | PRESERVED | transition | PENDING (Lean Proof) | Phase C | P1-Release | D1.5, D2 | Valid_full | `BuildEnv` resolves `merge(defaults, c_prof, c_ov)` and validates against `config.schema` and `ValidRetainedRefs` (`D1.5` §3.1, `D2` §4.4–§4.5). |
+| G-cfg-4 | PRESERVED | transition | PENDING (Lean Proof) | Phase C | P1-Release | D1.5 | Valid_full | External/saved profile updates never mutate any existing execution's frozen $F_x.\mathrm{cfg}_x$ (`D1.5` §3.1). |
+| G-cfg-5 | PRESERVED | invariant | PENDING (Lean Proof) | Phase C | P0-Blocker | D1.5 §3, D2 §4.4 | Valid_full | Every registered `Definition` in $H$ is immutable per `DefKey` (`G-reg-3`). |
+| G-cfg-6 | PRESERVED | invariant | PENDING (Lean Proof) | Phase C | P1-Release | D1.2, D1.5, D2 | Valid_full | Frozen config ($F_x.\mathrm{cfg}_x$), initial message input (`MsgEv`), and mutable logical Context ($\mathcal{K}(x).c_x$, updated only via `ProviderCommit`) are strictly separated (`D1.2` §7, `D1.5` §3.2, `D2` §3.1). |
+| G-cfg-7 | PRESERVED | invariant | PENDING (Lean Proof) | Phase C | P0-Blocker | D1.6 | Valid_full | Runtime protocol metadata (`Assign`, `NextEpoch`, `Delivery`, `rev`, `Receipts`) is Engine-managed in $\Sigma_{\mathrm{proto}}$, never writable directly by execution logic (`D1.6` Part II). |
+| G-cfg-8 | PRESERVED | definitional | PENDING (Lean Proof) | Phase C | P0-Blocker | D1.1 §3 | None (Definitional) | All config, input, output, observation, and payload contracts share the single D1.1 inductive schema carrier `𝒯` (definitional). |
+| G-cfg-9 | RE-SCOPED | contract | CONTRACT (Evidence Pending) | Post-X | P2-PostX | D1.5, D1.6 | Provider / Runtime / Host Contract | Static `ResourceBounds` in $A_x$ are attenuated at creation (`D1.5` §1.1); concrete runtime quotas, budgets, and retry counters are Provider/Runtime contracts (`S6`, `D1.6` §4). |
+
+---
+
+## 6. Authority & Security (`G-sec-1`–`G-sec-14`)
+
+| ID | Class | Kind | Verification Status | Owner | Tier | Normative Source | Assumptions / Deps | Exact Proposition / Contract & Justification |
+|---|---|---|---|---|---|---|---|---|
+| G-sec-1 | PRESERVED | transition | PENDING (Lean Proof) | Phase C | P0-Blocker | D1.5 §1.1–§1.2, D2 §4.4–§4.5, §5.2 | Valid_full | Creation-time parent-to-child attenuation (`A_child ≤ A_parent` at child creation via meet `∧`) plus independent monotonic narrowing (`A'_x ≤ A_x`) for every surviving execution (not a perpetual relation between current parent and child ceilings after independent `Restrict`). |
+| G-sec-2 | PRESERVED | transition | PENDING (Lean Proof) | Phase C | P0-Blocker | D1.5, D2 | Valid_full | Creation computes $A_y := A_{\mathrm{parent}} \wedge A_{\mathrm{scope}} \wedge A_{\mathrm{binding}} \wedge A_{\mathrm{requested}}$ against current authority (`D1.5` §1.1, `D2` §4.4–§4.5). |
+| G-sec-3 | NORMALIZED | transition | PENDING (Lean Proof) | Phase C | P0-Blocker | D1.5, D2 | Valid_full | $A_x$ only narrows ($A'_x \preceq A_x$ via `Restrict`, permitted even below `requires(x)`, `S7` Option A, `TR-4`); `RevokeScope` removes scope and runs `CancelAll ; Collect_full` (`D1.5` §1.2, `D2` §5.1–§5.2). |
+| G-sec-4 | PRESERVED | transition | PENDING (Lean Proof) | Phase C | P0-Blocker | D2 | Valid_full | `Restrict` and `RevokeScope` require D1.2 `Authorized` (or $(x, y, \mathrm{restrict}) \in G$ / bootstrap $\rho$); unauthorized attempts are refused `forbidden` (`D2` §5.1–§5.2). |
+| G-sec-5 | NORMALIZED | invariant | PENDING (Lean Proof) | Phase C | P0-Blocker | D1.5, D2 | Valid_full | Ceilings ($A_x$), frozen bindings ($F_x.B_x$), dynamic grants ($G$), intrinsic interaction rights ($\mathcal{I}$), data existence (`Objects`), and Worker capabilities (`Workers`) are non-interchangeable; calling a privileged execution never grants access to its private authority (`D1.5` §1.1, `D2` §1.3, `TF-18`). |
+| G-sec-6 | NORMALIZED | invariant | PENDING (Lean Proof) | Phase C | P0-Blocker | D1.6, D2 | Valid_full | Delegated applications authenticate to their own attenuated executions (via `Sessions ⊆ ActorId × X` bound strictly to Auth User-proxy executions, `D1.6` §1, `D2` §6.1), never inheriting another user's refs or authority. |
+| G-sec-7 | PRESERVED | invariant | PENDING (Lean Proof) | Phase C | P0-Blocker | D2, D1.2 | Valid_full | Intrinsic `EventRef` resolution ($i \in P_{\mathrm{in}}(x)$), `Kill` authority (`D2` §2.7), and inspection/read authority are distinct, non-conflated rights (`D1.2` §5). |
+| G-sec-8 | PRESERVED | contract | CONTRACT (Evidence Pending) | Post-X | P1-Release | D1.2 §5, D1.5 §1, D2 Part 5 | Provider / Runtime / Host Contract | Secrets and Provider-internal configurations are excluded from Agent Context and Agent Worker inputs (Provider/Host deployment contract). |
+| G-sec-9 | PRESERVED | contract | CONTRACT (Evidence Pending) | Post-X | P1-Release | D1.6 | Workspace / Provider Contract | API keys remain in Effect Provider secret environments; physical Workspace credentials are short-lived handles issued post-commit strictly to authorized Effect executions (`D1.6` Part III). |
+| G-sec-10 | PRESERVED | invariant | PENDING (Lean Proof) | Phase C | P0-Blocker | D2 | Valid_full | Worker advertised capabilities (`Workers(w).Provides`) never amplify execution authority $A_x$: both `AssignWorker` and `BeginExternalDispatch` intersect $\mathrm{Provides}(w) \cap A_x.\mathrm{caps}$ (`D2` §6.3–§6.4, `TF-21`). |
+| G-sec-11 | PRESERVED | assumption | ASSUMED (Boundary) | Phase C | P1-Release | D1.3, D1.6 | External / TCB Assumption | `EffectPolicy` (`ReadOnly`/`Idempotent`/`Deduplicated`/`NonRepeatable`) is a Provider declaration contract; Engine enforces dispatch/uncertainty rules accordingly without verifying external $\Omega$ side effects (`D1.3` §2, `D1.6` §2). |
+| G-sec-12 | PRESERVED | contract | CONTRACT (Evidence Pending) | Post-X | P1-Release | D1.6 | Provider / Runtime / Host Contract | OS/container/sandbox process isolation ensuring physical workers cannot exceed issued environment credentials (`D1.6` Part III). |
+| G-sec-13 | PRESERVED | transition | PENDING (Lean Proof) | Phase C | P0-Blocker | D2 | Valid_full | Worker identity must be independently authenticated on `RegisterWorker`, `ProviderCommit`, `BeginExternalDispatch`, and `ReleaseAssignment` (`D2` §1.2, §6.2, `TF-8`). |
+| G-sec-14 | PRESERVED | transition | PENDING (Lean Proof) | Phase C | P0-Blocker | D2 | Valid_full | External inputs enter solely via authenticated User executions (`Sessions`) or authorized Provider executions through Engine `Step`, never by raw queue injection (`D2` §1.2, `TF-18`). |
+
+---
+
+## 7. Assignment, Workers & Fencing (`G-disp-1`–`G-disp-16`)
+
+| ID | Class | Kind | Verification Status | Owner | Tier | Normative Source | Assumptions / Deps | Exact Proposition / Contract & Justification |
+|---|---|---|---|---|---|---|---|---|
+| G-disp-1 | PRESERVED | invariant | PENDING (Lean Proof) | Phase C | P0-Blocker | D1.6 | Valid_full | Every active assignment $\mathrm{Assign}(x) = (w, ep)$ binds a live execution $x \in L$ to a connected worker $w \in \mathrm{dom}(\mathrm{Workers})$ offering $\mathrm{impl}(x)$ (`D1.6` Part IV `Valid_full`). |
+| G-disp-2 | NORMALIZED | transition | PENDING (Lean Proof) | Phase C | P0-Blocker | D2 | Valid_full | `AssignWorker(x, w)` requires $x \in L \setminus \mathrm{dom}(\mathrm{Assign})$, $w \in \mathrm{dom}(\mathrm{Workers})$, $\mathrm{impl}(x) \in \mathrm{Offers}(w)$, and current ceiling + worker capability satisfaction for the actual authorized work (ordinary `requires(x)` or recovery `requires_rec(x)`, `D2` §6.3, `TR-4`, `TR-9`). |
+| G-disp-3 | PRESERVED | invariant | PENDING (Lean Proof) | Phase C | P0-Blocker | D1.6, D2 | Valid_full | Assignment matches exact bound implementation identity $\mathrm{impl}(x) \in \mathrm{Workers}(w).\mathrm{Offers}$, not merely Definition name (`D1.6` §2, `D2` §6.3). |
+| G-disp-4 | PRESERVED | invariant | PENDING (Lean Proof) | Phase C | P0-Blocker | D1.6 | Valid_full | $\mathrm{Assign}(x) = (w, ep) \implies x \in L(\Sigma_X) \land w \in \mathrm{dom}(\mathrm{Workers}) \land \mathrm{impl}(x) \in \mathrm{Offers}(w) \land ep < \mathrm{NextEpoch}(x)$ (`D1.6` Part IV). |
+| G-disp-5 | PRESERVED | transition | PENDING (Lean Proof) | Phase C | P0-Blocker | D1.6 §2, D2 §6.3 | Valid_full | `NextEpoch(x)` strictly grows on every `AssignWorker(x, w)` while `x ∈ L`, and dead `x` is permanent (never re-assigned), guaranteeing non-repeating epochs (`AF4`/`AF14`). |
+| G-disp-6 | PRESERVED | transition | PENDING (Lean Proof) | Phase C | P0-Blocker | D1.6 §2, D2 §1.2, §3.1, §6.4 | Valid_full | Independent Worker authentication and fencing (`Assign(x) = (w, ep)`) are **necessary** conditions for fresh accepted Worker submissions (not sufficient: authority, snapshot, schema, and domain guards also apply); stale fresh reports are refused `stale` without altering `Σ_dom` or recording receipts (`TF-3`, `TF-8`), distinct from authorized receipt replay (`Σ' = Σ`). |
+| G-disp-7 | PRESERVED | transition | PENDING (Lean Proof) | Phase C | P0-Blocker | D2 | Valid_full | All Effect worker submissions (`ProviderCommit` incl. `Emit`/`Resolve`/`Forward`, and `BeginExternalDispatch`) are fenced by `Assign(x) = (w, ep)` (`D2` §3.1, §6.4). |
+| G-disp-8 | NORMALIZED | transition | PENDING (Lean Proof) | Phase C | P0-Blocker | D2 | Valid_full, Store ACID (G-dur-1) | `DisconnectWorker(w)`, `ReleaseAssignment`, and `RecoverCrash` clear affected `Assign` entries while leaving $x \in L$ and $\Sigma_{\mathrm{dom}}$ intact, enabling fresh assignment at higher epoch (`D2` §6.2–§6.5, `TR-9`, `TR-10`). |
+| G-disp-9 | PRESERVED | liveness | PENDING (TLA+ Bounded) | Phase E | P1-Release | D1.6 §2, D2 §6.3, §6.5 | WeakFair, Connected capable worker | Bounded TLA+ liveness check (not unrestricted proof): under weak scheduling fairness and worker availability, unassigned live executions satisfying `AssignWorker` are eventually assigned (`G-sched-5`, `AF5`/`AF14`). |
+| G-disp-10 | PRESERVED | invariant | PENDING (Lean Proof) | Phase C | P0-Blocker | D1.6 §2, D2 §6.2–§6.4 | Valid_full | Exact implementation binding (`G-disp-3`, `G-link-17`): committed executions never run on an unmatching implementation. |
+| G-disp-11 | PRESERVED | contract | CONTRACT (Evidence Pending) | Phase X | P1-Release | D1.6 | Provider / Runtime / Host Contract | Physical credential confinement is an issuance-time requirement (`D1.6` Part III); Engine state fencing does not itself revoke unexpired physical credentials in $\Omega$. |
+| G-disp-12 | PRESERVED | transition | PENDING (Lean Proof) | Phase C | P0-Blocker | D1.6 §2, D2 §6.2–§6.4 | Valid_full | `DisconnectWorker` leaves Registry $\mathcal{R}$ and frozen bindings $\mathcal{E}$ unchanged (`G-reg-13`). |
+| G-disp-13 | PRESERVED | transition | PENDING (Lean Proof) | Phase C | P1-Release | D2 | Valid_full | Scheduler routing selects relationally among workers satisfying `AssignWorker` legality (`D2` §6.3). |
+| G-disp-14 | PRESERVED | transition | PENDING (Lean Proof) | Phase C | P0-Blocker | D1.6 §2, D2 §6.2, §6.4 | Valid_full, EffectPolicy (G-sec-11) | Replaces historical `dispatch_at_most_once` (no universal physical exactly-once claim): enforces logical settlement uniqueness, authorized dispatch (`BeginExternalDispatch`), fencing (`Assign(x) = (w, ep)`), refusal of redispatch on `Uncertain` `NonRepeatable` (`TF-6`), and conditional external deduplication under `EffectPolicy` (`TR-9`, `TR-10`, `AF8`). |
+| G-disp-15 | NORMALIZED | invariant | PENDING (Lean Proof) | Phase C | P0-Blocker | D1.6 | Valid_full | External uncertainty lives strictly in runtime protocol state `Delivery : I ⇀ DispatchState` (`Dispatched(x,w,ep)` or `Uncertain`) while logical `Phase` stays `Open` (zero new `EffectRef`/`Phase` states, `S5`, `D1.6` §2). |
+| G-disp-16 | NORMALIZED | assumption | ASSUMED (Boundary) | Phase C | P1-Release | D1.6 §2, D2 §6.2–§6.4 | External / TCB Assumption | External physical execution status after crash is unobservable to Engine; Provider recovery computation discovers verified status in $\Omega$ and submits via fenced `Resolve` (`S5`, `TR-9`, `TF-7`). |
+
+---
+
+## 8. Workspace & Data (`G-data-1`–`G-data-14`)
+
+| ID | Class | Kind | Verification Status | Owner | Tier | Normative Source | Assumptions / Deps | Exact Proposition / Contract & Justification |
+|---|---|---|---|---|---|---|---|---|
+| G-data-1 | NORMALIZED | invariant | PENDING (Lean Proof) | Phase C | P0-Blocker | D1.3 | Valid_full | Workspace is an Effect Provider specialization (`D1.3` Amendment 1); logical workspace permissions live inside uniform D1.5 $\mathcal{A}$/$G$ and attenuate via $A_{\mathrm{child}} = A_{\mathrm{parent}} \wedge A_{\mathrm{scope}} \wedge A_{\mathrm{binding}} \wedge A_{\mathrm{req}}$. |
+| G-data-2 | NORMALIZED | transition | PENDING (Lean Proof) | Phase C | P0-Blocker | D1.6 Part I/III, D2 §5.4 | Valid_full | Logical workspace authority in $A_x$ is set at creation and only narrows via `Restrict` (`G-sec-3`). |
+| G-data-3 | RE-SCOPED | contract | CONTRACT (Evidence Pending) | Phase X | P1-Release | D1.6 | Workspace / Provider Contract | Physical workspace credentials are bound at issuance time to the current logical authority and assignment epoch (`D1.6` Part III; no hardcoded Core `Grant` struct). |
+| G-data-4 | RE-SCOPED | contract | CONTRACT (Evidence Pending) | Phase X | P1-Release | D1.6 | Workspace / Provider Contract | Dead executions hold zero logical authority (`A_Σ(x) = ∅`); physical credential expiry/revocation for dead executions is a Provider contract (`D1.6` Part III). |
+| G-data-5 | NORMALIZED | contract | CONTRACT (Evidence Pending) | Phase X | P0-Blocker | D1.6, D2 | Workspace / Provider Contract | Logical access rights commit inside Engine `Step`; short-lived physical credentials are issued post-commit confined at issuance time within current logical authority (`D1.6` Part III, `D2` §5.4). |
+| G-data-6 | PRESERVED | invariant | PENDING (Lean Proof) | Phase C | P0-Blocker | D1.6 | Valid_full | Engine stores only `ObjMeta` in `Objects`; raw object/file bytes live exclusively in $\Omega$ and are never relayed through Engine state (`D1.6` Part I). |
+| G-data-7 | PRESERVED | contract | CONTRACT (Evidence Pending) | Post-X | P1-Release | D1.3 | Workspace / Provider Contract | Agents remain pure (`Worker_agent` touches no $\Omega$, `D1.3` §1) and interact with workspaces strictly via schema-typed `FileRef` values (`S9a`) and Effect invocations. |
+| G-data-8 | PRESERVED | contract | CONTRACT (Evidence Pending) | Post-X | P2-PostX | D1.6 Part I/III, D2 §5.4 | Workspace / Provider Contract | Reproducible reads require immutable `Ref(O)` or version-pinned `FileRef`s (workspace path strings alone do not pin mutable file bytes). |
+| G-data-9 | PRESERVED | contract | PENDING (Test) | Post-X | P1-Release | D1.6 | Valid_full | Workspace Provider contract: per-file atomic write, create-no-overwrite, `if_version` CAS on write/delete, and per-file atomic publish (`D1.6` Part III). |
+| G-data-10 | PRESERVED | invariant | PENDING (Lean Proof) | Phase C | P0-Blocker | D1.6, D2 | Valid_full | `Objects(o)` is immutable once allocated by `PutObject`, and `Allocated_O` monotonically prevents reuse of GC'd `ObjectId`s (`D1.6` Part I, `D2` §5.4, `TF-17`). |
+| G-data-11 | PRESERVED | invariant | PENDING (Lean Proof) | Phase C | P0-Blocker | D1.6 Part I/III, D2 §5.4 | Valid_full | Every live `Ref(o)` ($o \in \mathrm{dom}(\mathrm{Objects})$) denotes the exact same immutable object throughout its existence (`G-data-10`). |
+| G-data-12 | PRESERVED | contract | PENDING (Test) | Post-X | P1-Release | D1.6 | Valid_full | Path traversal, symlink containment, cross-workspace isolation, and expired-credential rejection are explicit Workspace Provider contracts (`D1.6` Part III). |
+| G-data-13 | PRESERVED | assumption | ASSUMED (Boundary) | Post-X | P1-Release | D1.6 | External / TCB Assumption | External API behavior, physical file contents, and physical Provider computation in $\Omega$ lie outside Engine theorems (`D1.6` Part III). |
+| G-data-14 | NORMALIZED | transition | PENDING (Lean Proof) | Phase C | P1-Release | D1.5, D2 | Valid_full | Workspace/Provider access requirements declared in `iface.requires` are checked against $A_x.\mathrm{caps}$ at `BuildEnv`, `AssignWorker`, and `BeginExternalDispatch` (`D1.5` §1.1, `D2` §6.3–§6.4). |
+
+---
+
+## 9. Object & Receipt Retention (`G-ret-1`–`G-ret-9`)
+
+| ID | Class | Kind | Verification Status | Owner | Tier | Normative Source | Assumptions / Deps | Exact Proposition / Contract & Justification |
+|---|---|---|---|---|---|---|---|---|
+| G-ret-1 | PRESERVED | invariant | PENDING (Lean Proof) | Phase C | P0-Blocker | D1.1, D1.6 | Valid_full | $\mathrm{Valid}_{\mathrm{data}}(\Sigma) :\iff \mathrm{Retained}(\Sigma) \subseteq \mathrm{dom}(\mathrm{Objects}) \subseteq \mathrm{Allocated}_O$ holds across every reachable state (`D1.1` §4, `D1.6` Part I, `TR-17`, `TF-4`, `TF-23`). |
+| G-ret-2 | NORMALIZED | refinement | PENDING (Lean Proof) | Phase X | P1-Release | D1.6 | Valid_full | Normative retention is structural $\mathrm{Retained}(\Sigma) = \bigcup_{v \in \mathrm{Roots}(\Sigma)} \mathrm{Refs}(v) \cup \mathrm{Pins}$ (`D1.6` Part I); refcounting (`count(o) = 0 ⇔ o ∉ Retained(Σ)`) is a Phase X implementation optimization (`S4`). |
+| G-ret-3 | PRESERVED | transition | PENDING (Lean Proof) | Phase C | P0-Blocker | D2 | Valid_full | `GCObject(o)` requires `o ∈ dom(Objects) ∧ o ∉ Retained(Σ)` and preserves `o ∈ Allocated_O` (`D2` §5.4, `TR-16`, `TF-17`). |
+| G-ret-4 | PRESERVED | invariant | PENDING (Lean Proof) | Phase C | P0-Blocker | D2 | Valid_full | `Consume`/`Collect_full` never directly deletes `Objects(o)`; objects remain live whenever retained by any other root, permanent reply in `Receipts`, or `Pins` (`D2` §5.4, `TR-16`, `TR-17`). |
+| G-ret-5 | NORMALIZED | invariant | PENDING (Lean Proof) | Phase C | P0-Blocker | D1.1 §4, D1.6 Part I, D2 §5.4 | Valid_full | In 0.0.2, `Receipts` are permanent without compaction (`CommittedKeys := dom(Receipts)` is monotonically growing, `S3-b` Option A), so previously committed `RequestKey`s can never re-commit (`TR-11`, `TR-12`, `TF-2`). |
+| G-ret-6 | PRESERVED | transition | PENDING (Lean Proof) | Phase C | P0-Blocker | D1.1 §4, D1.6 Part I, D2 §5.4 | Valid_full | `Retire(k)` requires `¬ InUse(k)` and preserves `DefKey` identity history permanently (`G-reg-9`, `G-reg-11`). |
+| G-ret-7 | RE-SCOPED | contract | CONTRACT (Evidence Pending) | Post-X | P2-PostX | D1.1 §4, D1.6 Part I, D2 §5.4 | Provider / Runtime / Host Contract | External subscriber stream cursor/archive retention lives outside Engine $\Sigma_{\mathrm{dom}}$ (using ordinary `Pins` for retained objects, `S4`). |
+| G-ret-8 | PRESERVED | contract | PENDING (Test) | Post-X | P1-Release | D1.1 §4, D1.6 Part I, D2 §5.4 | Valid_full | Backup/restore covers durable $(\Sigma_{\mathrm{dom}}, \Sigma_{\mathrm{proto}})$ together with external bytes in $\Omega$ for all $o \in \mathrm{dom}(\mathrm{Objects})$. |
+| G-ret-9 | NORMALIZED | transition | PENDING (Lean Proof) | Phase C | P1-Release | D2 | Valid_full | `GCObject` and `Retire` are distinct Class M/P management operations; `Dead` executions allow zero logical change (`D2` §1.1, §4.2, §5.4). |
+
+---
+
+## 10. Durability & Recovery (`G-dur-1`–`G-dur-12`)
+
+| ID | Class | Kind | Verification Status | Owner | Tier | Normative Source | Assumptions / Deps | Exact Proposition / Contract & Justification |
+|---|---|---|---|---|---|---|---|---|
+| G-dur-1 | PRESERVED | contract | CONTRACT (Evidence Pending) | Phase X | P0-Blocker | D1.6 §4 | Persistent Store ACID | Persistent Store ACID contract (reference `MemStore` verified in Phase X; production durable backends fault-injected in Post-X): every committed `Step` persists `(Σ'_dom, Σ'_proto)` atomically and durably (`AF12`). |
+| G-dur-2 | PRESERVED | transition | PENDING (Lean Proof) | Phase C | P0-Blocker | D2 | Valid_full, Store ACID (G-dur-1) | `RecoverCrash` preserves $\Sigma_{\mathrm{dom}}$ (including $\mathcal{R}, \mathcal{E}, \mathcal{K}, G$), `Sessions`, `NextEpoch`, `rev`, and `Receipts` identically (`D2` §6.5, `TR-18`). |
+| G-dur-3 | PRESERVED | invariant | PENDING (Lean Proof) | Phase C | P0-Blocker | D1.6 §4, D2 §6.5 | Valid_full, Store ACID (G-dur-1) | Version integrity across recovery: `F_x.k_x` and `(p_x, s_x)` survive `RecoverCrash` unchanged (`G-dur-2`, `G-link-7`). |
+| G-dur-4 | PRESERVED | transition | PENDING (Lean Proof) | Phase C | P0-Blocker | D1.6 §4, D2 §6.5 | Valid_full, Store ACID (G-dur-1) | `RecoverCrash` allocates zero interactions and preserves `N`, `I`, and `Receipts`, so restarts never duplicate committed interactions (`TR-18`). |
+| G-dur-5 | PRESERVED | transition | PENDING (Lean Proof) | Phase C | P0-Blocker | D2 | Valid_full, Store ACID (G-dur-1) | Shutdown / `DisconnectWorker` / `RecoverCrash` never terminate live logical executions ($L(\Sigma'_X) = L(\Sigma_X)$, `D2` §6.2, §6.5). |
+| G-dur-6 | PRESERVED | invariant | PENDING (Lean Proof) | Phase C | P1-Release | D1.1, D1.2 | Valid_full, Store ACID (G-dur-1) | Logical identities (`ExecId`, `InteractionId`, `ObjectId`) are independent of OS PIDs or physical `WorkerId`s (`D1.1` §1, `D1.2` §8). |
+| G-dur-7 | PRESERVED | refinement | CONTRACT (Evidence Pending) | Post-X | P2-PostX | D1.2 | Provider / Runtime / Host Contract | Distributed/multi-engine deployments must refine the single sequential D2 `Step` history (`D1.2` §8 Isolation). |
+| G-dur-8 | PRESERVED | refinement | PENDING (Lean Proof) | Phase C | P0-Blocker | D1.6 §4, D2 §6.5 | Valid_full, Store ACID (G-dur-1) | Recovery safety (T6): `RecoverCrash` preserves `Valid_full(Σ')` and `Σ'_dom = Σ_dom`, refining pre-crash logical state (`TR-18`). |
+| G-dur-9 | PRESERVED | refinement | PENDING (TLA+ Bounded) | Phase E | P0-Blocker | D1.6 §2–§4, D2 §6.2–§6.5 | Store ACID (G-dur-1), Finite bounds (FC5) | Bounded TLA+ durable refinement checking live epoch fencing, `rev` ABA protection, `NonRepeatable` crash recovery, and context-mutating handlers (`M5`, `AF14`; bounded verification, complementary to Lean proofs). |
+| G-dur-10 | PRESERVED | contract | CONTRACT (Evidence Pending) | Phase X | P0-Blocker | D1.6, D2 | Persistent Store ACID | Engine persists committed $(\Sigma'_{\mathrm{dom}}, \Sigma'_{\mathrm{proto}})$ (including `BeginExternalDispatch` `Dispatched(x,w,ep)`) durably before physical execution or reply acknowledgment (`D1.6` §2, §4, `D2` §6.4). |
+| G-dur-11 | PRESERVED | refinement | PENDING (Lean Proof) | Phase C | P1-Release | D1.3 §1, D1.6 §4, D2 §6.5 | G-prog-20, G-prog-21, Store ACID, identical evaluation input | Crash replay reproduces identical pure Agent proposals only for identical evaluation inputs (`View_eval`, `e`) under the same immutable `(p_x, s_x)` without re-running already-settled external Effects (`G-prog-22`). |
+| G-dur-12 | PRESERVED | contract | PENDING (Test) | Post-X | P2-PostX | D1.6 §4, D2 §6.5 | Store ACID (G-dur-1) | 0.0.2 migration/upgrade contract explicitly separated from 0.0.1 (out of formal Core scope; Post-X operational suite). |
+
+---
+
+## 11. Concurrency (`G-conc-1`–`G-conc-7`)
+
+| ID | Class | Kind | Verification Status | Owner | Tier | Normative Source | Assumptions / Deps | Exact Proposition / Contract & Justification |
+|---|---|---|---|---|---|---|---|---|
+| G-conc-1 | PRESERVED | transition | PENDING (Lean Proof) | Phase C | P0-Blocker | D1.6 §3, D2 §1.4, §3.1 | Valid_full | `ProviderCommit` enforces strict `snapRev = rev(x)` and exact evaluation-input / event binding; stale proposals are refused `stale` (`AF3`, `TF-10`). |
+| G-conc-2 | NORMALIZED | transition | PENDING (Lean Proof) | Phase E | P0-Blocker | D1.6 §2–§3, D2 §1.4, §3.1 | Valid_E | Reconciled with `S12`/`S13`: `Kill` on a `Dead` target is refused (`AF1`, `TF-9`), while `Withdraw` racing an unobserved `Open → Pending` `Resolve` is **accepted** cleanly preserving the settled result (`AF2`, `TR-6`, `TF-16`). |
+| G-conc-3 | PRESERVED | contract | CONTRACT (Evidence Pending) | Phase X | P0-Blocker | D1.2, D1.6 | Persistent Store ACID | One atomic ACID store transaction per Engine `Step` (`D1.2` §8, `D1.6` §4). |
+| G-conc-4 | PRESERVED | contract | PENDING (Test) | Post-X | P1-Release | D1.6 §2–§3, D2 §1.4, §3.1 | Valid_full | Per-file Workspace `if_version` CAS prevents lost file updates (`G-data-9`, Workspace Provider contract). |
+| G-conc-5 | PRESERVED | invariant | PENDING (Lean Proof) | Phase C | P0-Blocker | D1.6 §2 | Valid_full | `Assign : X ⇀ (WorkerId × Epoch)` enforces at most one active `(w, ep)` per live execution. |
+| G-conc-6 | PRESERVED | transition | PENDING (Lean Proof) | Phase C | P0-Blocker | D1.6 §2, D2 §1.2, §6.3 | Valid_full | Stale-epoch reports are refused `stale` even concurrently with a newer assignment `(w_2, ep_2)` (`G-disp-6`, `TF-8`, `AF4`/`AF14`). |
+| G-conc-7 | PRESERVED | invariant | PENDING (Test) | Phase X | P1-Release | D1.1, D1.2 | Valid_full | `E_ready(x)` projection orders `Ready` results deterministically by canonical lexicographic `InteractionId` order $\le_I$ (`D1.1` §1.2, `D1.2` §3). |
+
+---
+
+## 12. Events, Sessions & Observability (`G-ev-1`–`G-ev-7`)
+
+| ID | Class | Kind | Verification Status | Owner | Tier | Normative Source | Assumptions / Deps | Exact Proposition / Contract & Justification |
+|---|---|---|---|---|---|---|---|---|
+| G-ev-1 | PRESERVED | invariant | PENDING (Lean Proof) | Phase E | P0-Blocker | D1.2, D2 | Valid_E | All logical events (`MsgEv`, `ObsEv`, `CompEv`) live durably in $Q(x)$ and obey Engine causality and queue uniqueness (`D1.2` §4, §9, `D2` §1.5, `TR-2`, `TF-20`). |
+| G-ev-2 | PRESERVED | contract | CONTRACT (Evidence Pending) | Post-X | P2-PostX | D1.2 §4, D1.6 §1, D2 §6.1 | Provider / Runtime / Host Contract | Out-of-band telemetry/observability streams are non-normative and may drop without affecting $\Sigma_{\mathrm{dom}}$ semantics. |
+| G-ev-3 | PRESERVED | invariant | PENDING (Lean Proof) | Phase C | P1-Release | D1.0 | Valid_full | Logs/traces are read-only observations outside `Step` and never allocate Effects, Interactions, or `EventRef`s (`D1.0` Law 8). |
+| G-ev-4 | PRESERVED | transition | PENDING (Lean Proof) | Phase C | P0-Blocker | D1.6, D2 | Valid_full | Physical client disconnect alters neither `Sessions` nor $\Sigma_{\mathrm{dom}}$; `RevokeSession` never terminates User execution $u \in L(\Sigma_X)$ (`D1.6` §1, `D2` §6.1, `TR-10`). |
+| G-ev-5 | NORMALIZED | transition | PENDING (Lean Proof) | Phase E | P0-Blocker | D1.2 §3–§5, D2 §1.5, §2.3–§2.6 | Valid_E | Distinguishes settlement (`Open → Pending` + `CompEv` enqueueing when owner live, or `Finished` on dead owner), reflection (`Pending → Ready` via `ProcessEvent(CompEv)` subject to `ObsEv < CompEv` `Selectable`), consumption (`Ready → Finished`), approved result-free immediate elision (`RealizeImmediateElided`), and collection (`Collect`); intermediate progress emits `ObsEv` (`TR-2`, `TR-19`, `TF-20`; no unconditional claim that every interaction reaches `Ready`). |
+| G-ev-6 | PRESERVED | contract | PENDING (Test) | Post-X | P2-PostX | D2 | Valid_full | External trigger ingress uses keyed requests (`Receipts` idempotency) and Provider deduplication contracts (`D2` §1.2, `G-sec-14`). |
+| G-ev-7 | PRESERVED | contract | PENDING (Test) | Post-X | P2-PostX | D1.2 §4, D1.6 §1, D2 §6.1 | Valid_full | Observability correlation indexes by canonical `ExecId`, `InteractionId`, and `RequestKey`. |
+
+---
+
+## 13. Scheduling & Resource Policy (`G-sched-1`–`G-sched-6`)
+
+| ID | Class | Kind | Verification Status | Owner | Tier | Normative Source | Assumptions / Deps | Exact Proposition / Contract & Justification |
+|---|---|---|---|---|---|---|---|---|
+| G-sched-1 | PRESERVED | invariant | PENDING (Lean Proof) | Phase E | P1-Release | D1.0 | Valid_E | `Valid_E` guarantees logical conservation and referential integrity, not bounded resource consumption (`D1.0` §6). |
+| G-sched-2 | RE-SCOPED | contract | CONTRACT (Evidence Pending) | Post-X | P2-PostX | D1.6 | Provider / Runtime / Host Contract | Static `ResourceBounds` attenuate in $A_x$; concrete runtime quotas, budgets, deadlines, rate limits, and queue limits are Provider/Runtime contracts (`S6`, `D1.6` §4). |
+| G-sched-3 | NORMALIZED | transition | PENDING (Lean Proof) | Phase C | P1-Release | D2 | Valid_full | Runtime backpressure delays scheduling without mutating $\Sigma_{\mathrm{dom}}$; dynamic `InvokeBinding` ceiling/resource failure returns an accepted `Failed` interaction via `RealizeImmediateResult` (`D2` §4.5, `TR-19`). |
+| G-sched-4 | RE-SCOPED | contract | CONTRACT (Evidence Pending) | Post-X | P2-PostX | D1.5 §1, D1.6 §4, D2 §6.3 | Provider / Runtime / Host Contract | Concrete child-execution count limits are enforced as Runtime/Provider resource-policy contracts (`S6`). |
+| G-sched-5 | PRESERVED | liveness | PENDING (TLA+ Bounded) | Phase E | P1-Release | D1.6 §2, D2 §6.3 | WeakFair, Connected capable worker | Bounded TLA+ check: under weak scheduling fairness and worker availability, every live execution satisfying `AssignWorker` is eventually assigned (`G-disp-9`, `AF5`). |
+| G-sched-6 | PRESERVED | invariant | PENDING (Lean Proof) | Phase C | P1-Release | D2 §1.0, §6.3 | Valid_full | Scheduling choice among legal `AssignWorker` / independent queue selections never violates `Valid_full` or deterministic single-step rules. |
+
+---
+
+## 14. Core D1/D2 Operational & Relation Obligations (`G-d2-1`–`G-d2-10`, New)
+
+| ID | Class | Kind | Verification Status | Owner | Tier | Normative Source | Assumptions / Deps | Exact Proposition / Contract & Justification |
+|---|---|---|---|---|---|---|---|---|
+| G-d2-1 | NEW | transition | PENDING (Lean Proof) | Phase C | P0-Blocker | D2 | Valid_full | Normative & operational totality: $\forall \Sigma \in \mathrm{Valid}_{\mathrm{full}}, q$, both `Admissible(Σ, q, Σ', reply)` and `Step(Σ, q, Σ', reply)` have at least one defined disposition (`D2` §1.0). |
+| G-d2-2 | NEW | refinement | PENDING (Lean Proof) | Phase C | P0-Blocker | D2 | Valid_full | Acceptance soundness & fresh-legal acceptance completeness: `Step ⟹ Admissible`, and `AuthOK ∧ fresh ∧ Legal ⟹ ∃ Σ', v, Step(..., Accepted(v))` (`D2` §1.0, `FC4`). |
+| G-d2-3 | NEW | transition | PENDING (Lean Proof) | Phase C | P0-Blocker | D2 | Valid_full | `S3-b` Option A receipt boundary: accepted commits and authenticated domain refusals record `(ReqContent, Reply)` in permanent `Receipts`; `unauthenticated` and fresh `stale` rejections never record; `conflict` never overwrites; `ReqContent` & `Refused` never enter `Roots_J` (`D2` §1.2, `TR-12`, `TR-17`, `TF-1`–`TF-4`). |
+| G-d2-4 | NEW | transition | PENDING (Lean Proof) | Phase E | P0-Blocker | D1.2 §8, D2 §1.5 | Valid_E | Mandatory `S17d` per-boundary logical reachability closure: once issuer `x` becomes unreachable at batch boundary `m < k`, subsequent Effect `m+1` is illegal and refuses the entire batch atomically (`TF-14`). *(Deferred physical collection is an optional implementation optimization requiring observational equivalence proof only if adopted—not a mandatory Phase E blocker.)* |
+| G-d2-5 | NEW | transition | PENDING (Lean Proof) | Phase C | P0-Blocker | D2 | Valid_full | `Fresh` `Forward` provenance/obligation separation & output transitivity: `y = child(j)` receives original obligation `i` (`owner(i)` preserved, surviving tail-call collection of `x`), and $\mathrm{out}(y) \le_{\mathrm{check}} \mathrm{out}(x)$ implies end-to-end requester compatibility by $\sqsubseteq$ transitivity; `Forward` refused when `i ∈ dom(Delivery)` (`D2` §2.2, `TR-7`, `TF-5`). |
+| G-d2-6 | NEW | invariant | PENDING (Lean Proof) | Phase E | P0-Blocker | D2 §1.0–§6.5 | Valid_E | Per-interaction event causality (`Selectable`) & single consumption (`ProcessEvent`): `CompEv(s, i)` never overtakes preceding `ObsEv(n, s', i, b)` on any path (`ProcessEvent`, `ProviderCommit`, `EngineDefault`, `TR-2`, `TR-5`, `TF-13`, `TF-20`). |
+| G-d2-7 | NEW | transition | PENDING (Lean Proof) | Phase C | P0-Blocker | D2 | Valid_full | Dispatch-boundary authorization & replay separation: post-assignment `Restrict` blocks `BeginExternalDispatch` (`TF-21`), and receipt replay of `BeginExternalDispatch` leaves $\Sigma' = \Sigma$ without authorizing re-execution (`TR-20`, `TF-22`); authorized recovery assignment remains available under `requires_rec` (`D2` §6.3–§6.4, `TR-4`, `TR-9`). |
+| G-d2-8 | NEW | invariant | PENDING (Lean Proof) | Phase C | P0-Blocker | D2 | Valid_full | Complete `Result` & retained-reference validation: `Resolve` validates `(Ok, None)` against `Null ⊨ out(x)` and validates `ValidRetainedRefs` on payloads under every `Outcome` (`D2` §1.3, §2.4, `TF-23`). |
+| G-d2-9 | NEW | trace | PENDING (Lean Proof) | Phase E | P1-Release | D2 §1.0–§6.5, TR-1–TR-22 | Valid_E | Expressiveness witnesses over approved D2 (`S10`, zero historical trace inclusion): prove explicit admissibility witnesses for message passing, dynamic spawn, request–response, await/rest/resume, tail-call `Fresh` `Forward`, cooperative signal handling, `Pending` `Withdraw`, and `NonRepeatable` recovery (`R-v25-compatibility.md` §1). |
+| G-d2-10 | NEW | refinement | PENDING (Lean Proof) | Phase X | P0-Blocker | D2 §1.0, TR-1–TR-22, TF-1–TF-23 | Valid_full | Independent Lean Core oracle verification (NOT merely differential agreement with Rust): proves oracle soundness against `Admissible`, fresh-legal acceptance completeness, refusal correctness & integrity (`Σ'_dom = Σ_dom`), totality, determinacy where specified, and admissible-result membership for relational ops; complemented by Rust Core differential testing across all 45 traces (`TR-1`–`TR-22`, `TF-1`–`TF-23`), triaged mutations, and fault injection (`AF10`, `AF11`, `AF13`). |

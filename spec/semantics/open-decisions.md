@@ -7,7 +7,7 @@ Rule: Unresolved decisions are kept **strictly outside** approved normative spec
 
 ## Part A — Semantic Decisions (`S1–S19`: Product & Observable Behavior)
 
-> **Phase D1 Status (COMPLETE — APPROVED):** All structural semantic decisions across `D1.1–D1.6` (`S1–S9`, `S11–S19`) are **RESOLVED**; `S10` is cleanly deferred to Phase R. Zero unresolved semantic decisions block Phase D2.
+> **Phase D1–D2 & Phase R Status (ALL SEMANTIC DECISIONS FROZEN):** All 19 semantic decisions (`S1–S19`) are **APPROVED & FROZEN** (`S1–S9`, `S11–S19` in `D1.0–D2`; `S10` at Gate R in [`annex/R-v25-compatibility.md`](annex/R-v25-compatibility.md)). Zero unresolved semantic decisions remain.
 
 ### S1. Visibility of Current `Authority` in Program Evaluation (`View`) — **RESOLVED AT GATE D1.5 (Option A)**
 - **Resolved in [`D1.5-composition.md`](D1.5-composition.md) §3.2 & [`D1.6-runtime.md`](D1.6-runtime.md) §3:** Dynamic $A_x$ is excluded from `View_agent`. Narrowing $A_x$ alone does not invalidate a computation snapshot (`rev(x)` does not advance on authority-only `restrict`), while every submitted Effect and authority-dependent operation MUST validate against **current** $A_x$ at `Commit`.
@@ -31,10 +31,10 @@ Rule: Unresolved decisions are kept **strictly outside** approved normative spec
   - Objects are **opaque** to the Engine (immutable byte blobs stored externally in $\Omega$; no recursive inner-`Ref(O)` graph GC).
 
 ### S5. External Delivery Uncertainty, Provider Reconciliation & Administrative Cancellation — **RESOLVED AT GATE D1.6 (`NORMALIZE` + `DERIVED`)**
-- **Resolved in [`D1.6-runtime.md`](D1.6-runtime.md) §2:**
-  - **No independent `reconcile` or `decide` Engine semantics.** Reconciliation is Provider recovery computation verifying external status in $\Omega$ and submitting the verified outcome through existing authorized and fenced `Resolve(i, r)`. Administrative termination uses existing authorized cancellation (`Kill` / `Cancel` / Scope Revocation). Successful external outcomes (`Ok(v)`) are never fabricated administratively.
-  - External uncertainty stays outside logical `Outcome`/`Phase`. `Settled` (`Phase ≠ Open`) and `NotSent` (`Phase = Open ∧ i ∉ dom(Delivery)`) are derived; `Delivery : I ⇀ (Dispatched(x, w, ep) | Uncertain)` stores only exact 4-tuple active dispatch bindings and durable `Uncertain` marks for crashed `NonRepeatable` external effects.
-  - Recovery computation (leaving `Delivery(i) = Uncertain`) is strictly distinguished from re-executing a non-repeatable external operation (blocked by `Dispatchable`).
+- **Resolved in [`D1.6-runtime.md`](D1.6-runtime.md) §2 & [`D2-operations.md`](D2-operations.md) §6.3–§6.4:**
+  - **No independent `reconcile` or `decide` Engine semantics.** Reconciliation is Provider recovery computation verifying external status in $\Omega$ and submitting the verified outcome through existing authorized and fenced `Resolve(i, r)`. Administrative termination uses existing authorized cancellation (`Kill` / `RevokeScope`). Successful external outcomes (`Ok(v)`) are never fabricated administratively.
+  - External uncertainty stays outside logical `Outcome`/`Phase`. `Delivery : I ⇀ (Dispatched(x, w, ep) | Uncertain)` stores only exact 4-tuple active dispatch bindings and durable `Uncertain` marks for crashed `NonRepeatable` external effects; `Settled` is derived from `Phase ≠ Open`, and absence from `Delivery` means **no currently recorded dispatch state** (never proves an external operation never physically occurred — obsolete `NotSent` semantics removed).
+  - Recovery computation (leaving `Delivery(i) = Uncertain`) uses ordinary assignment and is strictly distinguished from re-executing a non-repeatable external operation (blocked by `BeginExternalDispatch`).
 
 ### S6. Resource Policy, Quotas & Mutable Accounting State — **RESOLVED AT GATE D1.6 (`CONTRACT`)**
 - **Resolved in [`D1.6-runtime.md`](D1.6-runtime.md) §4:** Concrete resource accounting, budgets, rate limits, and quotas are **Provider/Runtime contracts**. No universal logical budget calculus is introduced into Engine state.
@@ -48,8 +48,8 @@ Rule: Unresolved decisions are kept **strictly outside** approved normative spec
 ### S9. `Value` Constructors, Numeric/String Canonical Domains, and Schema Compatibility — **RESOLVED AT GATE D1.1**
 - **Resolved in [`D1.1-domains.md`](D1.1-domains.md):** Only `Ref(O)` is primitive in $V$; $\mathcal{N} = \mathbb{F}_{64}^{\mathrm{finite}} / (-0 \sim 0)$; $\mathcal{S} = \mathrm{UnicodeScalar}^*$; semantic subtyping $s \sqsubseteq t \iff \llbracket s \rrbracket \subseteq \llbracket t \rrbracket$; `Lit(v)` forbids `Ref(O)`. *(Wire decoder unsafe-integer policy remains in `spec/types/`.)*
 
-### S10. Theorem Reuse & Intentional Divergence from Historical v2.5 (`6593c1d`) — **DEFERRED TO PHASE R (`DEFER`)**
-- **Deferred to Phase R (Guarantee & Obligation Matrix Freeze):** Theorem-by-theorem historical v2.5 reconciliation (mapping preserved/adapted theorems vs. explicitly retired v2.5 rules under the Obligation-Driven Execution Calculus) will be frozen in Phase R after D2 operational semantics.
+### S10. Historical v2.5 Theorem Reconciliation (`6593c1d`) — **APPROVED AT GATE R (Expressiveness Policy)**
+- **Frozen in [`annex/R-v25-compatibility.md`](annex/R-v25-compatibility.md) & [`formal/core/guarantees.md`](../../formal/core/guarantees.md) (`G-d2-9`):** Neither raw nor broadly filtered v2.5 trace inclusion is required; D1–D2 is the sole normative source. Intended product expressiveness is established through explicit D2 expressiveness witnesses (`TR-1`–`TR-22`). Audited historical v2.5 Lean/TLA+ theorems are classified strictly as `PRESERVE` / `ADAPT` / `REPLACE` / `RETIRE` (including `dispatch_at_most_once` → `REPLACE`, structural vs. substantive conservation, and 5-stage liveness), with all intentional divergences documented explicitly.
 
 ### S11. `Definition` Equality, Versioning, and `DepSpec` — **RESOLVED AT GATE D1.4**
 - **Resolved in [`D1.4-registry.md`](D1.4-registry.md):** Syntactic schema equality $=_{\mathrm{syn}}$ + explicit stable equality on $S_p$; unique immutable `Definition` per `DefKey`; unified `DepSpec = CallContract × Cardinality`.
@@ -103,5 +103,5 @@ These items concern proof engineering and Lean/TLA+/oracle representation only. 
 ### FC5. TLA+ Abstraction Boundaries for Concurrent/Distributed Engine *(Target: Phase E / Post-X)*
 - Exact finite bounds, worker/crash parameters, and store abstractions so live epoch fencing (`AF14`), retried dispatch, `NonRepeatable` crash recovery (`AF8`), and handler mutation (`M5`) are exercised non-vacuously within tractable TLC runtime.
 
-### FC6. Single Acceptance Relation vs. Dual Transition Systems for Kernel Safety and Provider Refinement *(Target: Phase E)*
-- Whether to express Kernel Safety ($\forall$ requests) and Provider/Worker Refinement over one shared `Commit` relation or two transition systems linked by refinement (both obligations MUST remain explicitly distinguished per D1.0).
+### FC6. Common Acceptance Relation & Separate Safety/Refinement Obligations — **CLOSED ARCHITECTURALLY AT GATE R**
+- **Architectural resolution:** One common Engine acceptance relation (`Step`), with strictly separate proof obligations for **Kernel Safety** ($\forall$ submissions, zero Worker honesty/purity assumptions), **Faithful Heterogeneous Provider Refinement**, and **Deterministic Agent Evaluation & Replay** (`R-v25-compatibility.md` §3). Only non-observable Lean proof-engineering representations remain open during Phases E and C.
