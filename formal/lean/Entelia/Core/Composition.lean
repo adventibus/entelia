@@ -121,9 +121,10 @@ def resolveCfg (defaults cProf cOv : Option Value) : Option Value :=
 /-- Declarative LinkSpec `λ` (`D1.5` §2.1, Gate C decision L-1): parameterized constraints over the COMPLETE
     binding `(dep, target, cfgOverride, capLimit, childLink)`.
     - `spec eligible pinned cfgFor capFor childFor`: for dependency `dep`, the target must be `eligible` and
-      `pinned` (explicit selection; `fun _ _ => True` = no pin), the binding's config override is `cfgFor dep`,
-      its ceiling limit is bounded by `capFor dep` when given, and its child propagation rule is `childFor dep`
-      (`none` = unconstrained);
+      `pinned` (explicit selection; `fun _ _ => True` = no pin), the binding's config override is the entry of
+      `dep` in the FINITE list `cfgFor`, its ceiling limit is bounded by `capFor dep` when given, and its child
+      propagation rule is the entry of `dep` in the FINITE list `childFor` (absent = unconstrained).
+      Every `Value` a LinkSpec holds is therefore finitely inspectable (`LinkSpec.refs`, structural retention);
     - `both a b`: conjunction (meet) — used to combine a request's `λ_ov`, a binding's `childLink` and a parent's
       frozen `childLink_x`;
     - `top`: unconstrained.
@@ -131,8 +132,8 @@ def resolveCfg (defaults cProf cOv : Option Value) : Option Value :=
     independently: it can never bypass compatibility or authorization. -/
 inductive LinkSpec where
   | spec (eligible : DepName → DefKey → Prop) (pinned : DepName → DefKey → Prop)
-         (cfgFor : DepName → Option Value) (capFor : DepName → Option Authority)
-         (childFor : DepName → Option LinkSpec)
+         (cfgFor : List (DepName × Value)) (capFor : DepName → Option Authority)
+         (childFor : List (DepName × LinkSpec))
   | both (a b : LinkSpec)
   | top
 
@@ -165,15 +166,32 @@ def CapsFit : LinkSpec → DepName → List CapId → Prop
   | .both l r, d, req => l.CapsFit d req ∧ r.CapsFit d req
   | .top, _, _ => True
 
+/-- First child rule listed for `dep`. -/
+def childLookup : List (DepName × LinkSpec) → DepName → Option LinkSpec
+  | [], _ => none
+  | (d', l) :: rest, d => if d' = d then some l else childLookup rest d
+
+mutual
+/-- Structural `ObjectId` references held by a LinkSpec: every config value it prescribes, including those of
+    nested child propagation rules (`D1.1` §4; feeds `RootsLive`). -/
+def refs : LinkSpec → List ObjectId
+  | .spec _ _ cf _ ch => Value.refsFields cf ++ refsChild ch
+  | .both a b => a.refs ++ b.refs
+  | .top => []
+def refsChild : List (DepName × LinkSpec) → List ObjectId
+  | [] => []
+  | (_, l) :: rest => l.refs ++ refsChild rest
+end
+
 /-- Config override prescribed for `dep` (conjunction composes right-biased, `D1.5` §3.1 merge). -/
 def cfgOf : LinkSpec → DepName → Option Value
-  | .spec _ _ cf _ _, d => cf d
+  | .spec _ _ cf _ _, d => fieldGet cf d
   | .both a b, d => mergeOpt (a.cfgOf d) (b.cfgOf d)
   | .top, _ => none
 
 /-- Child propagation rule prescribed for `dep`. -/
 def childOf : LinkSpec → DepName → LinkSpec
-  | .spec _ _ _ _ ch, d => (ch d).getD .top
+  | .spec _ _ _ _ ch, d => (childLookup ch d).getD .top
   | .both a b, d => .both (a.childOf d) (b.childOf d)
   | .top, _ => .top
 
@@ -366,6 +384,7 @@ def LinkRel {PM : ProviderModel Value} (r : Registry PM) (objs : ObjectId → Op
     cands b.target ∧ r.inCatalogue b.target ∧ lam.Admits b ∧
     b.capLimit.le ceil ∧
     (∀ v, b.cfgOv = some v → ∀ o ∈ v.refs, (objs o).isSome) ∧
+    (∀ o ∈ b.childLink.refs, (objs o).isSome) ∧
     ∃ dt, r.history b.target = some dt ∧
       b.capLimit.hasCaps dt.iface.requires ∧
       ∃ cc card, (b.depName, cc, card) ∈ d.iface.deps ∧ callContractCompatCheck dt.iface.call cc = true) ∧
@@ -384,7 +403,7 @@ theorem linkRel_implies_validFrozenBindings {PM : ProviderModel Value} {r : Regi
     (hl : LinkRel r objs cands lam ceil d bs) : ValidFrozenBindings r d bs := by
   refine ⟨?_, hl.2.1⟩
   intro bid b hb
-  rcases hl.1 bid b hb with ⟨_, hpub, _, _, _, dt, hdt, _, cc, card, hdep, hchk⟩
+  rcases hl.1 bid b hb with ⟨_, hpub, _, _, _, _, dt, hdt, _, cc, card, hdep, hchk⟩
   exact ⟨dt, .published, hdt, hpub, by decide, cc, card, hdep, callContractCompatCheck_sound hchk⟩
 
 /-- Relational `BuildEnv` (`D1.5` §4, `D2` §4.3–§4.5, `G-sec-1`, `G-sec-2`, `G-link-9`, `G-link-10`):
@@ -409,6 +428,7 @@ structure BuildEnvRes {PM : ProviderModel Value} (H : CoreProviderHooks PM)
                   (∀ v, eChild.frozen.cfg = some v → ∀ o ∈ v.refs, (objs o).isSome) ∧
                   (∃ c0, H.initCtx d eChild.frozen.cfg = some c0 ∧ HEq bChild.ctx c0) ∧
                   LinkRel r objs cands lam eChild.ceiling d eChild.frozen.bindings ∧
+                  (∀ o ∈ lam.refs, (objs o).isSome) ∧
                   eChild.ceiling.hasCaps d.iface.requires
   key_eq      : eChild.frozen.key = k_y
   scope_eq    : eChild.frozen.scope = scope

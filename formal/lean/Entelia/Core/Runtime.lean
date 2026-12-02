@@ -508,14 +508,19 @@ theorem collectFull_of_preCollect {PM : ProviderModel Value} {C : Type}
     }
   }
 
-/-- Unified `rev` update predicate (`D2` §1.4): `x` has an observable view, queue-removal, or
-    queued-`MsgEv` `RefOf` change between `σ₁` and `σ₂` (preserving `S1` & `S13`, fixing `AF3`). -/
+/-- Net `rev` change predicate of one committed transaction (`D2` §1.4): (a) `View_eval` changed, (b) an event was
+    removed from `Q(x)`, or (c) `refOf(x, n)` changed for a `MsgEv(n, ·, ·)` present in BOTH `Q(x)` and `Q'(x)`
+    (a newly enqueued message is not a `RefOf` change). Preserves `S1` & `S13`, fixes `AF3`. -/
 def RevChanged {PM : ProviderModel Value} (σ₁ σ₂ : SigmaE Value PM) (x : ExecId) : Prop :=
   σ₁.viewE x ≠ σ₂.viewE x ∨
   (∃ qs₁ qs₂ e, σ₁.x.q x = some qs₁ ∧ σ₂.x.q x = some qs₂ ∧ e ∈ qs₁ ∧ e ∉ qs₂) ∨
-  (∃ n i, RefOf σ₁.x x n i ↔ ¬ RefOf σ₂.x x n i)
+  (∃ qs₁ qs₂ n s b i, σ₁.x.q x = some qs₁ ∧ σ₂.x.q x = some qs₂ ∧
+    Event.msgEv n s b ∈ qs₁ ∧ Event.msgEv n s b ∈ qs₂ ∧ (RefOf σ₁.x x n i ↔ ¬ RefOf σ₂.x x n i))
 
-/-- Apply the unified `D2` §1.4 `rev` update across surviving live executions. -/
+/-- The single `D2` §1.4 `rev` update, applied ONCE at the committed-transaction boundary (`σOld` = pre-transaction
+    state, `σNew` = final post-transaction state). Internal Effect boundaries never touch `rev` (they only run
+    `Collect_full`, `S17d`). A surviving `x ∈ L(Σ) ∩ L(Σ')` gets `rev(x) + [RevChanged]` from its PRE-transaction
+    revision; an execution born in the transaction keeps its initial revision from `σNew`; dead ones have none. -/
 noncomputable def applyRevUpdate {PM : ProviderModel Value} {C : Type}
     (σOld σNew : SigmaFull PM C) : SigmaFull PM C :=
   letI := Classical.propDecidable
@@ -523,10 +528,12 @@ noncomputable def applyRevUpdate {PM : ProviderModel Value} {C : Type}
       rev := fun x =>
         match σNew.proto.rev x with
         | none => none
-        | some r =>
-          if Live σOld.dom.e.x.ix x ∧ Live σNew.dom.e.x.ix x ∧ RevChanged σOld.dom.e σNew.dom.e x
-          then some (r + 1)
-          else some r } }
+        | some r0 =>
+          if Live σOld.dom.e.x.ix x ∧ Live σNew.dom.e.x.ix x then
+            match σOld.proto.rev x with
+            | some r => if RevChanged σOld.dom.e σNew.dom.e x then some (r + 1) else some r
+            | none => some r0
+          else some r0 } }
 
 theorem applyRevUpdate_dom_eq {PM : ProviderModel Value} {C : Type} (σOld σNew : SigmaFull PM C) :
     (applyRevUpdate σOld σNew).dom = σNew.dom := rfl
@@ -539,7 +546,11 @@ theorem applyRevUpdate_rev_isSome {PM : ProviderModel Value} {C : Type}
   | none => simp
   | some r =>
     dsimp only
-    split <;> simp
+    split
+    · cases σOld.proto.rev x with
+      | none => simp
+      | some r' => dsimp only; split <;> simp
+    · simp
 
 theorem applyRevUpdate_preserves_validFull {PM : ProviderModel Value} {C : Type}
     {H : CoreProviderHooks PM} {RW : Authority → ExecId → AccessRight → Prop}
@@ -557,28 +568,67 @@ theorem applyRevUpdate_preserves_validFull {PM : ProviderModel Value} {C : Type}
     delivery_valid := hv.vproto.delivery_valid
   }
 
-/-- `S1`: When `σNew.dom.e = σOld.dom.e` (e.g. `Restrict` changing only `A_x`), `applyRevUpdate`
-    leaves `rev(x)` completely UNCHANGED! -/
-theorem applyRevUpdate_unchanged_of_projE_eq {PM : ProviderModel Value} {C : Type}
-    {σOld σNew : SigmaFull PM C} (hE : σNew.dom.e = σOld.dom.e) (x : ExecId) :
+/-- `S1`: if nothing in `x`'s evaluation view, queue or queued-message references changed, and `x` kept its
+    revision through the transaction, `applyRevUpdate` leaves `rev(x)` UNCHANGED. -/
+theorem applyRevUpdate_unchanged {PM : ProviderModel Value} {C : Type}
+    {σOld σNew : SigmaFull PM C} (x : ExecId)
+    (hno : ¬ RevChanged σOld.dom.e σNew.dom.e x) (hrev : σNew.proto.rev x = σOld.proto.rev x) :
     (applyRevUpdate σOld σNew).proto.rev x = σNew.proto.rev x := by
   dsimp only [applyRevUpdate]
   cases hr : σNew.proto.rev x with
   | none => rfl
   | some r =>
-    have hno : ¬ RevChanged σOld.dom.e σNew.dom.e x := by
-      rw [hE]
-      rintro (h1 | ⟨qs₁, qs₂, e, hq1, hq2, hm1, hm2⟩ | ⟨n, i, hiff⟩)
-      · exact h1 rfl
-      · rw [hq1] at hq2; cases hq2; exact hm2 hm1
-      · exact (fun h => (hiff.mp h) h) (by
-          by_cases hr' : RefOf σOld.dom.e.x x n i
-          · exact hr'
-          · exact hiff.mpr hr')
     dsimp only
     split
-    · next hc => exact absurd hc.2.2 hno
+    · simp only [← hrev, hr]
     · rfl
+
+/-- `S1`: authority-only transitions (`Restrict`, `GrantAccess`, `RevokeAccess` change only `G`/`ℰ`) leave
+    `View_eval`, queues and `RefOf` untouched, hence `¬ RevChanged`. -/
+theorem not_revChanged_of_same_x_k {PM : ProviderModel Value} {σ₁ σ₂ : SigmaE Value PM} (x : ExecId)
+    (hix : σ₂.x.ix = σ₁.x.ix) (hq : σ₂.x.q = σ₁.x.q) (hnx : σ₂.x.next = σ₁.x.next) (hk : σ₂.k = σ₁.k) :
+    ¬ RevChanged σ₁ σ₂ x := by
+  have h1 : Pin σ₂.x x = Pin σ₁.x x := by funext i; unfold Pin; rw [hix]
+  have h2 : ELive σ₂.x x = ELive σ₁.x x := by funext i obs; unfold ELive; rw [hix]
+  have h3 : EReady σ₂.x x = EReady σ₁.x x := by funext i r; unfold EReady; rw [hix]
+  have hv : σ₁.viewE x = σ₂.viewE x := by
+    simp only [SigmaE.viewE, h1, h2, h3, hnx, hk]
+  have hr : ∀ n i, RefOf σ₁.x x n i ↔ RefOf σ₂.x x n i := by
+    intro n i; simp only [RefOf, hix]
+  rintro (h1 | ⟨qs₁, qs₂, e, hq1, hq2, hm1, hm2⟩ | ⟨qs₁, qs₂, n, s, b, i, _, _, _, _, hiff⟩)
+  · exact h1 hv
+  · rw [hq] at hq2; rw [hq1] at hq2; cases hq2; exact hm2 hm1
+  · rw [hr n i] at hiff
+    by_cases h : RefOf σ₂.x x n i
+    · exact (hiff.mp h) h
+    · exact h (hiff.mpr h)
+
+/-- Regression witness (single committed-transaction revision law, `D2` §1.4): for an execution surviving the
+    transaction with pre-transaction revision `r`, the committed revision is `r` or `r + 1` — never more, however
+    many Effects the transaction contained (intermediate Effect boundaries never update `rev`). -/
+theorem applyRevUpdate_survivor {PM : ProviderModel Value} {C : Type}
+    {σOld σNew : SigmaFull PM C} {x : ExecId} {r : Nat}
+    (hlo : Live σOld.dom.e.x.ix x) (hln : Live σNew.dom.e.x.ix x)
+    (hro : σOld.proto.rev x = some r) (hrn : (σNew.proto.rev x).isSome) :
+    (applyRevUpdate σOld σNew).proto.rev x = some r ∨ (applyRevUpdate σOld σNew).proto.rev x = some (r + 1) := by
+  dsimp only [applyRevUpdate]
+  cases hr : σNew.proto.rev x with
+  | none => rw [hr] at hrn; cases hrn
+  | some r0 =>
+    have hc : Live σOld.dom.e.x.ix x ∧ Live σNew.dom.e.x.ix x := ⟨hlo, hln⟩
+    simp only [hc, and_self, ↓reduceIte, hro]
+    by_cases h : RevChanged σOld.dom.e σNew.dom.e x
+    · simp [h]
+    · simp [h]
+
+/-- Newly born executions keep the initial revision assigned at birth (`rev'(y) := 0`, `D2` §1.5). -/
+theorem applyRevUpdate_newborn {PM : ProviderModel Value} {C : Type}
+    {σOld σNew : SigmaFull PM C} {x : ExecId} (hnot : ¬ Live σOld.dom.e.x.ix x) :
+    (applyRevUpdate σOld σNew).proto.rev x = σNew.proto.rev x := by
+  dsimp only [applyRevUpdate]
+  cases σNew.proto.rev x with
+  | none => rfl
+  | some r0 => dsimp only; simp only [show ¬ (Live σOld.dom.e.x.ix x ∧ Live σNew.dom.e.x.ix x) from fun h => hnot h.1, ↓reduceIte]
 
 /-! ### 6. Core Authority Interface (`D1.2` §5 + `D1.5` §1 + `D2` §1.3) -/
 

@@ -359,10 +359,11 @@ def CoreEffectLegal {PM : ProviderModel Value} (H : CoreProviderHooks PM) (P : F
             (parentCeiling σ x aReq) (P.scopeCeiling scope) (Authority.top aReq.maxDepth aReq.maxChildren) aReq
             (fun k' => σ.dom.reg.inCatalogue k') lam cProf cOv bChild eChild ∧
           PM.InContract bChild.kind bChild.spec body
-  | .invokeBinding bid _ _ _ body =>
+  | .invokeBinding bid aReq cfgOv lamOv body =>
       -- Structural / authority / schema / reference legality (`D2` §4.5 "Refused" distinction):
       -- only these failures are refused; dynamic `BuildEnv` failure is an accepted `Failed` interaction.
       Live σ.dom.e.x.ix x ∧ OptValOK P σ x body ∧ ScopeActive σ x ∧
+      P.authorized σ x (.effect (.invokeBinding bid aReq cfgOv lamOv body)) ∧
       (∃ ex fb dy, σ.dom.env x = some ex ∧ ex.frozen.bindings bid = some fb ∧
         σ.dom.reg.history fb.target = some dy ∧ PM.InContract dy.impl.kind dy.impl.spec body) ∧
       (σ.dom.e.x.next x).isSome
@@ -384,6 +385,7 @@ def CoreEffectLegal {PM : ProviderModel Value} (H : CoreProviderHooks PM) (P : F
       (∃ obs, σ.dom.e.x.ix i = some (.open_ (.held x) obs)) ∧
       σ.proto.delivery i = none ∧
       OptValOK P σ x body ∧ ScopeActive σ x ∧
+      P.authorized σ x (.effect (.forwardFresh i bid aReq cfgOv lamOv body)) ∧
       ∃ ex fb dx dy n,
         σ.dom.env x = some ex ∧ ex.frozen.bindings bid = some fb ∧
         σ.dom.reg.history ex.frozen.key = some dx ∧
@@ -422,7 +424,8 @@ def CoreEffectLegal {PM : ProviderModel Value} (H : CoreProviderHooks PM) (P : F
       (σ.dom.e.x.next x).isSome
 
 /-- Single Class E effect step over `FullState PM` + `GhostRes Value`, directly reusing
-    `Entelia.Kernel` raw constructors + `collectFull` + `collectGhost` + `applyRevUpdate`. -/
+    `Entelia.Kernel` raw constructors + `collectFull` + `collectGhost`. Effect boundaries run `Collect_full` only
+    (`S17d`); `rev` is updated ONCE at the committed-transaction boundary (`FreshCommit`), never per Effect. -/
 inductive CoreEffectStep {PM : ProviderModel Value} (H : CoreProviderHooks PM) (P : FullAuthPolicy PM) :
     ExecId → CoreEffect PM → FullState PM → GhostRes Value → FullState PM → GhostRes Value → Option Value → Prop where
 
@@ -434,7 +437,7 @@ inductive CoreEffectStep {PM : ProviderModel Value} (H : CoreProviderHooks PM) (
       (hval : OptValOK P σ x body)
       (hnx : σ.dom.e.x.next x = some n) :
       CoreEffectStep H P x (.callExisting y body) σ g
-        (applyRevUpdate σ (collectFull (withDomE σ (realizeOpenExisting σ.dom.e x y n body))))
+        (collectFull (withDomE σ (realizeOpenExisting σ.dom.e x y n body)))
         (collectGhost (realizeOpenExisting σ.dom.e x y n body).x g)
         (some (encIxId ⟨x, n⟩))
 
@@ -451,7 +454,7 @@ inductive CoreEffectStep {PM : ProviderModel Value} (H : CoreProviderHooks PM) (
         (fun k' => σ.dom.reg.inCatalogue k') lam cProf cOv bChild eChild)
       (hin : PM.InContract bChild.kind bChild.spec body) :
       CoreEffectStep H P x (.createRoot k scope aReq cProf cOv lam body) σ g
-        (applyRevUpdate σ (collectFull (withFreshChild σ (realizeOpenFresh σ.dom.e x n body bChild) (IxId.child ⟨x, n⟩) eChild)))
+        (collectFull (withFreshChild σ (realizeOpenFresh σ.dom.e x n body bChild) (IxId.child ⟨x, n⟩) eChild))
         (collectGhost (realizeOpenFresh σ.dom.e x n body bChild).x g)
         (some (encCreateRoot (IxId.child ⟨x, n⟩) ⟨x, n⟩))
 
@@ -459,6 +462,7 @@ inductive CoreEffectStep {PM : ProviderModel Value} (H : CoreProviderHooks PM) (
       (hlx : Live σ.dom.e.x.ix x)
       (hval : OptValOK P σ x body)
       (hscope : ScopeActive σ x)
+      (hinv : P.authorized σ x (.effect (.invokeBinding bid aReq cfgOv lamOv body)))
       (hex : σ.dom.env x = some ex)
       (hfb : ex.frozen.bindings bid = some fb)
       (hdy : σ.dom.reg.history fb.target = some dy)
@@ -470,7 +474,7 @@ inductive CoreEffectStep {PM : ProviderModel Value} (H : CoreProviderHooks PM) (
         (childPool σ ex) (bindingChildLink ex fb lamOv) fb.cfgOv cfgOv bChild eChild)
       (hin : PM.InContract bChild.kind bChild.spec body) :
       CoreEffectStep H P x (.invokeBinding bid aReq cfgOv lamOv body) σ g
-        (applyRevUpdate σ (collectFull (withFreshChild σ (realizeOpenFresh σ.dom.e x n body bChild) (IxId.child ⟨x, n⟩) eChild)))
+        (collectFull (withFreshChild σ (realizeOpenFresh σ.dom.e x n body bChild) (IxId.child ⟨x, n⟩) eChild))
         (collectGhost (realizeOpenFresh σ.dom.e x n body bChild).x g)
         (some (encIxId ⟨x, n⟩))
 
@@ -480,6 +484,7 @@ inductive CoreEffectStep {PM : ProviderModel Value} (H : CoreProviderHooks PM) (
       (hlx : Live σ.dom.e.x.ix x)
       (hval : OptValOK P σ x body)
       (hscope : ScopeActive σ x)
+      (hinv : P.authorized σ x (.effect (.invokeBinding bid aReq cfgOv lamOv body)))
       (hex : σ.dom.env x = some ex)
       (hfb : ex.frozen.bindings bid = some fb)
       (hdy : σ.dom.reg.history fb.target = some dy)
@@ -491,8 +496,8 @@ inductive CoreEffectStep {PM : ProviderModel Value} (H : CoreProviderHooks PM) (
             ex.ceiling (P.scopeCeiling ex.frozen.scope) fb.capLimit aReq
             (childPool σ ex) (bindingChildLink ex fb lamOv) fb.cfgOv cfgOv bChild eChild)) :
       CoreEffectStep H P x (.invokeBinding bid aReq cfgOv lamOv body) σ g
-        (applyRevUpdate σ (collectFull (withDomE σ (realizeImmediateResult σ.dom.e x n
-          (.failed, some (encCreateFail (createFailReasonOf P σ ex fb aReq)))))))
+        (collectFull (withDomE σ (realizeImmediateResult σ.dom.e x n
+          (.failed, some (encCreateFail (createFailReasonOf P σ ex fb aReq))))))
         (collectGhost (realizeImmediateResult σ.dom.e x n (.failed, some (encCreateFail (createFailReasonOf P σ ex fb aReq)))).x
           (upd g ⟨x, n⟩ (some (.failed, some (encCreateFail (createFailReasonOf P σ ex fb aReq))))))
         (some (encIxId ⟨x, n⟩))
@@ -513,7 +518,7 @@ inductive CoreEffectStep {PM : ProviderModel Value} (H : CoreProviderHooks PM) (
       (hsub : subSchemaCheck dy.iface.call.outSchema dx.iface.call.outSchema = true)
       (hnx : σ.dom.e.x.next x = some n) :
       CoreEffectStep H P x (.forwardExisting i y body) σ g
-        (applyRevUpdate σ (collectFull (withDomE σ (forwardExistingRaw σ.dom.e x n i obs y body))))
+        (collectFull (withDomE σ (forwardExistingRaw σ.dom.e x n i obs y body)))
         (collectGhost (forwardExistingRaw σ.dom.e x n i obs y body).x (upd g ⟨x, n⟩ (some (.ok, none))))
         none
 
@@ -527,6 +532,7 @@ inductive CoreEffectStep {PM : ProviderModel Value} (H : CoreProviderHooks PM) (
       (hndel : σ.proto.delivery i = none)
       (hval : OptValOK P σ x body)
       (hscope : ScopeActive σ x)
+      (hinv : P.authorized σ x (.effect (.forwardFresh i bid aReq cfgOv lamOv body)))
       (hex : σ.dom.env x = some ex)
       (hfb : ex.frozen.bindings bid = some fb)
       (hdx : σ.dom.reg.history ex.frozen.key = some dx)
@@ -539,7 +545,7 @@ inductive CoreEffectStep {PM : ProviderModel Value} (H : CoreProviderHooks PM) (
         (childPool σ ex) (bindingChildLink ex fb lamOv) fb.cfgOv cfgOv bChild eChild)
       (hin : PM.InContract bChild.kind bChild.spec body) :
       CoreEffectStep H P x (.forwardFresh i bid aReq cfgOv lamOv body) σ g
-        (applyRevUpdate σ (collectFull (withFreshChild σ (forwardFreshRaw σ.dom.e x n i obs bChild body) (IxId.child ⟨x, n⟩) eChild)))
+        (collectFull (withFreshChild σ (forwardFreshRaw σ.dom.e x n i obs bChild body) (IxId.child ⟨x, n⟩) eChild))
         (collectGhost (forwardFreshRaw σ.dom.e x n i obs bChild body).x (upd g ⟨x, n⟩ (some (.ok, none))))
         (some (encExecId (IxId.child ⟨x, n⟩)))
 
@@ -550,7 +556,7 @@ inductive CoreEffectStep {PM : ProviderModel Value} (H : CoreProviderHooks PM) (
       (htrans : P.transfer_auth σ x obs)
       (hnx : σ.dom.e.x.next x = some n) :
       CoreEffectStep H P x (.emit i obs) σ g
-        (applyRevUpdate σ (collectFull (withDomE σ (emitRaw σ.dom.e x n i obs))))
+        (collectFull (withDomE σ (emitRaw σ.dom.e x n i obs)))
         (collectGhost (emitRaw σ.dom.e x n i obs).x (upd g ⟨x, n⟩ (some (.ok, none))))
         none
 
@@ -561,7 +567,7 @@ inductive CoreEffectStep {PM : ProviderModel Value} (H : CoreProviderHooks PM) (
       (hval : OptValOK P σ x r.2)
       (hnx : σ.dom.e.x.next x = some n) :
       CoreEffectStep H P x (.resolve i r) σ g
-        (applyRevUpdate σ (collectFull (withDomEClearDeliv σ (resolveRaw σ.dom.e x n i obs r) i)))
+        (collectFull (withDomEClearDeliv σ (resolveRaw σ.dom.e x n i obs r) i))
         (collectGhost (resolveRaw σ.dom.e x n i obs r).x (upd (upd g ⟨x, n⟩ (some (.ok, none))) i (some r)))
         none
 
@@ -571,7 +577,7 @@ inductive CoreEffectStep {PM : ProviderModel Value} (H : CoreProviderHooks PM) (
       (hi : σ.dom.e.x.ix i = some (.open_ l obs))
       (hnx : σ.dom.e.x.next x = some n) :
       CoreEffectStep H P x (.withdraw i) σ g
-        (applyRevUpdate σ (collectFull (withDomEClearDeliv σ (withdrawOpenRaw σ.dom.e x n i l obs) i)))
+        (collectFull (withDomEClearDeliv σ (withdrawOpenRaw σ.dom.e x n i l obs) i))
         (collectGhost (withdrawOpenRaw σ.dom.e x n i l obs).x (upd (upd g ⟨x, n⟩ (some (.ok, none))) i (some (.cancelled, none))))
         none
 
@@ -581,7 +587,7 @@ inductive CoreEffectStep {PM : ProviderModel Value} (H : CoreProviderHooks PM) (
       (hi : σ.dom.e.x.ix i = some (.pending r obs))
       (hnx : σ.dom.e.x.next x = some n) :
       CoreEffectStep H P x (.withdraw i) σ g
-        (applyRevUpdate σ (collectFull (withDomE σ (realizeImmediateElided σ.dom.e x n))))
+        (collectFull (withDomE σ (realizeImmediateElided σ.dom.e x n)))
         (collectGhost (realizeImmediateElided σ.dom.e x n).x (upd g ⟨x, n⟩ (some (.ok, none))))
         none
 
@@ -591,7 +597,7 @@ inductive CoreEffectStep {PM : ProviderModel Value} (H : CoreProviderHooks PM) (
       (hi : σ.dom.e.x.ix i = some (.ready r))
       (hnx : σ.dom.e.x.next x = some n) :
       CoreEffectStep H P x (.consume i) σ g
-        (applyRevUpdate σ (collectFull (withDomE σ (consumeRaw σ.dom.e x n i))))
+        (collectFull (withDomE σ (consumeRaw σ.dom.e x n i)))
         (collectGhost (consumeRaw σ.dom.e x n i).x (upd g ⟨x, n⟩ (some (.ok, none))))
         (some (encResult r))
 
@@ -601,7 +607,7 @@ inductive CoreEffectStep {PM : ProviderModel Value} (H : CoreProviderHooks PM) (
       (his : IsObligationsOf σ.dom.e.x y is)
       (hnx : σ.dom.e.x.next x = some n) :
       CoreEffectStep H P x (.kill y) σ g
-        (applyRevUpdate σ (collectFull (withDomE σ (killRaw σ.dom.e x n is))))
+        (collectFull (withDomE σ (killRaw σ.dom.e x n is)))
         (collectGhost (killRaw σ.dom.e x n is).x
           (cancelListGhost (realizeImmediateElided σ.dom.e x n).x (upd g ⟨x, n⟩ (some (.ok, none))) is))
         none
@@ -768,7 +774,8 @@ noncomputable def stagedGuards {PM : ProviderModel Value} (H : CoreProviderHooks
        (σ.dom.scopes scope, .unknown), (L, .invalid)]
   | .effect (.invokeBinding bid _ _ _ _) =>
       [(Live σ.dom.e.x.ix x ∧ (σ.dom.env x).isSome ∧ ScopeActive σ x, .forbidden),
-       (∃ ex fb, σ.dom.env x = some ex ∧ ex.frozen.bindings bid = some fb, .unknown), (L, .invalid)]
+       (∃ ex fb, σ.dom.env x = some ex ∧ ex.frozen.bindings bid = some fb, .unknown),
+       (P.authorized σ x q.op, .forbidden), (L, .invalid)]
   | .effect (.forwardExisting i y _) =>
       [(Live σ.dom.e.x.ix x ∧ x ≠ root ∧ ∃ obs, σ.dom.e.x.ix i = some (.open_ (.held x) obs), .forbidden),
        (GrantOK P σ x y .call ∧ ScopeActive σ x, .forbidden),
@@ -777,6 +784,7 @@ noncomputable def stagedGuards {PM : ProviderModel Value} (H : CoreProviderHooks
       [(Live σ.dom.e.x.ix x ∧ x ≠ root ∧ ∃ obs, σ.dom.e.x.ix i = some (.open_ (.held x) obs), .forbidden),
        (ScopeActive σ x, .forbidden),
        (∃ ex fb, σ.dom.env x = some ex ∧ ex.frozen.bindings bid = some fb, .unknown),
+       (P.authorized σ x q.op, .forbidden),
        (σ.proto.delivery i = none, .conflict), (L, .invalid)]
   | .effect (.emit i _) | .effect (.resolve i _) =>
       [(Live σ.dom.e.x.ix x ∧ ∃ obs, σ.dom.e.x.ix i = some (.open_ (.held x) obs), .forbidden), (L, .invalid)]
@@ -903,7 +911,7 @@ inductive FreshCommit {PM : ProviderModel Value} (H : CoreProviderHooks PM) (P :
       (hop : q.op = .effect eff)
       (hcls : IngressClassOK q)
       (he : CoreEffectStep H P q.ingress.exec eff σ g σ' g' v) :
-      FreshCommit H P σ g q σ' g' v
+      FreshCommit H P σ g q (applyRevUpdate σ σ') g' v
 
   -- Class I: `EngineDefault` (non-reference event)
   | engineDefaultNonRef {σ g q ev qs b}
@@ -1214,6 +1222,37 @@ inductive FreshCommit {PM : ProviderModel Value} (H : CoreProviderHooks PM) (P :
             assign   := fun _ => none
             delivery := releaseDelivery H σ (fun _ _ _ => True) } }
         g none
+
+/-- Regression witness (`D2` §1.4 single committed-transaction revision law): a `ProviderCommit` with ANY number of
+    Effects `es` raises the revision of an execution that survives the transaction by at most one, because Effect
+    boundaries only run `Collect_full` and `applyRevUpdate` is applied once, from the pre-transaction revision. -/
+theorem providerCommit_rev_at_most_one {PM : ProviderModel Value} {H : CoreProviderHooks PM} {P : FullAuthPolicy PM}
+    {σ σ' : FullState PM} {g g' : GhostRes Value} {q : CoreReq PM} {v : Option Value}
+    {snapRev : Nat} {snap : (x : ExecId) × ViewE Value PM x} {ev? : Option (Event Value)} {evRef? : Option IxId}
+    {newB? : Option (Binding Value PM)} {es : List (CoreEffect PM)}
+    (hq : q.op = .providerCommit snapRev snap ev? evRef? newB? es)
+    (hfc : FreshCommit H P σ g q σ' g' v)
+    {x : ExecId} {r : Nat} (hlo : Live σ.dom.e.x.ix x) (hln : Live σ'.dom.e.x.ix x)
+    (hro : σ.proto.rev x = some r) (hrn : (σ'.proto.rev x).isSome) :
+    σ'.proto.rev x = some r ∨ σ'.proto.rev x = some (r + 1) := by
+  cases hfc with
+  | providerCommit _ _ _ _ _ _ _ =>
+    have hrn' := (applyRevUpdate_rev_isSome _ _ x).mp hrn
+    exact applyRevUpdate_survivor hlo hln hro hrn'
+  | _ => simp only [hq, reduceCtorEq] at *
+
+/-- Retention regression witness: `GCObject(o)` is never legal while `o` is referenced by the `cfgOverride` of a
+    frozen binding of a live environment (`D1.1` §4, `D1.5` §3.2), so it cannot be collected. -/
+theorem gcObject_illegal_of_frozenBinding_ref {PM : ProviderModel Value} {H : CoreProviderHooks PM}
+    {P : FullAuthPolicy PM} {σ : FullState PM} {q : CoreReq PM} {o : ObjectId}
+    (hq : q.op = .gcObject o)
+    {x : ExecId} {e : ExecEnv} {bid : BindingId} {b : FrozenBinding} {v : Value}
+    (he : σ.dom.env x = some e) (hb : e.frozen.bindings bid = some b) (hv : b.cfgOv = some v) (ho : o ∈ v.refs) :
+    ¬ Legal H P σ q := by
+  intro hl
+  unfold Legal at hl
+  rw [hq] at hl
+  exact hl.2.2.2.2 (frozenBinding_cfg_retained H he hb hv ho)
 
 /-! ### 7. Normative `Admissible` & Complete Unified `StepFull` (`D2` §1.0, `S3-b` Option A) -/
 

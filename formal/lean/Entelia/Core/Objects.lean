@@ -150,14 +150,21 @@ theorem validRetainedRefs_nil (objs : Objects) {v : Value} (h : v.refs = []) :
     ValidRetainedRefs objs v := by
   intro o ho; rw [h] at ho; cases ho
 
+/-- Every `ObjectId` held by the durable values of a frozen environment `F_x` (`D1.5` §3.2, `D1.1` §4): the resolved
+    config `cfg_x`, each frozen binding's `cfgOverride` and `childLink`, and the frozen `childLink_x`. -/
+def FrozenRefs (f : FrozenEnv) (o : ObjectId) : Prop :=
+  o ∈ optValRefs f.cfg ∨ o ∈ f.childLink.refs ∨
+  ∃ bid b, f.bindings bid = some b ∧ (o ∈ optValRefs b.cfgOv ∨ o ∈ b.childLink.refs)
+
 /-- `Roots_L`: all `ObjectId`s referenced by live execution queues, live interaction phases,
-    live Provider contexts `K(x)`, and live frozen configs `F_x.cfg` (`D1.1` §4, `D1.6` §1). -/
+    live Provider contexts `K(x)`, and every durable value of live frozen environments `F_x`
+    (`D1.1` §4, `D1.5` §3.2, `D1.6` §1). -/
 def RootsLive {PM : ProviderModel Value} (H : CoreProviderHooks PM)
     (σE : SigmaE Value PM) (env : EnvMap) (o : ObjectId) : Prop :=
   (∃ x qs e, σE.x.q x = some qs ∧ e ∈ qs ∧ o ∈ eventRefs e) ∨
   (∃ i p, σE.x.ix i = some p ∧ o ∈ phaseRefs p) ∨
   (∃ x b, σE.k x = some b ∧ o ∈ H.ctxRefs b.kind b.ctx) ∨
-  (∃ x e, env x = some e ∧ o ∈ optValRefs e.frozen.cfg)
+  (∃ x e, env x = some e ∧ FrozenRefs e.frozen o)
 
 /-- `Roots_J`: ONLY `Ref(o)` inside `Accepted(Some(v))` replies in `Receipts`!
     `ReqContent` and `Refused(reason)` NEVER enter `Roots_J` (`D2` §1.0, `S3-b` Option A, `G-d2-3`). -/
@@ -169,6 +176,23 @@ def Retained {PM : ProviderModel Value} {C : Type} (H : CoreProviderHooks PM)
     (σE : SigmaE Value PM) (env : EnvMap) (pins : Pins) (rc : Receipts C)
     (o : ObjectId) : Prop :=
   RootsLive H σE env o ∨ pins o ∨ RootsReceipts rc o
+
+/-- Retention witness (Gate C): an object referenced by a frozen binding's `cfgOverride` of a live environment
+    is structurally `Retained`, so `GCObject` (which requires `¬ Retained`) cannot remove it. -/
+theorem frozenBinding_cfg_retained {PM : ProviderModel Value} {C : Type} (H : CoreProviderHooks PM)
+    {σE : SigmaE Value PM} {env : EnvMap} {pins : Pins} {rc : Receipts C}
+    {x : ExecId} {e : ExecEnv} {bid : BindingId} {b : FrozenBinding} {v : Value} {o : ObjectId}
+    (he : env x = some e) (hb : e.frozen.bindings bid = some b) (hv : b.cfgOv = some v) (ho : o ∈ v.refs) :
+    Retained H σE env pins rc o :=
+  Or.inl (Or.inr (Or.inr (Or.inr ⟨x, e, he, Or.inr (Or.inr ⟨bid, b, hb, Or.inl (by simp [optValRefs, hv, ho])⟩)⟩)))
+
+/-- Retention witness (Gate C): an object referenced by a config value of a live frozen `childLink` is `Retained`. -/
+theorem frozenLink_retained {PM : ProviderModel Value} {C : Type} (H : CoreProviderHooks PM)
+    {σE : SigmaE Value PM} {env : EnvMap} {pins : Pins} {rc : Receipts C}
+    {x : ExecId} {e : ExecEnv} {o : ObjectId}
+    (he : env x = some e) (ho : o ∈ e.frozen.childLink.refs) :
+    Retained H σE env pins rc o :=
+  Or.inl (Or.inr (Or.inr (Or.inr ⟨x, e, he, Or.inr (Or.inl ho)⟩)))
 
 /-- `Valid_data(Σ)` (`D1.6` §1, `G-data-10`, `G-ret-1`):
     1. Every live object in `Objects` is recorded in monotonic `Allocated_O`;
