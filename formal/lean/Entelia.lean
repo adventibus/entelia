@@ -25,3 +25,10 @@ public import Entelia.Model.Liveness
 public import Entelia.Model.EndValue
 public import Entelia.Model.Cancellation
 public import Entelia.Model.SendRefs
+
+-- 0.0.2 Phase E Execution & Provider Kernel (D1.1–D1.3, D2 Parts 1–3)
+public import Entelia.Kernel.Domains
+public import Entelia.Kernel.State
+public import Entelia.Kernel.Ops
+public import Entelia.Kernel.Preservation
+public import Entelia.Kernel.Safety
