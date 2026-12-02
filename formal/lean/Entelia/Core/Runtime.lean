@@ -1,0 +1,599 @@
+module
+
+public import Entelia.Core.Objects
+
+/-!
+  Entelia 0.0.2 — Phase C Group 4: Complete Unified State `Σ_full = Σ_dom × Σ_proto`
+  (13 domain + 7 protocol components), Exact Projection `π_E : Σ_full → Σ_E`,
+  `ValidFull`, `collectFull` (reusing `Entelia.Kernel.collectE`), `bumpRev`,
+  and D1.2/D1.5 `CoreAuth` (`Entelia.Core.Runtime`, `D1.6`, `D2` §1.3–§1.5).
+-/
+
+@[expose] public section
+
+namespace Entelia.Core
+
+open Entelia.Kernel
+
+attribute [local instance] Classical.propDecidable
+
+/-! ### 1. Runtime Protocol Structures (`D1.6` Parts II–III) -/
+
+/-- Worker declared capabilities (`Offers` = exact `ImplId`s, `Provides` = `CapId`s, `G-disp-3`, `G-sec-10`). -/
+structure WorkerCap where
+  offers   : ImplId → Prop
+  provides : CapId → Prop
+
+abbrev Workers := WorkerId → Option WorkerCap
+
+/-- Active execution assignment `(w, ep)` (`G-conc-5`, `G-disp-1`). -/
+structure AssignEntry where
+  worker : WorkerId
+  epoch  : Nat
+  deriving DecidableEq, Repr
+
+abbrev Assign := ExecId → Option AssignEntry
+
+/-- Exact 2-state external dispatch tracking `Delivery` (`D1.6` §2, `G-disp-15`). -/
+inductive DispatchState where
+  | dispatched (exec : ExecId) (worker : WorkerId) (epoch : Nat)
+  | uncertain
+  deriving DecidableEq, Repr
+
+abbrev Delivery := IxId → Option DispatchState
+
+/-- External caller sessions `Sessions ⊆ ActorId × X` (`D1.6` §1, `G-sec-6`). -/
+abbrev Sessions := ActorId → ExecId → Prop
+
+/-! ### 2. Complete Unified Engine State `Σ_full = Σ_dom × Σ_proto` (13 + 7 Components) -/
+
+/-- Exact 13 D1.6 domain components:
+    `e` embeds `SigmaE Value PM` (6 components: `N, evN, I, Q, G, K`) directly for zero-duplication
+    projection `π_E`, plus `reg` (2: `history, status`), `env` (`ℰ`), `scopes` (`Scopes_active`),
+    `objs`, `allocO`, `pins` (3). -/
+structure SigmaDom (PM : ProviderModel Value) where
+  e      : SigmaE Value PM
+  reg    : Registry PM
+  env    : EnvMap
+  scopes : ScopeSet
+  objs   : Objects
+  allocO : AllocatedO
+  pins   : Pins
+
+/-- Exact 7 D1.6 protocol components: `sessions`, `workers`, `assign`, `nextEpoch`, `delivery`, `rev`, `receipts`. -/
+structure SigmaProto (C : Type) where
+  sessions  : Sessions
+  workers   : Workers
+  assign    : Assign
+  nextEpoch : ExecId → Option Nat
+  delivery  : Delivery
+  rev       : ExecId → Option Nat
+  receipts  : Receipts C
+
+/-- Complete 0.0.2 Engine State `Σ_full = Σ_dom × Σ_proto`. -/
+structure SigmaFull (PM : ProviderModel Value) (C : Type) where
+  dom   : SigmaDom PM
+  proto : SigmaProto C
+
+/-- Exact single-model projection `π_E : Σ_full → Σ_E` (`G-exec-1`). -/
+def SigmaFull.projE {PM : ProviderModel Value} {C : Type} (σ : SigmaFull PM C) : SigmaE Value PM :=
+  σ.dom.e
+
+/-- Helper: `objs` domain projected to `ObjectId → Option Unit` for `BuildEnvRes`. -/
+def Objects.domUnit (objs : Objects) : ObjectId → Option Unit :=
+  fun o => (objs o).map (fun _ => ())
+
+theorem Objects.domUnit_isSome (objs : Objects) (o : ObjectId) :
+    (objs.domUnit o).isSome ↔ (objs o).isSome := by
+  cases h : objs o <;> simp [Objects.domUnit, h]
+
+/-! ### 3. Protocol Validity `ValidProto` & Complete `ValidFull` (`D1.6` §2–§4) -/
+
+/-- Structural protocol validity `ValidProto` (`G-disp-1`, `G-disp-4`, `G-disp-15`, `G-sec-6`). -/
+structure ValidProto {PM : ProviderModel Value} {C : Type}
+    (σ : SigmaFull PM C) : Prop where
+  /-- Every active session binds an actor strictly to a live `Auth` User-proxy execution (`D2` §6.1). -/
+  sessions_auth  : ∀ a u, σ.proto.sessions a u →
+    Live σ.dom.e.x.ix u ∧ ∃ b, σ.dom.e.k u = some b ∧ b.kind = .auth
+  /-- `dom(NextEpoch) = L(Σ_X)` (`D1.6` §2). -/
+  nextEpoch_dom  : ∀ x, (σ.proto.nextEpoch x).isSome ↔ Live σ.dom.e.x.ix x
+  /-- `dom(rev) = L(Σ_X)` (`D1.6` §3). -/
+  rev_dom        : ∀ x, (σ.proto.rev x).isSome ↔ Live σ.dom.e.x.ix x
+  /-- Every active `Assign(x) = (w, ep)` binds a live `x` to a connected `w` with `ep < NextEpoch(x)`
+      and exact matching implementation `impl(x) ∈ Workers(w).Offers` (`G-disp-1`, `G-disp-3`, `G-disp-4`). -/
+  assign_valid   : ∀ x ae, σ.proto.assign x = some ae →
+    Live σ.dom.e.x.ix x ∧
+    (∃ wc, σ.proto.workers ae.worker = some wc ∧
+      (∀ e d, σ.dom.env x = some e → σ.dom.reg.history e.frozen.key = some d → wc.offers d.impl.implId)) ∧
+    (∃ ne, σ.proto.nextEpoch x = some ne ∧ ae.epoch < ne)
+  /-- Every `Delivery(i)` tracks an `Open` interaction; `Dispatched(x, w, ep)` additionally matches
+      `Pin(x, i)` and live `Assign(x) = (w, ep)` (`G-disp-15`). -/
+  delivery_valid : ∀ i ds, σ.proto.delivery i = some ds →
+    (∃ l obs, σ.dom.e.x.ix i = some (.open_ l obs)) ∧
+    match ds with
+    | .uncertain => True
+    | .dispatched x w ep =>
+      Pin σ.dom.e.x x i ∧ σ.proto.assign x = some ⟨w, ep⟩
+
+/-- Complete non-circular state validity `ValidFull(Σ_full)` (`D1.2` §9, `D1.4` §4, `D1.5` §5, `D1.6` §1–§4). -/
+structure ValidFull {PM : ProviderModel Value} {C : Type} (H : CoreProviderHooks PM)
+    (σ : SigmaFull PM C) : Prop where
+  ve     : ValidE σ.dom.e
+  vreg   : ValidRegistry H σ.dom.reg
+  vcomp  : ValidComp σ.dom.reg σ.dom.e σ.dom.env σ.dom.scopes
+  vdata  : ValidData H σ.dom.e σ.dom.env σ.dom.objs σ.dom.allocO σ.dom.pins σ.proto.receipts
+  vproto : ValidProto σ
+
+/-! ### 4. Genesis State `SigmaFull.init` & Genesis Validity Theorem -/
+
+/-- Complete genesis state `Σ_{full,0}` (`D1.2` §7, `D1.6` §4):
+    only root `ρ` is born & live with bootstrap binding `κ_boot` (holding zero `ObjectId` refs). -/
+def SigmaFull.init {PM : ProviderModel Value} (C : Type) (kBoot : Binding Value PM) :
+    SigmaFull PM C where
+  dom := {
+    e      := SigmaE.init kBoot
+    reg    := Registry.init PM
+    env    := fun _ => none
+    scopes := fun _ => False
+    objs   := fun _ => none
+    allocO := fun _ => False
+    pins   := fun _ => False
+  }
+  proto := {
+    sessions  := fun _ _ => False
+    workers   := fun _ => none
+    assign    := fun _ => none
+    nextEpoch := fun x => if x == root then some 0 else none
+    delivery  := fun _ => none
+    rev       := fun x => if x == root then some 0 else none
+    receipts  := fun _ => none
+  }
+
+/-- **Full Genesis Validity Theorem**: `ValidFull H (SigmaFull.init C kBoot)` holds whenever
+    `kBoot` has a valid ref-free bootstrap context! -/
+theorem validFull_init {PM : ProviderModel Value} {C : Type} (H : CoreProviderHooks PM)
+    (kBoot : Binding Value PM)
+    (hboot : PM.CtxValid kBoot.kind kBoot.spec kBoot.ctx)
+    (hbootRefs : H.ctxRefs kBoot.kind kBoot.ctx = []) :
+    ValidFull H (SigmaFull.init C kBoot) where
+  ve    := validE_init kBoot hboot
+  vreg  := validRegistry_init H
+  vcomp := {
+    env_dom := fun x => by
+      simp [SigmaFull.init, SigmaE.init, live_init_iff]
+    env_def_match  := fun _ _ h => by cases h
+    env_scope_live := fun _ _ h => by cases h
+    env_bindings   := fun _ _ _ h => by cases h
+    env_cands_live := fun _ _ _ h => by cases h
+    env_cfg_valid  := fun _ _ _ h => by cases h
+  }
+  vdata := {
+    objs_sub_alloc := fun _ h => by simp [SigmaFull.init] at h
+    retained_live  := fun o ho => by
+      rcases ho with (⟨x, qs, e, hq, he, _⟩ | ⟨i, p, hi, _⟩ | ⟨x, b, hb, hro⟩ | ⟨x, e, he, _⟩) | hp | ⟨k, entry, v, hk, _⟩
+      · simp [SigmaFull.init, SigmaE.init, SigmaX.init] at hq
+        rcases hq with ⟨_, rfl⟩
+        cases he
+      · simp [SigmaFull.init, SigmaE.init, SigmaX.init] at hi
+      · simp [SigmaFull.init, SigmaE.init] at hb
+        rcases hb with ⟨_, rfl⟩
+        rw [hbootRefs] at hro
+        cases hro
+      · simp [SigmaFull.init] at he
+      · exact False.elim hp
+      · simp [SigmaFull.init] at hk
+  }
+  vproto := {
+    sessions_auth  := fun _ _ h => False.elim h
+    nextEpoch_dom  := fun x => by
+      simp only [SigmaFull.init, SigmaE.init, live_init_iff]
+      by_cases hx : x = root <;> simp [hx]
+    rev_dom        := fun x => by
+      simp only [SigmaFull.init, SigmaE.init, live_init_iff]
+      by_cases hx : x = root <;> simp [hx]
+    assign_valid   := fun _ _ h => by cases h
+    delivery_valid := fun _ _ h => by cases h
+  }
+
+/-! ### 5. `collectFull` (Reusing `Entelia.Kernel.collectE`) & `bumpRev` (`D2` §1.4–§1.5) -/
+
+/-- 1-step idempotent full-state reachability closure `Collect_full` (`D2` §1.5):
+    directly reuses `Entelia.Kernel.collectE` on `σ.dom.e`, restricts `env`, `sessions`,
+    `assign`, `nextEpoch`, `rev` to `L* = Live σ.dom.e.x.ix`, and prunes `delivery` to open
+    interactions (NEVER touching `reg`, `objs`, `allocO`, `pins`, `workers`, or `receipts`!). -/
+noncomputable def collectFull {PM : ProviderModel Value} {C : Type}
+    (σ : SigmaFull PM C) : SigmaFull PM C :=
+  letI := Classical.propDecidable
+  let e' := collectE σ.dom.e
+  { dom := { σ.dom with
+      e   := e'
+      env := fun x => if Live σ.dom.e.x.ix x then σ.dom.env x else none }
+    proto := { σ.proto with
+      sessions  := fun a u => Live σ.dom.e.x.ix u ∧ σ.proto.sessions a u
+      assign    := fun x => if Live σ.dom.e.x.ix x then σ.proto.assign x else none
+      nextEpoch := fun x => if Live σ.dom.e.x.ix x then σ.proto.nextEpoch x else none
+      rev       := fun x => if Live σ.dom.e.x.ix x then σ.proto.rev x else none
+      delivery  := fun i =>
+        match e'.x.ix i with
+        | some (.open_ _ _) => σ.proto.delivery i
+        | _ => none } }
+
+/-- Exact Kernel reuse: `(collectFull σ).projE = collectE σ.projE` definitionally! -/
+theorem collectFull_projE {PM : ProviderModel Value} {C : Type} (σ : SigmaFull PM C) :
+    (collectFull σ).projE = collectE σ.projE := rfl
+
+/-- `collectFull` leaves `reg`, `objs`, `allocO`, `pins`, `workers`, and `receipts` identically unchanged (`G-ret-4`). -/
+theorem collectFull_preserves_static_stores {PM : ProviderModel Value} {C : Type} (σ : SigmaFull PM C) :
+    (collectFull σ).dom.reg = σ.dom.reg ∧
+    (collectFull σ).dom.objs = σ.dom.objs ∧
+    (collectFull σ).dom.allocO = σ.dom.allocO ∧
+    (collectFull σ).dom.pins = σ.dom.pins ∧
+    (collectFull σ).proto.workers = σ.proto.workers ∧
+    (collectFull σ).proto.receipts = σ.proto.receipts :=
+  ⟨rfl, rfl, rfl, rfl, rfl, rfl⟩
+
+/-- `collectFull` is strictly idempotent (`G-exec-11` full extension). -/
+theorem collectFull_idempotent {PM : ProviderModel Value} {C : Type} (σ : SigmaFull PM C) :
+    collectFull (collectFull σ) = collectFull σ := by
+  have hL : ∀ x, Live (collectE σ.dom.e).x.ix x ↔ Live σ.dom.e.x.ix x :=
+    live_collect_iff σ.dom.e.x
+  have he : collectE (collectE σ.dom.e) = collectE σ.dom.e := collectE_idempotent σ.dom.e
+  cases σ with
+  | mk dom proto =>
+    dsimp only [collectFull]
+    congr 1
+    · congr 1
+      funext x
+      by_cases hl : Live dom.e.x.ix x
+      · have hl' : Live (collectE dom.e).x.ix x := (hL x).mpr hl
+        simp only [hl, ↓reduceIte]
+        split
+        · rfl
+        · exact absurd hl' ‹_›
+      · have hl' : ¬ Live (collectE dom.e).x.ix x := fun h => hl ((hL x).mp h)
+        simp only [hl, ↓reduceIte]
+        split
+        · exact absurd ‹_› hl'
+        · rfl
+    · congr 1
+      · funext a u; apply propext
+        simp only [hL u]
+        exact ⟨fun ⟨h1, _, h2⟩ => ⟨h1, h2⟩, fun ⟨h1, h2⟩ => ⟨h1, h1, h2⟩⟩
+      · funext x
+        by_cases hl : Live dom.e.x.ix x
+        · have hl' : Live (collectE dom.e).x.ix x := (hL x).mpr hl
+          simp only [hl, ↓reduceIte]
+          split
+          · rfl
+          · exact absurd hl' ‹_›
+        · have hl' : ¬ Live (collectE dom.e).x.ix x := fun h => hl ((hL x).mp h)
+          simp only [hl, ↓reduceIte]
+          split
+          · exact absurd ‹_› hl'
+          · rfl
+      · funext x
+        by_cases hl : Live dom.e.x.ix x
+        · have hl' : Live (collectE dom.e).x.ix x := (hL x).mpr hl
+          simp only [hl, ↓reduceIte]
+          split
+          · rfl
+          · exact absurd hl' ‹_›
+        · have hl' : ¬ Live (collectE dom.e).x.ix x := fun h => hl ((hL x).mp h)
+          simp only [hl, ↓reduceIte]
+          split
+          · exact absurd ‹_› hl'
+          · rfl
+      · funext i
+        rw [he]
+        cases (collectE dom.e).x.ix i with
+        | none => rfl
+        | some p => cases p <;> rfl
+      · funext x
+        by_cases hl : Live dom.e.x.ix x
+        · have hl' : Live (collectE dom.e).x.ix x := (hL x).mpr hl
+          simp only [hl, ↓reduceIte]
+          split
+          · rfl
+          · exact absurd hl' ‹_›
+        · have hl' : ¬ Live (collectE dom.e).x.ix x := fun h => hl ((hL x).mp h)
+          simp only [hl, ↓reduceIte]
+          split
+          · exact absurd ‹_› hl'
+          · rfl
+
+/-- `collectFull` only shrinks `RootsLive` (never invents new object references!). -/
+theorem rootsLive_collectFull_sub {PM : ProviderModel Value} {C : Type} (H : CoreProviderHooks PM)
+    (σ : SigmaFull PM C) {o : ObjectId}
+    (h : RootsLive H (collectFull σ).dom.e (collectFull σ).dom.env o) :
+    RootsLive H σ.dom.e σ.dom.env o := by
+  rcases h with ⟨x, qs, e, hq, hm, ho⟩ | ⟨i, p, hi, ho⟩ | ⟨x, b, hb, ho⟩ | ⟨x, e, he, ho⟩
+  · dsimp only [collectFull, collectE, collectX] at hq
+    split at hq
+    · exact Or.inl ⟨x, qs, e, hq, hm, ho⟩
+    · cases hq
+  · dsimp only [collectFull, collectE, collectX] at hi
+    cases hix : σ.dom.e.x.ix i with
+    | none => rw [hix] at hi; cases hi
+    | some p0 =>
+      rw [hix] at hi; dsimp only at hi
+      split at hi
+      · cases hi; exact Or.inr (Or.inl ⟨i, p, hix, ho⟩)
+      · cases hi; simp [phaseRefs] at ho
+  · exact Or.inr (Or.inr (Or.inl ⟨x, b, collectE_k_some hb, ho⟩))
+  · dsimp only [collectFull] at he
+    split at he
+    · exact Or.inr (Or.inr (Or.inr ⟨x, e, he, ho⟩))
+    · cases he
+
+/-- Pre-collection full validity: exact minimal premise for `collectFull_of_preCollect` so every
+    Class E / Class I / `RevokeScope` operation proves `ValidFull (collectFull σ)` cleanly in one step. -/
+structure PreCollectValidFull {PM : ProviderModel Value} {C : Type} (H : CoreProviderHooks PM)
+    (σ : SigmaFull PM C) : Prop where
+  vePre          : PreCollectValidE σ.dom.e
+  vreg           : ValidRegistry H σ.dom.reg
+  env_dom_live   : ∀ x, Live σ.dom.e.x.ix x → ((σ.dom.env x).isSome ↔ x ≠ root)
+  env_def_match  : ∀ x e, Live σ.dom.e.x.ix x → σ.dom.env x = some e →
+    ∃ d st b, σ.dom.reg.history e.frozen.key = some d ∧ σ.dom.reg.status e.frozen.key = some st ∧
+              st ≠ .retired ∧ σ.dom.e.k x = some b ∧ b.kind = d.impl.kind ∧ HEq b.spec d.impl.spec
+  env_scope_live : ∀ x e, Live σ.dom.e.x.ix x → σ.dom.env x = some e → σ.dom.scopes e.frozen.scope
+  env_bindings   : ∀ x e d, Live σ.dom.e.x.ix x → σ.dom.env x = some e →
+    σ.dom.reg.history e.frozen.key = some d → ValidFrozenBindings σ.dom.reg d e.frozen.bindings
+  env_cands_live : ∀ x e k, Live σ.dom.e.x.ix x → σ.dom.env x = some e →
+    e.frozen.childCandidates k →
+    ∃ d st, σ.dom.reg.history k = some d ∧ σ.dom.reg.status k = some st ∧ st ≠ .retired
+  env_cfg_valid  : ∀ x e d, Live σ.dom.e.x.ix x → σ.dom.env x = some e →
+    σ.dom.reg.history e.frozen.key = some d →
+    ∀ v, e.frozen.cfg = some v → ValModels v d.iface.config.schema
+  vdata          : ValidData H σ.dom.e σ.dom.env σ.dom.objs σ.dom.allocO σ.dom.pins σ.proto.receipts
+  sessions_auth  : ∀ a u, Live σ.dom.e.x.ix u → σ.proto.sessions a u →
+    ∃ b, σ.dom.e.k u = some b ∧ b.kind = .auth
+  nextEpoch_dom  : ∀ x, Live σ.dom.e.x.ix x → (σ.proto.nextEpoch x).isSome
+  rev_dom        : ∀ x, Live σ.dom.e.x.ix x → (σ.proto.rev x).isSome
+  assign_valid   : ∀ x ae, Live σ.dom.e.x.ix x → σ.proto.assign x = some ae →
+    (∃ wc, σ.proto.workers ae.worker = some wc ∧
+      (∀ e d, σ.dom.env x = some e → σ.dom.reg.history e.frozen.key = some d → wc.offers d.impl.implId)) ∧
+    (∃ ne, σ.proto.nextEpoch x = some ne ∧ ae.epoch < ne)
+  delivery_valid : ∀ i ds, Live σ.dom.e.x.ix i.owner → σ.proto.delivery i = some ds →
+    (∃ l obs, σ.dom.e.x.ix i = some (.open_ l obs)) ∧
+    match ds with
+    | .uncertain => True
+    | .dispatched x w ep =>
+      Pin σ.dom.e.x x i ∧ σ.proto.assign x = some ⟨w, ep⟩
+
+/-- Helper: if `(collectX σ).ix i = some (.open_ l obs)`, then `σ.ix i = some (.open_ l obs)` and `Live σ.ix i.owner`. -/
+theorem collectX_ix_open_iff {V : Type} (σ : SigmaX V) (i : IxId) (l : Loc) (obs : Option V) :
+    (collectX σ).ix i = some (.open_ l obs) ↔ σ.ix i = some (.open_ l obs) ∧ Live σ.ix i.owner := by
+  constructor
+  · intro h
+    dsimp only [collectX] at h
+    cases hi : σ.ix i with
+    | none => rw [hi] at h; cases h
+    | some p =>
+      rw [hi] at h; dsimp only at h
+      split at h
+      · cases h; exact ⟨rfl, ‹_›⟩
+      · cases h
+  · rintro ⟨hi, hl⟩
+    dsimp only [collectX]
+    rw [hi]; dsimp only
+    split
+    · rfl
+    · exact absurd hl ‹_›
+
+/-- `collectFull` establishes full `ValidFull` from `PreCollectValidFull`! -/
+theorem collectFull_of_preCollect {PM : ProviderModel Value} {C : Type}
+    {H : CoreProviderHooks PM} {σ : SigmaFull PM C}
+    (hp : PreCollectValidFull H σ) :
+    ValidFull H (collectFull σ) := by
+  have hL : ∀ x, Live (collectE σ.dom.e).x.ix x ↔ Live σ.dom.e.x.ix x :=
+    live_collect_iff σ.dom.e.x
+  refine {
+    ve   := collectE_of_preCollect hp.vePre
+    vreg := hp.vreg
+    vcomp := {
+      env_dom := fun x => by
+        dsimp only [collectFull]
+        rw [hL x]
+        by_cases hl : Live σ.dom.e.x.ix x
+        · simp only [hl, ↓reduceIte, true_and]
+          exact hp.env_dom_live x hl
+        · simp [hl]
+      env_def_match := fun x e he => by
+        dsimp only [collectFull] at he
+        split at he
+        · next hl =>
+          rcases hp.env_def_match x e hl he with ⟨d, st, b, hd, hst, hne, hk, hkd, hsp⟩
+          refine ⟨d, st, b, hd, hst, hne, ?_, hkd, hsp⟩
+          dsimp only [collectFull, collectE]
+          simp [hl, hk]
+        · cases he
+      env_scope_live := fun x e he => by
+        dsimp only [collectFull] at he
+        split at he
+        · next hl => exact hp.env_scope_live x e hl he
+        · cases he
+      env_bindings := fun x e d he hd => by
+        dsimp only [collectFull] at he
+        split at he
+        · next hl => exact hp.env_bindings x e d hl he hd
+        · cases he
+      env_cands_live := fun x e k he hc => by
+        dsimp only [collectFull] at he
+        split at he
+        · next hl => exact hp.env_cands_live x e k hl he hc
+        · cases he
+      env_cfg_valid := fun x e d he hd v hcfg => by
+        dsimp only [collectFull] at he
+        split at he
+        · next hl => exact hp.env_cfg_valid x e d hl he hd v hcfg
+        · cases he
+    }
+    vdata := {
+      objs_sub_alloc := hp.vdata.objs_sub_alloc
+      retained_live := fun o ho => by
+        rcases ho with hlive | hpin | hrec
+        · exact hp.vdata.retained_live o (Or.inl (rootsLive_collectFull_sub H σ hlive))
+        · exact hp.vdata.retained_live o (Or.inr (Or.inl hpin))
+        · exact hp.vdata.retained_live o (Or.inr (Or.inr hrec))
+    }
+    vproto := {
+      sessions_auth := fun a u ⟨hl, hs⟩ => by
+        refine ⟨(hL u).mpr hl, ?_⟩
+        rcases hp.sessions_auth a u hl hs with ⟨b, hk, hka⟩
+        refine ⟨b, ?_, hka⟩
+        dsimp only [collectFull, collectE]
+        simp [hl, hk]
+      nextEpoch_dom := fun x => by
+        dsimp only [collectFull]
+        rw [hL x]
+        by_cases hl : Live σ.dom.e.x.ix x
+        · simp only [hl, ↓reduceIte, iff_true]
+          exact hp.nextEpoch_dom x hl
+        · simp [hl]
+      rev_dom := fun x => by
+        dsimp only [collectFull]
+        rw [hL x]
+        by_cases hl : Live σ.dom.e.x.ix x
+        · simp only [hl, ↓reduceIte, iff_true]
+          exact hp.rev_dom x hl
+        · simp [hl]
+      assign_valid := fun x ae ha => by
+        dsimp only [collectFull] at ha
+        split at ha
+        · next hl =>
+          rcases hp.assign_valid x ae hl ha with ⟨⟨wc, hwc, hoff⟩, ⟨ne, hne, hlt⟩⟩
+          refine ⟨(hL x).mpr hl, ⟨wc, hwc, ?_⟩, ⟨ne, ?_, hlt⟩⟩
+          · intro e d he hd
+            dsimp only [collectFull] at he
+            simp only [hl, ↓reduceIte] at he
+            exact hoff e d he hd
+          · dsimp only [collectFull]
+            simp [hl, hne]
+        · cases ha
+      delivery_valid := fun i ds hd => by
+        dsimp only [collectFull] at hd
+        cases hix : (collectE σ.dom.e).x.ix i with
+        | none => rw [hix] at hd; cases hd
+        | some p =>
+          rw [hix] at hd
+          cases p with
+          | open_ l obs =>
+            dsimp only at hd
+            have ⟨hix0, hlOwn⟩ := (collectX_ix_open_iff σ.dom.e.x i l obs).mp hix
+            refine ⟨⟨l, obs, hix⟩, ?_⟩
+            rcases hp.delivery_valid i ds hlOwn hd with ⟨_, hds⟩
+            cases ds with
+            | uncertain => trivial
+            | dispatched x w ep =>
+              rcases hds with ⟨⟨obs', hpin⟩, hass⟩
+              have hlx : Live σ.dom.e.x.ix x :=
+                Reach.step hlOwn ⟨i, .held x, obs', hpin, rfl, rfl⟩
+              refine ⟨⟨obs', (collectX_ix_open_iff σ.dom.e.x i (.held x) obs').mpr ⟨hpin, hlOwn⟩⟩, ?_⟩
+              dsimp only [collectFull]
+              simp [hlx, hass]
+          | pending _ _ => cases hd
+          | ready _ => cases hd
+          | finished => cases hd
+    }
+  }
+
+/-- Unified `rev` update predicate (`D2` §1.4): `x` has an observable view, queue-removal, or
+    queued-`MsgEv` `RefOf` change between `σ₁` and `σ₂` (preserving `S1` & `S13`, fixing `AF3`). -/
+def RevChanged {PM : ProviderModel Value} (σ₁ σ₂ : SigmaE Value PM) (x : ExecId) : Prop :=
+  σ₁.viewE x ≠ σ₂.viewE x ∨
+  (∃ qs₁ qs₂ e, σ₁.x.q x = some qs₁ ∧ σ₂.x.q x = some qs₂ ∧ e ∈ qs₁ ∧ e ∉ qs₂) ∨
+  (∃ n i, RefOf σ₁.x x n i ↔ ¬ RefOf σ₂.x x n i)
+
+/-- Apply the unified `D2` §1.4 `rev` update across surviving live executions. -/
+noncomputable def applyRevUpdate {PM : ProviderModel Value} {C : Type}
+    (σOld σNew : SigmaFull PM C) : SigmaFull PM C :=
+  letI := Classical.propDecidable
+  { σNew with proto := { σNew.proto with
+      rev := fun x =>
+        match σNew.proto.rev x with
+        | none => none
+        | some r =>
+          if Live σOld.dom.e.x.ix x ∧ Live σNew.dom.e.x.ix x ∧ RevChanged σOld.dom.e σNew.dom.e x
+          then some (r + 1)
+          else some r } }
+
+theorem applyRevUpdate_dom_eq {PM : ProviderModel Value} {C : Type} (σOld σNew : SigmaFull PM C) :
+    (applyRevUpdate σOld σNew).dom = σNew.dom := rfl
+
+theorem applyRevUpdate_rev_isSome {PM : ProviderModel Value} {C : Type}
+    (σOld σNew : SigmaFull PM C) (x : ExecId) :
+    ((applyRevUpdate σOld σNew).proto.rev x).isSome ↔ (σNew.proto.rev x).isSome := by
+  dsimp only [applyRevUpdate]
+  cases σNew.proto.rev x with
+  | none => simp
+  | some r =>
+    dsimp only
+    split <;> simp
+
+theorem applyRevUpdate_preserves_validFull {PM : ProviderModel Value} {C : Type}
+    {H : CoreProviderHooks PM} {σOld σNew : SigmaFull PM C} (hv : ValidFull H σNew) :
+    ValidFull H (applyRevUpdate σOld σNew) where
+  ve    := hv.ve
+  vreg  := hv.vreg
+  vcomp := hv.vcomp
+  vdata := hv.vdata
+  vproto := {
+    sessions_auth  := hv.vproto.sessions_auth
+    nextEpoch_dom  := hv.vproto.nextEpoch_dom
+    rev_dom        := fun x => (applyRevUpdate_rev_isSome σOld σNew x).trans (hv.vproto.rev_dom x)
+    assign_valid   := hv.vproto.assign_valid
+    delivery_valid := hv.vproto.delivery_valid
+  }
+
+/-- `S1`: When `σNew.dom.e = σOld.dom.e` (e.g. `Restrict` changing only `A_x`), `applyRevUpdate`
+    leaves `rev(x)` completely UNCHANGED! -/
+theorem applyRevUpdate_unchanged_of_projE_eq {PM : ProviderModel Value} {C : Type}
+    {σOld σNew : SigmaFull PM C} (hE : σNew.dom.e = σOld.dom.e) (x : ExecId) :
+    (applyRevUpdate σOld σNew).proto.rev x = σNew.proto.rev x := by
+  dsimp only [applyRevUpdate]
+  cases hr : σNew.proto.rev x with
+  | none => rfl
+  | some r =>
+    have hno : ¬ RevChanged σOld.dom.e σNew.dom.e x := by
+      rw [hE]
+      rintro (h1 | ⟨qs₁, qs₂, e, hq1, hq2, hm1, hm2⟩ | ⟨n, i, hiff⟩)
+      · exact h1 rfl
+      · rw [hq1] at hq2; cases hq2; exact hm2 hm1
+      · exact (fun h => (hiff.mp h) h) (by
+          by_cases hr' : RefOf σOld.dom.e.x x n i
+          · exact hr'
+          · exact hiff.mpr hr')
+    dsimp only
+    split
+    · next hc => exact absurd hc.2.2 hno
+    · rfl
+
+/-! ### 6. Core Authority Interface (`D1.2` §5 + `D1.5` §1 + `D2` §1.3) -/
+
+/-- Parameterized Core authorization contract instantiating D1.2 `Authorized(Σ, x, op)` using
+    existing D1.5 ceilings `A_x`, active scopes, dynamic grants `G`, and bootstrap `ρ`.
+    NEVER treats ceiling possession as an automatic target-specific grant (`D2` §1.3)! -/
+structure CoreAuthPolicy (PM : ProviderModel Value) (C : Type) where
+  /-- External/Provider access contract predicate for management & domain actions. -/
+  authorized : SigmaFull PM C → ExecId → String → Prop
+  /-- Bootstrap `ρ` is always authorized for system operations. -/
+  root_auth  : ∀ σ tag, authorized σ root tag
+  /-- Every non-root execution `x ∈ dom(ℰ)` requires its scope to be active to hold authorization. -/
+  active_scope_req : ∀ σ x tag e, σ.dom.env x = some e → authorized σ x tag → σ.dom.scopes e.frozen.scope
+  /-- `AccessObject(x, o, mode)` requires `A_x.data o mode` when `x ∈ dom(ℰ)`. -/
+  accessObj_auth : SigmaFull PM C → ExecId → ObjectId → DataMode → Prop
+  accessObj_within_ceiling : ∀ σ x o m e, σ.dom.env x = some e →
+    accessObj_auth σ x o m → e.ceiling.data o m
+  /-- `ExternalDispatch(x, i)` policy (in addition to `requires(x) ⊆ A_x.caps ∩ Provides(w)`). -/
+  extDispatch_auth : SigmaFull PM C → ExecId → IxId → Prop
+  /-- Scope ceiling lookup `A_scope(s)` (`D1.5` §1.2, used by `BuildEnv`). -/
+  scopeCeiling : ScopeId → Authority
+  /-- Reference transfer authorization (`D2` §1.3). -/
+  transfer_auth : SigmaFull PM C → ExecId → Value → Prop
+  /-- Delegation authorization for `GrantAccess(x_gr, x_rec, y, r)` (`D2` §5.3, non-amplifying). -/
+  delegate_auth : SigmaFull PM C → ExecId → ExecId → ExecId → AccessRight → Prop
+  /-- Every non-root recipient `x_rec` of `GrantAccess` must stay within its active scope. -/
+  delegate_rec_scope : ∀ σ xg xr y r er, σ.dom.env xr = some er →
+    delegate_auth σ xg xr y r → σ.dom.scopes er.frozen.scope
+
+end Entelia.Core

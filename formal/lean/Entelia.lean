@@ -32,3 +32,11 @@ public import Entelia.Kernel.State
 public import Entelia.Kernel.Ops
 public import Entelia.Kernel.Preservation
 public import Entelia.Kernel.Safety
+
+-- 0.0.2 Phase C Integrated Core (Registry, Composition, Data, Runtime, Semantics, Theorems)
+public import Entelia.Core.Registry
+public import Entelia.Core.Composition
+public import Entelia.Core.Objects
+public import Entelia.Core.Runtime
+public import Entelia.Core.Semantics
+public import Entelia.Core.Theorems
