@@ -242,9 +242,35 @@ inductive Effect (V : Type) (PM : ProviderModel V) where
   | consume         (i : IxId)
   | kill            (target : ExecId)
 
-/-- Parameterized Engine authorization predicate `Authorized(Σ_E, x, eff)` (D1.2 §5). -/
+/-- Kernel management transformations realized by D2 Class M/P operations that change `Σ_E`
+    (Gate C Kernel amendment K-1, `D2` §1.1, §5.1–§5.3):
+    - `grant rec y r`: add `(rec, y, r)` to `G` (`GrantAccess`);
+    - `revoke gs`: remove every grant in `gs` from `G` (`RevokeAccess`, `Restrict` pruning);
+    - `cancelAll is`: deterministic `CancelAll(is) ; Collect` (`RevokeScope`).
+    Scopes are NOT Kernel state: Core computes `is` and validates authority before realization. -/
+inductive MgmtOp where
+  | grant     (rec target : ExecId) (r : AccessRight)
+  | revoke    (gs : List (ExecId × ExecId × AccessRight))
+  | cancelAll (is : List IxId)
+
+/-- Kernel operations subject to the authorization predicate: Class E Effects and management transformations. -/
+inductive KOp (V : Type) (PM : ProviderModel V) where
+  | eff  (e : Effect V PM)
+  | mgmt (m : MgmtOp)
+
+/-- Parameterized Engine authorization predicate `Authorized(Σ_E, x, op)` (D1.2 §5). -/
 abbrev AuthPred (V : Type) (PM : ProviderModel V) :=
-  SigmaE V PM → ExecId → Effect V PM → Prop
+  SigmaE V PM → ExecId → KOp V PM → Prop
+
+/-- Grant removal used by `MgmtOp.revoke` (`G' := G \ gs`). -/
+def revokeGrants {V : Type} {PM : ProviderModel V}
+    (σ : SigmaE V PM) (gs : List (ExecId × ExecId × AccessRight)) : SigmaE V PM :=
+  { σ with x := { σ.x with grants := σ.x.grants.filter (fun gr => decide (gr ∉ gs)) } }
+
+/-- Grant addition used by `MgmtOp.grant` (`G' := G ∪ {(rec, y, r)}`). -/
+def addGrant {V : Type} {PM : ProviderModel V}
+    (σ : SigmaE V PM) (rec y : ExecId) (r : AccessRight) : SigmaE V PM :=
+  { σ with x := { σ.x with grants := (rec, y, r) :: σ.x.grants } }
 
 /-- Inductive single Class E Effect realization with mandatory `collectE` + ghost tracking (D2 Part 2). -/
 inductive EffectStep {V : Type} {PM : ProviderModel V} (Auth : AuthPred V PM) :
@@ -261,7 +287,7 @@ inductive EffectStep {V : Type} {PM : ProviderModel V} (Auth : AuthPred V PM) :
 
   | spawnFresh {x bChild body σ g k}
       (hlx : Live σ.x.ix x)
-      (hauth : Auth σ x (.spawnFresh bChild body))
+      (hauth : Auth σ x (.eff (.spawnFresh bChild body)))
       (htyped : PM.CtxValid bChild.kind bChild.spec bChild.ctx)
       (hin : PM.InContract bChild.kind bChild.spec body)
       (hnx : σ.x.next x = some k)
@@ -272,7 +298,7 @@ inductive EffectStep {V : Type} {PM : ProviderModel V} (Auth : AuthPred V PM) :
 
   | invokeFailImm {x err σ g k}
       (hlx : Live σ.x.ix x)
-      (hauth : Auth σ x (.invokeFailImm err))
+      (hauth : Auth σ x (.eff (.invokeFailImm err)))
       (hnx : σ.x.next x = some k) :
       EffectStep Auth x (.invokeFailImm err) σ g
         (collectE (realizeImmediateResult σ x k (.failed, err)))
@@ -296,7 +322,7 @@ inductive EffectStep {V : Type} {PM : ProviderModel V} (Auth : AuthPred V PM) :
       (hlx : Live σ.x.ix x) (hxne : x ≠ root)
       (hbx : σ.k x = some bx)
       (hi : σ.x.ix i = some (.open_ (.held x) obs))
-      (hauth : Auth σ x (.forwardFresh i bChild body))
+      (hauth : Auth σ x (.eff (.forwardFresh i bChild body)))
       (htyped : PM.CtxValid bChild.kind bChild.spec bChild.ctx)
       (hin : PM.InContract bChild.kind bChild.spec body)
       (houtSub : ∀ v, PM.OutContract bChild.kind bChild.spec v → PM.OutContract bx.kind bx.spec v)
@@ -357,7 +383,7 @@ inductive EffectStep {V : Type} {PM : ProviderModel V} (Auth : AuthPred V PM) :
       (hlx : Live σ.x.ix x)
       (hly : Live σ.x.ix y)
       (hyne : y ≠ root)
-      (hauth : x = root ∨ (x, y, .kill) ∈ σ.x.grants ∨ Auth σ x (.kill y))
+      (hauth : x = root ∨ (x, y, .kill) ∈ σ.x.grants ∨ Auth σ x (.eff (.kill y)))
       (his : IsObligationsOf σ.x y is)
       (hnx : σ.x.next x = some k) :
       EffectStep Auth x (.kill y) σ g
@@ -429,6 +455,26 @@ inductive StepE {V : Type} [DecidableEq V] {PM : ProviderModel V} (Auth : AuthPr
   | directEffect {x e σ g σ' g'}
       (he : EffectStep Auth x e σ g σ' g') :
       StepE Auth σ g σ' g'
+
+  /-- K-1: authorized grant addition between live endpoints (`GrantAccess`). -/
+  | grantAdd {x rec y r σ g}
+      (hlx : Live σ.x.ix x) (hlr : Live σ.x.ix rec) (hly : Live σ.x.ix y)
+      (hauth : Auth σ x (.mgmt (.grant rec y r))) :
+      StepE Auth σ g (addGrant σ rec y r) g
+
+  /-- K-1: authorized removal of existing grants (`RevokeAccess`, `Restrict` pruning). -/
+  | grantRevoke {x gs σ g}
+      (hlx : Live σ.x.ix x)
+      (hmem : ∀ gr, gr ∈ gs → gr ∈ σ.x.grants)
+      (hauth : Auth σ x (.mgmt (.revoke gs))) :
+      StepE Auth σ g (revokeGrants σ gs) g
+
+  /-- K-1: authorized deterministic `CancelAll(is) ; Collect` over a duplicate-free `≤_I`-sorted list (`RevokeScope`). -/
+  | cancelAll {x is σ g}
+      (hlx : Live σ.x.ix x)
+      (hnd : is.Nodup) (hsort : is.Pairwise (fun a b => IxId.lt a b = true))
+      (hauth : Auth σ x (.mgmt (.cancelAll is))) :
+      StepE Auth σ g (collectE (cancelListE σ is)) (collectGhost (cancelListE σ is).x (cancelListGhost σ.x g is))
 
 /-- Multi-step reachability over `StepE`. -/
 inductive ReachE {V : Type} [DecidableEq V] {PM : ProviderModel V} (Auth : AuthPred V PM) :

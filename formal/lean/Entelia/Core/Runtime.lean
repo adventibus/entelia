@@ -590,10 +590,22 @@ structure CoreAuthPolicy (PM : ProviderModel Value) (C : Type) where
   scopeCeiling : ScopeId → Authority
   /-- Reference transfer authorization (`D2` §1.3). -/
   transfer_auth : SigmaFull PM C → ExecId → Value → Prop
+  /-- Ceiling interpretation of a dynamic access right (Gate C decision A-1): `rightWithin A y r` holds iff
+      exercising right `r` on target `y` lies within authority ceiling `A` (`D1.5` §1.2, `D2` §5.2–§5.3).
+      An interpretation of the EXISTING ceiling `A_x`, not a new authority model or state component. -/
+  rightWithin : Authority → ExecId → AccessRight → Prop
+  /-- Ceiling interpretation is monotone: narrowing never widens (`A' ⪯ A ∧ rightWithin A' ⇒ rightWithin A`). -/
+  rightWithin_mono : ∀ (a a' : Authority) y r, a'.le a → rightWithin a' y r → rightWithin a y r
+  /-- Target-side access contract: target `y` admits right `r` for recipient `x_rec` (`D2` §5.3, `D1.5` §1.2). -/
+  targetPermits : SigmaFull PM C → ExecId → ExecId → AccessRight → Prop
   /-- Delegation authorization for `GrantAccess(x_gr, x_rec, y, r)` (`D2` §5.3, non-amplifying). -/
   delegate_auth : SigmaFull PM C → ExecId → ExecId → ExecId → AccessRight → Prop
   /-- Every non-root recipient `x_rec` of `GrantAccess` must stay within its active scope. -/
   delegate_rec_scope : ∀ σ xg xr y r er, σ.dom.env xr = some er →
     delegate_auth σ xg xr y r → σ.dom.scopes er.frozen.scope
+  /-- Non-amplification (`D2` §5.3, `D1.2` §5.3): a grantor other than `ρ` can only delegate a right it
+      itself holds as a grant on `y` within its own current ceiling — mere ceiling possession is insufficient. -/
+  delegate_nonamp : ∀ σ xg xr y r, delegate_auth σ xg xr y r →
+    xg = root ∨ ((xg, y, r) ∈ σ.dom.e.x.grants ∧ ∀ eg, σ.dom.env xg = some eg → rightWithin eg.ceiling y r)
 
 end Entelia.Core

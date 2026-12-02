@@ -214,6 +214,10 @@ theorem stepE_born_mono {V : Type} [DecidableEq V] {PM : ProviderModel V} {Auth 
   | .providerCommitStep (hbatch := hbatch) .. => exact batchStep_born_mono hbatch hw
   | .providerCommitEvent (hbatch := hbatch) .. => exact batchStep_born_mono hbatch hw
   | .directEffect he => exact effectStep_born_mono he hw
+  | .grantAdd .. => exact hw
+  | .grantRevoke .. => exact hw
+  | .cancelAll (is := is) .. =>
+    simp only [SigmaX.Born, collectE, collectX, cancelListE_next] ; exact hw
 
 theorem reachE_born_mono {V : Type} [DecidableEq V] {PM : ProviderModel V} {Auth : AuthPred V PM}
     {w : ExecId} {σ₀ σ : SigmaE V PM} {g₀ g : GhostRes V}
@@ -287,6 +291,11 @@ theorem provider_spec_immutable_step {V : Type} [DecidableEq V] {PM : ProviderMo
       exact provider_spec_immutable_batch hv2 hg1 hb1 hb' hbatch
   | .directEffect he =>
     exact provider_spec_immutable_effect hv hb hb' he
+  | .grantAdd .. => simp only [addGrant] at hb'; rw [hb] at hb'; cases hb'; exact ⟨rfl, HEq.rfl⟩
+  | .grantRevoke .. => simp only [revokeGrants] at hb'; rw [hb] at hb'; cases hb'; exact ⟨rfl, HEq.rfl⟩
+  | .cancelAll (is := is) .. =>
+    have hb1 := collectE_k_some hb'
+    rw [cancelListE_k] at hb1; rw [hb] at hb1; cases hb1; exact ⟨rfl, HEq.rfl⟩
 
 /-- `G-prog-1` across arbitrary multi-step `ReachE` executions:
     whenever `z` stays live from `σ₀` to `σ`, its bound `(kind, spec)` is completely immutable! -/

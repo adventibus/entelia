@@ -24,10 +24,12 @@ open Entelia.Kernel
 /-- Class E: Execution Effects usable both directly and inside `ProviderCommit` (`D2` Part 2, §4.4–§4.5). -/
 inductive CoreEffect (PM : ProviderModel Value) where
   | callExisting    (y : ExecId) (body : Option Value)
-  | createRoot      (k : DefKey) (scope : ScopeId) (aReq : Authority) (cfg : Option Value) (body : Option Value)
-  | invokeBinding   (bid : BindingId) (aReq : Authority) (cfgOv : Option Value) (body : Option Value)
+  | createRoot      (k : DefKey) (scope : ScopeId) (aReq : Authority) (cfgProf cfgOv : Option Value)
+                    (lam : LinkSpec) (body : Option Value)
+  | invokeBinding   (bid : BindingId) (aReq : Authority) (cfgOv : Option Value) (lamOv : LinkSpec) (body : Option Value)
   | forwardExisting (i : IxId) (y : ExecId) (body : Option Value)
-  | forwardFresh    (i : IxId) (k : DefKey) (aReq : Authority) (cfg : Option Value) (body : Option Value)
+  | forwardFresh    (i : IxId) (bid : BindingId) (aReq : Authority) (cfgOv : Option Value) (lamOv : LinkSpec)
+                    (body : Option Value)
   | emit            (i : IxId) (obs : Value)
   | resolve         (i : IxId) (r : Result Value)
   | withdraw        (i : IxId)
@@ -38,8 +40,8 @@ inductive CoreEffect (PM : ProviderModel Value) where
 inductive CoreOp (PM : ProviderModel Value) where
   -- Class E: direct Execution Effect
   | effect                (eff : CoreEffect PM)
-  -- Class I: Internal Engine Transformations
-  | processEvent          (ev : Event Value)
+  -- Class I: Internal Engine Transformations. `ProcessEvent` is NOT a submittable operation
+  -- (Gate C decision P-1): it is applied only inside `ProviderCommit` and `EngineDefault`.
   | engineDefault         (ev : Event Value)
   -- Unified Transaction Envelope (`D2` §3.1)
   | providerCommit        (snapRev : Nat) (ev? : Option (Event Value))
@@ -50,7 +52,8 @@ inductive CoreOp (PM : ProviderModel Value) where
   | publish               (k : DefKey)
   | deprecate             (k : DefKey)
   | retire                (k : DefKey)
-  | preview               (k : DefKey) (scope : ScopeId) (aReq : Authority) (cfg : Option Value)
+  | preview               (k : DefKey) (scope : ScopeId) (aReq : Authority) (cfgProf cfgOv : Option Value)
+                          (lam : LinkSpec)
   -- Class M/P: Scopes & Authority (`D2` §5.1–§5.3)
   | createScope           (s : ScopeId)
   | revokeScope           (s : ScopeId)
@@ -154,8 +157,14 @@ def IngressClassOK {PM : ProviderModel Value} (q : CoreReq PM) : Prop :=
   match q.op with
   | .providerCommit _ _ _ _  => ∃ w rid x ep, q.ingress = .worker w rid x ep
   | .beginExternalDispatch _ => ∃ w rid x ep, q.ingress = .worker w rid x ep
-  | .releaseAssignment y     => ∃ w rid ep, q.ingress = .worker w rid y ep
+  | .releaseAssignment y     => (∃ w rid ep, q.ingress = .worker w rid y ep) ∨ (∃ x, q.ingress = .internal x)
   | .effect _                => match q.ingress with | .worker _ _ _ _ => False | _ => True
+  | .engineDefault _         => ∃ x, q.ingress = .internal x
+  -- Engine-internal runtime events (`D2` §1.2 item 3)
+  | .registerWorker w _      => (∃ rid x ep, q.ingress = .worker w rid x ep) ∨ (∃ x, q.ingress = .internal x)
+  | .disconnectWorker _      => ∃ x, q.ingress = .internal x
+  | .assignWorker _ _ _      => ∃ x, q.ingress = .internal x
+  | .recoverCrash            => ∃ x, q.ingress = .internal x
   | _                        => True
 
 /-! ### 3. Helpers: Value Ref Validation, Birth Updates, Scope Obligations, Receipts -/
@@ -164,6 +173,91 @@ def IngressClassOK {PM : ProviderModel Value} (q : CoreReq PM) : Prop :=
 def OptValOK {PM : ProviderModel Value} (P : FullAuthPolicy PM) (σ : FullState PM)
     (x : ExecId) (ov : Option Value) : Prop :=
   ∀ v, ov = some v → (∀ o ∈ v.refs, (σ.dom.objs o).isSome) ∧ P.transfer_auth σ x v
+
+/-- Active-scope requirement (`D2` §1.3 item 4): `x ∈ dom(ℰ) ⟹ F_x.scope_x ∈ Scopes_active`. -/
+def ScopeActive {PM : ProviderModel Value} (σ : FullState PM) (x : ExecId) : Prop :=
+  ∀ ex, σ.dom.env x = some ex → σ.dom.scopes ex.frozen.scope
+
+/-- Exercising a dynamic grant (Gate C decision A-1): grant membership AND the right lies within the
+    holder's CURRENT ceiling (`D1.5` §1.2: grants must remain within `A_x`; `S7` narrowing is effective). -/
+def GrantOK {PM : ProviderModel Value} (P : FullAuthPolicy PM) (σ : FullState PM)
+    (x y : ExecId) (r : AccessRight) : Prop :=
+  (x, y, r) ∈ σ.dom.e.x.grants ∧ ∀ ex, σ.dom.env x = some ex → P.rightWithin ex.ceiling y r
+
+/-- Grants of the restricted recipient `y` no longer permitted within its narrowed ceiling `A'_y` (`D2` §5.2). -/
+noncomputable def restrictPruned {PM : ProviderModel Value} (P : FullAuthPolicy PM) (σ : FullState PM)
+    (y : ExecId) (aNew : Authority) : List (ExecId × ExecId × AccessRight) :=
+  letI := Classical.propDecidable
+  σ.dom.e.x.grants.filter (fun gr => decide (gr.1 = y ∧ ¬ P.rightWithin aNew gr.2.1 gr.2.2))
+
+/-- Interaction child creation attenuated ceiling `A_y := A_x ∧ A_scope ∧ b.capLimit ∧ A_req` (`D2` §4.5). -/
+def bindingChildCeiling {PM : ProviderModel Value} (P : FullAuthPolicy PM) (ex : ExecEnv)
+    (fb : FrozenBinding) (aReq : Authority) : Authority :=
+  ((ex.ceiling.meet (P.scopeCeiling ex.frozen.scope)).meet fb.capLimit).meet aReq
+
+/-- Child LinkSpec for creation through a frozen binding: request `λ_ov`, the binding's `childLink`,
+    and the parent's frozen `childLink_x` all constrain (`D1.5` §2.1, §4 step 4). -/
+def bindingChildLink (ex : ExecEnv) (fb : FrozenBinding) (lamOv : LinkSpec) : LinkSpec :=
+  (lamOv.meet fb.childLink).meet ex.frozen.childLink
+
+/-- Candidate pool for new child bindings: `F_x.childCandidates ∩ Catalogue(R)` (`D1.5` §2.2 clause 6). -/
+def childPool {PM : ProviderModel Value} (σ : FullState PM) (ex : ExecEnv) : DefKey → Prop :=
+  fun k' => ex.frozen.childCandidates k' ∧ σ.dom.reg.inCatalogue k'
+
+/-- Reason of an authorized dynamic creation failure (`D2` §4.5, `G-exec-15`, Gate C decision E-1). -/
+inductive CreateFailReason where
+  | insufficientAuthority
+  | buildEnvFailed
+  deriving DecidableEq, Repr
+
+/-- Pure deterministic encoding of a creation failure reason in `V` (ref-free). -/
+def encCreateFail : CreateFailReason → Value
+  | .insufficientAuthority => .record [("error", .str "insufficient_authority")]
+  | .buildEnvFailed        => .record [("error", .str "build_env_failed")]
+
+theorem encCreateFail_refs (r : CreateFailReason) : (encCreateFail r).refs = [] := by
+  cases r <;> rfl
+
+/-- Deterministic classification: the attenuated ceiling `A_y` lacks `requires(k_y)` → `insufficientAuthority`;
+    any other `BuildEnv` failure (linking, configuration, initial context) → `buildEnvFailed`. -/
+noncomputable def createFailReasonOf {PM : ProviderModel Value} (P : FullAuthPolicy PM) (σ : FullState PM)
+    (ex : ExecEnv) (fb : FrozenBinding) (aReq : Authority) : CreateFailReason :=
+  letI := Classical.propDecidable
+  if ∃ dy, σ.dom.reg.history fb.target = some dy ∧ ¬ (bindingChildCeiling P ex fb aReq).hasCaps dy.iface.requires
+  then .insufficientAuthority else .buildEnvFailed
+
+/-- Canonical encoding of a frozen binding in a preview (Gate C decision V-1). -/
+def encFrozenBinding (bid : BindingId) (b : FrozenBinding) : Value :=
+  .record [("id", .str bid), ("dep", .str b.depName), ("target", encDefKey b.target),
+           ("maxDepth", encNat b.capLimit.maxDepth), ("maxChildren", encNat b.capLimit.maxChildren)]
+
+/-- Faithful canonical preview encoding `enc(previewEnv)` (`D2` §4.3, Gate C decision V-1): the target key,
+    implementation, scope, resolved configuration `cfg_y`, every frozen binding (`dom(B_y)` enumerated exactly
+    once), the attenuated resource bounds of `A_y`, and the satisfied `requires`. Binding order is not fixed here
+    (relational, like `Link`); the wire order is left to the encoding specification. -/
+def PreviewEnc {PM : ProviderModel Value} (d : Definition PM) (e : ExecEnv) (v : Value) : Prop :=
+  ∃ bl : List (BindingId × FrozenBinding),
+    (bl.map Prod.fst).Nodup ∧ (∀ bid b, e.frozen.bindings bid = some b ↔ (bid, b) ∈ bl) ∧
+    v = .record [("key", encDefKey e.frozen.key), ("implId", .str d.impl.implId),
+                 ("scope", encScopeId e.frozen.scope), ("cfg", e.frozen.cfg.getD .null),
+                 ("bindings", .list (bl.map (fun p => encFrozenBinding p.1 p.2))),
+                 ("maxDepth", encNat e.ceiling.maxDepth), ("maxChildren", encNat e.ceiling.maxChildren),
+                 ("requires", .list (d.iface.requires.map Value.str))]
+
+/-- Execution `y`'s external effect is declared repeatable (`D1.6` §2, `G-disp-14`). -/
+def DispRepeatable {PM : ProviderModel Value} (H : CoreProviderHooks PM) (σ : FullState PM) (y : ExecId) : Prop :=
+  ∃ ey d, σ.dom.env y = some ey ∧ σ.dom.reg.history ey.frozen.key = some d ∧ H.effectPolicy d = .repeatable
+
+/-- Dispatch release (`D2` §6.2, §6.3, §6.5): every selected `Dispatched(y, w, ep)` entry becomes `Uncertain`
+    when `NonRepeatable` and is REMOVED when repeatable; all other entries are unchanged. -/
+noncomputable def releaseDelivery {PM : ProviderModel Value} (H : CoreProviderHooks PM) (σ : FullState PM)
+    (sel : ExecId → WorkerId → Nat → Prop) : Delivery :=
+  letI := Classical.propDecidable
+  fun i => match σ.proto.delivery i with
+    | some (.dispatched y w ep) =>
+      if sel y w ep then (if DispRepeatable H σ y then none else some .uncertain)
+      else some (.dispatched y w ep)
+    | ds => ds
 
 /-- Parent ceiling lookup: `ex.ceiling` for `x ∈ dom(ℰ)`, unbounded-caps `Authority.top` for bootstrap `ρ`. -/
 def parentCeiling {PM : ProviderModel Value} (σ : FullState PM) (x : ExecId) (aReq : Authority) : Authority :=
@@ -199,11 +293,11 @@ def recordReceipt {PM : ProviderModel Value} (σ : FullState PM) (q : CoreReq PM
     { σ with proto := { σ.proto with
         receipts := upd σ.proto.receipts key (some ⟨q.content, rep⟩) } }
 
-/-- Finite obligation witness for `RevokeScope(s)` (`D2` §5.2): `is` contains every open interaction
-    held by any live execution `y` whose frozen scope is `s`. -/
+/-- Exact `≤_I`-sorted duplicate-free obligation list for `RevokeScope(s)` (`D2` §5.1): `is` is exactly
+    the set of open interactions held by live executions whose frozen scope is `s`. -/
 def IsScopeObligations {PM : ProviderModel Value} (σ : FullState PM) (s : ScopeId) (is : List IxId) : Prop :=
-  ∀ y ey i, Live σ.dom.e.x.ix y → σ.dom.env y = some ey → ey.frozen.scope = s →
-    HoldsOpen σ.dom.e.x y i → i ∈ is
+  is.Nodup ∧ is.Pairwise (fun a b => IxId.lt a b = true) ∧
+  ∀ i, i ∈ is ↔ ∃ y ey, Live σ.dom.e.x.ix y ∧ σ.dom.env y = some ey ∧ ey.frozen.scope = s ∧ HoldsOpen σ.dom.e.x y i
 
 /-- Helper: commit mode determined cleanly by optional consumed event (`D2` §3.1). -/
 def commitModeOf (ev? : Option (Event Value)) : CommitMode Value :=
@@ -235,12 +329,12 @@ def CtxChoiceOK {PM : ProviderModel Value} (H : CoreProviderHooks PM)
 def CoreEffectLegal {PM : ProviderModel Value} (H : CoreProviderHooks PM) (P : FullAuthPolicy PM)
     (σ : FullState PM) (x : ExecId) : CoreEffect PM → Prop
   | .callExisting y body =>
-      Live σ.dom.e.x.ix x ∧ Live σ.dom.e.x.ix y ∧
-      (x = root ∨ (x, y, .call) ∈ σ.dom.e.x.grants) ∧
+      Live σ.dom.e.x.ix x ∧ Live σ.dom.e.x.ix y ∧ (σ.dom.env y).isSome ∧
+      (x = root ∨ GrantOK P σ x y .call) ∧ ScopeActive σ x ∧
       (∀ by_, σ.dom.e.k y = some by_ → PM.InContract by_.kind by_.spec body) ∧
       OptValOK P σ x body ∧
       (σ.dom.e.x.next x).isSome
-  | .createRoot k scope aReq cfg body =>
+  | .createRoot k scope aReq cProf cOv lam body =>
       Live σ.dom.e.x.ix x ∧ P.authorized σ x "createRoot" ∧
       σ.dom.scopes scope ∧ σ.dom.reg.inCatalogue k ∧
       OptValOK P σ x body ∧
@@ -248,11 +342,14 @@ def CoreEffectLegal {PM : ProviderModel Value} (H : CoreProviderHooks PM) (P : F
         ∃ bChild eChild,
           BuildEnvRes H σ.dom.reg σ.dom.objs.domUnit k scope
             (parentCeiling σ x aReq) (P.scopeCeiling scope) (Authority.top aReq.maxDepth aReq.maxChildren) aReq
-            (fun k' => σ.dom.reg.inCatalogue k') cfg bChild eChild ∧
+            (fun k' => σ.dom.reg.inCatalogue k') lam cProf cOv bChild eChild ∧
           PM.InContract bChild.kind bChild.spec body
-  | .invokeBinding bid _ _ body =>
-      Live σ.dom.e.x.ix x ∧ OptValOK P σ x body ∧
-      (∃ ex fb, σ.dom.env x = some ex ∧ ex.frozen.bindings bid = some fb) ∧
+  | .invokeBinding bid _ _ _ body =>
+      -- Structural / authority / schema / reference legality (`D2` §4.5 "Refused" distinction):
+      -- only these failures are refused; dynamic `BuildEnv` failure is an accepted `Failed` interaction.
+      Live σ.dom.e.x.ix x ∧ OptValOK P σ x body ∧ ScopeActive σ x ∧
+      (∃ ex fb dy, σ.dom.env x = some ex ∧ ex.frozen.bindings bid = some fb ∧
+        σ.dom.reg.history fb.target = some dy ∧ PM.InContract dy.impl.kind dy.impl.spec body) ∧
       (σ.dom.e.x.next x).isSome
   | .forwardExisting i y body =>
       Live σ.dom.e.x.ix x ∧ Live σ.dom.e.x.ix y ∧ x ≠ root ∧ y ≠ root ∧
@@ -260,29 +357,28 @@ def CoreEffectLegal {PM : ProviderModel Value} (H : CoreProviderHooks PM) (P : F
       (∃ by_, σ.dom.e.k y = some by_ ∧ PM.InContract by_.kind by_.spec body) ∧
       (∃ obs, σ.dom.e.x.ix i = some (.open_ (.held x) obs)) ∧
       σ.proto.delivery i = none ∧
-      (x, y, .call) ∈ σ.dom.e.x.grants ∧
+      GrantOK P σ x y .call ∧ ScopeActive σ x ∧
       OptValOK P σ x body ∧
       (∃ ex ey dx dy, σ.dom.env x = some ex ∧ σ.dom.env y = some ey ∧
         σ.dom.reg.history ex.frozen.key = some dx ∧ σ.dom.reg.history ey.frozen.key = some dy ∧
         subSchemaCheck dy.iface.call.outSchema dx.iface.call.outSchema = true) ∧
       (σ.dom.e.x.next x).isSome
-  | .forwardFresh i k aReq cfg body =>
+  | .forwardFresh i bid aReq cfgOv lamOv body =>
       Live σ.dom.e.x.ix x ∧ x ≠ root ∧
       (∃ bx, σ.dom.e.k x = some bx) ∧
       (∃ obs, σ.dom.e.x.ix i = some (.open_ (.held x) obs)) ∧
       σ.proto.delivery i = none ∧
-      OptValOK P σ x body ∧
-      ∃ ex dx dy n,
-        σ.dom.env x = some ex ∧
+      OptValOK P σ x body ∧ ScopeActive σ x ∧
+      ∃ ex fb dx dy n,
+        σ.dom.env x = some ex ∧ ex.frozen.bindings bid = some fb ∧
         σ.dom.reg.history ex.frozen.key = some dx ∧
-        ex.frozen.childCandidates k ∧ σ.dom.reg.inCatalogue k ∧
-        σ.dom.reg.history k = some dy ∧
+        σ.dom.reg.history fb.target = some dy ∧
         subSchemaCheck dy.iface.call.outSchema dx.iface.call.outSchema = true ∧
         σ.dom.e.x.next x = some n ∧ σ.dom.e.x.next (IxId.child ⟨x, n⟩) = none ∧
         ∃ bChild eChild,
-          BuildEnvRes H σ.dom.reg σ.dom.objs.domUnit k ex.frozen.scope
-            ex.ceiling (P.scopeCeiling ex.frozen.scope) (Authority.top aReq.maxDepth aReq.maxChildren) aReq
-            (fun k' => ex.frozen.childCandidates k' ∧ σ.dom.reg.inCatalogue k') cfg bChild eChild ∧
+          BuildEnvRes H σ.dom.reg σ.dom.objs.domUnit fb.target ex.frozen.scope
+            ex.ceiling (P.scopeCeiling ex.frozen.scope) fb.capLimit aReq
+            (childPool σ ex) (bindingChildLink ex fb lamOv) fb.cfgOv cfgOv bChild eChild ∧
           PM.InContract bChild.kind bChild.spec body
   | .emit i obs =>
       Live σ.dom.e.x.ix x ∧
@@ -306,7 +402,7 @@ def CoreEffectLegal {PM : ProviderModel Value} (H : CoreProviderHooks PM) (P : F
       (σ.dom.e.x.next x).isSome
   | .kill y =>
       Live σ.dom.e.x.ix x ∧ Live σ.dom.e.x.ix y ∧ y ≠ root ∧
-      (x = root ∨ (x, y, .kill) ∈ σ.dom.e.x.grants ∨ P.authorized σ x "kill") ∧
+      (x = root ∨ GrantOK P σ x y .kill ∨ P.authorized σ x "kill") ∧
       (∃ is, IsObligationsOf σ.dom.e.x y is) ∧
       (σ.dom.e.x.next x).isSome
 
@@ -316,8 +412,9 @@ inductive CoreEffectStep {PM : ProviderModel Value} (H : CoreProviderHooks PM) (
     ExecId → CoreEffect PM → FullState PM → GhostRes Value → FullState PM → GhostRes Value → Option Value → Prop where
 
   | callExisting {x y body σ g n}
-      (hlx : Live σ.dom.e.x.ix x) (hly : Live σ.dom.e.x.ix y)
-      (hauth : x = root ∨ (x, y, .call) ∈ σ.dom.e.x.grants)
+      (hlx : Live σ.dom.e.x.ix x) (hly : Live σ.dom.e.x.ix y) (hyE : (σ.dom.env y).isSome)
+      (hauth : x = root ∨ GrantOK P σ x y .call)
+      (hscope : ScopeActive σ x)
       (hby : ∀ by_, σ.dom.e.k y = some by_ → PM.InContract by_.kind by_.spec body)
       (hval : OptValOK P σ x body)
       (hnx : σ.dom.e.x.next x = some n) :
@@ -326,7 +423,7 @@ inductive CoreEffectStep {PM : ProviderModel Value} (H : CoreProviderHooks PM) (
         (collectGhost (realizeOpenExisting σ.dom.e x y n body).x g)
         (some (encIxId ⟨x, n⟩))
 
-  | createRoot {x k scope aReq cfg body σ g n bChild eChild}
+  | createRoot {x k scope aReq cProf cOv lam body σ g n bChild eChild}
       (hlx : Live σ.dom.e.x.ix x)
       (hauth : P.authorized σ x "createRoot")
       (hscope : σ.dom.scopes scope)
@@ -336,44 +433,53 @@ inductive CoreEffectStep {PM : ProviderModel Value} (H : CoreProviderHooks PM) (
       (hfresh : σ.dom.e.x.next (IxId.child ⟨x, n⟩) = none)
       (hbuild : BuildEnvRes H σ.dom.reg σ.dom.objs.domUnit k scope
         (parentCeiling σ x aReq) (P.scopeCeiling scope) (Authority.top aReq.maxDepth aReq.maxChildren) aReq
-        (fun k' => σ.dom.reg.inCatalogue k') cfg bChild eChild)
+        (fun k' => σ.dom.reg.inCatalogue k') lam cProf cOv bChild eChild)
       (hin : PM.InContract bChild.kind bChild.spec body) :
-      CoreEffectStep H P x (.createRoot k scope aReq cfg body) σ g
+      CoreEffectStep H P x (.createRoot k scope aReq cProf cOv lam body) σ g
         (applyRevUpdate σ (collectFull (withFreshChild σ (realizeOpenFresh σ.dom.e x n body bChild) (IxId.child ⟨x, n⟩) eChild)))
         (collectGhost (realizeOpenFresh σ.dom.e x n body bChild).x g)
         (some (encCreateRoot (IxId.child ⟨x, n⟩) ⟨x, n⟩))
 
-  | invokeBindingOk {x bid aReq cfgOv body σ g n ex fb bChild eChild}
+  | invokeBindingOk {x bid aReq cfgOv lamOv body σ g n ex fb dy bChild eChild}
       (hlx : Live σ.dom.e.x.ix x)
       (hval : OptValOK P σ x body)
+      (hscope : ScopeActive σ x)
       (hex : σ.dom.env x = some ex)
       (hfb : ex.frozen.bindings bid = some fb)
+      (hdy : σ.dom.reg.history fb.target = some dy)
+      (hinT : PM.InContract dy.impl.kind dy.impl.spec body)
       (hnx : σ.dom.e.x.next x = some n)
       (hfresh : σ.dom.e.x.next (IxId.child ⟨x, n⟩) = none)
       (hbuild : BuildEnvRes H σ.dom.reg σ.dom.objs.domUnit fb.target ex.frozen.scope
         ex.ceiling (P.scopeCeiling ex.frozen.scope) fb.capLimit aReq
-        (fun k' => ex.frozen.childCandidates k' ∧ σ.dom.reg.inCatalogue k') cfgOv bChild eChild)
+        (childPool σ ex) (bindingChildLink ex fb lamOv) fb.cfgOv cfgOv bChild eChild)
       (hin : PM.InContract bChild.kind bChild.spec body) :
-      CoreEffectStep H P x (.invokeBinding bid aReq cfgOv body) σ g
+      CoreEffectStep H P x (.invokeBinding bid aReq cfgOv lamOv body) σ g
         (applyRevUpdate σ (collectFull (withFreshChild σ (realizeOpenFresh σ.dom.e x n body bChild) (IxId.child ⟨x, n⟩) eChild)))
         (collectGhost (realizeOpenFresh σ.dom.e x n body bChild).x g)
         (some (encIxId ⟨x, n⟩))
 
-  | invokeBindingFail {x bid aReq cfgOv body σ g n ex fb}
+  /-- Authorized dynamic creation failure (`D2` §4.5, `G-exec-15`, `TR-19`): ONLY when the structurally valid,
+      authorized invocation's `BuildEnv` fails; settles `(Failed, Some(enc(reason)))` with no child born. -/
+  | invokeBindingFail {x bid aReq cfgOv lamOv body σ g n ex fb dy}
       (hlx : Live σ.dom.e.x.ix x)
       (hval : OptValOK P σ x body)
+      (hscope : ScopeActive σ x)
       (hex : σ.dom.env x = some ex)
       (hfb : ex.frozen.bindings bid = some fb)
+      (hdy : σ.dom.reg.history fb.target = some dy)
+      (hinT : PM.InContract dy.impl.kind dy.impl.spec body)
       (hnx : σ.dom.e.x.next x = some n)
       (hfail : ¬ (σ.dom.e.x.next (IxId.child ⟨x, n⟩) = none ∧
         ∃ bChild eChild,
           BuildEnvRes H σ.dom.reg σ.dom.objs.domUnit fb.target ex.frozen.scope
             ex.ceiling (P.scopeCeiling ex.frozen.scope) fb.capLimit aReq
-            (fun k' => ex.frozen.childCandidates k' ∧ σ.dom.reg.inCatalogue k') cfgOv bChild eChild ∧
-          PM.InContract bChild.kind bChild.spec body)) :
-      CoreEffectStep H P x (.invokeBinding bid aReq cfgOv body) σ g
-        (applyRevUpdate σ (collectFull (withDomE σ (realizeImmediateResult σ.dom.e x n (.failed, none)))))
-        (collectGhost (realizeImmediateResult σ.dom.e x n (.failed, none)).x (upd g ⟨x, n⟩ (some (.failed, none))))
+            (childPool σ ex) (bindingChildLink ex fb lamOv) fb.cfgOv cfgOv bChild eChild)) :
+      CoreEffectStep H P x (.invokeBinding bid aReq cfgOv lamOv body) σ g
+        (applyRevUpdate σ (collectFull (withDomE σ (realizeImmediateResult σ.dom.e x n
+          (.failed, some (encCreateFail (createFailReasonOf P σ ex fb aReq)))))))
+        (collectGhost (realizeImmediateResult σ.dom.e x n (.failed, some (encCreateFail (createFailReasonOf P σ ex fb aReq)))).x
+          (upd g ⟨x, n⟩ (some (.failed, some (encCreateFail (createFailReasonOf P σ ex fb aReq))))))
         (some (encIxId ⟨x, n⟩))
 
   | forwardExisting {x i y body σ g n obs bx by_ ex ey dx dy}
@@ -382,7 +488,8 @@ inductive CoreEffectStep {PM : ProviderModel Value} (H : CoreProviderHooks PM) (
       (hbx : σ.dom.e.k x = some bx) (hby : σ.dom.e.k y = some by_)
       (hi : σ.dom.e.x.ix i = some (.open_ (.held x) obs))
       (hndel : σ.proto.delivery i = none)
-      (hauth : (x, y, .call) ∈ σ.dom.e.x.grants)
+      (hauth : GrantOK P σ x y .call)
+      (hscope : ScopeActive σ x)
       (hin : PM.InContract by_.kind by_.spec body)
       (hval : OptValOK P σ x body)
       (hex : σ.dom.env x = some ex) (hey : σ.dom.env y = some ey)
@@ -395,28 +502,31 @@ inductive CoreEffectStep {PM : ProviderModel Value} (H : CoreProviderHooks PM) (
         (collectGhost (forwardExistingRaw σ.dom.e x n i obs y body).x (upd g ⟨x, n⟩ (some (.ok, none))))
         none
 
-  | forwardFresh {x i k aReq cfg body σ g n obs bx ex dx dy bChild eChild}
+  /-- `Forward(x, i, Fresh(bid, c_ov, λ_ov, A_req), b')` (`D2` §2.2 Case B): target identity `k_y := b.target` from
+      the FROZEN binding (survives `Deprecated`), ceiling attenuated by `b.capLimit`, child linking under the
+      binding's `childLink`; creation provenance `j = (x, N(x))` distinct from the transferred original `i`. -/
+  | forwardFresh {x i bid aReq cfgOv lamOv body σ g n obs bx ex fb dx dy bChild eChild}
       (hlx : Live σ.dom.e.x.ix x) (hxne : x ≠ root)
       (hbx : σ.dom.e.k x = some bx)
       (hi : σ.dom.e.x.ix i = some (.open_ (.held x) obs))
       (hndel : σ.proto.delivery i = none)
       (hval : OptValOK P σ x body)
+      (hscope : ScopeActive σ x)
       (hex : σ.dom.env x = some ex)
+      (hfb : ex.frozen.bindings bid = some fb)
       (hdx : σ.dom.reg.history ex.frozen.key = some dx)
-      (hcand : ex.frozen.childCandidates k)
-      (hpub : σ.dom.reg.inCatalogue k)
-      (hdy : σ.dom.reg.history k = some dy)
+      (hdy : σ.dom.reg.history fb.target = some dy)
       (hsub : subSchemaCheck dy.iface.call.outSchema dx.iface.call.outSchema = true)
       (hnx : σ.dom.e.x.next x = some n)
       (hfresh : σ.dom.e.x.next (IxId.child ⟨x, n⟩) = none)
-      (hbuild : BuildEnvRes H σ.dom.reg σ.dom.objs.domUnit k ex.frozen.scope
-        ex.ceiling (P.scopeCeiling ex.frozen.scope) (Authority.top aReq.maxDepth aReq.maxChildren) aReq
-        (fun k' => ex.frozen.childCandidates k' ∧ σ.dom.reg.inCatalogue k') cfg bChild eChild)
+      (hbuild : BuildEnvRes H σ.dom.reg σ.dom.objs.domUnit fb.target ex.frozen.scope
+        ex.ceiling (P.scopeCeiling ex.frozen.scope) fb.capLimit aReq
+        (childPool σ ex) (bindingChildLink ex fb lamOv) fb.cfgOv cfgOv bChild eChild)
       (hin : PM.InContract bChild.kind bChild.spec body) :
-      CoreEffectStep H P x (.forwardFresh i k aReq cfg body) σ g
+      CoreEffectStep H P x (.forwardFresh i bid aReq cfgOv lamOv body) σ g
         (applyRevUpdate σ (collectFull (withFreshChild σ (forwardFreshRaw σ.dom.e x n i obs bChild body) (IxId.child ⟨x, n⟩) eChild)))
         (collectGhost (forwardFreshRaw σ.dom.e x n i obs bChild body).x (upd g ⟨x, n⟩ (some (.ok, none))))
-        none
+        (some (encExecId (IxId.child ⟨x, n⟩)))
 
   | emit {x i obs prev σ g n}
       (hlx : Live σ.dom.e.x.ix x)
@@ -472,7 +582,7 @@ inductive CoreEffectStep {PM : ProviderModel Value} (H : CoreProviderHooks PM) (
 
   | kill {x y is σ g n}
       (hlx : Live σ.dom.e.x.ix x) (hly : Live σ.dom.e.x.ix y) (hyne : y ≠ root)
-      (hauth : x = root ∨ (x, y, .kill) ∈ σ.dom.e.x.grants ∨ P.authorized σ x "kill")
+      (hauth : x = root ∨ GrantOK P σ x y .kill ∨ P.authorized σ x "kill")
       (his : IsObligationsOf σ.dom.e.x y is)
       (hnx : σ.dom.e.x.next x = some n) :
       CoreEffectStep H P x (.kill y) σ g
@@ -506,8 +616,6 @@ def Legal {PM : ProviderModel Value} (H : CoreProviderHooks PM) (P : FullAuthPol
   let x := q.ingress.exec
   match q.op with
   | .effect eff => CoreEffectLegal H P σ x eff
-  | .processEvent ev =>
-      Live σ.dom.e.x.ix x ∧ ∃ qs, σ.dom.e.x.q x = some qs ∧ Selectable qs ev
   | .engineDefault ev =>
       Live σ.dom.e.x.ix x ∧
       (∃ b, σ.dom.e.k x = some b ∧ PM.Declared b.kind b.spec ev = false) ∧
@@ -533,13 +641,13 @@ def Legal {PM : ProviderModel Value} (H : CoreProviderHooks PM) (P : FullAuthPol
       Live σ.dom.e.x.ix x ∧ P.authorized σ x "retire" ∧
       (σ.dom.reg.status k = some .registered ∨ σ.dom.reg.status k = some .deprecated) ∧
       ¬ InUse σ.dom.env k
-  | .preview k scope aReq cfg =>
+  | .preview k scope aReq cProf cOv lam =>
       Live σ.dom.e.x.ix x ∧ P.authorized σ x "preview" ∧
       σ.dom.scopes scope ∧ σ.dom.reg.inCatalogue k ∧
       ∃ bChild eChild,
         BuildEnvRes H σ.dom.reg σ.dom.objs.domUnit k scope
           (parentCeiling σ x aReq) (P.scopeCeiling scope) (Authority.top aReq.maxDepth aReq.maxChildren) aReq
-          (fun k' => σ.dom.reg.inCatalogue k') cfg bChild eChild
+          (fun k' => σ.dom.reg.inCatalogue k') lam cProf cOv bChild eChild
   | .createScope s =>
       Live σ.dom.e.x.ix x ∧ P.authorized σ x "createScope" ∧ ¬ σ.dom.scopes s
   | .revokeScope s =>
@@ -547,12 +655,15 @@ def Legal {PM : ProviderModel Value} (H : CoreProviderHooks PM) (P : FullAuthPol
       ∃ is, IsScopeObligations σ s is
   | .restrict y _ =>
       Live σ.dom.e.x.ix x ∧ Live σ.dom.e.x.ix y ∧ y ≠ root ∧ (σ.dom.env y).isSome ∧
-      (x = root ∨ (x, y, .restrict) ∈ σ.dom.e.x.grants ∨ P.authorized σ x "restrict")
+      (x = root ∨ GrantOK P σ x y .restrict ∨ P.authorized σ x "restrict")
   | .grantAccess rec target r =>
       Live σ.dom.e.x.ix x ∧ Live σ.dom.e.x.ix rec ∧ Live σ.dom.e.x.ix target ∧
-      P.delegate_auth σ x rec target r
-  | .revokeAccess rec _ _ =>
-      Live σ.dom.e.x.ix x ∧ (x = root ∨ x = rec ∨ P.authorized σ x "revokeAccess")
+      P.delegate_auth σ x rec target r ∧
+      (∀ er, σ.dom.env rec = some er → P.rightWithin er.ceiling target r) ∧
+      P.targetPermits σ rec target r
+  | .revokeAccess rec target r =>
+      Live σ.dom.e.x.ix x ∧ (rec, target, r) ∈ σ.dom.e.x.grants ∧
+      (x = root ∨ x = rec ∨ x = target ∨ P.authorized σ x "revokeAccess")
   | .putObject o _ =>
       Live σ.dom.e.x.ix x ∧ P.authorized σ x "putObject" ∧ ¬ σ.dom.allocO o
   | .pinObject o =>
@@ -568,15 +679,15 @@ def Legal {PM : ProviderModel Value} (H : CoreProviderHooks PM) (P : FullAuthPol
       Live σ.dom.e.x.ix x ∧ P.authorized σ x "authenticate" ∧
       Live σ.dom.e.x.ix u ∧ ∃ b, σ.dom.e.k u = some b ∧ b.kind = .auth
   | .revokeSession actor u =>
-      Live σ.dom.e.x.ix x ∧ P.authorized σ x "revokeSession" ∧ σ.proto.sessions actor u
+      ((∃ rid, q.ingress = .external actor rid u) ∧ σ.proto.sessions actor u) ∨
+      (Live σ.dom.e.x.ix x ∧ P.authorized σ x "revokeSession")
   | .registerWorker w _ =>
-      (match q.ingress with | .worker w' _ _ _ => w' = w | _ => Live σ.dom.e.x.ix x ∧ P.authorized σ x "registerWorker") ∧
       σ.proto.workers w = none
   | .disconnectWorker w =>
-      Live σ.dom.e.x.ix x ∧ P.authorized σ x "disconnectWorker" ∧ (σ.proto.workers w).isSome
+      (σ.proto.workers w).isSome
   | .assignWorker y w recovery =>
-      Live σ.dom.e.x.ix x ∧ P.authorized σ x "assignWorker" ∧
       Live σ.dom.e.x.ix y ∧ σ.proto.assign y = none ∧
+      (recovery = true → ∃ i, HoldsOpen σ.dom.e.x y i) ∧
       (σ.proto.nextEpoch y).isSome ∧
       ∃ wc, σ.proto.workers w = some wc ∧
         ∀ ey d, σ.dom.env y = some ey → σ.dom.reg.history ey.frozen.key = some d →
@@ -594,65 +705,159 @@ def Legal {PM : ProviderModel Value} (H : CoreProviderHooks PM) (P : FullAuthPol
         σ.dom.env x = some ex ∧
         σ.dom.reg.history ex.frozen.key = some d ∧
         (∀ c, c ∈ d.iface.requires → ex.ceiling.caps c ∧ wc.provides c) ∧
+        σ.dom.scopes ex.frozen.scope ∧
         P.extDispatch_auth σ x i ∧
-        (σ.proto.delivery i = none ∨
-          (σ.proto.delivery i = some .uncertain ∧ H.effectPolicy d = .repeatable))
-  | .recoverCrash =>
-      Live σ.dom.e.x.ix x ∧ P.authorized σ x "recoverCrash"
+        σ.proto.delivery i = none
+  | .recoverCrash => True
 
-/-- Exact deterministic refusal reason classification for fresh illegal authenticated requests (`D2` §1.0, §1.2). -/
+/-- First violated staged guard (`D2` §1.2 staged validation order). The list is evaluated left to right;
+    if every guard holds the request is legal (the last guard of every operation is `Legal` itself). -/
+noncomputable def firstFail : List (Prop × RefusalReason) → RefusalReason
+  | [] => .invalid
+  | (p, r) :: gs =>
+    letI := Classical.propDecidable
+    if p then firstFail gs else r
+
+/-- Normative staged refusal table (`D2` §1.2 stages (4) authority & liveness → (5) operation-specific guards,
+    with the per-operation `Refusals` of `D2` Parts 2–6). Stages (1)–(3) (`unauthenticated`, replay `conflict`,
+    fencing `stale`) are handled before `Legal` by `Admissible`/`StepFull`. Every list ends with
+    `(Legal σ q, r_default)`, so a request is refused iff `¬ Legal σ q`, and the reason is the first violated guard. -/
+noncomputable def stagedGuards {PM : ProviderModel Value} (H : CoreProviderHooks PM) (P : FullAuthPolicy PM)
+    (σ : FullState PM) (q : CoreReq PM) : List (Prop × RefusalReason) :=
+  let x := q.ingress.exec
+  let L := Legal H P σ q
+  (IngressClassOK q, .forbidden) ::
+  match q.op with
+  | .effect (.callExisting y _) =>
+      [(Live σ.dom.e.x.ix x, .forbidden), (x = root ∨ GrantOK P σ x y .call, .forbidden),
+       (Live σ.dom.e.x.ix y ∧ (σ.dom.env y).isSome, .unknown), (ScopeActive σ x, .forbidden), (L, .invalid)]
+  | .effect (.createRoot _ scope _ _ _ _ _) =>
+      [(Live σ.dom.e.x.ix x, .forbidden), (P.authorized σ x "createRoot", .forbidden),
+       (σ.dom.scopes scope, .unknown), (L, .invalid)]
+  | .effect (.invokeBinding bid _ _ _ _) =>
+      [(Live σ.dom.e.x.ix x ∧ (σ.dom.env x).isSome ∧ ScopeActive σ x, .forbidden),
+       (∃ ex fb, σ.dom.env x = some ex ∧ ex.frozen.bindings bid = some fb, .unknown), (L, .invalid)]
+  | .effect (.forwardExisting i y _) =>
+      [(Live σ.dom.e.x.ix x ∧ x ≠ root ∧ ∃ obs, σ.dom.e.x.ix i = some (.open_ (.held x) obs), .forbidden),
+       (GrantOK P σ x y .call ∧ ScopeActive σ x, .forbidden),
+       (σ.proto.delivery i = none, .conflict), (L, .invalid)]
+  | .effect (.forwardFresh i bid _ _ _ _) =>
+      [(Live σ.dom.e.x.ix x ∧ x ≠ root ∧ ∃ obs, σ.dom.e.x.ix i = some (.open_ (.held x) obs), .forbidden),
+       (ScopeActive σ x, .forbidden),
+       (∃ ex fb, σ.dom.env x = some ex ∧ ex.frozen.bindings bid = some fb, .unknown),
+       (σ.proto.delivery i = none, .conflict), (L, .invalid)]
+  | .effect (.emit i _) | .effect (.resolve i _) =>
+      [(Live σ.dom.e.x.ix x ∧ ∃ obs, σ.dom.e.x.ix i = some (.open_ (.held x) obs), .forbidden), (L, .invalid)]
+  | .effect (.withdraw i) | .effect (.consume i) =>
+      [(Live σ.dom.e.x.ix x ∧ i.owner = x, .forbidden), (L, .invalid)]
+  | .effect (.kill y) =>
+      [(Live σ.dom.e.x.ix x, .forbidden),
+       (y ≠ root ∧ (x = root ∨ GrantOK P σ x y .kill ∨ P.authorized σ x "kill"), .forbidden),
+       (Live σ.dom.e.x.ix y, .unknown), (L, .invalid)]
+  | .engineDefault _ => [(L, .invalid)]
+  | .providerCommit snapRev _ _ _ =>
+      [(Live σ.dom.e.x.ix x, .forbidden), (σ.proto.rev x = some snapRev, .stale), (L, .invalid)]
+  | .register _ d =>
+      [(Live σ.dom.e.x.ix x ∧ P.authorized σ x "register", .forbidden),
+       (H.DefValid d ∧ d.iface.config.WellFormed, .invalid), (L, .conflict)]
+  | .publish k =>
+      [(Live σ.dom.e.x.ix x ∧ P.authorized σ x "publish", .forbidden),
+       ((σ.dom.reg.history k).isSome, .unknown), (L, .conflict)]
+  | .deprecate k =>
+      [(Live σ.dom.e.x.ix x ∧ P.authorized σ x "deprecate", .forbidden),
+       ((σ.dom.reg.history k).isSome, .unknown), (L, .conflict)]
+  | .retire k =>
+      [(Live σ.dom.e.x.ix x ∧ P.authorized σ x "retire", .forbidden),
+       ((σ.dom.reg.history k).isSome, .unknown), (¬ InUse σ.dom.env k, .in_use), (L, .conflict)]
+  | .preview _ _ _ _ _ _ =>
+      [(Live σ.dom.e.x.ix x ∧ P.authorized σ x "preview", .forbidden), (L, .invalid)]
+  | .createScope _ =>
+      [(Live σ.dom.e.x.ix x ∧ P.authorized σ x "createScope", .forbidden), (L, .conflict)]
+  | .revokeScope s =>
+      [(Live σ.dom.e.x.ix x ∧ P.authorized σ x "revokeScope", .forbidden), (σ.dom.scopes s, .unknown), (L, .invalid)]
+  | .restrict y _ =>
+      [(Live σ.dom.e.x.ix x ∧ (x = root ∨ GrantOK P σ x y .restrict ∨ P.authorized σ x "restrict"), .forbidden),
+       (L, .invalid)]
+  | .grantAccess rec target r =>
+      [(Live σ.dom.e.x.ix x ∧ P.delegate_auth σ x rec target r, .forbidden), (L, .invalid)]
+  | .revokeAccess rec target r =>
+      [(Live σ.dom.e.x.ix x ∧ (x = root ∨ x = rec ∨ x = target ∨ P.authorized σ x "revokeAccess"), .forbidden),
+       ((rec, target, r) ∈ σ.dom.e.x.grants, .unknown), (L, .invalid)]
+  | .putObject o _ =>
+      [(Live σ.dom.e.x.ix x ∧ P.authorized σ x "putObject", .forbidden), (¬ σ.dom.allocO o, .conflict), (L, .invalid)]
+  | .pinObject o =>
+      [(Live σ.dom.e.x.ix x ∧ P.authorized σ x "pinObject", .forbidden), ((σ.dom.objs o).isSome, .unknown), (L, .invalid)]
+  | .unpinObject _ =>
+      [(Live σ.dom.e.x.ix x ∧ P.authorized σ x "unpinObject", .forbidden), (L, .unknown)]
+  | .gcObject o =>
+      [(Live σ.dom.e.x.ix x ∧ P.authorized σ x "gcObject", .forbidden), ((σ.dom.objs o).isSome, .unknown),
+       (¬ Retained H σ.dom.e σ.dom.env σ.dom.pins σ.proto.receipts o, .in_use), (L, .invalid)]
+  | .accessObject o mode =>
+      [(Live σ.dom.e.x.ix x ∧ P.accessObj_auth σ x o mode, .forbidden), ((σ.dom.objs o).isSome, .unknown), (L, .invalid)]
+  | .authenticate _ _ =>
+      [(Live σ.dom.e.x.ix x ∧ P.authorized σ x "authenticate", .forbidden), (L, .invalid)]
+  | .revokeSession _ _ => [(L, .forbidden)]
+  | .registerWorker _ _ => [(L, .conflict)]
+  | .disconnectWorker _ => [(L, .unknown)]
+  | .assignWorker _ _ _ => [(L, .not_assignable)]
+  | .releaseAssignment _ => [(L, .invalid)]
+  | .beginExternalDispatch i =>
+      [(Live σ.dom.e.x.ix x ∧ Pin σ.dom.e.x x i, .forbidden),
+       (∃ w ep wc ex d, σ.proto.assign x = some ⟨w, ep⟩ ∧ σ.proto.workers w = some wc ∧
+          σ.dom.env x = some ex ∧ σ.dom.reg.history ex.frozen.key = some d ∧
+          (∀ c, c ∈ d.iface.requires → ex.ceiling.caps c ∧ wc.provides c) ∧
+          σ.dom.scopes ex.frozen.scope ∧ P.extDispatch_auth σ x i, .forbidden),
+       (σ.proto.delivery i = none, .conflict), (L, .invalid)]
+  | .recoverCrash => [(L, .forbidden)]
+
+/-- Operational refusal reason chosen by `StepFull`: the first violated staged guard. -/
 noncomputable def refusalReasonOf {PM : ProviderModel Value} (H : CoreProviderHooks PM)
     (P : FullAuthPolicy PM) (σ : FullState PM) (q : CoreReq PM) : RefusalReason :=
-  letI := Classical.propDecidable
-  let x := q.ingress.exec
-  match q.op with
-  | .providerCommit snapRev _ _ _ =>
-      if σ.proto.rev x ≠ some snapRev then .stale
-      else .invalid
-  | .register _ d =>
-      if ¬ P.authorized σ x "register" then .forbidden
-      else if ¬ (H.DefValid d ∧ d.iface.config.WellFormed) then .invalid
-      else .conflict
-  | .retire k =>
-      if ¬ P.authorized σ x "retire" then .forbidden
-      else if InUse σ.dom.env k then .in_use
-      else .invalid
-  | .gcObject o =>
-      if ¬ P.authorized σ x "gcObject" then .forbidden
-      else if (σ.dom.objs o).isSome ∧ Retained H σ.dom.e σ.dom.env σ.dom.pins σ.proto.receipts o then .in_use
-      else .unknown
-  | .putObject o _ =>
-      if ¬ P.authorized σ x "putObject" then .forbidden
-      else if σ.dom.allocO o then .conflict
-      else .invalid
-  | .effect (.invokeBinding bid _ _ _) =>
-      if ∃ ex, σ.dom.env x = some ex ∧ ex.frozen.bindings bid = none then .unknown
-      else .invalid
-  | .beginExternalDispatch i =>
-      if ¬ (∃ w ep wc ex d, σ.proto.assign x = some ⟨w, ep⟩ ∧ σ.proto.workers w = some wc ∧
-            σ.dom.env x = some ex ∧ σ.dom.reg.history ex.frozen.key = some d ∧
-            (∀ c, c ∈ d.iface.requires → ex.ceiling.caps c ∧ wc.provides c) ∧
-            P.extDispatch_auth σ x i) then .forbidden
-      else .invalid
-  | .publish _ => if ¬ P.authorized σ x "publish" then .forbidden else .invalid
-  | .deprecate _ => if ¬ P.authorized σ x "deprecate" then .forbidden else .invalid
-  | .restrict _ _ =>
-      if ¬ (x = root ∨ P.authorized σ x "restrict") then .forbidden else .invalid
-  | .revokeScope _ => if ¬ P.authorized σ x "revokeScope" then .forbidden else .invalid
-  | _ => .invalid
+  firstFail (stagedGuards H P σ q)
+
+theorem firstFail_mem_or_invalid : ∀ (gs : List (Prop × RefusalReason)),
+    firstFail gs = .invalid ∨ ∃ p, (p, firstFail gs) ∈ gs
+  | [] => Or.inl rfl
+  | (p, r) :: gs => by
+    unfold firstFail
+    split
+    · rcases firstFail_mem_or_invalid gs with h | ⟨p', h⟩
+      · exact Or.inl h
+      · exact Or.inr ⟨p', List.mem_cons_of_mem _ h⟩
+    · exact Or.inr ⟨p, List.mem_cons_self⟩
+
+/-- If every guard holds, staged validation reports nothing; the table is coherent with `Legal`:
+    a request is refused with a guard reason only when `¬ Legal` (the last guard). -/
+theorem firstFail_last_legal {gs : List (Prop × RefusalReason)} {p : Prop} {r : RefusalReason}
+    (hlast : (p, r) ∈ gs) (hp : ¬ p) : ∃ p' r', (p', r') ∈ gs ∧ ¬ p' ∧ firstFail gs = r' := by
+  induction gs with
+  | nil => cases hlast
+  | cons hd gs ih =>
+    rcases hd with ⟨p0, r0⟩
+    unfold firstFail
+    by_cases h0 : p0
+    · rw [if_pos h0]
+      rcases List.mem_cons.mp hlast with he | hm
+      · cases he; exact absurd h0 hp
+      · rcases ih hm with ⟨p', r', hm', hn', heq⟩
+        exact ⟨p', r', List.mem_cons_of_mem _ hm', hn', heq⟩
+    · rw [if_neg h0]
+      exact ⟨p0, r0, List.mem_cons_self, h0, rfl⟩
 
 theorem refusalReasonOf_ne_unauthenticated {PM : ProviderModel Value}
     (H : CoreProviderHooks PM) (P : FullAuthPolicy PM) (σ : FullState PM) (q : CoreReq PM) :
     refusalReasonOf H P σ q ≠ .unauthenticated := by
   unfold refusalReasonOf
-  dsimp only
-  cases q.op with
-  | effect eff =>
-    cases eff <;> dsimp only <;> try (split <;> decide)
-    all_goals decide
-  | _ =>
-    dsimp only
-    repeat (first | split | decide)
+  rcases firstFail_mem_or_invalid (stagedGuards H P σ q) with h | ⟨p, h⟩
+  · rw [h]; decide
+  · intro heq; rw [heq] at h
+    unfold stagedGuards at h
+    simp only [List.mem_cons] at h
+    rcases h with h | h
+    · cases h
+    · cases hop : q.op with
+      | effect eff => rw [hop] at h; cases eff <;> simp at h
+      | _ => rw [hop] at h; simp at h
 
 /-! ### 6. Fresh Domain/Protocol Execution Relation `FreshCommit` (All 3 D2 Classes + `ProviderCommit`) -/
 
@@ -666,14 +871,6 @@ inductive FreshCommit {PM : ProviderModel Value} (H : CoreProviderHooks PM) (P :
       (hcls : IngressClassOK q)
       (he : CoreEffectStep H P q.ingress.exec eff σ g σ' g' v) :
       FreshCommit H P σ g q σ' g' v
-
-  -- Class I: `ProcessEvent`
-  | processEvent {σ g q ev qs}
-      (hop : q.op = .processEvent ev)
-      (hlx : Live σ.dom.e.x.ix q.ingress.exec)
-      (hq : σ.dom.e.x.q q.ingress.exec = some qs)
-      (hsel : Selectable qs ev) :
-      FreshCommit H P σ g q (applyRevUpdate σ (withDomE σ (processEventE σ.dom.e q.ingress.exec ev))) g none
 
   -- Class I: `EngineDefault` (non-reference event)
   | engineDefaultNonRef {σ g q ev qs b}
@@ -766,16 +963,19 @@ inductive FreshCommit {PM : ProviderModel Value} (H : CoreProviderHooks PM) (P :
             status := upd σ.dom.reg.status k (some .retired) } } }
         g none
 
-  | preview {σ g q k scope aReq cfg bChild eChild}
-      (hop : q.op = .preview k scope aReq cfg)
+  /-- `Preview` (`D2` §4.3): pure `BuildEnv`; replies `Accepted(Some(enc(previewEnv)))`. -/
+  | preview {σ g q k scope aReq cProf cOv lam bChild eChild d v}
+      (hop : q.op = .preview k scope aReq cProf cOv lam)
       (hlx : Live σ.dom.e.x.ix q.ingress.exec)
       (hauth : P.authorized σ q.ingress.exec "preview")
       (hscope : σ.dom.scopes scope)
       (hpub : σ.dom.reg.inCatalogue k)
       (hbuild : BuildEnvRes H σ.dom.reg σ.dom.objs.domUnit k scope
         (parentCeiling σ q.ingress.exec aReq) (P.scopeCeiling scope) (Authority.top aReq.maxDepth aReq.maxChildren) aReq
-        (fun k' => σ.dom.reg.inCatalogue k') cfg bChild eChild) :
-      FreshCommit H P σ g q σ g none
+        (fun k' => σ.dom.reg.inCatalogue k') lam cProf cOv bChild eChild)
+      (hd : σ.dom.reg.history k = some d)
+      (henc : PreviewEnc d eChild v) :
+      FreshCommit H P σ g q σ g (some v)
 
   -- Class M/P: Scopes & Authority (`D2` §5.1–§5.3)
   | createScope {σ g q s}
@@ -806,10 +1006,11 @@ inductive FreshCommit {PM : ProviderModel Value} (H : CoreProviderHooks PM) (P :
       (hlx : Live σ.dom.e.x.ix q.ingress.exec)
       (hly : Live σ.dom.e.x.ix y) (hyne : y ≠ root)
       (hey : σ.dom.env y = some ey)
-      (hauth : q.ingress.exec = root ∨ (q.ingress.exec, y, .restrict) ∈ σ.dom.e.x.grants ∨
+      (hauth : q.ingress.exec = root ∨ GrantOK P σ q.ingress.exec y .restrict ∨
         P.authorized σ q.ingress.exec "restrict") :
       FreshCommit H P σ g q
         { σ with dom := { σ.dom with
+            e   := revokeGrants σ.dom.e (restrictPruned P σ y (ey.ceiling.meet aNew))
             env := upd σ.dom.env y (some { ey with ceiling := ey.ceiling.meet aNew }) } }
         g none
 
@@ -817,19 +1018,21 @@ inductive FreshCommit {PM : ProviderModel Value} (H : CoreProviderHooks PM) (P :
       (hop : q.op = .grantAccess rec target r)
       (hlx : Live σ.dom.e.x.ix q.ingress.exec)
       (hlr : Live σ.dom.e.x.ix rec) (hlt : Live σ.dom.e.x.ix target)
-      (hauth : P.delegate_auth σ q.ingress.exec rec target r) :
+      (hauth : P.delegate_auth σ q.ingress.exec rec target r)
+      (hceil : ∀ er, σ.dom.env rec = some er → P.rightWithin er.ceiling target r)
+      (htgt : P.targetPermits σ rec target r) :
       FreshCommit H P σ g q
-        { σ with dom := { σ.dom with e := { σ.dom.e with x := { σ.dom.e.x with
-            grants := (rec, target, r) :: σ.dom.e.x.grants } } } }
+        { σ with dom := { σ.dom with e := addGrant σ.dom.e rec target r } }
         g none
 
   | revokeAccess {σ g q rec target r}
       (hop : q.op = .revokeAccess rec target r)
       (hlx : Live σ.dom.e.x.ix q.ingress.exec)
-      (hauth : q.ingress.exec = root ∨ q.ingress.exec = rec ∨ P.authorized σ q.ingress.exec "revokeAccess") :
+      (hmem : (rec, target, r) ∈ σ.dom.e.x.grants)
+      (hauth : q.ingress.exec = root ∨ q.ingress.exec = rec ∨ q.ingress.exec = target ∨
+        P.authorized σ q.ingress.exec "revokeAccess") :
       FreshCommit H P σ g q
-        { σ with dom := { σ.dom with e := { σ.dom.e with x := { σ.dom.e.x with
-            grants := σ.dom.e.x.grants.filter (fun gr => decide (gr ≠ (rec, target, r))) } } } }
+        { σ with dom := { σ.dom with e := revokeGrants σ.dom.e [(rec, target, r)] } }
         g none
 
   -- Class M/P: Data & Objects (`D2` §5.4)
@@ -842,7 +1045,7 @@ inductive FreshCommit {PM : ProviderModel Value} (H : CoreProviderHooks PM) (P :
         { σ with dom := { σ.dom with
             objs   := upd σ.dom.objs o (some ometa)
             allocO := fun o' => o' = o ∨ σ.dom.allocO o' } }
-        g none
+        g (some (Value.ref o))
 
   | pinObject {σ g q o}
       (hop : q.op = .pinObject o)
@@ -893,9 +1096,8 @@ inductive FreshCommit {PM : ProviderModel Value} (H : CoreProviderHooks PM) (P :
 
   | revokeSession {σ g q actor u}
       (hop : q.op = .revokeSession actor u)
-      (hlx : Live σ.dom.e.x.ix q.ingress.exec)
-      (hauth : P.authorized σ q.ingress.exec "revokeSession")
-      (hsess : σ.proto.sessions actor u) :
+      (hauth : ((∃ rid, q.ingress = .external actor rid u) ∧ σ.proto.sessions actor u) ∨
+        (Live σ.dom.e.x.ix q.ingress.exec ∧ P.authorized σ q.ingress.exec "revokeSession")) :
       FreshCommit H P σ g q
         { σ with proto := { σ.proto with
             sessions := fun a' u' => ¬ (a' = actor ∧ u' = u) ∧ σ.proto.sessions a' u' } }
@@ -903,9 +1105,7 @@ inductive FreshCommit {PM : ProviderModel Value} (H : CoreProviderHooks PM) (P :
 
   | registerWorker {σ g q w cap}
       (hop : q.op = .registerWorker w cap)
-      (hauth : match q.ingress with
-        | .worker w' _ _ _ => w' = w
-        | _ => Live σ.dom.e.x.ix q.ingress.exec ∧ P.authorized σ q.ingress.exec "registerWorker")
+      (hcls : IngressClassOK q)
       (hfresh : σ.proto.workers w = none) :
       FreshCommit H P σ g q
         { σ with proto := { σ.proto with workers := upd σ.proto.workers w (some cap) } }
@@ -913,8 +1113,7 @@ inductive FreshCommit {PM : ProviderModel Value} (H : CoreProviderHooks PM) (P :
 
   | disconnectWorker {σ g q w}
       (hop : q.op = .disconnectWorker w)
-      (hlx : Live σ.dom.e.x.ix q.ingress.exec)
-      (hauth : P.authorized σ q.ingress.exec "disconnectWorker")
+      (hcls : IngressClassOK q)
       (hconn : (σ.proto.workers w).isSome) :
       FreshCommit H P σ g q
         { σ with proto := { σ.proto with
@@ -922,17 +1121,15 @@ inductive FreshCommit {PM : ProviderModel Value} (H : CoreProviderHooks PM) (P :
             assign   := fun y => match σ.proto.assign y with
               | some ae => if ae.worker == w then none else some ae
               | none    => none
-            delivery := fun i => match σ.proto.delivery i with
-              | some (.dispatched _ w' _) => if w' == w then some .uncertain else σ.proto.delivery i
-              | ds => ds } }
+            delivery := releaseDelivery H σ (fun _ w' _ => w' = w) } }
         g none
 
   | assignWorker {σ g q y w recovery ep wc}
       (hop : q.op = .assignWorker y w recovery)
-      (hlx : Live σ.dom.e.x.ix q.ingress.exec)
-      (hauth : P.authorized σ q.ingress.exec "assignWorker")
+      (hcls : IngressClassOK q)
       (hly : Live σ.dom.e.x.ix y)
       (hunass : σ.proto.assign y = none)
+      (hrec : recovery = true → ∃ i, HoldsOpen σ.dom.e.x y i)
       (hep : σ.proto.nextEpoch y = some ep)
       (hwc : σ.proto.workers w = some wc)
       (hmatch : ∀ ey d, σ.dom.env y = some ey → σ.dom.reg.history ey.frozen.key = some d →
@@ -954,10 +1151,7 @@ inductive FreshCommit {PM : ProviderModel Value} (H : CoreProviderHooks PM) (P :
       FreshCommit H P σ g q
         { σ with proto := { σ.proto with
             assign   := upd σ.proto.assign y none
-            delivery := fun i => match σ.proto.delivery i with
-              | some (.dispatched y' w' ep') =>
-                if y' == y && w' == w && ep' == ep then some .uncertain else σ.proto.delivery i
-              | ds => ds } }
+            delivery := releaseDelivery H σ (fun y' w' ep' => y' = y ∧ w' = w ∧ ep' = ep) } }
         g none
 
   | beginExternalDispatch {σ g q i w ep wc ex d}
@@ -970,9 +1164,9 @@ inductive FreshCommit {PM : ProviderModel Value} (H : CoreProviderHooks PM) (P :
       (hex : σ.dom.env q.ingress.exec = some ex)
       (hd : σ.dom.reg.history ex.frozen.key = some d)
       (hreq : ∀ c, c ∈ d.iface.requires → ex.ceiling.caps c ∧ wc.provides c)
+      (hscope : σ.dom.scopes ex.frozen.scope)
       (hext : P.extDispatch_auth σ q.ingress.exec i)
-      (hdel : σ.proto.delivery i = none ∨
-        (σ.proto.delivery i = some .uncertain ∧ H.effectPolicy d = .repeatable)) :
+      (hdel : σ.proto.delivery i = none) :
       FreshCommit H P σ g q
         { σ with proto := { σ.proto with
             delivery := upd σ.proto.delivery i (some (.dispatched q.ingress.exec w ep)) } }
@@ -980,15 +1174,12 @@ inductive FreshCommit {PM : ProviderModel Value} (H : CoreProviderHooks PM) (P :
 
   | recoverCrash {σ g q}
       (hop : q.op = .recoverCrash)
-      (hlx : Live σ.dom.e.x.ix q.ingress.exec)
-      (hauth : P.authorized σ q.ingress.exec "recoverCrash") :
+      (hcls : IngressClassOK q) :
       FreshCommit H P σ g q
         { σ with proto := { σ.proto with
             workers  := fun _ => none
             assign   := fun _ => none
-            delivery := fun i => match σ.proto.delivery i with
-              | some (.dispatched _ _ _) => some .uncertain
-              | ds => ds } }
+            delivery := releaseDelivery H σ (fun _ _ _ => True) } }
         g none
 
 /-! ### 7. Normative `Admissible` & Complete Unified `StepFull` (`D2` §1.0, `S3-b` Option A) -/
@@ -1001,8 +1192,9 @@ inductive FreshCommit {PM : ProviderModel Value} (H : CoreProviderHooks PM) (P :
     3. Authenticated Fresh & Stale-Fenced (`¬ FencingOK`) → refused `.stale`, `σ' = σ`, `g' = g`, zero receipt recording.
     4. Authenticated Fresh & Fenced (`FencingOK`):
        - `Legal` → commits `FreshCommit` atomically + records receipt (if keyed), returns `.accepted v`;
-       - `¬ Legal` → preserves `σ'.dom = σ.dom`, `g' = g`, returns `.refused r` (`r ≠ .unauthenticated`),
-         recording receipt iff `r ≠ .stale` (`S3-b` Option A!). -/
+       - `¬ Legal` → preserves `σ'.dom = σ.dom`, `g' = g`, returns `.refused r` where `r` is the FIRST violated
+         guard of the normative staged table `stagedGuards` (`D2` §1.2), recording the receipt when keyed
+         (fencing already passed, so `S3-b` Option A records every domain refusal, including snapshot `stale`). -/
 def Admissible {PM : ProviderModel Value} (H : CoreProviderHooks PM) (P : FullAuthPolicy PM)
     (WAuth : WorkerAuth) (σ : FullState PM) (g : GhostRes Value) (q : CoreReq PM)
     (σ' : FullState PM) (g' : GhostRes Value) (rep : Reply) : Prop :=
@@ -1020,8 +1212,8 @@ def Admissible {PM : ProviderModel Value} (H : CoreProviderHooks PM) (P : FullAu
           ∃ σMid v, FreshCommit H P σ g q σMid g' v ∧
             rep = .accepted v ∧ σ' = recordReceipt σMid q (.accepted v)
         else
-          ∃ r, r ≠ .unauthenticated ∧ rep = .refused r ∧ g' = g ∧
-            σ' = (if r = .stale then σ else recordReceipt σ q (.refused r))
+          rep = .refused (firstFail (stagedGuards H P σ q)) ∧ g' = g ∧
+            σ' = recordReceipt σ q (.refused (firstFail (stagedGuards H P σ q)))
 
 /-- Complete Unified Engine Transition Relation `StepFull` (`D2` §1.0, `S3-b` Option A). -/
 inductive StepFull {PM : ProviderModel Value} (H : CoreProviderHooks PM) (P : FullAuthPolicy PM)
@@ -1066,15 +1258,14 @@ inductive StepFull {PM : ProviderModel Value} (H : CoreProviderHooks PM) (P : Fu
       StepFull H P WAuth σ g q (recordReceipt σMid q (.accepted v)) g' (.accepted v)
 
   /-- Case 4b: Fresh authenticated fenced & illegal — domain refusal preserving `σ'.dom = σ.dom`;
-      records receipt iff `reason ≠ .stale` (`S3-b` Option A, `G-d2-3`). -/
+      records the receipt when keyed (`S3-b` Option A, `G-d2-3`). -/
   | refused {σ g q}
       (hauth : AuthOK WAuth σ q)
       (hfresh : q.ingress.reqKey?.bind σ.proto.receipts = none)
       (hfence : FencingOK σ q)
       (hill : ¬ Legal H P σ q) :
       StepFull H P WAuth σ g q
-        (if refusalReasonOf H P σ q = .stale then σ
-         else recordReceipt σ q (.refused (refusalReasonOf H P σ q)))
+        (recordReceipt σ q (.refused (refusalReasonOf H P σ q)))
         g (.refused (refusalReasonOf H P σ q))
 
 /-- Multi-step reachability over `StepFull`. -/

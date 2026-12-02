@@ -1274,6 +1274,24 @@ theorem cancelListE_preCollect {V : Type} {PM : ProviderModel V}
         exact ⟨hp2, hg2, fun y hy => hsub1 y (hsub2 y hy), fun j r0 hj => hmono2 j r0 (hmono1 j r0 hj), hnext2⟩
       | _ => exact ih hp hg
 
+/-- `CancelAll` never changes interaction counters (`N`). -/
+theorem cancelListE_next {V : Type} {PM : ProviderModel V} (σ : SigmaE V PM) (is : List IxId) :
+    (cancelListE σ is).x.next = σ.x.next := by
+  induction is generalizing σ with
+  | nil => rfl
+  | cons i rest ih =>
+    simp only [cancelListE]; rw [ih]
+    split <;> rfl
+
+/-- `CancelAll` never changes Provider contexts (`K`). -/
+theorem cancelListE_k {V : Type} {PM : ProviderModel V} (σ : SigmaE V PM) (is : List IxId) :
+    (cancelListE σ is).k = σ.k := by
+  induction is generalizing σ with
+  | nil => rfl
+  | cons i rest ih =>
+    simp only [cancelListE]; rw [ih]
+    split <;> rfl
+
 /-! ### 5. Preservation Across All 11 `EffectStep` Constructors -/
 
 theorem effectStep_preserves {V : Type} {PM : ProviderModel V} {Auth : AuthPred V PM}
@@ -2551,6 +2569,29 @@ theorem stepE_preserves {V : Type} [DecidableEq V] {PM : ProviderModel V} {Auth 
     exact ⟨hv₃, hg₃, hgm, fun z ⟨hbz, hdz⟩ => hdm z ⟨hbz, by rw [hLive₁]; exact hdz⟩⟩
   | directEffect he =>
     exact effectStep_preserves hv hg he
+  | grantAdd hlx hlr hly hauth =>
+    rename_i x rec y r
+    refine ⟨⟨{ hv.vx with grants_live := ?_ }, hv.k_dom, hv.k_typed⟩, ⟨hg.open_none, hg.pend_eq, hg.ready_eq, hg.fin_some, hg.none_none⟩, fun _ _ h => h, fun z hz => ⟨hz, rfl⟩⟩
+    intro a b c hm
+    simp only [addGrant, List.mem_cons] at hm
+    rcases hm with h | h
+    · cases h; exact ⟨hlr, hly⟩
+    · exact hv.vx.grants_live a b c h
+  | grantRevoke hlx hmem hauth =>
+    rename_i x gs
+    refine ⟨⟨{ hv.vx with grants_live := ?_ }, hv.k_dom, hv.k_typed⟩, ⟨hg.open_none, hg.pend_eq, hg.ready_eq, hg.fin_some, hg.none_none⟩, fun _ _ h => h, fun z hz => ⟨hz, rfl⟩⟩
+    intro a b c hm
+    simp only [revokeGrants, List.mem_filter] at hm
+    exact hv.vx.grants_live a b c hm.1
+  | cancelAll hlx hnd hsort hauth =>
+    rename_i x is
+    rcases cancelListE_preCollect is (validE_to_preCollect hv) hg with ⟨hp₂, hg₂, hsub₂, hgm₂, hnext₂⟩
+    rcases collectGhost_preserves hg₂ with ⟨hg₃, hgm₃⟩
+    refine ⟨collectE_of_preCollect hp₂, hg₃, fun j r0 hjr => hgm₃ j r0 (hgm₂ j r0 hjr), ?_⟩
+    intro z ⟨hbz, hdz⟩
+    exact ⟨⟨by simp only [SigmaX.Born, collectE, collectX, hnext₂]; exact hbz,
+            fun h => hdz (hsub₂ z ((live_collect_iff _ z).mp h))⟩,
+           by simp only [collectE, collectX, hnext₂]⟩
 
 /-- Multi-step Reachability Preservation (`G-exec-2`, `G-exec-3`, `G-exec-10`). -/
 theorem reachE_preserves {V : Type} [DecidableEq V] {PM : ProviderModel V} {Auth : AuthPred V PM}
