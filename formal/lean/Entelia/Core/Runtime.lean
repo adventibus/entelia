@@ -384,129 +384,193 @@ theorem collectX_ix_open_iff {V : Type} (σ : SigmaX V) (i : IxId) (l : Loc) (ob
     · rfl
     · exact absurd hl ‹_›
 
-/-- `collectFull` establishes full `ValidFull` from `PreCollectValidFull`! -/
-theorem collectFull_of_preCollect {PM : ProviderModel Value} {C : Type}
-    {H : CoreProviderHooks PM} {RW : Authority → ExecId → AccessRight → Prop} {σ : SigmaFull PM C}
-    (hp : PreCollectValidFull H RW σ) :
-    ValidFull H RW (collectFull σ) := by
-  have hL : ∀ x, Live (collectE σ.dom.e).x.ix x ↔ Live σ.dom.e.x.ix x :=
-    live_collect_iff σ.dom.e.x
+/-- `Collect_full` restores `ValidFull` from a raw (pre-collection) state: the Kernel part is supplied directly as
+    `ValidE (collectE raw.dom.e)` (e.g. from `Entelia.Kernel.effectStep_preserves`), every other obligation only
+    for executions LIVE in the raw state — no full validity of the raw state is assumed. -/
+theorem validFull_of_collectFull_ve {PM : ProviderModel Value} {C : Type}
+    {H : CoreProviderHooks PM} {RW : Authority → ExecId → AccessRight → Prop} {raw : SigmaFull PM C}
+    (hve : ValidE (collectE raw.dom.e))
+    (hvreg : ValidRegistry H raw.dom.reg)
+    (henv_dom : ∀ x, Live raw.dom.e.x.ix x → ((raw.dom.env x).isSome ↔ x ≠ root))
+    (henv_def : ∀ x e, Live raw.dom.e.x.ix x → raw.dom.env x = some e →
+      ∃ d st b, raw.dom.reg.history e.frozen.key = some d ∧ raw.dom.reg.status e.frozen.key = some st ∧
+                st ≠ .retired ∧ raw.dom.e.k x = some b ∧ b.kind = d.impl.kind ∧ HEq b.spec d.impl.spec)
+    (henv_scope : ∀ x e, Live raw.dom.e.x.ix x → raw.dom.env x = some e → raw.dom.scopes e.frozen.scope)
+    (henv_bind : ∀ x e d, Live raw.dom.e.x.ix x → raw.dom.env x = some e →
+      raw.dom.reg.history e.frozen.key = some d → ValidFrozenBindings raw.dom.reg d e.frozen.bindings)
+    (henv_cands : ∀ x e k, Live raw.dom.e.x.ix x → raw.dom.env x = some e →
+      e.frozen.childCandidates k →
+      ∃ d st, raw.dom.reg.history k = some d ∧ raw.dom.reg.status k = some st ∧ st ≠ .retired)
+    (henv_cfg : ∀ x e d, Live raw.dom.e.x.ix x → raw.dom.env x = some e →
+      raw.dom.reg.history e.frozen.key = some d → ValModels (cfgValue e.frozen.cfg) d.iface.config.schema)
+    (hgrants : ∀ x y rt, (x, y, rt) ∈ raw.dom.e.x.grants → Live raw.dom.e.x.ix x →
+      ∀ e, raw.dom.env x = some e → RW e.ceiling y rt)
+    (hvdata : ValidData H raw.dom.e raw.dom.env raw.dom.objs raw.dom.allocO raw.dom.pins raw.proto.receipts)
+    (hsess : ∀ a u, Live raw.dom.e.x.ix u → raw.proto.sessions a u →
+      ∃ b, raw.dom.e.k u = some b ∧ b.kind = .auth)
+    (hne : ∀ x, Live raw.dom.e.x.ix x → (raw.proto.nextEpoch x).isSome)
+    (hrev : ∀ x, Live raw.dom.e.x.ix x → (raw.proto.rev x).isSome)
+    (hass : ∀ x ae, Live raw.dom.e.x.ix x → raw.proto.assign x = some ae →
+      (∃ wc, raw.proto.workers ae.worker = some wc ∧
+        (∀ e d, raw.dom.env x = some e → raw.dom.reg.history e.frozen.key = some d → wc.offers d.impl.implId)) ∧
+      (∃ ne, raw.proto.nextEpoch x = some ne ∧ ae.epoch < ne))
+    (hdel : ∀ i l obs ds, raw.dom.e.x.ix i = some (.open_ l obs) → Live raw.dom.e.x.ix i.owner →
+      raw.proto.delivery i = some ds →
+      match ds with
+      | .uncertain => True
+      | .dispatched x w ep => Pin raw.dom.e.x x i ∧ raw.proto.assign x = some ⟨w, ep⟩) :
+    ValidFull H RW (collectFull raw) := by
+  have hL : ∀ x, Live (collectE raw.dom.e).x.ix x ↔ Live raw.dom.e.x.ix x :=
+    live_collect_iff raw.dom.e.x
   refine {
-    ve   := collectE_of_preCollect hp.vePre
-    vreg := hp.vreg
+    ve   := hve
+    vreg := hvreg
     vcomp := {
       env_dom := fun x => by
         dsimp only [collectFull]
         rw [hL x]
-        by_cases hl : Live σ.dom.e.x.ix x
-        · simp only [hl, ↓reduceIte, true_and]
-          exact hp.env_dom_live x hl
+        by_cases hl : Live raw.dom.e.x.ix x
+        · simp only [hl, ↓reduceIte, true_and]; exact henv_dom x hl
         · simp [hl]
       env_def_match := fun x e he => by
         dsimp only [collectFull] at he
         split at he
         · next hl =>
-          rcases hp.env_def_match x e hl he with ⟨d, st, b, hd, hst, hne, hk, hkd, hsp⟩
-          refine ⟨d, st, b, hd, hst, hne, ?_, hkd, hsp⟩
-          dsimp only [collectFull, collectE]
-          simp [hl, hk]
+          rcases henv_def x e hl he with ⟨d, st, b, hd, hst, hne', hk, hkd, hsp⟩
+          exact ⟨d, st, b, hd, hst, hne', by dsimp only [collectFull, collectE]; simp [hl, hk], hkd, hsp⟩
         · cases he
       env_scope_live := fun x e he => by
         dsimp only [collectFull] at he
         split at he
-        · next hl => exact hp.env_scope_live x e hl he
+        · next hl => exact henv_scope x e hl he
         · cases he
       env_bindings := fun x e d he hd => by
         dsimp only [collectFull] at he
         split at he
-        · next hl => exact hp.env_bindings x e d hl he hd
+        · next hl => exact henv_bind x e d hl he hd
         · cases he
       env_cands_live := fun x e k he hc => by
         dsimp only [collectFull] at he
         split at he
-        · next hl => exact hp.env_cands_live x e k hl he hc
+        · next hl => exact henv_cands x e k hl he hc
         · cases he
       env_cfg_valid := fun x e d he hd => by
         dsimp only [collectFull] at he
         split at he
-        · next hl => exact hp.env_cfg_valid x e d hl he hd
+        · next hl => exact henv_cfg x e d hl he hd
         · cases he
       grants_within := fun x y rt hm e he => by
         dsimp only [collectFull, collectE, collectX] at hm he
         rcases List.mem_filter.mp hm with ⟨hm0, hlive⟩
-        have hlx : Live σ.dom.e.x.ix x := by
+        have hlx : Live raw.dom.e.x.ix x := by
           simp only [decide_eq_true_eq] at hlive; exact hlive.1
         simp only [hlx, ↓reduceIte] at he
-        exact hp.grants_within x y rt hm0 hlx e he
+        exact hgrants x y rt hm0 hlx e he
     }
     vdata := {
-      objs_sub_alloc := hp.vdata.objs_sub_alloc
+      objs_sub_alloc := hvdata.objs_sub_alloc
       retained_live := fun o ho => by
         rcases ho with hlive | hpin | hrec
-        · exact hp.vdata.retained_live o (Or.inl (rootsLive_collectFull_sub H σ hlive))
-        · exact hp.vdata.retained_live o (Or.inr (Or.inl hpin))
-        · exact hp.vdata.retained_live o (Or.inr (Or.inr hrec))
+        · exact hvdata.retained_live o (Or.inl (rootsLive_collectFull_sub H raw hlive))
+        · exact hvdata.retained_live o (Or.inr (Or.inl hpin))
+        · exact hvdata.retained_live o (Or.inr (Or.inr hrec))
     }
     vproto := {
       sessions_auth := fun a u ⟨hl, hs⟩ => by
         refine ⟨(hL u).mpr hl, ?_⟩
-        rcases hp.sessions_auth a u hl hs with ⟨b, hk, hka⟩
-        refine ⟨b, ?_, hka⟩
-        dsimp only [collectFull, collectE]
-        simp [hl, hk]
+        rcases hsess a u hl hs with ⟨b, hk, hka⟩
+        exact ⟨b, by dsimp only [collectFull, collectE]; simp [hl, hk], hka⟩
       nextEpoch_dom := fun x => by
-        dsimp only [collectFull]
-        rw [hL x]
-        by_cases hl : Live σ.dom.e.x.ix x
-        · simp only [hl, ↓reduceIte, iff_true]
-          exact hp.nextEpoch_dom x hl
+        dsimp only [collectFull]; rw [hL x]
+        by_cases hl : Live raw.dom.e.x.ix x
+        · simp only [hl, ↓reduceIte, iff_true]; exact hne x hl
         · simp [hl]
       rev_dom := fun x => by
-        dsimp only [collectFull]
-        rw [hL x]
-        by_cases hl : Live σ.dom.e.x.ix x
-        · simp only [hl, ↓reduceIte, iff_true]
-          exact hp.rev_dom x hl
+        dsimp only [collectFull]; rw [hL x]
+        by_cases hl : Live raw.dom.e.x.ix x
+        · simp only [hl, ↓reduceIte, iff_true]; exact hrev x hl
         · simp [hl]
       assign_valid := fun x ae ha => by
         dsimp only [collectFull] at ha
         split at ha
         · next hl =>
-          rcases hp.assign_valid x ae hl ha with ⟨⟨wc, hwc, hoff⟩, ⟨ne, hne, hlt⟩⟩
+          rcases hass x ae hl ha with ⟨⟨wc, hwc, hoff⟩, ⟨ne, hne', hlt⟩⟩
           refine ⟨(hL x).mpr hl, ⟨wc, hwc, ?_⟩, ⟨ne, ?_, hlt⟩⟩
           · intro e d he hd
             dsimp only [collectFull] at he
             simp only [hl, ↓reduceIte] at he
             exact hoff e d he hd
-          · dsimp only [collectFull]
-            simp [hl, hne]
+          · dsimp only [collectFull]; simp [hl, hne']
         · cases ha
       delivery_valid := fun i ds hd => by
         dsimp only [collectFull] at hd
-        cases hix : (collectE σ.dom.e).x.ix i with
+        cases hix : (collectE raw.dom.e).x.ix i with
         | none => rw [hix] at hd; cases hd
         | some p =>
           rw [hix] at hd
           cases p with
           | open_ l obs =>
             dsimp only at hd
-            have ⟨hix0, hlOwn⟩ := (collectX_ix_open_iff σ.dom.e.x i l obs).mp hix
+            have ⟨hix0, hlOwn⟩ := (collectX_ix_open_iff raw.dom.e.x i l obs).mp hix
             refine ⟨⟨l, obs, hix⟩, ?_⟩
-            rcases hp.delivery_valid i ds hlOwn hd with ⟨_, hds⟩
+            have hds := hdel i l obs ds hix0 hlOwn hd
             cases ds with
             | uncertain => trivial
             | dispatched x w ep =>
-              rcases hds with ⟨⟨obs', hpin⟩, hass⟩
-              have hlx : Live σ.dom.e.x.ix x :=
+              rcases hds with ⟨⟨obs', hpin⟩, hass'⟩
+              have hlx : Live raw.dom.e.x.ix x :=
                 Reach.step hlOwn ⟨i, .held x, obs', hpin, rfl, rfl⟩
-              refine ⟨⟨obs', (collectX_ix_open_iff σ.dom.e.x i (.held x) obs').mpr ⟨hpin, hlOwn⟩⟩, ?_⟩
-              dsimp only [collectFull]
-              simp [hlx, hass]
+              exact ⟨⟨obs', (collectX_ix_open_iff raw.dom.e.x i (.held x) obs').mpr ⟨hpin, hlOwn⟩⟩,
+                     by dsimp only [collectFull]; simp [hlx, hass']⟩
           | pending _ _ => cases hd
           | ready _ => cases hd
           | finished => cases hd
     }
   }
+
+/-- `collectFull` establishes full `ValidFull` from `PreCollectValidFull` (corollary of
+    `validFull_of_collectFull_ve` via the Kernel `collectE_of_preCollect`). -/
+theorem collectFull_of_preCollect {PM : ProviderModel Value} {C : Type}
+    {H : CoreProviderHooks PM} {RW : Authority → ExecId → AccessRight → Prop} {σ : SigmaFull PM C}
+    (hp : PreCollectValidFull H RW σ) :
+    ValidFull H RW (collectFull σ) :=
+  validFull_of_collectFull_ve (collectE_of_preCollect hp.vePre) hp.vreg hp.env_dom_live hp.env_def_match
+    hp.env_scope_live hp.env_bindings hp.env_cands_live hp.env_cfg_valid hp.grants_within hp.vdata
+    hp.sessions_auth hp.nextEpoch_dom hp.rev_dom hp.assign_valid
+    (fun i _ _ ds _ hlOwn hd => (hp.delivery_valid i ds hlOwn hd).2)
+
+/-- Collection lookup equations (`D2` §1.5): live entries are kept, dead ones are pruned. -/
+theorem collectFull_env {PM : ProviderModel Value} {C : Type} (σ : SigmaFull PM C) (x : ExecId) :
+    (collectFull σ).dom.env x = if Live σ.dom.e.x.ix x then σ.dom.env x else none := rfl
+
+theorem collectFull_rev {PM : ProviderModel Value} {C : Type} (σ : SigmaFull PM C) (x : ExecId) :
+    (collectFull σ).proto.rev x = if Live σ.dom.e.x.ix x then σ.proto.rev x else none := rfl
+
+theorem collectFull_nextEpoch {PM : ProviderModel Value} {C : Type} (σ : SigmaFull PM C) (x : ExecId) :
+    (collectFull σ).proto.nextEpoch x = if Live σ.dom.e.x.ix x then σ.proto.nextEpoch x else none := rfl
+
+theorem collectFull_assign {PM : ProviderModel Value} {C : Type} (σ : SigmaFull PM C) (x : ExecId) :
+    (collectFull σ).proto.assign x = if Live σ.dom.e.x.ix x then σ.proto.assign x else none := rfl
+
+/-- Collection never changes which executions are live. -/
+theorem live_collectFull_iff {PM : ProviderModel Value} {C : Type} (σ : SigmaFull PM C) (x : ExecId) :
+    Live (collectFull σ).dom.e.x.ix x ↔ Live σ.dom.e.x.ix x := live_collect_iff σ.dom.e.x x
+
+/-- An environment present after collection was present, unchanged, before (frozen `F_x` is never rewritten). -/
+theorem collectFull_env_some {PM : ProviderModel Value} {C : Type} {σ : SigmaFull PM C} {x : ExecId}
+    {e : ExecEnv} (h : (collectFull σ).dom.env x = some e) : σ.dom.env x = some e ∧ Live σ.dom.e.x.ix x := by
+  rw [collectFull_env] at h
+  split at h
+  · exact ⟨h, ‹_›⟩
+  · cases h
+
+/-- A delivery entry present after collection was present, unchanged, before. -/
+theorem collectFull_delivery_some {PM : ProviderModel Value} {C : Type} {σ : SigmaFull PM C} {i : IxId}
+    {ds : DispatchState} (h : (collectFull σ).proto.delivery i = some ds) : σ.proto.delivery i = some ds := by
+  dsimp only [collectFull] at h
+  split at h
+  · exact h
+  · cases h
 
 /-- Net `rev` change predicate of one committed transaction (`D2` §1.4): (a) `View_eval` changed, (b) an event was
     removed from `Q(x)`, or (c) `refOf(x, n)` changed for a `MsgEv(n, ·, ·)` present in BOTH `Q(x)` and `Q'(x)`
@@ -603,6 +667,27 @@ theorem not_revChanged_of_same_x_k {PM : ProviderModel Value} {σ₁ σ₂ : Sig
     · exact (hiff.mp h) h
     · exact h (hiff.mpr h)
 
+/-- Exact `D2` §1.4 revision law for an execution surviving the transaction: the committed revision is the
+    pre-transaction revision `r`, plus one iff `RevChanged` (covers both the changed and the unchanged case). -/
+theorem applyRevUpdate_survivor_eq {PM : ProviderModel Value} {C : Type}
+    {σOld σNew : SigmaFull PM C} {x : ExecId} {r : Nat}
+    (hlo : Live σOld.dom.e.x.ix x) (hln : Live σNew.dom.e.x.ix x)
+    (hro : σOld.proto.rev x = some r) (hrn : (σNew.proto.rev x).isSome) :
+    (applyRevUpdate σOld σNew).proto.rev x =
+      (if RevChanged σOld.dom.e σNew.dom.e x then some (r + 1) else some r) := by
+  dsimp only [applyRevUpdate]
+  cases hr : σNew.proto.rev x with
+  | none => rw [hr] at hrn; cases hrn
+  | some r0 =>
+    have hc : Live σOld.dom.e.x.ix x ∧ Live σNew.dom.e.x.ix x := ⟨hlo, hln⟩
+    simp only [hc, and_self, ↓reduceIte, hro]
+
+/-- Dead-execution pruning: an execution without a revision in the final state has none after the update. -/
+theorem applyRevUpdate_rev_none {PM : ProviderModel Value} {C : Type}
+    {σOld σNew : SigmaFull PM C} {x : ExecId} (h : σNew.proto.rev x = none) :
+    (applyRevUpdate σOld σNew).proto.rev x = none := by
+  dsimp only [applyRevUpdate]; rw [h]
+
 /-- Regression witness (single committed-transaction revision law, `D2` §1.4): for an execution surviving the
     transaction with pre-transaction revision `r`, the committed revision is `r` or `r + 1` — never more, however
     many Effects the transaction contained (intermediate Effect boundaries never update `rev`). -/
@@ -611,15 +696,10 @@ theorem applyRevUpdate_survivor {PM : ProviderModel Value} {C : Type}
     (hlo : Live σOld.dom.e.x.ix x) (hln : Live σNew.dom.e.x.ix x)
     (hro : σOld.proto.rev x = some r) (hrn : (σNew.proto.rev x).isSome) :
     (applyRevUpdate σOld σNew).proto.rev x = some r ∨ (applyRevUpdate σOld σNew).proto.rev x = some (r + 1) := by
-  dsimp only [applyRevUpdate]
-  cases hr : σNew.proto.rev x with
-  | none => rw [hr] at hrn; cases hrn
-  | some r0 =>
-    have hc : Live σOld.dom.e.x.ix x ∧ Live σNew.dom.e.x.ix x := ⟨hlo, hln⟩
-    simp only [hc, and_self, ↓reduceIte, hro]
-    by_cases h : RevChanged σOld.dom.e σNew.dom.e x
-    · simp [h]
-    · simp [h]
+  rw [applyRevUpdate_survivor_eq hlo hln hro hrn]
+  split
+  · exact Or.inr rfl
+  · exact Or.inl rfl
 
 /-- Newly born executions keep the initial revision assigned at birth (`rev'(y) := 0`, `D2` §1.5). -/
 theorem applyRevUpdate_newborn {PM : ProviderModel Value} {C : Type}

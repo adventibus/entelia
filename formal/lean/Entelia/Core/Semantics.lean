@@ -1299,6 +1299,267 @@ theorem withDomEClearDeliv_projE {PM : ProviderModel Value} (σ : FullState PM) 
 theorem withFreshChild_projE {PM : ProviderModel Value} (σ : FullState PM) (eRaw : SigmaE Value PM)
     (y : ExecId) (eChild : ExecEnv) : (withFreshChild σ eRaw y eChild).projE = eRaw := rfl
 
+/-- An unkeyed request records nothing. -/
+theorem recordReceipt_unkeyed {PM : ProviderModel Value} {σ : FullState PM} {q : CoreReq PM} {rep : Reply}
+    (h : q.ingress.reqKey? = none) : recordReceipt σ q rep = σ := by
+  unfold recordReceipt; rw [h]
+
+/-- A keyed request records exactly `(content(q), reply)` under its key. -/
+theorem recordReceipt_key {PM : ProviderModel Value} {σ : FullState PM} {q : CoreReq PM} {rep : Reply}
+    {k : RequestKey} (h : q.ingress.reqKey? = some k) :
+    (recordReceipt σ q rep).proto.receipts k = some ⟨q.content, rep⟩ := by
+  unfold recordReceipt; rw [h]; exact upd_eq _ _ _
+
+/-- Receipts under every other key are unchanged. -/
+theorem recordReceipt_other {PM : ProviderModel Value} {σ : FullState PM} {q : CoreReq PM} {rep : Reply}
+    {k : RequestKey} (hk : q.ingress.reqKey? ≠ some k) :
+    (recordReceipt σ q rep).proto.receipts k = σ.proto.receipts k := by
+  unfold recordReceipt
+  cases h : q.ingress.reqKey? with
+  | none => rfl
+  | some k' =>
+    have hne : k ≠ k' := fun e => hk (by rw [h, e])
+    exact upd_ne _ _ hne
+
+/-- Fresh-key insertion never overwrites: if the request's key was unused, every previous receipt is preserved
+    (`S3-b` permanent receipts, `TF-2`). -/
+theorem recordReceipt_preserves_previous {PM : ProviderModel Value} {σ : FullState PM} {q : CoreReq PM}
+    {rep : Reply} (hfresh : q.ingress.reqKey?.bind σ.proto.receipts = none)
+    {k : RequestKey} {entry : ReceiptEntry (CoreContent PM)} (hk : σ.proto.receipts k = some entry) :
+    (recordReceipt σ q rep).proto.receipts k = some entry := by
+  have hne : q.ingress.reqKey? ≠ some k := by
+    intro h; rw [h] at hfresh; simp [hk] at hfresh
+  rw [recordReceipt_other hne, hk]
+
+/-- Receipt retention (`S3-b`, `D2` §1.0, `G-ret-1`): recording `rep` preserves `ValidFull` provided every reference of
+    an `Accepted(Some(v))` reply exists in the object store of the state being recorded — i.e. the POST-operation
+    state (for `PutObject`, the state already containing the fresh object). Refused replies and `Accepted(none)`
+    contribute no roots. No claim is made for replies with invalid references. -/
+theorem recordReceipt_preserves_validFull {PM : ProviderModel Value} {H : CoreProviderHooks PM}
+    {RW : Authority → ExecId → AccessRight → Prop} {σ : FullState PM} {q : CoreReq PM} {rep : Reply}
+    (hv : ValidFull H RW σ)
+    (hrefs : ∀ v, rep = .accepted (some v) → ∀ o ∈ v.refs, (σ.dom.objs o).isSome) :
+    ValidFull H RW (recordReceipt σ q rep) := by
+  unfold recordReceipt
+  cases hkey : q.ingress.reqKey? with
+  | none => exact hv
+  | some key =>
+    dsimp only
+    refine {
+      ve     := hv.ve
+      vreg   := hv.vreg
+      vcomp  := hv.vcomp
+      vproto := {
+        sessions_auth  := hv.vproto.sessions_auth
+        nextEpoch_dom  := hv.vproto.nextEpoch_dom
+        rev_dom        := hv.vproto.rev_dom
+        assign_valid   := hv.vproto.assign_valid
+        delivery_valid := hv.vproto.delivery_valid
+      }
+      vdata  := {
+        objs_sub_alloc := hv.vdata.objs_sub_alloc
+        retained_live := fun o ho => by
+          rcases ho with hlive | hpin | ⟨k', entry, v, hk', hrep, hmem⟩
+          · exact hv.vdata.retained_live o (Or.inl hlive)
+          · exact hv.vdata.retained_live o (Or.inr (Or.inl hpin))
+          · dsimp only at hk'
+            by_cases hkeq : k' = key
+            · subst hkeq
+              rw [upd_eq] at hk'; cases hk'
+              exact hrefs v hrep o hmem
+            · rw [upd_ne _ _ hkeq] at hk'
+              exact hv.vdata.retained_live o (Or.inr (Or.inr ⟨k', entry, v, hk', hrep, hmem⟩))
+      }
+    }
+
+
+/-! ### 6c. State transformation lemmas: `withDomE`, `withDomEClearDeliv`, `withFreshChild` (Phase C.2) -/
+
+/-- `withDomE` replaces only `Σ_E`; every other domain and protocol component is unchanged. -/
+theorem withDomE_frame {PM : ProviderModel Value} (σ : FullState PM) (eRaw : SigmaE Value PM) :
+    (withDomE σ eRaw).dom = { σ.dom with e := eRaw } ∧ (withDomE σ eRaw).proto = σ.proto := ⟨rfl, rfl⟩
+
+/-- `withDomEClearDeliv` replaces `Σ_E` and clears exactly `Delivery(i)`. -/
+theorem withDomEClearDeliv_frame {PM : ProviderModel Value} (σ : FullState PM) (eRaw : SigmaE Value PM)
+    (i : IxId) :
+    (withDomEClearDeliv σ eRaw i).dom = { σ.dom with e := eRaw } ∧
+    (withDomEClearDeliv σ eRaw i).proto = { σ.proto with delivery := upd σ.proto.delivery i none } :=
+  ⟨rfl, rfl⟩
+
+/-- Fresh-child initialization (`D2` §1.5 `RealizeOpen(Fresh)`): `ℰ'(y) := Env_y`, `NextEpoch'(y) := 0`,
+    `rev'(y) := 0`, all other entries and components unchanged. -/
+theorem withFreshChild_lookup {PM : ProviderModel Value} (σ : FullState PM) (eRaw : SigmaE Value PM)
+    (y : ExecId) (eChild : ExecEnv) :
+    (withFreshChild σ eRaw y eChild).dom.env y = some eChild ∧
+    (withFreshChild σ eRaw y eChild).proto.nextEpoch y = some 0 ∧
+    (withFreshChild σ eRaw y eChild).proto.rev y = some 0 ∧
+    (∀ z, z ≠ y → (withFreshChild σ eRaw y eChild).dom.env z = σ.dom.env z ∧
+                  (withFreshChild σ eRaw y eChild).proto.nextEpoch z = σ.proto.nextEpoch z ∧
+                  (withFreshChild σ eRaw y eChild).proto.rev z = σ.proto.rev z) := by
+  refine ⟨upd_eq _ _ _, upd_eq _ _ _, upd_eq _ _ _, fun z hz => ⟨upd_ne _ _ hz, upd_ne _ _ hz, upd_ne _ _ hz⟩⟩
+
+theorem withFreshChild_frame {PM : ProviderModel Value} (σ : FullState PM) (eRaw : SigmaE Value PM)
+    (y : ExecId) (eChild : ExecEnv) :
+    (withFreshChild σ eRaw y eChild).dom.reg = σ.dom.reg ∧
+    (withFreshChild σ eRaw y eChild).dom.scopes = σ.dom.scopes ∧
+    (withFreshChild σ eRaw y eChild).dom.objs = σ.dom.objs ∧
+    (withFreshChild σ eRaw y eChild).dom.allocO = σ.dom.allocO ∧
+    (withFreshChild σ eRaw y eChild).dom.pins = σ.dom.pins ∧
+    (withFreshChild σ eRaw y eChild).proto.sessions = σ.proto.sessions ∧
+    (withFreshChild σ eRaw y eChild).proto.workers = σ.proto.workers ∧
+    (withFreshChild σ eRaw y eChild).proto.assign = σ.proto.assign ∧
+    (withFreshChild σ eRaw y eChild).proto.delivery = σ.proto.delivery ∧
+    (withFreshChild σ eRaw y eChild).proto.receipts = σ.proto.receipts :=
+  ⟨rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩
+
+/-- Validity after `Collect_full` of a raw state that changes only `Σ_E` (and possibly `Delivery`) of a valid `σ`
+    — the shape of `withDomE` / `withDomEClearDeliv`. Obligations are stated only for the raw state's live
+    executions; the raw state itself is never required to be valid. -/
+theorem validFull_collect_of_domE {PM : ProviderModel Value} {H : CoreProviderHooks PM}
+    {RW : Authority → ExecId → AccessRight → Prop} {σ raw : FullState PM}
+    (hv : ValidFull H RW σ)
+    (hdom : raw.dom = { σ.dom with e := raw.dom.e })
+    (hproto : raw.proto = { σ.proto with delivery := raw.proto.delivery })
+    (hve : ValidE (collectE raw.dom.e))
+    (hlive : ∀ z, Live raw.dom.e.x.ix z → Live σ.dom.e.x.ix z)
+    (hk : ∀ z b0, Live raw.dom.e.x.ix z → σ.dom.e.k z = some b0 →
+      ∃ b, raw.dom.e.k z = some b ∧ b.kind = b0.kind ∧ HEq b.spec b0.spec)
+    (hgr : ∀ g, g ∈ raw.dom.e.x.grants → g ∈ σ.dom.e.x.grants)
+    (hroots : ∀ o, RootsLive H raw.dom.e σ.dom.env o → (σ.dom.objs o).isSome)
+    (hdel : ∀ i l obs ds, raw.dom.e.x.ix i = some (.open_ l obs) → Live raw.dom.e.x.ix i.owner →
+      raw.proto.delivery i = some ds →
+      match ds with
+      | .uncertain => True
+      | .dispatched x w ep => Pin raw.dom.e.x x i ∧ raw.proto.assign x = some ⟨w, ep⟩) :
+    ValidFull H RW (collectFull raw) := by
+  have hreg : raw.dom.reg = σ.dom.reg := (congrArg SigmaDom.reg hdom).trans rfl
+  have henv : raw.dom.env = σ.dom.env := (congrArg SigmaDom.env hdom).trans rfl
+  have hsc : raw.dom.scopes = σ.dom.scopes := (congrArg SigmaDom.scopes hdom).trans rfl
+  have hobj : raw.dom.objs = σ.dom.objs := (congrArg SigmaDom.objs hdom).trans rfl
+  have hal : raw.dom.allocO = σ.dom.allocO := (congrArg SigmaDom.allocO hdom).trans rfl
+  have hpin : raw.dom.pins = σ.dom.pins := (congrArg SigmaDom.pins hdom).trans rfl
+  have hses : raw.proto.sessions = σ.proto.sessions := (congrArg SigmaProto.sessions hproto).trans rfl
+  have hwk : raw.proto.workers = σ.proto.workers := (congrArg SigmaProto.workers hproto).trans rfl
+  have has : raw.proto.assign = σ.proto.assign := (congrArg SigmaProto.assign hproto).trans rfl
+  have hne : raw.proto.nextEpoch = σ.proto.nextEpoch := (congrArg SigmaProto.nextEpoch hproto).trans rfl
+  have hrv : raw.proto.rev = σ.proto.rev := (congrArg SigmaProto.rev hproto).trans rfl
+  have hrc : raw.proto.receipts = σ.proto.receipts := (congrArg SigmaProto.receipts hproto).trans rfl
+  refine validFull_of_collectFull_ve hve (hreg ▸ hv.vreg) ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_ hdel
+  · intro x hl
+    rw [henv, hv.vcomp.env_dom x]
+    exact ⟨fun h => h.2, fun h => ⟨hlive x hl, h⟩⟩
+  · intro x e hl he
+    rw [henv] at he; rw [hreg]
+    rcases hv.vcomp.env_def_match x e he with ⟨d, st, b0, hd, hst, hnr, hk0, hkd, hsp⟩
+    rcases hk x b0 hl hk0 with ⟨b, hb, hkb, hsb⟩
+    exact ⟨d, st, b, hd, hst, hnr, hb, hkb.trans hkd, hsb.trans hsp⟩
+  · intro x e _ he; rw [henv] at he; rw [hsc]; exact hv.vcomp.env_scope_live x e he
+  · intro x e d _ he hd; rw [henv] at he; rw [hreg] at hd ⊢; exact hv.vcomp.env_bindings x e d he hd
+  · intro x e k _ he hc; rw [henv] at he; rw [hreg]; exact hv.vcomp.env_cands_live x e k he hc
+  · intro x e d _ he hd; rw [henv] at he; rw [hreg] at hd; exact hv.vcomp.env_cfg_valid x e d he hd
+  · intro x y rt hm _ e he; rw [henv] at he; exact hv.vcomp.grants_within x y rt (hgr _ hm) e he
+  · refine ⟨fun o h => by rw [hal]; rw [hobj] at h; exact hv.vdata.objs_sub_alloc o h, fun o ho => ?_⟩
+    rw [hobj]
+    rcases ho with hl | hp | hr
+    · rw [henv] at hl; exact hroots o hl
+    · rw [hpin] at hp; exact hv.vdata.retained_live o (Or.inr (Or.inl hp))
+    · rw [hrc] at hr; exact hv.vdata.retained_live o (Or.inr (Or.inr hr))
+  · intro a u hl hs
+    rw [hses] at hs
+    rcases hv.vproto.sessions_auth a u hs with ⟨_, b0, hb0, hka⟩
+    rcases hk u b0 hl hb0 with ⟨b, hb, hkb, _⟩
+    exact ⟨b, hb, hkb.trans hka⟩
+  · intro x hl; rw [hne]; exact (hv.vproto.nextEpoch_dom x).mpr (hlive x hl)
+  · intro x hl; rw [hrv]; exact (hv.vproto.rev_dom x).mpr (hlive x hl)
+  · intro x ae _ ha
+    rw [has] at ha
+    rcases hv.vproto.assign_valid x ae ha with ⟨_, ⟨wc, hwc, hoff⟩, hep⟩
+    refine ⟨⟨wc, by rw [hwk]; exact hwc, fun e d he hd => ?_⟩, by rw [hne]; exact hep⟩
+    rw [henv] at he; rw [hreg] at hd; exact hoff e d he hd
+
+/-! ### 6d. Fresh-child coupling of Context, Environment and retained references (`BuildEnv`, Phase C.2) -/
+
+/-- The child's context and environment are bound to the same registered, non-retired definition (`G-reg-10`). -/
+theorem buildEnv_def_match {PM : ProviderModel Value} {H : CoreProviderHooks PM} {r : Registry PM}
+    {objs : ObjectId → Option Unit} {k : DefKey} {scope : ScopeId} {Ap As Ab Aq : Authority}
+    {cands : DefKey → Prop} {lam : LinkSpec} {cProf cOv : Option Value}
+    {bChild : Binding Value PM} {eChild : ExecEnv}
+    (hb : BuildEnvRes H r objs k scope Ap As Ab Aq cands lam cProf cOv bChild eChild) :
+    ∃ d st, r.history eChild.frozen.key = some d ∧ r.status eChild.frozen.key = some st ∧ st ≠ .retired ∧
+      bChild.kind = d.impl.kind ∧ HEq bChild.spec d.impl.spec := by
+  rcases hb.def_exists with ⟨d, st, hd, hst, hnr, hkd, hsp, _⟩
+  rw [hb.key_eq]; exact ⟨d, st, hd, hst, hnr, hkd, hsp⟩
+
+/-- The child's frozen environment satisfies the composition-validity entry obligations (`D1.5` §5):
+    valid frozen bindings, unconditional config schema validation, and live child candidates. -/
+theorem buildEnv_comp_entry {PM : ProviderModel Value} {H : CoreProviderHooks PM} {r : Registry PM}
+    {objs : ObjectId → Option Unit} {k : DefKey} {scope : ScopeId} {Ap As Ab Aq : Authority}
+    {cands : DefKey → Prop} {lam : LinkSpec} {cProf cOv : Option Value}
+    {bChild : Binding Value PM} {eChild : ExecEnv}
+    (hb : BuildEnvRes H r objs k scope Ap As Ab Aq cands lam cProf cOv bChild eChild) :
+    (∀ d, r.history eChild.frozen.key = some d →
+      ValidFrozenBindings r d eChild.frozen.bindings ∧ ValModels (cfgValue eChild.frozen.cfg) d.iface.config.schema) ∧
+    (∀ k', eChild.frozen.childCandidates k' →
+      ∃ d st, r.history k' = some d ∧ r.status k' = some st ∧ st ≠ .retired) := by
+  rcases hb.def_exists with ⟨d, _, hd, _, _, _, _, _, hsch, _, _, hlink, _, _⟩
+  refine ⟨fun d' hd' => ?_, fun k' hc => ?_⟩
+  · rw [hb.key_eq, hd] at hd'; cases hd'
+    exact ⟨linkRel_implies_validFrozenBindings hlink, hsch⟩
+  · rcases hb.cands_sub k' hc with ⟨_, hpub, hdom⟩
+    rcases Option.isSome_iff_exists.mp hdom with ⟨dk, hdk⟩
+    exact ⟨dk, .published, hdk, hpub, by decide⟩
+
+/-- Every reference held by the child's frozen environment exists (`D2` §1.3 `ValidRetainedRefs` at construction):
+    resolved `cfg_y`, frozen `childLink_y = λ_y`, and each new binding's `cfgOverride` and `childLink`. -/
+theorem buildEnv_frozenRefs_valid {PM : ProviderModel Value} {H : CoreProviderHooks PM} {r : Registry PM}
+    {objs : ObjectId → Option Unit} {k : DefKey} {scope : ScopeId} {Ap As Ab Aq : Authority}
+    {cands : DefKey → Prop} {lam : LinkSpec} {cProf cOv : Option Value}
+    {bChild : Binding Value PM} {eChild : ExecEnv}
+    (hb : BuildEnvRes H r objs k scope Ap As Ab Aq cands lam cProf cOv bChild eChild) :
+    ∀ o, FrozenRefs eChild.frozen o → (objs o).isSome := by
+  rcases hb.def_exists with ⟨_, _, _, _, _, _, _, _, _, hrefs, _, hlink, hlam, _⟩
+  rintro o (ho | ho | ⟨bid, b, hbb, ho | ho⟩)
+  · cases hc : eChild.frozen.cfg with
+    | none => rw [hc] at ho; cases ho
+    | some v => rw [hc] at ho; exact hrefs v hc o ho
+  · rw [hb.link_eq] at ho; exact hlam o ho
+  · rcases hlink.1 bid b hbb with ⟨_, _, _, _, hcfg, _, _⟩
+    cases hc : b.cfgOv with
+    | none => rw [hc] at ho; cases ho
+    | some v => rw [hc] at ho; exact hcfg v hc o ho
+  · rcases hlink.1 bid b hbb with ⟨_, _, _, _, _, hcl, _⟩
+    exact hcl o ho
+
+/-- The child's initial context `c_{y,0} = Init_s(cfg_y)` references only objects of `cfg_y`, hence only existing
+    objects (`G-exec-21`, `G-ret-1`). -/
+theorem buildEnv_ctxRefs_valid {PM : ProviderModel Value} {H : CoreProviderHooks PM} {r : Registry PM}
+    (hvreg : ValidRegistry H r)
+    {objs : ObjectId → Option Unit} {k : DefKey} {scope : ScopeId} {Ap As Ab Aq : Authority}
+    {cands : DefKey → Prop} {lam : LinkSpec} {cProf cOv : Option Value}
+    {bChild : Binding Value PM} {eChild : ExecEnv}
+    (hb : BuildEnvRes H r objs k scope Ap As Ab Aq cands lam cProf cOv bChild eChild) :
+    ∀ o ∈ H.ctxRefs bChild.kind bChild.ctx, (objs o).isSome := by
+  rcases hb.def_exists with ⟨d, _, hd, _, _, hkd, hsp, _, _, hrefs, ⟨c0, hc0, hctx⟩, _⟩
+  intro o ho
+  have ho' : o ∈ H.ctxRefs d.impl.kind c0 := by
+    cases bChild; dsimp only at hkd hsp hctx ho
+    subst hkd; cases hsp; cases hctx; exact ho
+  rcases H.init_refs d _ c0 o (hvreg.def_valid k d hd).1 hc0 ho' with ⟨v, hv, hov⟩
+  exact hrefs v hv o hov
+
+/-- The child's initial context is a valid Provider context (`G-exec-2` typing of `K(y)`). -/
+theorem buildEnv_ctx_valid {PM : ProviderModel Value} {H : CoreProviderHooks PM} {r : Registry PM}
+    (hvreg : ValidRegistry H r)
+    {objs : ObjectId → Option Unit} {k : DefKey} {scope : ScopeId} {Ap As Ab Aq : Authority}
+    {cands : DefKey → Prop} {lam : LinkSpec} {cProf cOv : Option Value}
+    {bChild : Binding Value PM} {eChild : ExecEnv}
+    (hb : BuildEnvRes H r objs k scope Ap As Ab Aq cands lam cProf cOv bChild eChild) :
+    PM.CtxValid bChild.kind bChild.spec bChild.ctx := by
+  rcases hb.def_exists with ⟨d, _, hd, _, _, hkd, hsp, _, _, _, ⟨c0, hc0, hctx⟩, _⟩
+  have h0 := H.init_valid d _ c0 (hvreg.def_valid k d hd).1 hc0
+  cases bChild; dsimp only at hkd hsp hctx
+  subst hkd; cases hsp; cases hctx; exact h0
+
 /-- Binding-attenuated child ceiling lies below the parent ceiling and the binding limit (`G-sec-1`, `G-link-10`). -/
 theorem bindingChildCeiling_le {PM : ProviderModel Value} (P : FullAuthPolicy PM) (ex : ExecEnv)
     (fb : FrozenBinding) (aReq : Authority) :
