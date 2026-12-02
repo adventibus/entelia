@@ -449,4 +449,54 @@ theorem validRegistry_init {PM : ProviderModel Value} (H : CoreProviderHooks PM)
 theorem uniform_caller_interface {PM : ProviderModel Value} (d : Definition PM) :
     ∃ (iface : Interface), d.iface = iface := ⟨d.iface, rfl⟩
 
+/-! ### Registry lookup lemmas (Phase C.1) -/
+
+/-- A catalogued (`Published`) key has a registered definition under `ValidRegistry`. -/
+theorem ValidRegistry.history_of_catalogue {PM : ProviderModel Value} {H : CoreProviderHooks PM}
+    {r : Registry PM} (hv : ValidRegistry H r) {k : DefKey} (hk : r.inCatalogue k) :
+    ∃ d, r.history k = some d := by
+  have hs : (r.status k).isSome := by rw [hk]; rfl
+  exact Option.isSome_iff_exists.mp ((hv.dom_eq k).mpr hs)
+
+/-- A key with a status has a registered definition under `ValidRegistry`. -/
+theorem ValidRegistry.history_of_status {PM : ProviderModel Value} {H : CoreProviderHooks PM}
+    {r : Registry PM} (hv : ValidRegistry H r) {k : DefKey} {st : RegStatus} (hk : r.status k = some st) :
+    ∃ d, r.history k = some d := by
+  have hs : (r.status k).isSome := by rw [hk]; rfl
+  exact Option.isSome_iff_exists.mp ((hv.dom_eq k).mpr hs)
+
+/-- Registered definitions have reference-free config defaults (`TF-15`). -/
+theorem ValidRegistry.defaults_refs_nil {PM : ProviderModel Value} {H : CoreProviderHooks PM}
+    {r : Registry PM} (hv : ValidRegistry H r) {k : DefKey} {d : Definition PM} (hd : r.history k = some d) :
+    ∀ v, d.iface.config.defaults = some v → v.refs = [] :=
+  fun v hv' => ((hv.def_valid k d hd).2 v hv').2
+
+/-! ### Contract transfer lemmas (moved from `Core.Theorems`, Phase C.1) -/
+
+/-- Bridge helper: `HEq` of specs under equal kinds transfers `PM.OutContract`. -/
+theorem outContract_heq {PM : ProviderModel Value} {k₁ k₂ : ProviderKind}
+    {s₁ : PM.Spec k₁} {s₂ : PM.Spec k₂} (hk : k₁ = k₂) (hs : HEq s₁ s₂) (ov : Option Value) :
+    PM.OutContract k₁ s₁ ov ↔ PM.OutContract k₂ s₂ ov := by
+  subst hk; cases hs; rfl
+
+/-- Bridge helper: `HEq` of specs under equal kinds transfers `PM.InContract`. -/
+theorem inContract_heq {PM : ProviderModel Value} {k₁ k₂ : ProviderKind}
+    {s₁ : PM.Spec k₁} {s₂ : PM.Spec k₂} (hk : k₁ = k₂) (hs : HEq s₁ s₂) (ov : Option Value) :
+    PM.InContract k₁ s₁ ov ↔ PM.InContract k₂ s₂ ov := by
+  subst hk; cases hs; rfl
+
+/-- Bridge helper: `subSchemaCheck` + `H.out_agree` implies `PM.OutContract` inclusion (`G-d2-5`). -/
+theorem outContract_sub_of_subSchemaCheck {PM : ProviderModel Value} {H : CoreProviderHooks PM}
+    {dx dy : Definition PM} (hdx : H.DefValid dx) (hdy : H.DefValid dy)
+    (hsub : subSchemaCheck dy.iface.call.outSchema dx.iface.call.outSchema = true)
+    (ov : Option Value) :
+    PM.OutContract dy.impl.kind dy.impl.spec ov → PM.OutContract dx.impl.kind dx.impl.spec ov := by
+  intro ho
+  rw [H.out_agree dy hdy ov] at ho
+  rw [H.out_agree dx hdx ov]
+  have hs := subSchemaCheck_sound _ _ hsub
+  cases ov with
+  | none => exact hs .null ho
+  | some v => exact hs v ho
+
 end Entelia.Core

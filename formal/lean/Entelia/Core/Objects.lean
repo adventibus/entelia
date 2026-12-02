@@ -177,6 +177,14 @@ def Retained {PM : ProviderModel Value} {C : Type} (H : CoreProviderHooks PM)
     (o : ObjectId) : Prop :=
   RootsLive H σE env o ∨ pins o ∨ RootsReceipts rc o
 
+/-- The empty-record reading of an absent configuration holds no references. -/
+theorem cfgValue_refs (c : Option Value) : (cfgValue c).refs = optValRefs c := by
+  cases c <;> rfl
+
+/-- Every reference of a frozen environment's resolved configuration is a `FrozenRefs` root. -/
+theorem frozenRefs_of_cfg {f : FrozenEnv} {o : ObjectId} (h : o ∈ optValRefs f.cfg) : FrozenRefs f o :=
+  Or.inl h
+
 /-- Retention witness (Gate C): an object referenced by a frozen binding's `cfgOverride` of a live environment
     is structurally `Retained`, so `GCObject` (which requires `¬ Retained`) cannot remove it. -/
 theorem frozenBinding_cfg_retained {PM : ProviderModel Value} {C : Type} (H : CoreProviderHooks PM)

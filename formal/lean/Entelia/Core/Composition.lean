@@ -358,6 +358,87 @@ theorem resolveCfg_refs {dflt cProf cOv : Option Value} {v : Value} {o : ObjectI
     · exact Or.inr (Or.inl h1)
   · exact Or.inr (Or.inr h2)
 
+
+/-! ### 2c. Foundational lemmas: authority meet, configuration and LinkSpec references (Phase C.1) -/
+
+theorem Authority.hasCaps_meet {a b : Authority} {req : List CapId} :
+    (a.meet b).hasCaps req ↔ a.hasCaps req ∧ b.hasCaps req :=
+  ⟨fun h => ⟨fun c hc => (h c hc).1, fun c hc => (h c hc).2⟩,
+   fun ⟨ha, hb⟩ c hc => ⟨ha c hc, hb c hc⟩⟩
+
+theorem Authority.le_meet_iff {x a b : Authority} : x.le (a.meet b) ↔ x.le a ∧ x.le b :=
+  ⟨fun h => ⟨Authority.le_trans h (Authority.meet_le_left a b), Authority.le_trans h (Authority.meet_le_right a b)⟩,
+   fun ⟨ha, hb⟩ => Authority.le_meet ha hb⟩
+
+/-- With reference-free defaults, every reference of the resolved configuration comes from the profile or the
+    override (`G-ret-1`, `TF-15`). -/
+theorem resolveCfg_refs_of_defaults_nil {dflt cProf cOv : Option Value} {v : Value} {o : ObjectId}
+    (hd : ∀ w, dflt = some w → w.refs = []) (h : resolveCfg dflt cProf cOv = some v) (ho : o ∈ v.refs) :
+    (∃ w, cProf = some w ∧ o ∈ w.refs) ∨ (∃ w, cOv = some w ∧ o ∈ w.refs) := by
+  rcases resolveCfg_refs h ho with ⟨w, hw, hwo⟩ | h2
+  · rw [hd w hw] at hwo; cases hwo
+  · exact h2
+
+namespace LinkSpec
+
+theorem childLookup_mem : ∀ {ch : List (DepName × LinkSpec)} {d : DepName} {l : LinkSpec},
+    childLookup ch d = some l → (d, l) ∈ ch
+  | [], _, _, h => by simp [childLookup] at h
+  | (d', l') :: rest, d, l, h => by
+    simp only [childLookup] at h
+    split at h
+    · cases h; rename_i hd; subst hd; exact List.mem_cons_self
+    · exact List.mem_cons_of_mem _ (childLookup_mem h)
+
+theorem refsChild_mem : ∀ {ch : List (DepName × LinkSpec)} {d : DepName} {l : LinkSpec} {o : ObjectId},
+    (d, l) ∈ ch → o ∈ l.refs → o ∈ refsChild ch
+  | [], _, _, _, h, _ => by cases h
+  | (d', l') :: rest, d, l, o, h, ho => by
+    simp only [refsChild, List.mem_append]
+    rcases List.mem_cons.mp h with he | hm
+    · cases he; exact Or.inl ho
+    · exact Or.inr (refsChild_mem hm ho)
+
+/-- Config values prescribed by `λ` are among `λ`'s structural references. -/
+theorem cfgOf_refs : ∀ {lam : LinkSpec} {d : DepName} {v : Value} {o : ObjectId},
+    lam.cfgOf d = some v → o ∈ v.refs → o ∈ lam.refs
+  | .spec _ _ cf _ ch, d, v, o, h, ho => by
+    simp only [cfgOf] at h
+    simp only [refs, List.mem_append]
+    exact Or.inl (refsFields_mem.mpr ⟨(d, v), fieldGet_mem h, ho⟩)
+  | .both a b, d, v, o, h, ho => by
+    simp only [cfgOf] at h
+    simp only [refs, List.mem_append]
+    rcases mergeOpt_refs h ho with ⟨va, hva, hoa⟩ | ⟨vb, hvb, hob⟩
+    · exact Or.inl (cfgOf_refs hva hoa)
+    · exact Or.inr (cfgOf_refs hvb hob)
+  | .top, _, _, _, h, _ => by simp [cfgOf] at h
+
+/-- Child propagation rules prescribed by `λ` only reference objects `λ` references. -/
+theorem childOf_refs : ∀ {lam : LinkSpec} {d : DepName} {o : ObjectId},
+    o ∈ (lam.childOf d).refs → o ∈ lam.refs
+  | .spec _ _ cf _ ch, d, o, ho => by
+    simp only [childOf] at ho
+    simp only [refs, List.mem_append]
+    cases hl : childLookup ch d with
+    | none => rw [hl] at ho; simp [refs] at ho
+    | some l => rw [hl] at ho; exact Or.inr (refsChild_mem (childLookup_mem hl) ho)
+  | .both a b, d, o, ho => by
+    simp only [childOf, refs, List.mem_append] at ho ⊢
+    rcases ho with h | h
+    · exact Or.inl (childOf_refs h)
+    · exact Or.inr (childOf_refs h)
+  | .top, _, _, ho => by simp [childOf, refs] at ho
+
+end LinkSpec
+
+/-- A binding satisfying `λ` holds only references `λ` holds (`cfgOverride` and `childLink`, `D1.1` §4). -/
+theorem LinkSpec.Admits_refs {lam : LinkSpec} {b : FrozenBinding} (h : lam.Admits b) {o : ObjectId} :
+    ((∃ v, b.cfgOv = some v ∧ o ∈ v.refs) ∨ o ∈ b.childLink.refs) → o ∈ lam.refs := by
+  rintro (⟨v, hv, ho⟩ | ho)
+  · rw [h.2.2.2.1] at hv; exact LinkSpec.cfgOf_refs hv ho
+  · rw [h.2.2.2.2] at ho; exact LinkSpec.childOf_refs ho
+
 /-! ### 3. Relational `Link` & `BuildEnv` (`D1.5` §2 & §4, `S18a/b`, `G-link-5`, `G-link-9`, `G-link-10`) -/
 
 /-- A candidate `k` is *feasible* for dependency `(name, cc)` (`D1.5` §2.2 clauses 1–3 under `λ`): in the pool,

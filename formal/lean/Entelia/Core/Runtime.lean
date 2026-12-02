@@ -630,6 +630,281 @@ theorem applyRevUpdate_newborn {PM : ProviderModel Value} {C : Type}
   | none => rfl
   | some r0 => dsimp only; simp only [show ¬ (Live σOld.dom.e.x.ix x ∧ Live σNew.dom.e.x.ix x) from fun h => hnot h.1, ↓reduceIte]
 
+/-! ### 5b. Kernel transformation frame lemmas (moved from `Core.Theorems`, Phase C.1) -/
+
+/-- Helper: `cancelListE` preserves `k` and never creates new open interactions. -/
+theorem cancelListE_open_imp {PM : ProviderModel Value}
+    (σ : SigmaE Value PM) (is : List IxId) :
+    (cancelListE σ is).k = σ.k ∧
+    (∀ i l obs, (cancelListE σ is).x.ix i = some (.open_ l obs) → σ.x.ix i = some (.open_ l obs)) := by
+  induction is generalizing σ with
+  | nil => exact ⟨rfl, fun _ _ _ h => h⟩
+  | cons j rest ih =>
+    simp only [cancelListE]
+    cases hj : σ.x.ix j with
+    | none => exact ih σ
+    | some p => cases p with
+      | open_ l0 obs0 =>
+        rcases ih (settleE σ j l0 obs0 (.cancelled, none)) with ⟨hk, hopen⟩
+        refine ⟨hk, fun i l obs hi => ?_⟩
+        have h1 := hopen i l obs hi
+        dsimp only [settleE, settleX] at h1
+        by_cases hij : i = j
+        · subst hij; rw [upd_eq] at h1; cases h1
+        · rw [upd_ne _ _ hij] at h1; exact h1
+      | pending _ _ => exact ih σ
+      | ready _ => exact ih σ
+      | finished => exact ih σ
+
+/-- Helper: `cancelListE` never introduces new `ObjectId` refs! -/
+theorem cancelListE_roots {PM : ProviderModel Value} {H : CoreProviderHooks PM}
+    (σ : SigmaE Value PM) (is : List IxId) (objs : Objects)
+    (hobjs : ∀ o, RootsLive H σ (fun _ => none) o → (objs o).isSome) :
+    ∀ o, RootsLive H (cancelListE σ is) (fun _ => none) o → (objs o).isSome := by
+  induction is generalizing σ with
+  | nil => exact hobjs
+  | cons j rest ih =>
+    simp only [cancelListE]
+    cases hj : σ.x.ix j with
+    | none => exact ih σ hobjs
+    | some p => cases p with
+      | open_ l0 obs0 =>
+        refine ih (settleE σ j l0 obs0 (.cancelled, none)) (fun o ho => ?_)
+        rcases ho with ⟨x, qs, e, hq, hm, hro⟩ | ⟨i, ph, hi, hro⟩ | ⟨x, b, hb, hro⟩ | ⟨x, e, he, _⟩
+        · dsimp only [settleE, settleX, enqEv] at hq
+          by_cases hxo : x = j.owner
+          · subst hxo; simp only [beq_self_eq_true, ↓reduceIte] at hq
+            cases hq0 : σ.x.q j.owner with
+            | none => rw [hq0] at hq; cases hq
+            | some qs0 =>
+              rw [hq0] at hq; simp only [Option.map_some, Option.some.injEq] at hq; subst hq
+              simp only [List.mem_append, List.mem_singleton] at hm
+              rcases hm with hm0 | rfl
+              · exact hobjs o (Or.inl ⟨j.owner, qs0, e, hq0, hm0, hro⟩)
+              · simp [eventRefs] at hro
+          · simp only [beq_iff_eq, hxo, ↓reduceIte] at hq
+            exact hobjs o (Or.inl ⟨x, qs, e, hq, hm, hro⟩)
+        · dsimp only [settleE, settleX] at hi
+          by_cases hij : i = j
+          · subst hij; rw [upd_eq] at hi; cases hi
+            simp only [phaseRefs] at hro
+            exact hobjs o (Or.inr (Or.inl ⟨i, .open_ l0 obs0, hj, hro⟩))
+          · rw [upd_ne _ _ hij] at hi
+            exact hobjs o (Or.inr (Or.inl ⟨i, ph, hi, hro⟩))
+        · exact hobjs o (Or.inr (Or.inr (Or.inl ⟨x, b, hb, hro⟩)))
+        · cases he
+      | pending _ _ => exact ih σ hobjs
+      | ready _ => exact ih σ hobjs
+      | finished => exact ih σ hobjs
+
+/-- Helper: every `j ∈ is` is no longer `Open` after `cancelListE σ is`. -/
+theorem cancelListE_not_open_of_mem {PM : ProviderModel Value}
+    (σ : SigmaE Value PM) (is : List IxId) {j : IxId} (hmem : j ∈ is) :
+    ∀ l obs, (cancelListE σ is).x.ix j ≠ some (.open_ l obs) := by
+  induction is generalizing σ with
+  | nil => cases hmem
+  | cons a rest ih =>
+    simp only [List.mem_cons] at hmem
+    simp only [cancelListE]
+    cases ha : σ.x.ix a with
+    | none =>
+      rcases hmem with rfl | hr
+      · intro l obs hi
+        have hopen := (cancelListE_open_imp σ rest).2 j l obs hi
+        rw [ha] at hopen; cases hopen
+      · exact ih σ hr
+    | some p => cases p with
+      | open_ l0 obs0 =>
+        rcases hmem with rfl | hr
+        · intro l obs hi
+          have hopen := (cancelListE_open_imp (settleE σ j l0 obs0 (.cancelled, none)) rest).2 j l obs hi
+          simp [settleE, settleX, upd] at hopen
+        · exact ih (settleE σ a l0 obs0 (.cancelled, none)) hr
+      | pending _ _ =>
+        rcases hmem with rfl | hr
+        · intro l obs hi
+          have hopen := (cancelListE_open_imp σ rest).2 j l obs hi
+          rw [ha] at hopen; cases hopen
+        · exact ih σ hr
+      | ready _ =>
+        rcases hmem with rfl | hr
+        · intro l obs hi
+          have hopen := (cancelListE_open_imp σ rest).2 j l obs hi
+          rw [ha] at hopen; cases hopen
+        · exact ih σ hr
+      | finished =>
+        rcases hmem with rfl | hr
+        · intro l obs hi
+          have hopen := (cancelListE_open_imp σ rest).2 j l obs hi
+          rw [ha] at hopen; cases hopen
+        · exact ih σ hr
+
+/-- Helper: `processEventE` preserves `Edge` and `Live` identically (`(.queued x n).holder = x = (.held x).holder`). -/
+theorem processEventE_live_iff {PM : ProviderModel Value}
+    (σ : SigmaE Value PM) (x : ExecId) (ev : Event Value) (z : ExecId) :
+    Live (processEventE σ x ev).x.ix z ↔ Live σ.x.ix z := by
+  have hedge : ∀ u v, Edge (processEventE σ x ev).x.ix u v ↔ Edge σ.x.ix u v := by
+    intro u v
+    cases ev with
+    | obsEv _ _ _ _ => rfl
+    | compEv _ i =>
+      constructor
+      · rintro ⟨j, l, obs, hj, rfl, rfl⟩
+        dsimp only [processEventE] at hj
+        cases hi : σ.x.ix i with
+        | none => rw [hi] at hj; exact ⟨j, l, obs, hj, rfl, rfl⟩
+        | some p => cases p with
+          | pending r obs' =>
+            rw [hi] at hj; dsimp only at hj
+            by_cases hji : j = i
+            · subst hji; rw [upd_eq] at hj; cases hj
+            · rw [upd_ne _ _ hji] at hj; exact ⟨j, l, obs, hj, rfl, rfl⟩
+          | _ => rw [hi] at hj; exact ⟨j, l, obs, hj, rfl, rfl⟩
+      · rintro ⟨j, l, obs, hj, rfl, rfl⟩
+        refine ⟨j, l, obs, ?_, rfl, rfl⟩
+        dsimp only [processEventE]
+        cases hi : σ.x.ix i with
+        | none => exact hj
+        | some p => cases p with
+          | pending r obs' =>
+            dsimp only
+            have hne : j ≠ i := fun heq => by subst heq; rw [hi] at hj; cases hj
+            rw [upd_ne _ _ hne]; exact hj
+          | _ => exact hj
+    | msgEv n _ _ =>
+      constructor
+      · rintro ⟨j, l, obs, hj, rfl, rfl⟩
+        dsimp only [processEventE] at hj
+        cases hj0 : σ.x.ix j with
+        | none => rw [hj0] at hj; cases hj
+        | some p => cases p with
+          | open_ l0 obs0 =>
+            rw [hj0] at hj
+            cases l0 with
+            | held z0 => dsimp only at hj; cases hj; exact ⟨j, .held z0, obs, hj0, rfl, rfl⟩
+            | queued x' n' =>
+              dsimp only at hj
+              split at hj
+              · next hc =>
+                cases hj
+                simp only [Bool.and_eq_true, beq_iff_eq] at hc
+                rcases hc with ⟨rfl, rfl⟩
+                exact ⟨j, .queued x' n', obs, hj0, rfl, rfl⟩
+              · cases hj; exact ⟨j, .queued x' n', obs, hj0, rfl, rfl⟩
+          | pending _ _ => rw [hj0] at hj; cases hj
+          | ready _ => rw [hj0] at hj; cases hj
+          | finished => rw [hj0] at hj; cases hj
+      · rintro ⟨j, l, obs, hj, rfl, rfl⟩
+        cases l with
+        | held z0 =>
+          refine ⟨j, .held z0, obs, ?_, rfl, rfl⟩
+          dsimp only [processEventE]; rw [hj]
+        | queued x' n' =>
+          by_cases hc : x' = x ∧ n' = n
+          · rcases hc with ⟨rfl, rfl⟩
+            refine ⟨j, .held x', obs, ?_, rfl, rfl⟩
+            dsimp only [processEventE]; rw [hj]; simp
+          · refine ⟨j, .queued x' n', obs, ?_, rfl, rfl⟩
+            dsimp only [processEventE]; rw [hj]; dsimp only
+            have hne : ¬ (x' == x && n' == n) = true := by
+              simp only [Bool.and_eq_true, beq_iff_eq]; exact hc
+            simp [hne]
+  exact live_of_edge_iff hedge z
+
+/-- Helper: `processEventE` preserves `RootsLive` (only removes queued event and updates phase). -/
+theorem processEventE_rootsLive {PM : ProviderModel Value} {H : CoreProviderHooks PM}
+    (σ : SigmaE Value PM) (env : EnvMap) (x : ExecId) (ev : Event Value) {o : ObjectId}
+    (ho : RootsLive H (processEventE σ x ev) env o) :
+    RootsLive H σ env o := by
+  rcases ho with ⟨y, qs, e, hq, hm, hro⟩ | ⟨i, p, hi, hro⟩ | ⟨y, b, hb, hro⟩ | ⟨y, ey, hey, hro⟩
+  · dsimp only [processEventE] at hq
+    by_cases hyx : y = x
+    · subst hyx; simp only [beq_self_eq_true, ↓reduceIte] at hq
+      cases hq0 : σ.x.q y with
+      | none => rw [hq0] at hq; cases hq
+      | some qs0 =>
+        rw [hq0] at hq; simp only [Option.map_some, Option.some.injEq] at hq; subst hq
+        exact Or.inl ⟨y, qs0, e, hq0, mem_removeEv_imp hm, hro⟩
+    · simp only [beq_iff_eq, hyx, ↓reduceIte] at hq
+      exact Or.inl ⟨y, qs, e, hq, hm, hro⟩
+  · cases ev with
+    | obsEv _ _ _ _ => exact Or.inr (Or.inl ⟨i, p, hi, hro⟩)
+    | compEv _ j =>
+      dsimp only [processEventE] at hi
+      cases hj : σ.x.ix j with
+      | none => rw [hj] at hi; exact Or.inr (Or.inl ⟨i, p, hi, hro⟩)
+      | some pj => cases pj with
+        | pending r obs =>
+          rw [hj] at hi; dsimp only at hi
+          by_cases hij : i = j
+          · subst hij; rw [upd_eq] at hi; cases hi
+            exact Or.inr (Or.inl ⟨i, .pending r obs, hj, List.mem_append_left _ hro⟩)
+          · rw [upd_ne _ _ hij] at hi; exact Or.inr (Or.inl ⟨i, p, hi, hro⟩)
+        | _ => rw [hj] at hi; exact Or.inr (Or.inl ⟨i, p, hi, hro⟩)
+    | msgEv n _ _ =>
+      dsimp only [processEventE] at hi
+      cases hi0 : σ.x.ix i with
+      | none => rw [hi0] at hi; cases hi
+      | some p0 => cases p0 with
+        | open_ l0 obs0 =>
+          rw [hi0] at hi
+          cases l0 with
+          | held z0 => dsimp only at hi; cases hi; exact Or.inr (Or.inl ⟨i, .open_ (.held z0) obs0, hi0, hro⟩)
+          | queued x' n' =>
+            dsimp only at hi
+            split at hi
+            · cases hi; exact Or.inr (Or.inl ⟨i, .open_ (.queued x' n') obs0, hi0, hro⟩)
+            · cases hi; exact Or.inr (Or.inl ⟨i, .open_ (.queued x' n') obs0, hi0, hro⟩)
+        | pending r obs => rw [hi0] at hi; cases hi; exact Or.inr (Or.inl ⟨i, .pending r obs, hi0, hro⟩)
+        | ready r => rw [hi0] at hi; cases hi; exact Or.inr (Or.inl ⟨i, .ready r, hi0, hro⟩)
+        | finished => rw [hi0] at hi; cases hi; exact Or.inr (Or.inl ⟨i, .finished, hi0, hro⟩)
+  · exact Or.inr (Or.inr (Or.inl ⟨y, b, hb, hro⟩))
+  · exact Or.inr (Or.inr (Or.inr ⟨y, ey, hey, hro⟩))
+
+/-! ### 5c. Kernel grant-operation frame lemmas (K-1, Phase C.1) -/
+
+theorem mem_addGrant {PM : ProviderModel Value} (σ : SigmaE Value PM) (rec y : ExecId) (r : AccessRight)
+    (gr : ExecId × ExecId × AccessRight) :
+    gr ∈ (addGrant σ rec y r).x.grants ↔ gr = (rec, y, r) ∨ gr ∈ σ.x.grants := by
+  simp [addGrant]
+
+theorem mem_revokeGrants {PM : ProviderModel Value} (σ : SigmaE Value PM)
+    (gs : List (ExecId × ExecId × AccessRight)) (gr : ExecId × ExecId × AccessRight) :
+    gr ∈ (revokeGrants σ gs).x.grants ↔ gr ∈ σ.x.grants ∧ gr ∉ gs := by
+  simp [revokeGrants]
+
+/-- Grant updates change ONLY `G`: interactions, queues, counters and contexts are untouched (`S1`). -/
+theorem addGrant_frame {PM : ProviderModel Value} (σ : SigmaE Value PM) (rec y : ExecId) (r : AccessRight) :
+    (addGrant σ rec y r).x.ix = σ.x.ix ∧ (addGrant σ rec y r).x.q = σ.x.q ∧
+    (addGrant σ rec y r).x.next = σ.x.next ∧ (addGrant σ rec y r).x.evN = σ.x.evN ∧
+    (addGrant σ rec y r).k = σ.k := ⟨rfl, rfl, rfl, rfl, rfl⟩
+
+theorem revokeGrants_frame {PM : ProviderModel Value} (σ : SigmaE Value PM)
+    (gs : List (ExecId × ExecId × AccessRight)) :
+    (revokeGrants σ gs).x.ix = σ.x.ix ∧ (revokeGrants σ gs).x.q = σ.x.q ∧
+    (revokeGrants σ gs).x.next = σ.x.next ∧ (revokeGrants σ gs).x.evN = σ.x.evN ∧
+    (revokeGrants σ gs).k = σ.k := ⟨rfl, rfl, rfl, rfl, rfl⟩
+
+/-- Live executions are unchanged by grant updates. -/
+theorem live_addGrant_iff {PM : ProviderModel Value} (σ : SigmaE Value PM) (rec y : ExecId) (r : AccessRight)
+    (z : ExecId) : Live (addGrant σ rec y r).x.ix z ↔ Live σ.x.ix z := Iff.rfl
+
+theorem live_revokeGrants_iff {PM : ProviderModel Value} (σ : SigmaE Value PM)
+    (gs : List (ExecId × ExecId × AccessRight)) (z : ExecId) :
+    Live (revokeGrants σ gs).x.ix z ↔ Live σ.x.ix z := Iff.rfl
+
+/-- `applyRevUpdate` changes only `rev`: the domain state and its projection are the final state's. -/
+theorem applyRevUpdate_projE {PM : ProviderModel Value} {C : Type} (σOld σNew : SigmaFull PM C) :
+    (applyRevUpdate σOld σNew).projE = σNew.projE := rfl
+
+theorem applyRevUpdate_proto_frame {PM : ProviderModel Value} {C : Type} (σOld σNew : SigmaFull PM C) :
+    (applyRevUpdate σOld σNew).proto.sessions = σNew.proto.sessions ∧
+    (applyRevUpdate σOld σNew).proto.workers = σNew.proto.workers ∧
+    (applyRevUpdate σOld σNew).proto.assign = σNew.proto.assign ∧
+    (applyRevUpdate σOld σNew).proto.nextEpoch = σNew.proto.nextEpoch ∧
+    (applyRevUpdate σOld σNew).proto.delivery = σNew.proto.delivery ∧
+    (applyRevUpdate σOld σNew).proto.receipts = σNew.proto.receipts := ⟨rfl, rfl, rfl, rfl, rfl, rfl⟩
+
 /-! ### 6. Core Authority Interface (`D1.2` §5 + `D1.5` §1 + `D2` §1.3) -/
 
 /-- Parameterized Core authorization contract instantiating D1.2 `Authorized(Σ, x, op)` using

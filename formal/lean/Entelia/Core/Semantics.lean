@@ -1223,6 +1223,158 @@ inductive FreshCommit {PM : ProviderModel Value} (H : CoreProviderHooks PM) (P :
             delivery := releaseDelivery H σ (fun _ _ _ => True) } }
         g none
 
+/-! ### 6b. Foundational lemmas over the Core definitions (Phase C.1) -/
+
+theorem GrantOK.mem {PM : ProviderModel Value} {P : FullAuthPolicy PM} {σ : FullState PM}
+    {x y : ExecId} {r : AccessRight} (h : GrantOK P σ x y r) : (x, y, r) ∈ σ.dom.e.x.grants := h.1
+
+/-- Under composition validity, every grant held by its holder is a valid `GrantOK` (`D1.5` §1.2, §5). -/
+theorem grantOK_of_validComp {PM : ProviderModel Value} {P : FullAuthPolicy PM} {σ : FullState PM}
+    (hc : ValidComp P.rightWithin σ.dom.reg σ.dom.e σ.dom.env σ.dom.scopes)
+    {x y : ExecId} {r : AccessRight} (hm : (x, y, r) ∈ σ.dom.e.x.grants) : GrantOK P σ x y r :=
+  ⟨hm, fun ex hex => hc.grants_within x y r hm ex hex⟩
+
+/-- Under composition validity, every execution's scope is active. -/
+theorem scopeActive_of_validComp {PM : ProviderModel Value} {RW : Authority → ExecId → AccessRight → Prop}
+    {σ : FullState PM} (hc : ValidComp RW σ.dom.reg σ.dom.e σ.dom.env σ.dom.scopes) (x : ExecId) :
+    ScopeActive σ x :=
+  fun ex hex => hc.env_scope_live x ex hex
+
+theorem mem_restrictPruned {PM : ProviderModel Value} {P : FullAuthPolicy PM} {σ : FullState PM}
+    {y : ExecId} {aNew : Authority} {gr : ExecId × ExecId × AccessRight} :
+    gr ∈ restrictPruned P σ y aNew ↔ gr ∈ σ.dom.e.x.grants ∧ gr.1 = y ∧ ¬ P.rightWithin aNew gr.2.1 gr.2.2 := by
+  unfold restrictPruned; simp
+
+/-- After `Restrict` pruning, every remaining grant of the restricted recipient lies within the new ceiling,
+    and grants of other holders are unchanged (`D2` §5.2). -/
+theorem grants_after_restrict {PM : ProviderModel Value} {P : FullAuthPolicy PM} {σ : FullState PM}
+    {y : ExecId} {aNew : Authority} {x z : ExecId} {r : AccessRight}
+    (hm : (x, z, r) ∈ (revokeGrants σ.dom.e (restrictPruned P σ y aNew)).x.grants) :
+    (x, z, r) ∈ σ.dom.e.x.grants ∧ (x = y → P.rightWithin aNew z r) := by
+  rw [mem_revokeGrants, mem_restrictPruned] at hm
+  refine ⟨hm.1, fun hxy => ?_⟩
+  exact Classical.byContradiction fun hn => hm.2 ⟨hm.1, hxy, hn⟩
+
+/-- A released delivery entry existed before; it is either unchanged or became `Uncertain` (`D2` §6.2–§6.5). -/
+theorem releaseDelivery_some {PM : ProviderModel Value} {H : CoreProviderHooks PM} {σ : FullState PM}
+    {sel : ExecId → WorkerId → Nat → Prop} {i : IxId} {ds : DispatchState}
+    (h : releaseDelivery H σ sel i = some ds) :
+    σ.proto.delivery i = some ds ∨ (ds = .uncertain ∧ (σ.proto.delivery i).isSome) := by
+  unfold releaseDelivery at h
+  cases hd : σ.proto.delivery i with
+  | none => rw [hd] at h; cases h
+  | some d0 =>
+    rw [hd] at h
+    cases d0 with
+    | uncertain => exact Or.inl h
+    | dispatched y w ep =>
+      dsimp only at h
+      split at h
+      · split at h
+        · cases h
+        · cases h; exact Or.inr ⟨rfl, rfl⟩
+      · exact Or.inl h
+
+/-- Recording a receipt changes only `Receipts` (`S3-b`). -/
+theorem recordReceipt_frame {PM : ProviderModel Value} (σ : FullState PM) (q : CoreReq PM) (rep : Reply) :
+    (recordReceipt σ q rep).dom = σ.dom ∧
+    (recordReceipt σ q rep).proto.sessions = σ.proto.sessions ∧
+    (recordReceipt σ q rep).proto.workers = σ.proto.workers ∧
+    (recordReceipt σ q rep).proto.assign = σ.proto.assign ∧
+    (recordReceipt σ q rep).proto.nextEpoch = σ.proto.nextEpoch ∧
+    (recordReceipt σ q rep).proto.delivery = σ.proto.delivery ∧
+    (recordReceipt σ q rep).proto.rev = σ.proto.rev := by
+  unfold recordReceipt; cases q.ingress.reqKey? <;> exact ⟨rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩
+
+theorem recordReceipt_projE {PM : ProviderModel Value} (σ : FullState PM) (q : CoreReq PM) (rep : Reply) :
+    (recordReceipt σ q rep).projE = σ.projE := by
+  unfold SigmaFull.projE; rw [(recordReceipt_frame σ q rep).1]
+
+theorem withDomE_projE {PM : ProviderModel Value} (σ : FullState PM) (eRaw : SigmaE Value PM) :
+    (withDomE σ eRaw).projE = eRaw := rfl
+
+theorem withDomEClearDeliv_projE {PM : ProviderModel Value} (σ : FullState PM) (eRaw : SigmaE Value PM)
+    (i : IxId) : (withDomEClearDeliv σ eRaw i).projE = eRaw := rfl
+
+theorem withFreshChild_projE {PM : ProviderModel Value} (σ : FullState PM) (eRaw : SigmaE Value PM)
+    (y : ExecId) (eChild : ExecEnv) : (withFreshChild σ eRaw y eChild).projE = eRaw := rfl
+
+/-- Binding-attenuated child ceiling lies below the parent ceiling and the binding limit (`G-sec-1`, `G-link-10`). -/
+theorem bindingChildCeiling_le {PM : ProviderModel Value} (P : FullAuthPolicy PM) (ex : ExecEnv)
+    (fb : FrozenBinding) (aReq : Authority) :
+    (bindingChildCeiling P ex fb aReq).le ex.ceiling ∧ (bindingChildCeiling P ex fb aReq).le fb.capLimit ∧
+    (bindingChildCeiling P ex fb aReq).le aReq := by
+  unfold bindingChildCeiling
+  have h1 := Authority.meet_le_left ((ex.ceiling.meet (P.scopeCeiling ex.frozen.scope)).meet fb.capLimit) aReq
+  have h2 := Authority.meet_le_right ((ex.ceiling.meet (P.scopeCeiling ex.frozen.scope)).meet fb.capLimit) aReq
+  have h3 := Authority.meet_le_left (ex.ceiling.meet (P.scopeCeiling ex.frozen.scope)) fb.capLimit
+  have h4 := Authority.meet_le_right (ex.ceiling.meet (P.scopeCeiling ex.frozen.scope)) fb.capLimit
+  have h5 := Authority.meet_le_left ex.ceiling (P.scopeCeiling ex.frozen.scope)
+  exact ⟨Authority.le_trans h1 (Authority.le_trans h3 h5), Authority.le_trans h1 h4, h2⟩
+
+/-- The binding-path `BuildEnv` ceiling is exactly `bindingChildCeiling` (`D2` §4.5). -/
+theorem buildEnv_binding_ceiling {PM : ProviderModel Value} {H : CoreProviderHooks PM} {P : FullAuthPolicy PM}
+    {σ : FullState PM} {ex : ExecEnv} {fb : FrozenBinding} {aReq : Authority} {lam : LinkSpec}
+    {cProf cOv : Option Value} {bChild : Binding Value PM} {eChild : ExecEnv}
+    (hb : BuildEnvRes H σ.dom.reg σ.dom.objs.domUnit fb.target ex.frozen.scope ex.ceiling
+      (P.scopeCeiling ex.frozen.scope) fb.capLimit aReq (childPool σ ex) lam cProf cOv bChild eChild) :
+    eChild.ceiling = bindingChildCeiling P ex fb aReq := hb.ceil_eq
+
+theorem encFrozenBinding_refs (bid : BindingId) (b : FrozenBinding) :
+    (encFrozenBinding bid b).refs = optValRefs b.cfgOv := by
+  cases h : b.cfgOv <;>
+    simp [encFrozenBinding, h, Value.refs, Value.refsFields, encDefKey, encNat, optValRefs]
+
+/-- Every reference of a Preview reply is a frozen-environment root of the previewed environment. -/
+theorem previewEnc_refs {PM : ProviderModel Value} {d : Definition PM} {e : ExecEnv} {v : Value}
+    (h : PreviewEnc d e v) {o : ObjectId} (ho : o ∈ v.refs) : FrozenRefs e.frozen o := by
+  rcases h with ⟨bl, _, hbl, rfl⟩
+  have hstr : ∀ (xs : List CapId), Value.refsList (xs.map Value.str) = [] := by
+    intro xs; induction xs with
+    | nil => rfl
+    | cons a t ih => simp [Value.refsList, Value.refs, ih]
+  have hbls : ∀ (l : List (BindingId × FrozenBinding)), o ∈ Value.refsList (l.map (fun p => encFrozenBinding p.1 p.2)) →
+      ∃ p ∈ l, o ∈ optValRefs p.2.cfgOv := by
+    intro l; induction l with
+    | nil => simp [Value.refsList]
+    | cons p t ih =>
+      intro hm
+      simp only [List.map_cons, Value.refsList, List.mem_append] at hm
+      rcases hm with hm | hm
+      · rw [encFrozenBinding_refs] at hm; exact ⟨p, List.mem_cons_self, hm⟩
+      · rcases ih hm with ⟨p', hp', ho'⟩; exact ⟨p', List.mem_cons_of_mem _ hp', ho'⟩
+  simp only [Value.refs, Value.refsFields, List.mem_append, encDefKey, encScopeId, encNat, hstr,
+    List.not_mem_nil, false_or, or_false, cfgValue_refs] at ho
+  rcases ho with ho | ho
+  · exact Or.inl ho
+  · rcases hbls bl ho with ⟨⟨bid, b⟩, hp, hob⟩
+    exact Or.inr (Or.inr ⟨bid, b, (hbl bid b).mpr hp, Or.inl hob⟩)
+
+/-- The exact `RevokeScope` obligation list is duplicate-free and `≤_I`-sorted (as required by Kernel `cancelAll`). -/
+theorem IsScopeObligations.nodup_sorted {PM : ProviderModel Value} {σ : FullState PM} {s : ScopeId}
+    {is : List IxId} (h : IsScopeObligations σ s is) :
+    is.Nodup ∧ is.Pairwise (fun a b => IxId.lt a b = true) := ⟨h.1, h.2.1⟩
+
+/-- Refusal-table coherence: every operation's staged table contains `Legal` itself as a guard, so the first
+    violated guard exists exactly when the request is illegal. -/
+theorem legal_mem_stagedGuards {PM : ProviderModel Value} (H : CoreProviderHooks PM) (P : FullAuthPolicy PM)
+    (σ : FullState PM) (q : CoreReq PM) : ∃ r, (Legal H P σ q, r) ∈ stagedGuards H P σ q := by
+  unfold stagedGuards
+  cases hop : q.op with
+  | effect eff =>
+    cases eff <;> exact ⟨_, by repeat (first | exact List.mem_cons_self | apply List.mem_cons_of_mem)⟩
+  | _ => exact ⟨_, by repeat (first | exact List.mem_cons_self | apply List.mem_cons_of_mem)⟩
+
+/-- If every guard holds — in particular `Legal` — staged validation would report nothing; conversely an illegal
+    request always has a violated guard, and the reported reason is the first violated one. -/
+theorem refusal_reason_is_violated_guard {PM : ProviderModel Value} {H : CoreProviderHooks PM}
+    {P : FullAuthPolicy PM} {σ : FullState PM} {q : CoreReq PM} (hill : ¬ Legal H P σ q) :
+    ∃ p, (p, refusalReasonOf H P σ q) ∈ stagedGuards H P σ q ∧ ¬ p := by
+  rcases legal_mem_stagedGuards H P σ q with ⟨r, hm⟩
+  rcases firstFail_last_legal hm hill with ⟨p', r', hm', hn', heq⟩
+  refine ⟨p', ?_, hn'⟩
+  unfold refusalReasonOf; rw [heq]; exact hm'
+
 /-- Regression witness (`D2` §1.4 single committed-transaction revision law): a `ProviderCommit` with ANY number of
     Effects `es` raises the revision of an execution that survives the transaction by at most one, because Effect
     boundaries only run `Collect_full` and `applyRevUpdate` is applied once, from the pre-transaction revision. -/
