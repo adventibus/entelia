@@ -20,6 +20,10 @@ Status: **CANDIDATE — PHASE D, revision 4**. Part A: choices, with the designe
 | A-10 | unknown, dead and unconnected targets all refuse `forbidden` | designer: agreed |
 | A-11 | forced return is not blocked by `Delivery`; logical termination and physical termination of work are distinct (D1.6 Δ3) | designer: agreed with that distinction |
 | A-12 | new pairs only with executor creation; fresh handover is a composition | designer: agreed |
+| A-13 | refs owned by $\rho$ move only in the initial placement of the creation that issued them, or by `Kill`; no proposal moves them. A committed root connection is one existing before the commit, so the transient $\rho$–child pipe during creation is placed normally | fixes review problem 1 (revision 4's rule forbade creation's own step 3) |
+| A-14 | `Kill` joins each pair it reunites immediately; the commit-locality claim is argued per source of co-location (issue, return, kill) | fixes review problem 2 (`Kill(A, B)` reunites at $A$, which could re-move the ref) |
+| A-15 | $\mathrm{Handler}_s : \mathrm{View} \times \mathrm{Ref} \times \mathrm{Event} \to \mathrm{Context}$ | fixes review problem 3 (the receiving ref is not recoverable from the event) |
+| A-16 | requester (provenance), creator ($\rho$) and authorization issuer (inside $A_x$) are distinct; derivation keeps issuer and attribution | fixes review problem 4 |
 
 ## Part B — Open decisions
 
@@ -42,6 +46,14 @@ If the forest conjecture holds (D1.2 Part III), operations never connect executo
 
 ### O-4 — Distinguishing normal and forced endings
 Settled: ending is observed through the view; `Join` creates no event; information needed at the end is sent before returning. Open only **if** a requirement appears to tell completion, cancellation and `Kill` apart at the survivor; then an Engine-made notice would have to be added deliberately.
+
+### O-5 — Re-use of a pair reunited by `Kill` in the same commit
+**Case:** $e: A \to B$; $A$ commits `[Kill(A, B), Transfer(A, e⁻, C)]`.
+| Option | Outcome |
+|---|---|
+| (a) `Kill` joins what it reunites (current) | the pair ends; the second operation is refused; commit locality holds for all operations |
+| (b) allow re-use | $A$ reclaims $B$'s obligation and reroutes it to $C$ ($e: A \to C$) in one commit; commit locality needs an exception for the killer |
+| (c) `Kill` must be the last operation of its commit | no join inside `Kill`; restricts composition instead |
 
 ## Part C — Closed
 

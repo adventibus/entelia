@@ -16,7 +16,7 @@ Genesis: $X = \{\rho\}$, $N = \{\rho \mapsto 0\}$. $\rho$'s Bootstrap commits `C
 ## T1 — Fresh creation with root connectivity
 $A$ commits `Step(c', [Create(A, "worker", b)])`; $N(A) = 0$.
 1. `Create`: $B := [0, 0]$; `Issue`: $c := (A, 1)$ at $\rho$; `Transfer(c⁻, ρ, B)`: $c: \rho \to B$.
-2. `Transfer(c⁺, ρ, A)`: $\Sigma \vdash_p \mathrm{Transfer}(c^+, \rho, A)$ holds ($A$ may hold it; $B$'s Provider accepts $A$). $c: A \to B$.
+2. `Transfer(c⁺, ρ, A)`: $\Sigma \vdash_p \mathrm{Transfer}(c^+, \rho, A)$ holds ($A$ may hold it; $B$'s Provider accepts $A$). Moving $c^+$ off $\rho$ is the creation's initial placement — the transient $\rho$–$B$ pipe of step 1 is not a committed root connection. $c: A \to B$.
 3. `Issue`: $f_B := (A, 2)$; `Transfer(f_B⁻, ρ, B)`: $f_B: \rho \to B$ (unique: $c^+$ already left $\rho$).
 4. `Send(c⁺, b)` by $A$: $Q_B(c^-) = [\mathrm{Data}(2, A, b)]$.
 5. `NF`: nothing. Reply `{exec: B, pipe: c}`. $R = \{\rho A, \rho B, AB\}$, so $\rho \prec A \prec B$. Pairs +2.
@@ -67,7 +67,7 @@ $B$ owns $c^-$ ($A \to B$) and $f_B^-$; its context is large. One commit:
 
 ## T10 — User Effect via an Auth-Provider Definition
 1. System Auth executor $S$ (created like $A$) verifies credentials in $\Omega$ and commits `Authenticate(S, a)`: $\mathrm{Sessions} = \{a\}$.
-2. $S$ commits `Create(S, Session, …)` with attribution `User(a)` (allowed: Auth-bound, authorized, $a \in \mathrm{Sessions}$) → $U_0$; $U_0$ creates agent $U$, which inherits `User(a)`.
+2. $S$ commits `Create(S, Session, …)` with attribution `User(a)` (allowed: Auth-bound, authorized, $a \in \mathrm{Sessions}$) → $U_0$; $U_0$ creates agent $U$, which inherits `User(a)` **and its issuer** ($S$'s authenticating authority); $U$'s requester is $U_0$, its creator $\rho$, its authorization issuer still $S$'s authority.
 3. $U$ commits `Create(U, "ask", q)` targeting Auth Definition `Ask`: $k: U \to K$, $f_K: \rho \to K$, $K$ attributed `User(a)`.
 4. $K$'s Handler takes $q$; its runtime presents $q$ to $a$ through $a$'s sessions.
 5. $a$ submits $(a, \mathit{req}_1, K, [\mathrm{Send}(k^-, \mathit{ans}), \mathrm{Return}(k^-), \mathrm{Return}(f_K^-)])$: authenticated ($a \in \mathrm{Sessions}$, $K$ Auth-bound, `User(a)`); $\mathit{ans} \models \mathrm{out}(\mathrm{Ask})$ → `NF`: joins $k$ and $f_K$, collects $K$. $Q_U(k^+) = [\mathrm{Data}(\mathit{ans})]$ remains for $U$'s Handler.
@@ -126,7 +126,8 @@ $D$ is an Effect-Provider executor with $\mathrm{Delivery}(d) = \mathrm{Dispatch
 1. $A$ commits `Step(c', [Create(A, "w", b), Transfer(A, c⁺, Z)])` with no $\mathrm{Conn}(A, Z)$: the second operation is undefined → whole commit refused: $N(A)$, $X$, $\mathrm{loc}$, $Q$, $C_A$ and `rev` unchanged; no identity consumed.
 2. **Locality.** $D$ commits `[Return(c⁻), Send(c⁻, v)]`: after the return $D$ no longer owns $c^-$, so `Send` is undefined → refused. No special rule about co-located pairs is involved.
 3. **Root connectivity on the result.** $B$ owning $c^-$ and $f_B^-$ commits `[Return(f_B⁻)]` → the result has $B$ live without root connection → refused `invalid`. `[Return(f_B⁻), Return(c⁻)]` → accepted; $B$ is collected.
-4. **Creation failure.** The judgement for placing $e^+$ at $A$ is negative: the Engine force-returns $e^-$ from $y$ to $\rho$; no root connection is placed; `NF` joins $e$ at $\rho$ and collects $y$. Whether $y$ and $e$ stay allocated and what $A$ receives is open (`O-2`).
+4. **Kill does not revive a pair.** $A$ ($e: A \to B$, kill authority over $B$, $\mathrm{Conn}(A, C)$) commits `[Kill(A, B), Transfer(A, e⁻, C)]`. The forced return moves $e^-$ to $A$ and `Kill` joins $e$ at once; $A$ does not own $e^-$ at the second operation → refused. (Under `O-5` (b) it would be accepted with $e: A \to C$.)
+5. **Creation failure.** The judgement for placing $e^+$ at $A$ is negative: the Engine force-returns $e^-$ from $y$ to $\rho$; no root connection is placed; `NF` joins $e$ at $\rho$ and collects $y$. Whether $y$ and $e$ stay allocated and what $A$ receives is open (`O-2`).
 
 ---
 

@@ -21,7 +21,7 @@ Conditions on normal form, order, uniqueness and root connectivity are judged **
 
 `AuthOK` (worker authentication, external ingress D1.6 Δ1, Engine-internal), receipt lookup, fencing, **`Legal`** (per operation, below), **`Admissible`** (unauthenticated / replay / fresh-legal / fresh-illegal with staged refusal reason) and **`Step`** (= `Commit` plus receipt recording) keep the approved D2 §1.0–§1.2 shape and proof obligations (totality, soundness, completeness, refusal integrity, preservation).
 
-**Refusal reasons:** a target that is unknown, dead or not connected → `forbidden` (identical in all three cases: no existence leak); a negative or no longer valid transfer judgement → `forbidden`; a committed result violating $\mathrm{Valid}$ (cycle, duplicate pipe, live executor without root connection), a moved root `EffectRef`, a root `EventRef` moved to anyone but $\rho$, a ref not owned, a control state violating restoration → `invalid`; handover of a dispatched obligation → `conflict`; snapshot or fence mismatch → `stale`.
+**Refusal reasons:** a target that is unknown, dead or not connected → `forbidden` (identical in all three cases: no existence leak); a negative or no longer valid transfer judgement → `forbidden`; a committed result violating $\mathrm{Valid}$ (cycle, duplicate pipe, live executor without root connection), a proposed move of a ref owned by $\rho$, a root `EventRef` moved to anyone but $\rho$, a ref not owned, a control state violating restoration → `invalid`; handover of a dispatched obligation → `conflict`; snapshot or fence mismatch → `stale`.
 
 ### 1.3 Determinacy
 
@@ -66,12 +66,13 @@ Common legality: $x \in X$; if $x$ has an environment its scope is active; carri
 - **Compositions:** completion `[Send(x, e⁻, v), Return(x, e⁻)]`; cancellation `Return(x, e⁺)`; exit — return every ref, the root `EventRef` included, in any order.
 
 ### 3.4 Root connectivity at commit
-- $\rho$ never moves a placed root `EffectRef`; only `Kill` ends a root connection by force.
+- Refs owned by $\rho$ move only by the initial placement of the creation that issued them, or by `Kill` (D1.2 §4.3). A committed root connection's `EffectRef` therefore stays at $\rho$ for the connection's whole life.
 - Root connectivity is judged on the commit's result (D1.2 §3 inv. 7): `[Return(f⁻), Return(e⁻)]` and `[Return(e⁻), Return(f⁻)]` are both accepted if $x$ ends owning nothing; `[Return(f⁻)]` while $x$ keeps $e^-$ is refused (`invalid`) because $x$ would be live without a root connection.
 
 ### 3.5 `Kill(x, y)` — logical forced termination
 - **Legal (unchanged):** $y \in X$, $y \ne \rho$; $x = \rho$, a `kill` grant, or authorization; otherwise `forbidden` (also for unknown or dead $y$).
-- **Effect:** for every $r \in P_y$, in order: forced `Transfer(r, y, loc(r̄))` (no root rule, no `Delivery` block). $\mathrm{NF}$ joins every pipe of $y$ and collects $y$. Counterparts keep their queues and stay alive. No cascade.
+- **Effect:** for every $r \in P_y$, in order: forced `Transfer(r, y, loc(r̄))` (no `Delivery` block), **immediately followed by `Join` of that pair** — `Kill` reduces the pairs it reunites itself rather than leaving them to $\mathrm{NF}$. $y$ then owns nothing and $\mathrm{NF}$ collects it. Counterparts keep their queues and stay alive. No cascade.
+- **Why the immediate join:** a forced return can reunite a pair at the killer itself — `Kill(A, B)` with $e: A \to B$ moves $e^-$ to $A$, which then owns both refs; without the join a later operation of the same commit could move $e^-$ on (e.g. `Transfer(e⁻, A, C)`) and revive a pair that was being ended. Whether such re-use should instead be allowed is open decision `O-5`.
 - `Kill` ends the executor **logically**; physical work already dispatched to a worker or to $\Omega$ is stopped, or not, by the runtime (D1.6 Δ3) and is never reported as a logical result. Which executors to kill (e.g. idle ones) is policy of the Bootstrap or a Provider, not core semantics.
 
 ### 3.6 `RevokeScope(x, s)`

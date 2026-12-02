@@ -57,7 +57,7 @@ $\llbracket a \rrbracket$ applies primitives in the operation's defined order; $
 ## 6. Transfer carries the semantics of relationships
 
 $$\frac{\mathrm{Owns}_\Sigma(x, e^\sigma) \qquad \Sigma \vdash e^\sigma : x \mapsto y}{\Sigma \xrightarrow{\mathrm{Transfer}(e^\sigma, x, y)} \Sigma'}$$
-The judgement $\Sigma \vdash_p \mathrm{Transfer}(e^\sigma, x, y)$ is the Provider runtime's verdict — the new owner's authorization admits holding the ref, the counterpart's Provider accepts the new partner — and must be valid for the commit. A handover goes along an existing pipe, in either direction. Acyclicity and pair uniqueness are conditions on the committed result, not on each step. A placed root `EffectRef` never moves. The same law governs initial placement and handover.
+The judgement $\Sigma \vdash_p \mathrm{Transfer}(e^\sigma, x, y)$ is the Provider runtime's verdict — the new owner's authorization admits holding the ref, the counterpart's Provider accepts the new partner — and must be valid for the commit. A handover goes along an existing pipe, in either direction. Acyclicity and pair uniqueness are conditions on the committed result, not on each step. Refs owned by $\rho$ move only in the initial placement of the creation that issued them, or by forced return; so a committed root connection's `EffectRef` never moves. The same law governs initial placement and handover.
 
 ## 7. Structural laws of committed states
 
@@ -72,7 +72,7 @@ The judgement $\Sigma \vdash_p \mathrm{Transfer}(e^\sigma, x, y)$ is the Provide
 
 Both refs communicate identically. Whatever the polarity, the sender's **Transition** sends and the receiver's **Handler** receives. Requests, responses and signals are payload distinctions; there is no separate signal channel.
 
-- **Handler** — a pure internal function $\mathrm{Handler}_s : \mathrm{View} \times \mathrm{Event} \to \mathrm{Context}$, runnable at any time: it updates the context and may designate handler work $s_h$, after which Transitions return to the original control state $s$ — return is a structural safety contract, its occurrence a liveness matter. It performs no external action.
+- **Handler** — a pure internal function $\mathrm{Handler}_s : \mathrm{View} \times \mathrm{Ref} \times \mathrm{Event} \to \mathrm{Context}$ (the ref the event was received through), runnable at any time: it updates the context and may designate handler work $s_h$, after which Transitions return to the original control state $s$ — return is a structural safety contract, its occurrence a liveness matter. It performs no external action.
 - **Transition** — $\mathrm{Transition}_s : \mathrm{View} \to \mathrm{Option}(\mathrm{Proposal})$: the only computation that asks the Engine for external operations (creation, `Send`, `Transfer`).
 
 Data delivered before a transfer stays with the former owner: in $\mathrm{Send}(v_1); \mathrm{Transfer}; \mathrm{Send}(v_2)$ the new owner receives only $v_2$. No migration, no drain; received data never confers a ref.
@@ -84,7 +84,7 @@ An executor can live on its root connection alone; it ends by giving back every 
 
 ## 10. Authorization
 
-Every executor has an authorization (issuing authority, attribution, rights). Its interpretation and verification are a **Provider runtime feature**; common semantics requires only
+Every executor has an authorization (issuer, attribution, rights). Its requester (provenance), its creator ($\rho$) and the issuer of its authorization are three different things; derivation keeps issuer and attribution and narrows rights. Its interpretation and verification are a **Provider runtime feature**; common semantics requires only
 $$\mathrm{Authorize}_p(A_x, R) \in \mathbb{B}.$$
 
 | Layer | Responsibility |
