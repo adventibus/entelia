@@ -1,61 +1,123 @@
 # Entelia Semantic Constitution (D0) — Endpoint Resource Algebra
 
-Status: **CANDIDATE — PHASE D, revision 2**  
+Status: **CANDIDATE — PHASE D, revision 3**  
 Supersedes on approval: [`../D1.0-constitution.md`](../D1.0-constitution.md).
+
+> **Creation is the Root's authority, a relationship is a placement of owned refs, communication is the exercise of ownership, and termination is giving the refs back.**
 
 ---
 
 ## 1. World
 
-$\mathcal{U} = \Sigma \times \Omega$. The logical system $\Sigma$ changes only by atomic Engine transactions; the external world $\Omega$ is unmanaged. Physical failure is never logical termination. *(Unchanged.)*
+$\mathcal{U} = \Sigma \times \Omega$. The logical system $\Sigma$ changes only by atomic Engine commits; the external world $\Omega$ is unmanaged. Physical failure is never logical termination. *(Unchanged.)*
 
-## 2. Executions, Effects and endpoints
+## 2. Core state
 
-**Every logical participant is an Execution** — users' sessions, agents, external-effect performers, authentication services and the root alike. Executions differ only by their Provider binding, specification, environment and context; there are no specialized execution types.
+$$\boxed{\Sigma_{\mathrm{execution}} = (X, P, Q, C, A)}$$
 
-**Executions request; the Engine issues.** An Effect is a request by an execution for an operation *external to itself*; ordinary self-calls do not exist. The Engine validates the request and realizes it. The Engine's authority to create identities and endpoints is represented logically by the root execution $\rho$: every endpoint pair is issued at $\rho$ and reaches the executions involved by transfer. $\rho$ is not a service that other executions converse with asynchronously; it is the logical place of issuance, and it is the least execution in management order.
+| Symbol | Meaning |
+|---|---|
+| $X$ | live executors — every logical participant (agents, effect performers, authentication, user interaction) and the root $\rho$ |
+| $P$ | ref ownership: which executor owns each ref $e^+$ (`EffectRef`) and $e^-$ (`EventRef`) of each Effect identity $e$ |
+| $Q$ | received events: $Q_x : \mathrm{Ref} \rightharpoonup \mathrm{Event}^*$, per ref, independent of current ownership |
+| $C$ | contexts (including each executor's control state) |
+| $A$ | authorizations |
 
-Six notions are distinct: an **Effect request** (may be refused, has no identity), an **Effect identity** $e$ (allocated only when an operation needs a new endpoint pair), **creation provenance** (who requested $e$ — immutable), **endpoint resources** $e^+ = \mathrm{EffectRef}(e)$ and $e^- = \mathrm{EventRef}(e)$, **event identities**, and **result data**. No fixed cardinality links accepted Effects, allocated identities, created executions and created pipes: one accepted operation may allocate several identities and perform several internal transformations atomically; some accepted Effects allocate nothing.
+Pipes, the management order, the state of an Effect and liveness are **derived** from these, never stored. Registry, allocation history and runtime state are kept separately (D1.4–D1.6). A **pipe is not an object**: it is the placement of the two refs of one identity at two different executors. There are no specialized executor types.
 
-**Both endpoints are transferable linear resources.** Each exists exactly once, at exactly one execution, and moves only by Engine transfer, keeping its identity. A **pipe** is the relation between the two endpoints of one identity while both exist — not an independent managed object. The holder of $e^+$ awaits an answer; the holder of $e^-$ owes it. Data flows in **both** directions through a pipe.
+## 3. The root's authority
 
-**Complementary endpoints that meet annihilate:** $e^+_x + e^-_x = 0$. Completion is a final response followed by this annihilation; cancellation and cleanup are the same law with an explicit outcome. Annihilating the endpoints never destroys data already delivered: a final response stays with its receiver until processed.
+Only $\rho$ — the logical authority of the Engine — creates executors and issues ref pairs:
+$$\mathrm{Create}_\rho() \to x, \qquad \mathrm{Issue}_\rho() \to e^+_\rho + e^-_\rho .$$
+Ordinary executors request; they never create executors or refs. **A fresh pair is issued only in the creation of a fresh executor:**
+$$\boxed{\text{fresh pair allocation} \implies \text{fresh executor creation}}$$
+Creating an executor forms its root connection and its connection to the requester (one pipe when the requester is $\rho$). New adjacencies between existing executors arise only by moving existing refs; there is no call that issues a pair to an existing executor.
 
-**Polarity decides the computation.** Data arriving through an `EffectRef` is a response to something the execution asked for and drives its *Transition*; data arriving through an `EventRef` is a request or control input (including root signals) and drives its *Handler*. Each endpoint has its own received-data sequence; data is the responsibility of whoever held the endpoint when it was delivered.
+## 4. The resource algebra
 
-## 3. Management order
+| Primitive | Form | Pairs |
+|---|---|---|
+| `Create` | $\to x$ (owning nothing) | — |
+| `Issue` | $0 \to e^+_\rho + e^-_\rho$ (only inside a creation) | +1 |
+| `Transfer` | $e^\sigma_x \to e^\sigma_y$ (lawful change of ownership) | 0 |
+| `Send` | $e^\sigma_x \xrightarrow{v} e^{\bar\sigma}_y$ (event to the complementary ref) | 0 |
+| `Join` | $e^+_x + e^-_x \to \varnothing$ (reduction) | −1 |
+| `Collect` | $x \to \dagger$ when $x \ne \rho$ owns nothing (reduction) | 0 |
 
-A dynamic **strict partial order** $\prec$ over live executions records management relationships: irreflexive, transitive, $\rho$ least. Every open pipe satisfies $\mathrm{loc}(e^+) \prec \mathrm{loc}(e^-)$. The order is distinct from creation ancestry, from the direction of communication and from access authority; it is extended atomically when a legitimate relationship joins two incomparable executions, and a relationship that would reverse it is refused. Acyclicity of management is a consequence of the order's laws.
+Per operation: creating a fresh executor +2 pairs (+1 when the requester is $\rho$); `Send` 0; `Transfer` 0, or −1 when it returns a ref to its complement; the Handler 0.
 
-## 4. Root connectivity, existence and termination
+**Join removes refs, never data:** $P' = P \setminus \{e^+, e^-\}$, $Q' = Q$. Events already delivered stay in the receiver's queue and are processed as usual. Ref lifetime and data lifetime are separate.
 
-**Every live non-root execution holds at least one `EventRef` whose `EffectRef` is held by $\rho$** — an ordinary pipe, established atomically when the execution is born. Signals are ordinary data sent by $\rho$ through such pipes.
+## 5. Commit and normal form
 
-Let $P(x)$ be the endpoints (of either polarity) that $x$ holds and $P_\rho(x) \subseteq P(x)$ those whose counterpart is held by $\rho$. A non-root execution is **terminated** exactly when it holds nothing but root connections:
-$$\mathrm{Terminated}(x) \iff x \neq \rho \land P(x) = P_\rho(x).$$
-A terminated execution's remaining root connections are joined and it is collected; an execution whose root connections are gone (killed, revoked) is collected and its remaining endpoints are closed with explicit outcomes. Death is permanent. Because management is acyclic, no cycle of executions can keep itself alive. An execution meant to run long must therefore hold some non-root endpoint — an obligation it owes or a request it awaits.
+Like reduction in a functional language:
+$$\Sigma \xrightarrow{\mathrm{Commit}(a)} \mathrm{NF}(\llbracket a \rrbracket(\Sigma))$$
+$\llbracket a \rrbracket$ applies primitives in the operation's defined order; $\mathrm{NF}$ performs the reductions `Join` (of every co-located pair) and `Collect` (of every non-root executor owning nothing). That no reducible pair exists is a property of **committed** states, not of intermediate ones: $(e^+_\rho, e^-_\rho) \to (e^+_\rho, e^-_B) \to (e^+_A, e^-_B)$ is internal and violates nothing. No `Issued`/`Initialized` state is needed; operations are composed so that a freshly issued pair is placed before normalization. A commit is accepted wholly or refused wholly; there is no public working state or transaction life cycle.
 
-## 5. Composition, authority and attribution
+## 6. Transfer carries the semantics of relationships
 
-Frozen environments, monotone narrowing of ceilings, scopes and revocation are unchanged. Every execution operates under an authorization that records its **attribution** (the authenticated subject it acts for, or the system) and its **rights** (ceilings); derivation preserves attribution and attenuates rights. Execution identity confers no authority; endpoint possession confers only the rights over that endpoint; management order confers no authority at all.
+$$\frac{\mathrm{Owns}_\Sigma(x, e^\sigma) \qquad \Sigma \vdash e^\sigma : x \mapsto y}{\Sigma \xrightarrow{\mathrm{Transfer}(e^\sigma, x, y)} \Sigma'}$$
+The judgement holds when the relationship after the move is lawful: the new owner's authorization admits it, the counterpart's Provider accepts it, the pipe relation stays acyclic, and no second pipe between the same two executors arises. A committed root connection's `EffectRef` never moves. The same law governs initial placement and handover.
 
-## 6. Computation and commit
+## 7. Structural laws of committed states
 
-The Provider architecture `(Register, Controller, Worker)` and the Engine's sole ownership of logical state are unchanged. Providers never hold, forge, copy, move or destroy endpoints and have no transport of their own.
+- **Conservation:** $\#e^+ = \#e^- \in \{0, 1\}$.
+- **Linearity:** $\mathrm{loc} : \mathrm{Ref} \rightharpoonup X$.
+- **Normal form:** no co-located pair; no non-root executor owning nothing.
+- **Management order:** with $x \mathrel{R} y :\iff \exists e.\ \mathrm{loc}(e^+) = x \land \mathrm{loc}(e^-) = y$, the order is $\prec\; := R^+$, derived from current ownership; $R$ is acyclic, so $\prec$ is a strict partial order, and $\rho$ is least because every live executor is root-connected.
+- **Pair uniqueness:** $\forall x \ne y.\ |\{e \mid \mathrm{loc}(e^+) = x \land \mathrm{loc}(e^-) = y\}| \le 1$.
+- **Root connectivity:** every live non-root executor owns the `EventRef` of a pipe whose `EffectRef` is owned by $\rho$.
 
-Semantics has two layers over one state space: the **algebra** — state transformations with their own preconditions, postconditions and frames, composed into operations that each close (normalize and collect) at their own boundary — and the **operational semantics** — the atomic commit of a proposal, which applies its operations in order and is accepted wholly or refused wholly. Commit atomicity does not substitute for the correctness of each operation.
+## 8. Communication and computation
 
-## 7. Fundamental laws
+Both refs communicate identically. Whatever the polarity, the sender's **Transition** sends and the receiver's **Handler** receives. Requests, responses and signals are payload distinctions; there is no separate signal channel.
 
-1. **Identity integrity** — every identity is allocated fresh, never reused, never re-meant; provenance is immutable.
-2. **Endpoint linearity and conservation** — an endpoint exists only in a complementary pair issued by the Engine; each endpoint is at one place; transfer preserves identity; annihilation is irreversible and only by `Join`.
-3. **Order** — every committed open pipe is strictly ordered; management relationships are acyclic.
-4. **Root connectivity, existence and termination** — every live non-root execution is root-connected and holds at least one non-root endpoint; an execution holding only root connections is terminated; dead executions are never resurrected and hold nothing.
-5. **Settlement finality** — every pipe is joined at most once, with exactly one explicit final outcome delivered to the requester side; a delivered outcome is never changed or lost by annihilation.
-6. **Authority confinement** — no operation without required authority; derivation attenuates rights and preserves attribution; transfer never amplifies authority or changes attribution.
-7. **Atomic transactions and committed normal form** — a transaction commits wholly or not at all; every committed state satisfies all invariants.
-8. **Environment integrity**, 9. **Referential integrity**, 10. **Execution isolation**, 11. **Recovery and replay integrity**, 12. **Conditional progress** — unchanged in meaning (isolation: endpoint communication is the only cross-execution data path).
+- **Handler** — a pure internal function $\mathrm{Handler}_s : C \times \mathrm{Event} \to C$: it updates the context and designates the control state from which the executor continues. It performs no external action.
+- **Transition** — $\mathrm{Transition}_s : \mathrm{View} \to \mathrm{Option}(\mathrm{Proposal})$: the only computation that asks the Engine for external operations (creation, `Send`, `Transfer`).
 
-## 8. Mathematical minimality and authority of documents
+Data delivered before a transfer stays with the former owner: in $\mathrm{Send}(v_1); \mathrm{Transfer}; \mathrm{Send}(v_2)$ the new owner receives only $v_2$. No migration, no drain; received data never confers a ref.
 
-Unchanged principles. Applied here: endpoints are entries of one table; phases that queues already determine are derived; one annihilation law covers completion, cancellation and cleanup; signals and user interaction use ordinary pipes and births.
+## 9. Existence and termination
+
+$$x \ne \rho \land P_x = \varnothing \implies \mathrm{Collect}(x)$$
+An executor can live on its root connection alone; it ends by giving back every ref, the root `EventRef` included ($f^+_\rho + f^-_x \to f^+_\rho + f^-_\rho \to \varnothing$). An executor whose initial placement fails never receives a root connection and is collected by the same law. Executors that never give their refs back are ended only by forced return.
+
+## 10. Authorization
+
+Every executor has an authorization (issuing authority, attribution, rights). Its interpretation and verification are a **Provider runtime feature**; common semantics requires only
+$$\mathrm{Authorize}_p(A_x, R) \in \mathbb{B}.$$
+
+| Layer | Responsibility |
+|---|---|
+| Provider | issuing, interpreting and verifying authorizations |
+| Runtime | trust boundary for authentication and authorization checks |
+| Engine | state transformation according to valid verification results |
+| Executor | requests according to its own authorization |
+
+A verdict must hold at commit time; a Provider's approval never changes Engine state by itself. A User Effect is an ordinary Effect of the Auth Provider; the new executor's authorization determines which actual user it interacts with. No elevation, reverse pipe or root relay.
+
+## 11. Fundamental laws
+
+1. **Root authority** — executors and pairs come only from $\rho$, pairs only with fresh executors; identities are fresh and never reused; provenance is immutable.
+2. **Conservation and linearity** — refs exist in pairs, are owned once, move only by `Transfer`, disappear only by `Join`.
+3. **Lawful relationships** — committed pipes are acyclic and unique per ordered pair of executors; every move satisfied the transfer judgement.
+4. **Existence** — every live non-root executor owns a ref and is root-connected; an executor owning nothing is collected; the dead never return.
+5. **Data preservation** — annihilating refs never removes delivered data; data stays with whoever owned the ref when it arrived.
+6. **Authority confinement** — no operation without a valid authorization verdict; derivation narrows rights and preserves attribution; transfer never amplifies authority.
+7. **Atomic commits in normal form** — a commit is accepted wholly or not at all and yields a normal form satisfying every law.
+8. **Environment integrity**, 9. **Referential integrity**, 10. **Execution isolation**, 11. **Recovery and replay integrity**, 12. **Conditional progress** — unchanged in meaning (isolation: pipes are the only cross-executor data path).
+
+## 12. Abstractions removed
+
+| Former abstraction | Replaced by |
+|---|---|
+| `Open` / `Pending` / `Ready` / `Finished` | presence of refs and of queued events |
+| `Queued` / `Held` | atomic registration of ownership |
+| `Reflect`, `Consume`, separate result space | events already in the receiver's queue |
+| `CallExisting` | `Send` on the existing pipe |
+| separate signal delivery | ordinary events on the root connection |
+| user elevation | Auth Provider and authorization |
+| queue migration, drain conditions | the owner at delivery time is responsible |
+| fixed execution rank, stored order | $\prec = R^+$ over current pipes |
+| Handler effect batches | the Transition |
+| transaction state machine | commit normal form |

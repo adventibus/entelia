@@ -1,88 +1,91 @@
 # Decisions — Endpoint Resource Algebra
 
-Status: **CANDIDATE — PHASE D, revision 2**. Part A: choices this candidate makes, for designer confirmation. Part B: genuinely open decisions, each with a concrete counterexample or competing outcomes; the candidate is written so each can be settled without restructuring it. Part C: revision-1 items that are closed.
+Status: **CANDIDATE — PHASE D, revision 3**. Part A: choices this candidate makes, for designer confirmation. Part B: open decisions with competing outcomes or counterexamples; the candidate is written so each can be settled without restructuring it. Part C: earlier items now closed.
 
 ---
 
 ## Part A — Choices made (confirm or revise)
 
-| # | Choice | Alternatives | Why |
+| # | Choice | Alternative | Why |
 |---|---|---|---|
-| A-1 | $\Sigma_X = (N, \mathrm{evN}, \mathcal{I}, \mathrm{Ord}, Q, G)$; $\mathcal{I}$ holds **only open pipes**; results live only as `End` items | revision 1's `Link = Open \| Settled` | annihilation ≠ result destruction; finality is structural because an identity can enter $\mathcal{I}$ only in the operation that allocated it, and joins at most once |
-| A-2 | $\mathrm{Ord}$ stored transitively closed; `classify` by membership; `Extend` only on `incomparable` | derive $\prec$ from open pipes (`D-2` c) | cycle refusal is one membership test; no graph search |
-| A-3 | `open ∈ Option(Option V)`: silent registration only for root connections, the requester's own `EffectRef` and an interaction joined in the same operation | always deliver an `Arrive` | an `Arrive` on a root connection would be default-rejected and kill the execution; requesters would receive noise |
-| A-4 | three item kinds `Arrive`/`Data`/`End` | one kind with flags | they differ operationally (default rejection, finality) |
-| A-5 | a reunion by `Transfer` needs an explicit `onJoin`; otherwise refused | default outcome | every Join carries an explicit outcome (see `D-5`) |
-| A-6 | `Release`: root connections of a terminated execution close `Ok`, everything else `Cancelled`; its own awaited requests are joined at it | `Cancelled` everywhere | distinguishes normal termination from being killed at $\rho$ (see `D-6`) |
-| A-7 | `Collect` at the end of every operation (per-Effect closure), never inside; `WF` inside, `Valid_X` at boundaries | collect per commit | designer note; keeps each Effect's meaning independent of what follows it in a commit; consequence T19.4 |
-| A-8 | $\mathrm{Conn}$ is the only reach to existing executions; `call` grant removed; `kill`/`restrict` kept | keep `call` (`D-4` b) | possession is authority; `call` was redundant with it |
-| A-9 | a root connection cannot be moved by its holder | movable | would hand $\rho$'s relationship to an execution $\rho$ never connected |
-| A-10 | no `Consume` Effect; result consumption = processing `End` | keep `Consume` | it was an internal commit operation |
-| A-11 | Transition commits consume the snapshot prefix of every $e^+$ partition; Handler commits one $e^-$ head | Transition consumes one item | responses that arrived together are handled together; later ones stay |
-| A-12 | `EngineDefault`: undeclared `Arrive` → `Rejected`; undeclared `Data` → consume only; responses never defaulted | reject data too | rejecting means joining, which on a root connection would end the execution |
-| A-13 | refusal mapping: unknown/dead/unconnected → `forbidden`; reversed, missing `onJoin`, root move, self-call → `invalid`; voluntary move of dispatched work → `conflict` | new reasons | no existence leak; closed `RefusalReason` set unchanged |
-| A-14 | one `CallContract (in, out)` read bidirectionally | separate signal schema | designer note: one pipe contract |
-| A-15 | fresh `Forward` whose `BuildEnv` fails is refused, not a `Failed` interaction | `Failed` | a handover has no new interaction to fail |
-| A-16 | forced cancellation is not blocked by `Delivery` | block until resolved | `Kill`/`Withdraw` must always be possible; $\Omega$ is unmanaged |
-| A-17 | `Sessions ⊆ ActorId`; external ingress only to Auth-bound executions with matching attribution | per-execution sessions | any number of concurrent user interactions without routing state |
+| A-1 | $\Sigma_{\mathrm{execution}} = (X, \mathrm{loc}, Q, C, A)$; pipes, order, Effect facts and liveness derived | store order or Effect states | designer note; nothing derivable is stored |
+| A-2 | `NF` once at the end of each commit; inside a commit redexes are **inert** (no `Send` or move on a co-located pair) | `NF` after each operation | follows $\mathrm{Commit}(a) \to \mathrm{NF}(\llbracket a \rrbracket \Sigma)$; inertness stops a returned ref from being reused in the same commit (T19.2) |
+| A-3 | creation order: place $e^-$, then $e^+$, then issue and place the root pair, then the first event | issue both pairs first | with pair uniqueness, the root pair can only be placed after $e^+$ left $\rho$ |
+| A-4 | one event kind `Data(m, s, v)` | separate kinds | requests, responses and signals are payloads |
+| A-5 | Handler: `Handle(r, m, c')` removes exactly one head; Transition: `Step(c', ā)` removes nothing | Transition consumes responses | designer note (Handler receives, Transition sends) |
+| A-6 | handover reach is $\mathrm{Conn}(x, y) :\iff x \mathrel{R} y$ | either direction; authorization only | possession is the only reach (also gives the forest property, T6) |
+| A-7 | root rule: $\rho$ never moves a committed root `EffectRef`; the root `EventRef` only returns to $\rho$, and only as the last ref (`O-5`) | — | keeps root connectivity an invariant |
+| A-8 | `Kill` = forced return of every ref of $y$; no cascade | cascade to executors left idle | executors live on their root connection; see `O-6` |
+| A-9 | `Collect` discards events still queued | keep until handled | an executor collected after voluntary exit chose to leave them; after `Kill` they are lost |
+| A-10 | refusal mapping of D2 §1.2 (unknown/dead/unconnected all `forbidden`) | distinct reasons | no existence leak |
+| A-11 | forced return is not blocked by `Delivery` | block | `Kill` must always succeed; $\Omega$ is unmanaged |
+| A-12 | fresh handover is a composition, not an operation | `Forward(Fresh)` | pairs come only from `Create` |
 
 ## Part B — Open decisions
 
-### D-1 — Executions created by $\rho$'s own request (blocking)
-**Counterexample (T14.3):** $\rho$ creates $A$; $A$ holds $c_A^-$ and $f_A^-$, both with counterpart $\rho$, so $P(A) = P_\rho(A)$ and $A$ is collected at the end of `CreateRoot`. No system execution survives bootstrap; nothing can ever act.
-
-| Option | Rule | Outcome |
-|---|---|---|
-| (a) | only $\mathrm{rc}(y)$ is a root connection: $P_\rho(y) := P(y) \cap \{\mathrm{rc}(y)^-\}$ | $A$ lives while it owes $c_A$ (it may never resolve: a service); pipes $\rho$ requests count as work; root connectivity and signals unchanged. Traces assume this. |
-| (b) | literal rule + a bootstrap-only operation that creates two children and a pipe between them in one operation | keeps the rule literal; needs a special operation and still leaves every later $\rho$-requested execution dead at birth |
-
-### D-2 — Lifetime of order pairs
-**Competing outcomes (T5):** after $c: E \to D$ is joined, nothing relates $E$ and $D$.
-
+### O-1 — Observing the end of communication
+**Case (T15.1, T17.3):** $B$ returns $c^-$ without a final datum, or $B$ is killed. $A$'s queue gets nothing; only $c^+$ leaves $A$'s view.
 | Option | Outcome |
 |---|---|
-| (a) monotone until collection (current text leaves this open) | a later pipe $D \to E$ is refused as `reversed` although no relationship exists; simple, membership-test refusal |
-| (b) release pairs no pipe justifies | needs recomputing the closure from open pipes at every join/collection; pairs implied only through a released one disappear |
-| (c) no stored order: $\prec$ := transitive closure of open pipes (plus $\rho$) | no extension step at all; every transfer needs a reachability search; `Extend` becomes implicit |
+| (a) the view is enough (current) | the Transition sees the ref gone; a Handler-only design cannot react; no cause is known (completion, cancellation, kill look alike) |
+| (b) `Join` appends an Engine event `Closed(m, cause)` to the survivor's queue | the Handler is told, with a cause; reintroduces an Engine-made event kind |
+| (c) only forced returns append such an event | normal completion stays data-only; kill is distinguishable |
 
-### D-3 — Data unprocessed when an execution is collected
-**Counterexamples:** T8.2 — $B$ forwarded its obligation and awaits $d$; when $d$ is joined, $B$ is terminated in the same `Collect` and the result $r$ is discarded unread. T9 — data the requester sent before a refresh is discarded with the old execution.
+### O-2 — Handler scheduling
+While the executor runs Transitions from a handler-designated state $s_h$, a new event arrives. (a) it waits until control returns to $s$ (no nesting); (b) Handlers nest (a stack of return states); (c) the Handler may always run, and designating a new $s_h$ replaces the current one.
 
+### O-3 — Restoration contract
+After `Handler` designates $s_h$, must the Transitions return to $s$? (a) required and checked (Transitions from $s_h$ must reach $s$ within a bound — a termination obligation); (b) a convention of the Definition, not enforced; (c) no restoration: $s_h$ simply becomes the new control state.
+
+### O-4 — Transfer authorization and acceptance at commit
+**Case:** $\mathrm{Authorize}_{p_D}$ is computed by $D$'s Provider runtime before commit; $D$'s scope is revoked in between.
 | Option | Outcome |
 |---|---|
-| (a) discard (current) | the termination rule stays exactly $P(x) = P_\rho(x)$; an execution must keep some endpoint while it still wants a result |
-| (b) a pending `End` counts as work | $B$ lives until it processes $r$; a Transition that returns Rest forever keeps it alive forever |
-| (c) any unprocessed item counts as work | no data lost; undeclared `Data` is consumed by default, so this terminates, but signals can delay termination |
+| (a) the judgements are pure functions of $(A, R)$ evaluated by the Engine at commit (current text) | always current; Providers must supply deterministic predicates |
+| (b) the runtime returns a verdict with a witness (authorization version); commit checks the witness unchanged | asynchronous checks allowed; one more version per authorization |
+Also open: whether Definitions may declare acceptance conditions beyond contract compatibility (D1.4 Δ2), and whether a ref may move between executors of different user attributions.
 
-### D-4 — Reaching existing executions beyond $\mathrm{Conn}$
-**Counterexample:** a long-lived service $S$ created by $\rho$ cannot be called by agents $U_1, U_2$ created elsewhere: neither holds an `EffectRef` into $S$, and an `EffectRef` into $S$ is one specific request, not a reusable capability. Also (T4): handing an obligation to $D$ gives the requester $\mathrm{Conn}(A, D)$ — reach to an execution it never chose.
-
+### O-5 — Returning the root connection while other refs remain
+**Case:** $B$ owns $c^-$ and $f_B^-$ and commits `Return(f_B⁻)` alone.
 | Option | Outcome |
 |---|---|
-| (a) $\mathrm{Conn}$ only (current) | services are reached only by creating fresh executions through bindings; no shared service |
-| (b) restore the `call` grant as additional reach | shared services; grants again carry reach separate from possession |
-| (c) frozen environment links to existing executions, set by a creator holding $\mathrm{Conn}$ | reach delegated by `BuildEnv` with attenuation; order still checked at use |
-| (d) restrict $\mathrm{Conn}$ to pipes the holder requested ($\mathrm{req}(e) = x$) | removes the T4 side effect; transferred requests no longer give reach |
+| (a) refused unless it is the last ref (current) | root connectivity is an invariant |
+| (b) allowed and acts as self-kill: all other refs are force-returned | one operation to leave; obligations end without a final datum |
+| (c) allowed; $B$ lives disconnected from $\rho$ | drops root connectivity; signals can no longer reach $B$ |
 
-### D-5 — Reunion by `Forward` with an explicit outcome
-**Counterexample (T7.2):** requester $E$ forwards $c^+$ to performer $D$ with `onJoin = some(Ok, v)`: $D$ receives `End(Ok, v)` for its own obligation — an `Ok` outcome invented by the requester and delivered to the performer.
-
+### O-6 — Executors that never give their refs back
+**Case (T15.2):** after `Kill(D)`, $F$ owns only $f_F^-$ and nothing will ever reach it except signals.
 | Option | Outcome |
 |---|---|
-| (a) allow (current) | uniform algebra; odd outcomes possible |
-| (b) refuse every `equal` outcome in `Forward` | reunion only via `Resolve`, `Withdraw` and forced operations |
-| (c) allow only for $\sigma = -$ | equivalent to `Resolve`; `Forward` adds nothing |
+| (a) only `Kill` by an authority (current) | orphans persist until someone kills them |
+| (b) $\rho$'s Bootstrap signals idle executors and kills on policy | policy outside the core semantics |
+| (c) an executor owning only its root connection and an empty queue is collected | no orphans; but every long-running executor waiting only for signals dies (the revision-2 bootstrap problem returns) |
 
-### D-6 — Root outcome of executions ended by a kill cascade
-**Competing outcomes (T15.2):** $D$ ended because $B$ was killed; its root pipe reports `Ok` (it terminated) under A-6. Alternative: `Cancelled` whenever the termination was caused within a forced operation — requires tracking the cause in `Collect`.
-
-## Part C — Closed from revision 1
-
-| Revision 1 | Closed by |
+### O-7 — Failure during creation
+**Case (T19.3):** the requester's authorization or the child's acceptance rejects placing $e^+$ at the requester.
+| Option | Outcome |
 |---|---|
-| O-1 order instantiation (rank, birth order, ancestry) | dynamic order with extension (D1.2 §4); rank/minRank/birth stamps removed |
-| O-2 stored observation | removed (B-6) |
-| O-3 drain before move/settle | removed: data stays with the former holder (D1.3 §1) |
-| O-4 handover that reunites | `onJoin` (A-5) and `D-5` |
-| O-5, O-6 elevation and correlation | withdrawn: user interaction is an ordinary birth with inherited attribution (T10) |
-| O-7 fresh handover of the request side | allowed: the fresh holder is incomparable to the performer, so the order is extended |
+| (a) the commit is refused; nothing allocated | simplest; failure is indistinguishable from any refusal |
+| (b) accepted: $e^-$ returns to $\rho$, $y$ collected, reply reports failure; identities consumed | the designer's earlier sketch; the requester learns only through the reply (it never owned $e^+$) |
+
+### O-8 — Reaching executors one did not create
+**Consequence of B-1/A-6:** pipes into an executor $S$ come only from $S$'s creation and from obligations handed along existing pipes; the non-root pipe graph stays a forest (T6). A long-lived service $S$ can therefore serve executors outside its creator's tree only if the creator hands them its single pipe.
+| Option | Outcome |
+|---|---|
+| (a) accept (current) | no shared services; order and uniqueness checks never fail |
+| (b) frozen environment links to existing executors, realized as a creation-like operation that issues a pair to an existing executor | shared services; violates "pairs only with fresh executors"; order/uniqueness checks become live |
+| (c) services as factories: each client creates its own child of the service Definition | no new rule; state sharing goes through objects or $\Omega$ |
+
+## Part C — Closed
+
+| Earlier item | Closed by |
+|---|---|
+| rev 2 D-1 (executors created by $\rho$ die at birth) | termination is $P_x = \varnothing$; life on the root connection |
+| rev 2 D-2 (order lifetime) | $\prec = R^+$ over current pipes (designer recommendation) |
+| rev 2 D-3 (results discarded by implicit termination) | executors end only by returning refs or by `Kill` (A-9 remains) |
+| rev 2 D-4 (reach beyond Conn) | becomes `O-8` |
+| rev 2 D-5 (reunion with invented outcome) | no outcomes exist; `Return` only |
+| rev 2 D-6 (outcome in kill cascades) | no cascade; becomes `O-1`/`O-6` |
+| Issue vs Join distinction | `NF` at commit; creation places pairs before normalization; redexes inert |
+| completed-data space | none: `Join` leaves $Q$ untouched |
+| rev 1 O-1…O-7 | closed in revision 2 |
