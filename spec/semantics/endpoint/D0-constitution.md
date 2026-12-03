@@ -80,7 +80,7 @@ Data delivered before a transfer stays with the former owner: in $\mathrm{Send}(
 ## 9. Existence and termination
 
 $$x \ne \rho \land P_x = \varnothing \implies \mathrm{Collect}(x)$$
-An executor can live on its root connection alone; it ends by giving back every ref, the root `EventRef` included ($f^+_\rho + f^-_x \to f^+_\rho + f^-_\rho \to \varnothing$). An executor whose initial placement fails never receives a root connection and is collected by the same law. Executors that never give their refs back are ended only by forced return (`Kill`); which executors to end is policy of the Bootstrap or a Provider, not of the core semantics.
+An executor can live on its root connection alone; it ends by giving back every ref, the root `EventRef` included ($f^+_\rho + f^-_x \to f^+_\rho + f^-_\rho \to \varnothing$). An executor whose initial placement fails never keeps a root connection: the creation is aborted by the `Kill` reduction (D2 Part 2) and the executor is collected by the same law. Executors that never give their refs back are ended only by forced return (`Kill`); which executors to end is policy of the Bootstrap or a Provider, not of the core semantics.
 
 ## 10. Authorization
 

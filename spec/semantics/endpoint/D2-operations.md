@@ -41,7 +41,16 @@ Deterministic given the request, except relational `BuildEnv`/`Link` choices in 
   4. $f := \mathrm{Issue}(r)$; $\mathrm{Transfer}(f^-, \rho, y)$ — the root connection; $f^+$ stays at $\rho$. Placing it after step 3 keeps one pipe per pair of executors;
   5. $\mathrm{Send}(e^+, v)$ by $r$ — the first event: $Q_y(e^-) = [\mathrm{Data}(m, r, v)]$.
 - **Realization, $r = \rho$:** step 1; $f := \mathrm{Issue}(\rho)$; $\mathrm{Transfer}(f^-, \rho, y)$; $\mathrm{Send}(f^+, v)$ by $\rho$. One pipe is both the requester connection and the root connection.
-- **Failure of step 3** (the judgement is negative): steps 4–5 are skipped and the Engine makes $y$ own nothing by an explicit forced return $\mathrm{Transfer}(e^-, y, \rho)$; $e$ is then co-located at $\rho$, and $\mathrm{NF}$ joins $e$ and collects $y$ (no root connection was ever placed). Open decision `O-2`: whether $y$ and $e$ stay allocated or the commit is refused outright, and what the requester receives.
+- **Failure of a placement.** Steps 2, 3 and 4 are each a placement (D1.2 §4.3: the complement's owner differs from the target) and so each needs the transfer judgement. If one is negative, the remaining steps are skipped and the creation is **aborted**: the Engine applies the `Kill` reduction to $y$ (§3.5, per identity; no authority needed) and $\mathrm{NF}$ joins any issued pair still at $\rho$ and collects $y$.
+
+  | Failing step | State at failure | Abort |
+  |---|---|---|
+  | 2 ($e^-$ to $y$) | $e$ at $\rho$; $y$ owns nothing | nothing to move; $\mathrm{NF}$ joins $e$, collects $y$ |
+  | 3 ($e^+$ to $r$) | $e^-$ at $y$, $e^+$ at $\rho$ | $e^-$ forced back to $\rho$, $e$ joined; $y$ collected |
+  | 4 ($f^-$ to $y$) | $e: r \to y$; $f$ at $\rho$ | $e^-$ forced back to $r$, $e$ joined (so $r$ loses the $e^+$ it just received); $\mathrm{NF}$ joins $f$, collects $y$ |
+  | $r = \rho$: $f^-$ to $y$ | $f$ at $\rho$ | as step 2 |
+
+  In every case no pipe of the creation survives and $r$ owns nothing new. Open decision `O-2`: whether an aborted creation is an accepted commit with consumed identities and a failure reply, or refuses the whole commit (then the table is never observable).
 - **Reply:** `Some(Record{exec: y, pipe: e})` (for $\rho$: `pipe: f`).
 - **Pairs:** +2 (+1 for $\rho$). **Allocation:** $y$, $e$, $f$ from $N(r)$ (two for $\rho$). **Order:** $r \mathrel{R} y$, $\rho \mathrel{R} y$. **Frame:** $X$, $N(r)$, $N(y)$, `evN`, the new refs, $Q_y$, $C_y$, $A_y$, runtime entries of $y$.
 
@@ -71,8 +80,14 @@ Common legality: $x \in X$; if $x$ has an environment its scope is active; carri
 
 ### 3.5 `Kill(x, y)` — logical forced termination
 - **Legal (unchanged):** $y \in X$, $y \ne \rho$; $x = \rho$, a `kill` grant, or authorization; otherwise `forbidden` (also for unknown or dead $y$).
-- **Effect:** for every $r \in P_y$, in order: forced `Transfer(r, y, loc(r̄))` (no `Delivery` block), **immediately followed by `Join` of that pair** — `Kill` reduces the pairs it reunites itself rather than leaving them to $\mathrm{NF}$. $y$ then owns nothing and $\mathrm{NF}$ collects it. Counterparts keep their queues and stay alive. No cascade.
-- **Why the immediate join:** a forced return can reunite a pair at the killer itself — `Kill(A, B)` with $e: A \to B$ moves $e^-$ to $A$, which then owns both refs; without the join a later operation of the same commit could move $e^-$ on (e.g. `Transfer(e⁻, A, C)`) and revive a pair that was being ended. Whether such re-use should instead be allowed is open decision `O-5`.
+- **Effect — per Effect identity, not per ref.** Let $E_y := \{e \mid \mathrm{loc}(e^+) = y \lor \mathrm{loc}(e^-) = y\}$, taken in a fixed order. For each $e \in E_y$:
+  1. if the complement of $y$'s ref is owned by another executor $z$, forced `Transfer(r, y, z)` (no `Delivery` block);
+  2. if both refs are already at $y$ (a pair returned to $y$ earlier in the same commit, not yet normalized), nothing is moved;
+  3. `Join(e)`.
+
+  $y$ then owns nothing and $\mathrm{NF}$ collects it. Counterparts keep their queues and stay alive. No cascade. Every case is defined: no step needs `Transfer(r, y, y)`, and no identity is handled twice.
+- **Why per identity.** A per-ref definition is undefined when $y$ already holds both refs: $A$ with $e: A \to B$ commits `[Return(e⁺), Kill(A, B)]`; after the return $B$ owns $e^+$ and $e^-$, and "return each ref to its complement's owner" would need `Transfer(e^±, B, B)`, which §4.3 of D1.2 excludes ($y \ne x$). Per identity, $e$ is simply joined.
+- **Why `Kill` joins (a second reduction point).** $\Sigma' = \mathrm{NF}(\llbracket a \rrbracket \Sigma)$ remains the rule for every other reduction; `Kill` is the one operation that also reduces, and only the identities it ends. This is a deliberate design decision (A-14): a forced return can reunite a pair at the killer itself — `Kill(A, B)` with $e: A \to B$ moves $e^-$ to $A$ — and without the join a later operation of the same commit could move $e^-$ on (e.g. `Transfer(e⁻, A, C)`) and revive a pair that was being ended. Re-use is excluded (former `O-5`, closed by the designer's recommendation).
 - `Kill` ends the executor **logically**; physical work already dispatched to a worker or to $\Omega$ is stopped, or not, by the runtime (D1.6 Δ3) and is never reported as a logical result. Which executors to kill (e.g. idle ones) is policy of the Bootstrap or a Provider, not core semantics.
 
 ### 3.6 `RevokeScope(x, s)`
@@ -108,5 +123,5 @@ Unchanged legality; removes $s$; then `Kill` of every live executor whose scope 
 | `Send` | — | 0 | — | one event at the counterpart |
 | `Transfer` (handover) | — | 0 | one edge moves | none |
 | `Return` | — | −1 (by `Join`) | one edge disappears | none |
-| `Kill` / `RevokeScope` | — | −(refs of $y$) | edges of $y$ disappear | $y$'s discarded |
+| `Kill` / `RevokeScope` | — | −$\lvert E_y \rvert$ | edges of $y$ disappear | $y$'s discarded |
 | `Handle` / `EngineDefault` | — | 0 | — | one event removed |

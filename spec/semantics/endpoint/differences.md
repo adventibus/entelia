@@ -23,7 +23,7 @@ Status: **CANDIDATE — PHASE D, revision 4**. Three categories are kept strictl
 | B-1 | **Pairs only with fresh executors** | `Call(Existing(y))` opened an interaction with any authorized live $y$ | no operation issues a pair to an existing executor; existing pipes are reused with `Send`; new adjacencies only by moving existing refs — which still allows one executor to serve several requesters (shared service) |
 | B-2 | **Handover reach** | Forward to any live executor | only along an existing pipe, in either direction ($\mathrm{Conn}$); unknown, dead and unconnected targets refuse identically; executors in different non-root trees cannot be connected (`O-3`) |
 | B-3 | **Existence** | liveness by support from requesters | an executor lives while it owns a ref; it ends only by returning all of them (root `EventRef` included, in any order within the commit) or by `Kill`; no cascade; which executors to kill is policy |
-| B-4 | **Order** | none | $\prec = R^+$ over current pipes; committed results must have acyclic $R$ and unique pipes (conjectured always true for reachable commits, T6) |
+| B-4 | **Order** | none | $\prec = R^+$ over current pipes; committed results must have acyclic $R$ and unique pipes (a theorem to prove for every result except a handover to $\rho$, which they refuse; T6) |
 | B-5 | **No result object** | `Settle(i, r)` with an outcome, `Reflect`, `Consume` | no outcome kind in the Engine; the last datum is an ordinary event; `Join` leaves queues untouched; ending is observed as a ref leaving the view |
 | B-6 | **No stored observation** | `obs` in `View` | events only |
 | B-7 | **No admission** | `Queued` → `Held` | ownership registered atomically |

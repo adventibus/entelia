@@ -41,9 +41,9 @@ From T1. $B$ creates $D$: $d: B \to D$, $f_D: \rho \to D$.
 ## T5 — Transfer between incomparable executors
 Before T4.2, $E$ and $D$ are incomparable ($E$ is not reachable from $D$ nor $D$ from $E$). After it, $E \mathrel{R} D$, so $E \prec D$ — derived, nothing stored. When $c$ is later returned and joined, the edge disappears and $E$, $D$ are incomparable again (the order keeps no memory).
 
-## T6 — Cycles, uniqueness and the forest conjecture
+## T6 — Cycles, uniqueness and the forest theorem
 1. **What is checked.** Acyclicity and pair uniqueness are conditions on the committed result. Example of a refused result if it were reachable: $A \to B$, $B \to D$ and a move giving $D \mathrel{R} A$ would close $A \to B \to D \to A$ → commit refused `invalid`.
-2. **Conjecture (Phase E, not claimed).** The non-root pipe graph, taken undirected, stays a forest: creation adds a leaf; moving the ref of pipe $\{a, x\}$ from $x$ to $y$ along an existing edge $\{x, y\}$ (either direction, $\mathrm{Conn}$) replaces $\{a, x\}$ by $\{a, y\}$ inside the same tree; return and `Kill` only remove edges. If it holds, no reachable commit violates acyclicity or uniqueness.
+2. **Theorem (to prove in Phase E; D1.2 Part III).** The non-root pipe graph, taken undirected, stays a forest: creation adds a leaf; moving the ref of pipe $\{a, x\}$ from $x$ to $y$ along an existing edge $\{x, y\}$ (either direction, $\mathrm{Conn}$) replaces $\{a, x\}$ by $\{a, y\}$ inside the same tree; return and `Kill` only remove edges. The only result that violates acyclicity or uniqueness is a handover to $\rho$: $B$ (owning $c^-$, $c: A \to B$) commits `Transfer(B, c⁻, ρ)` → $A \mathrel{R} \rho$ against $\rho \mathrel{R} A$ → refused `invalid`.
 3. **What it does not mean.** It does not bound an executor's requesters (T4.1: $D$ has two) and does not forbid shared services. It does mean that executors in **different** non-root trees — e.g. two executors created directly by $\rho$ — are never connected by current operations (`O-3`).
 
 ## T7 — Reunion and Join
@@ -126,8 +126,9 @@ $D$ is an Effect-Provider executor with $\mathrm{Delivery}(d) = \mathrm{Dispatch
 1. $A$ commits `Step(c', [Create(A, "w", b), Transfer(A, c⁺, Z)])` with no $\mathrm{Conn}(A, Z)$: the second operation is undefined → whole commit refused: $N(A)$, $X$, $\mathrm{loc}$, $Q$, $C_A$ and `rev` unchanged; no identity consumed.
 2. **Locality.** $D$ commits `[Return(c⁻), Send(c⁻, v)]`: after the return $D$ no longer owns $c^-$, so `Send` is undefined → refused. No special rule about co-located pairs is involved.
 3. **Root connectivity on the result.** $B$ owning $c^-$ and $f_B^-$ commits `[Return(f_B⁻)]` → the result has $B$ live without root connection → refused `invalid`. `[Return(f_B⁻), Return(c⁻)]` → accepted; $B$ is collected.
-4. **Kill does not revive a pair.** $A$ ($e: A \to B$, kill authority over $B$, $\mathrm{Conn}(A, C)$) commits `[Kill(A, B), Transfer(A, e⁻, C)]`. The forced return moves $e^-$ to $A$ and `Kill` joins $e$ at once; $A$ does not own $e^-$ at the second operation → refused. (Under `O-5` (b) it would be accepted with $e: A \to C$.)
-5. **Creation failure.** The judgement for placing $e^+$ at $A$ is negative: the Engine force-returns $e^-$ from $y$ to $\rho$; no root connection is placed; `NF` joins $e$ at $\rho$ and collects $y$. Whether $y$ and $e$ stay allocated and what $A$ receives is open (`O-2`).
+4. **Kill does not revive a pair.** $A$ ($e: A \to B$, kill authority over $B$, $\mathrm{Conn}(A, C)$) commits `[Kill(A, B), Transfer(A, e⁻, C)]`. The forced return moves $e^-$ to $A$ and `Kill` joins $e$ at once; $A$ does not own $e^-$ at the second operation → refused.
+5. **Return, then Kill.** $A$ ($e: A \to B$, kill authority over $B$; $B$ also owns $f_B^-$) commits `[Return(e⁺), Kill(A, B)]`. After the return $B$ owns $e^+$, $e^-$ and $f_B^-$. `Kill` per identity: $e$ — both refs at $B$, nothing moved, `Join(e)`; $f_B$ — $f_B^-$ forced back to $\rho$, `Join(f_B)`. $B$ owns nothing; `NF` collects it. Accepted. (A per-ref `Kill` would have needed `Transfer(e^±, B, B)` and been undefined.)
+6. **Creation failure.** Each placement can fail (D2 Part 2 table). Step 3 negative: $e^-$ forced back from $y$ to $\rho$, $e$ joined, $y$ collected. Step 4 negative: $e^-$ forced back from $y$ to $A$, $e$ joined — $A$ loses the $e^+$ it received in step 3 — and `NF` joins $f$ at $\rho$ and collects $y$. Whether this is an accepted commit with consumed identities or a refused commit is open (`O-2`).
 
 ---
 
@@ -139,13 +140,13 @@ $D$ is an Effect-Provider executor with $\mathrm{Delivery}(d) = \mathrm{Dispatch
 ### N2 — Duplicate refs and pipes
 1. `[Transfer(B, c⁻, D), Transfer(B, c⁻, E)]`: after the first, $B$ does not own $c^-$ → refused. $\mathrm{loc}$ is a function: no state holds a ref twice.
 2. $D$ owning `enc(c)` in data commits `Send(c⁺, v)` → `invalid` (not owned).
-3. A second pipe between the same executors cannot be issued (pairs come only with fresh executors) and, by the forest conjecture (T6), is not expected to arise by transfer; a result with one is refused regardless.
+3. A second pipe between the same executors cannot be issued (pairs come only with fresh executors) and, by the forest theorem (T6) cannot arise by transfer except toward $\rho$, which is refused.
 
 ### N3 — Invalid transfers
 Moving a root `EventRef` to anyone but $\rho$ → `invalid`; leaving a live executor without root connection in the result → `invalid`; $\rho$ moving a root `EffectRef` → `invalid`; handing over a dispatched obligation → `conflict`; contract violation → `forbidden` (judgement); moving a ref not owned → `invalid`.
 
 ### N4 — Cyclic management
-Conjectured unreachable (T6). A commit whose result has a cycle is refused regardless, so acyclicity does not depend on the conjecture.
+Unreachable except by a handover to $\rho$ (T6), which the committed acyclicity check refuses.
 
 ### N5 — Stale submissions
 1. $B$ evaluates at $\mathrm{rev}(B) = 7$; a ref arrives at $B$ (view change) → $\mathrm{rev}(B) = 8$; the `Step` with `snapRev = 7` → `stale`.
