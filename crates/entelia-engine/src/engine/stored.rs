@@ -122,6 +122,10 @@ pub fn decode_steps(bytes: &[u8]) -> Result<Vec<RealizedStep>, StoreFault> {
 /// A whole resource state: `[[[cre, data]…], [[name, identity, plus owner, plus h, minus
 /// owner, minus h]…]]`, in key order.
 pub fn encode_state(state: &MemoryResources) -> Vec<u8> {
+    cbor::encode(&state_item(state))
+}
+
+fn state_item(state: &MemoryResources) -> Item {
     let executors =
         state.executors.iter().map(|(cre, data)| Item::Array(vec![cre.to_item(), data.to_item()]));
     let channels = state.channels.values().map(|c| {
@@ -134,12 +138,40 @@ pub fn encode_state(state: &MemoryResources) -> Vec<u8> {
             c.minus.h.to_item(),
         ])
     });
-    cbor::encode(&Item::Array(vec![Item::Array(executors.collect()), Item::Array(channels.collect())]))
+    Item::Array(vec![Item::Array(executors.collect()), Item::Array(channels.collect())])
+}
+
+/// A checkpoint (engine.md §9): `[state, [[cre, decl]…]]`, the state as for `M0` and the declared
+/// context of every live executor that has one, in identity order.
+pub fn encode_checkpoint(state: &MemoryResources, decls: &BTreeMap<Cre, Context>) -> Vec<u8> {
+    let decls = decls.iter().map(|(cre, decl)| Item::Array(vec![cre.to_item(), decl.to_item()]));
+    cbor::encode(&Item::Array(vec![state_item(state), Item::Array(decls.collect())]))
+}
+
+pub fn decode_checkpoint(bytes: &[u8]) -> Result<(MemoryResources, BTreeMap<Cre, Context>), DecodeError> {
+    let item = cbor::decode(bytes)?;
+    let [state, decls] = fixed(&item, "checkpoint")?;
+    let state = state_from_item(state)?;
+    let mut map = BTreeMap::new();
+    for item in array(decls, "checkpoint decls")? {
+        let [cre, decl] = fixed(item, "checkpoint decl")?;
+        let cre = Identity::from_item(cre)?;
+        if !state.executors.contains_key(&cre) {
+            return Err(DecodeError::Shape("checkpoint: decl of an executor that is not live"));
+        }
+        if map.insert(cre, Context::from_item(decl)?).is_some() {
+            return Err(DecodeError::Shape("checkpoint: duplicate decl"));
+        }
+    }
+    Ok((state, map))
 }
 
 pub fn decode_state(bytes: &[u8]) -> Result<MemoryResources, DecodeError> {
-    let item = cbor::decode(bytes)?;
-    let [executors, channels] = fixed(&item, "state")?;
+    state_from_item(&cbor::decode(bytes)?)
+}
+
+fn state_from_item(item: &Item) -> Result<MemoryResources, DecodeError> {
+    let [executors, channels] = fixed(item, "state")?;
     let mut state = MemoryResources::default();
     for item in array(executors, "state executors")? {
         let [cre, data] = fixed(item, "state executor")?;

@@ -1,6 +1,11 @@
 [workspace]
 resolver = "3"
-members = ["crates/entelia-engine", "crates/entelia-store-sqlite", "crates/entelia-test-oracle"]
+members = [
+    "crates/entelia-engine",
+    "crates/entelia-sqlite-faults",
+    "crates/entelia-store-sqlite",
+    "crates/entelia-test-oracle",
+]
 
 [workspace.package]
 version = "0.1.0"

@@ -18,13 +18,13 @@ use crate::realization::{Position, RealizationError, realize, replay_record, upd
 use crate::resources::{Channel, End, MemoryResources, context, infallible};
 use crate::scheduler::{Candidate, OfferCause, OfferEvent, OfferMeta, Scheduler};
 use crate::store::{
-    ExecutorRow, Exposure, FORMAT, Meta, NewInput, NewOutput, ReadTx, Receipt, RecordRow, RightRow, Store,
-    StoreFault, WriteTx,
+    CheckpointRow, ExecutorRow, Exposure, FORMAT, Meta, NewInput, NewOutput, ReadTx, Receipt, RecordRow,
+    RightRow, Store, StoreFault, WriteTx,
 };
 use crate::value::{ChannelName, Context, Cre, Identity, Record, View};
 use stored::{
-    StoreResources, channel, channel_row, decode, decode_state, decode_steps, encode_state, encode_steps,
-    new_executor, observe,
+    StoreResources, channel, channel_row, decode, decode_checkpoint, decode_state, decode_steps,
+    encode_checkpoint, encode_state, encode_steps, new_executor, observe,
 };
 
 /// The largest value of `next_right` and `next_seq` (engine.md §2): `2^63 − 1`, which every API
@@ -36,11 +36,13 @@ pub struct Engine<S, C, N, P> {
     clock: C,
     notifier: N,
     scheduler: P,
+    config: EngineConfig,
 }
 
 /// What a commit's transaction decided.
 enum Committed {
-    Done(CommitResult),
+    /// Applied; and whether a checkpoint is due (§9).
+    Done(CommitResult, bool),
     /// The right's lease had expired: nothing was written; the right is expired afterwards.
     Expired,
 }
@@ -89,15 +91,26 @@ impl<S: Store, C: Clock, N: Notifier, P: Scheduler> Engine<S, C, N, P> {
             .map_err(EngineError::from)
     }
 
-    /// Opens an initialized store of this format (engine.md §11). Nothing is rebuilt.
+    /// Opens an initialized store of this format (engine.md §11) with the default configuration.
     pub fn open(store: S, clock: C, notifier: N, scheduler: P) -> Result<Self, EngineError> {
+        Self::open_with(store, clock, notifier, scheduler, EngineConfig::default())
+    }
+
+    /// Opens an initialized store of this format (engine.md §11). Nothing is rebuilt.
+    pub fn open_with(
+        store: S,
+        clock: C,
+        notifier: N,
+        scheduler: P,
+        config: EngineConfig,
+    ) -> Result<Self, EngineError> {
         let meta = store.read(|tx| Ok::<_, EngineError>(tx.meta()?))?;
         match meta {
             None => Err(EngineError::Corrupt("the store is not initialized".into())),
             Some(meta) if meta.format != FORMAT => {
                 Err(EngineError::Corrupt(format!("store format {}; this Engine reads {FORMAT}", meta.format)))
             }
-            Some(_) => Ok(Self { store, clock, notifier, scheduler }),
+            Some(_) => Ok(Self { store, clock, notifier, scheduler, config }),
         }
     }
 
@@ -215,12 +228,16 @@ impl<S: Store, C: Clock, N: Notifier, P: Scheduler> Engine<S, C, N, P> {
                 tx.put_receipt(&receipt)?;
                 meta.journal_length = index;
                 tx.put_meta(&meta)?;
-                return Ok(Committed::Done(CommitResult {
-                    record: index,
-                    generation,
-                    next: Some((r.n + 1, view)),
-                    inputs_ignored: r.inputs.clone(),
-                }));
+                let due = self.checkpoint_due(tx, index)?;
+                return Ok(Committed::Done(
+                    CommitResult {
+                        record: index,
+                        generation,
+                        next: Some((r.n + 1, view)),
+                        inputs_ignored: r.inputs.clone(),
+                    },
+                    due,
+                ));
             }
 
             let local = check(&view, r.n, &r.steps).map_err(EngineError::IllegalStep)?;
@@ -303,11 +320,17 @@ impl<S: Store, C: Clock, N: Notifier, P: Scheduler> Engine<S, C, N, P> {
                 }
             }
             tx.put_meta(&meta)?;
-            Ok(Committed::Done(CommitResult { record: index, generation, next, inputs_ignored }))
+            let due = self.checkpoint_due(tx, index)?;
+            Ok(Committed::Done(CommitResult { record: index, generation, next, inputs_ignored }, due))
         })?;
         match committed {
-            Committed::Done(result) => {
+            Committed::Done(result, due) => {
                 self.notifier.notify(Notice::Offerable);
+                if due {
+                    // Derived data in its own transaction (§9): the commit is applied whatever
+                    // happens here, and a checkpoint that fails is due again after the next commit.
+                    let _ = self.checkpoint();
+                }
                 Ok(result)
             }
             Committed::Expired => {
@@ -677,13 +700,78 @@ impl<S: Store, C: Clock, N: Notifier, P: Scheduler> Engine<S, C, N, P> {
         self.read(|tx| Ok(tx.executable_executors()?))
     }
 
+    /// Whether the journal, now `index` records long, has grown by the configured interval since
+    /// the last checkpoint (§9).
+    fn checkpoint_due<T: ReadTx + ?Sized>(&self, tx: &T, index: u64) -> Result<bool, EngineError> {
+        let interval = self.config.checkpoint_interval_records;
+        if interval == 0 {
+            return Ok(false);
+        }
+        let last = tx.checkpoint_at_or_before(index)?.map_or(0, |c| c.index);
+        Ok(index - last >= interval)
+    }
+
+    /// Writes a checkpoint of the materialized state at the current journal length, in its own
+    /// write transaction (§9). Nothing is written at length 0 (`M0` serves) or if one exists there.
+    pub fn checkpoint(&self) -> Result<(), EngineError> {
+        self.write(|tx| {
+            let index = meta(tx)?.journal_length;
+            if index == 0 || tx.checkpoint_at_or_before(index)?.is_some_and(|c| c.index == index) {
+                return Ok(());
+            }
+            let mut state = MemoryResources::default();
+            let mut decls = BTreeMap::new();
+            for row in tx.all_executors()? {
+                state.executors.insert(row.cre, decode(&row.data, "data")?);
+                if let Some(decl) = &row.decl {
+                    decls.insert(row.cre, decode::<Context>(decl, "decl")?);
+                }
+            }
+            for row in tx.all_channels()? {
+                let c = channel(&row)?;
+                state.channels.insert(c.name, c);
+            }
+            tx.put_checkpoint(&CheckpointRow { index, state: encode_checkpoint(&state, &decls) })?;
+            Ok(())
+        })
+    }
+
     /// Replays the journal from `M0` and compares the result, `decl` and `executable` with the
-    /// materialized state (§11); also the physical invariants every transition keeps.
+    /// materialized state (§11), and every retained checkpoint with the replay at its index (§9);
+    /// also the physical invariants every transition keeps.
     pub fn verify(&self) -> Result<(), EngineError> {
         self.read(|tx| {
             let meta = meta(tx)?;
-            let (state, decls) = rebuild(tx, &meta, meta.journal_length)?;
             let failed = |what: String| Err(EngineError::VerifyFailed(what));
+            // Checkpoints: none beyond the journal, and each equal to the replay at its index.
+            let mut checkpoints = BTreeMap::new();
+            let mut below = u64::MAX;
+            while let Some(c) = tx.checkpoint_at_or_before(below)? {
+                if c.index > meta.journal_length || c.index == 0 {
+                    return failed(format!(
+                        "a checkpoint at {} of a journal of {}",
+                        c.index, meta.journal_length
+                    ));
+                }
+                below = c.index - 1;
+                checkpoints.insert(c.index, c.state);
+            }
+            let mut mismatch = None;
+            let (state, decls) =
+                replay_from_m0(tx, &meta, meta.journal_length, &mut |index, state, decls| {
+                    if let Some(bytes) = checkpoints.get(&index) {
+                        let declared: BTreeMap<Cre, Context> =
+                            decls.iter().filter_map(|(c, d)| d.clone().map(|d| (*c, d))).collect();
+                        if mismatch.is_none()
+                            && decode_checkpoint(bytes).ok() != Some((state.clone(), declared))
+                        {
+                            mismatch = Some(index);
+                        }
+                    }
+                })?;
+            if let Some(index) = mismatch {
+                return failed(format!("the checkpoint at {index} differs from the replay"));
+            }
             let rows = tx.all_executors()?;
             let materialized: BTreeMap<Cre, _> = rows
                 .iter()
@@ -867,11 +955,41 @@ fn executable_by_definition(state: &MemoryResources, cre: &Cre, decl: Option<&Co
 /// that record is empty, none otherwise (none without a record) (§3.6 step 2, §6).
 type Rebuilt = (MemoryResources, BTreeMap<Cre, Option<Context>>);
 
+/// Sees the state and the declared contexts after each replayed record.
+type AtRecord<'a> = dyn FnMut(u64, &MemoryResources, &BTreeMap<Cre, Option<Context>>) + 'a;
+
 fn rebuild<T: ReadTx + ?Sized>(tx: &T, meta: &Meta, prefix: u64) -> Result<Rebuilt, EngineError> {
-    let mut state = decode_state(&meta.m0)?;
-    let mut decls: BTreeMap<Cre, Option<Context>> = BTreeMap::new();
-    let rows = if prefix == 0 { Vec::new() } else { tx.records(1, prefix)? };
-    if rows.len() as u64 != prefix {
+    // From the latest checkpoint at or before the prefix (§9), or from M0.
+    let Some(c) = tx.checkpoint_at_or_before(prefix)? else {
+        return replay_from_m0(tx, meta, prefix, &mut |_, _, _| {});
+    };
+    let (state, decls) = decode_checkpoint(&c.state)
+        .map_err(|e| EngineError::Corrupt(format!("checkpoint {} does not decode: {e:?}", c.index)))?;
+    let decls = decls.into_iter().map(|(cre, decl)| (cre, Some(decl))).collect();
+    replay(tx, (state, decls), c.index, prefix, &mut |_, _, _| {})
+}
+
+/// `Replay(M0, J≤prefix)` with each executor's last record's `decl`; `at` sees the state after
+/// every record.
+fn replay_from_m0<T: ReadTx + ?Sized>(
+    tx: &T,
+    meta: &Meta,
+    prefix: u64,
+    at: &mut AtRecord<'_>,
+) -> Result<Rebuilt, EngineError> {
+    replay(tx, (decode_state(&meta.m0)?, BTreeMap::new()), 0, prefix, at)
+}
+
+/// Applies records `from + 1 … prefix` to a state at `from`.
+fn replay<T: ReadTx + ?Sized>(
+    tx: &T,
+    (mut state, mut decls): Rebuilt,
+    from: u64,
+    prefix: u64,
+    at: &mut AtRecord<'_>,
+) -> Result<Rebuilt, EngineError> {
+    let rows = if prefix == from { Vec::new() } else { tx.records(from + 1, prefix)? };
+    if rows.len() as u64 != prefix - from {
         return Err(corrupt("the journal has gaps"));
     }
     for row in &rows {
@@ -879,8 +997,9 @@ fn rebuild<T: ReadTx + ?Sized>(tx: &T, meta: &Meta, prefix: u64) -> Result<Rebui
         replay_record(&mut state, &record, row.index)
             .map_err(|e| EngineError::Corrupt(format!("record {} does not replay: {e:?}", row.index)))?;
         decls.insert(record.actor, record.decl.clone());
+        decls.retain(|cre, _| state.executors.contains_key(cre));
+        at(row.index, &state, &decls);
     }
-    decls.retain(|cre, _| state.executors.contains_key(cre));
     Ok((state, decls))
 }
 

@@ -209,8 +209,8 @@ Besides the conformance suite (contract §4):
 
 | ID | Test |
 |---|---|
-| SQ-1 | Kill the process (`SIGKILL`) at random points of a stream of transitions, reopen, run `verify`: every transition acknowledged before the kill is present, and nothing partial is |
-| SQ-2 | Fault injection with a SQLite VFS wrapper that fails a chosen `write`, `sync` or `truncate` call: the transaction is rolled back or `Indeterminate`; after an `Indeterminate`, the next transaction (a read included) sees the commit absent, and so does a reopen after a simulated crash; after reopen the store is a committed state |
+| SQ-1 | Kill the process (`SIGKILL`) at random points of a stream of transitions, reopen, run `verify`: every transition acknowledged before the kill is present, and nothing partial is. Implemented in `tests/crash.rs`, with kills inside every write transaction and after every commit as well |
+| SQ-2 | Fault injection with a SQLite VFS wrapper that fails a chosen `write`, `sync` or `truncate` call: the transaction is rolled back or `Indeterminate`; after an `Indeterminate`, the next transaction (a read included) sees the commit absent, and so does a reopen after a simulated crash; after reopen the store is a committed state. Implemented in `crates/entelia-sqlite-faults` (test only; the one crate allowed `unsafe`): every `write` and `sync` call of an Engine commit fails in turn; the simulated crash is a copy of the database and WAL files taken while the store is open. In WAL mode a commit writes only at `COMMIT`, so these faults are indeterminate; `truncate` is not reached by a commit |
 | SQ-3 | Opening a database with another `user_version` or `format` fails without changing it |
 | SQ-4 | Concurrent readers during writes see only committed snapshots (WAL) |
 | SQ-5 | Backup taken under load restores to a store that passes `verify` |

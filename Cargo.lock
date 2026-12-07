@@ -54,6 +54,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "entelia-sqlite-faults"
+version = "0.1.0"
+dependencies = [
+ "entelia-engine",
+ "entelia-store-sqlite",
+ "rusqlite",
+ "tempfile",
+]
+
+[[package]]
 name = "entelia-store-sqlite"
 version = "0.1.0"
 dependencies = [

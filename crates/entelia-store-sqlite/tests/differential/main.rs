@@ -23,7 +23,8 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use entelia_engine::clock::ManualClock;
 use entelia_engine::engine::{
-    AcquireRequest, CommitRequest, Engine, EngineError, InitialChannel, InitialConfig, ReleaseRequest,
+    AcquireRequest, CommitRequest, Engine, EngineConfig, EngineError, InitialChannel, InitialConfig,
+    ReleaseRequest,
 };
 use entelia_engine::legality::check;
 use entelia_engine::notify::RecordingNotifier;
@@ -327,9 +328,15 @@ macro_rules! ensure {
 }
 
 impl<'a, S: Store> Run<'a, S> {
-    fn new(store: S, m0: InitialConfig, clock: &'a ManualClock, notifier: &'a RecordingNotifier) -> Self {
+    fn new(
+        store: S,
+        m0: InitialConfig,
+        clock: &'a ManualClock,
+        notifier: &'a RecordingNotifier,
+        config: EngineConfig,
+    ) -> Self {
         Engine::<S, &ManualClock, &RecordingNotifier, Fifo>::init(&store, &Fifo, &clock, &m0).unwrap();
-        let engine = Engine::open(store, clock, notifier, Fifo).unwrap();
+        let engine = Engine::open_with(store, clock, notifier, Fifo, config).unwrap();
         let oracle = Oracle::new(&json::m0(&m0));
         let snapshot = json::snapshot(&engine.snapshot().unwrap());
         Run {
@@ -1030,8 +1037,17 @@ impl<'a, S: Store> Run<'a, S> {
 }
 
 fn history<S: Store>(store: S, m0: InitialConfig, acts: &[Act]) -> Result<(), TestCaseError> {
+    history_with(store, m0, acts, EngineConfig::default())
+}
+
+fn history_with<S: Store>(
+    store: S,
+    m0: InitialConfig,
+    acts: &[Act],
+    config: EngineConfig,
+) -> Result<(), TestCaseError> {
     let (clock, notifier) = (ManualClock::new(0), RecordingNotifier::default());
-    let mut run = Run::new(store, m0, &clock, &notifier);
+    let mut run = Run::new(store, m0, &clock, &notifier, config);
     run.compare(&run.snapshot.clone())?;
     for (i, act) in acts.iter().enumerate() {
         run.step(act).map_err(|e| TestCaseError::fail(format!("transition {} ({act:?}): {e}", i + 1)))?;
@@ -1049,8 +1065,12 @@ fn strategy() -> impl Strategy<Value = (InitialConfig, Vec<Act>)> {
 }
 
 fn run_all(name: &str, each: impl Fn(InitialConfig, Vec<Act>) -> Result<(), TestCaseError>) {
+    run_cases(name, setting("ENTELIA_DIFF_CASES", 12), each)
+}
+
+fn run_cases(name: &str, cases: u32, each: impl Fn(InitialConfig, Vec<Act>) -> Result<(), TestCaseError>) {
     let config = Config {
-        cases: setting("ENTELIA_DIFF_CASES", 12),
+        cases,
         // A failing history, shrunk, is saved here and replayed first by later runs.
         failure_persistence: Some(Box::new(FileFailurePersistence::Direct(concat!(
             env!("CARGO_MANIFEST_DIR"),
@@ -1090,4 +1110,17 @@ fn engine_agrees_with_the_oracle_on_a_file() {
 #[test]
 fn engine_agrees_with_the_oracle_when_transactions_run_twice() {
     run_all("twice", |m0, acts| history(twice::Twice(SqliteStore::memory().unwrap()), m0, &acts));
+}
+
+/// Checkpoints after every record and after every third (engine.md §9): restores start from a
+/// checkpoint at, or below, their prefix; `verify` compares every checkpoint with the replay.
+#[test]
+fn engine_agrees_with_the_oracle_with_checkpoints() {
+    for interval in [1, 3] {
+        let config = EngineConfig { checkpoint_interval_records: interval };
+        let cases = setting("ENTELIA_DIFF_CASES", 12).div_ceil(2);
+        run_cases(&format!("checkpoints every {interval}"), cases, |m0, acts| {
+            history_with(SqliteStore::memory().unwrap(), m0, &acts, config)
+        });
+    }
 }
