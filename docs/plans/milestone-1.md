@@ -152,7 +152,7 @@ commit. Compatibility of legacy dependents with the archived Engine is not part 
 
 ### Phase 7 — Python SDK
 
-- **Gate before implementation:** a review of `spec/sdk.md` against Core C9.2–C9.4 (the
+- **Gate before implementation (done, see the status file):** a review of `spec/sdk.md` against Core C9.2–C9.4 (the
   StandardProgram Lean definitions as review material, `v0.1.0` normative), and of
   `spec/verification.md` §8 against C9's guarantees P-1–P-7. The Standard Program Model is a
   first-class programming model, not only a translation: program state and its codec, control

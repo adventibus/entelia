@@ -40,7 +40,10 @@ Phases 5–8 (durable runtime, server and API, SDK, system verification) follow 
 - **In Milestone 1:** the complete C9 Standard Program Model in the SDK, and Core composition
   semantics realized by test-only witnesses (criteria 13–15, Phase 8).
 - **Gate before Phase 7:** review of `sdk.md` and `verification.md` §8 against C9.2–C9.4 and
-  P-1–P-7 (items in `milestone-1.md` Phase 7).
+  P-1–P-7 (items in `milestone-1.md` Phase 7). **Done (PR #8, independently reviewed).** Note for
+  the formal maintainers, no change requested: C9.2's prose and P-5 speak of "a message
+  occurrence", while Lean `Ev.chan (p) (m : C)` allows a payload; the SDK defaults to one
+  occurrence per event and allows batches as a schedule option inside `B_τ[P]`.
 - **Gate before Phase 8:** `spec/core-realization.md` completed (witnesses, scenarios, Core runs,
   traceability matrix).
 - **Stop at the Milestone 1 completion gate;** no automatic continuation into Core or SEL program
