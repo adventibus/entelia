@@ -41,3 +41,6 @@ jobs:
       - name: Reference Workers (examples/python)
         working-directory: examples/python
         run: ../../sdk/python/.venv/bin/pytest -q
+      - name: Core semantic realization (tests/system, core-realization.md)
+        working-directory: tests/system
+        run: ../../sdk/python/.venv/bin/pytest -q
