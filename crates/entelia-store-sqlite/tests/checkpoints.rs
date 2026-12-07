@@ -8,9 +8,12 @@ use entelia_engine::engine::{
 };
 use entelia_engine::notify::RecordingNotifier;
 use entelia_engine::scheduler::Fifo;
-use entelia_engine::store::{CheckpointRow, ReadTx, Store, WriteTx};
+use entelia_engine::store::{CheckpointRow, ReadTx, Store, StoreFault, TxError, WriteTx};
 use entelia_engine::{ChannelName, Endpoint, Identity, LocalStep, Payload, Sign};
-use entelia_store_sqlite::SqliteStore;
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use entelia_store_sqlite::{SqliteStore, SqliteTx};
 
 type TestEngine<'a> = Engine<SqliteStore, &'a ManualClock, &'a RecordingNotifier, Fifo>;
 
@@ -140,8 +143,8 @@ fn restore_to_every_position_with_and_without_checkpoints() {
     }
 }
 
-/// A checkpoint that differs from the replay is found by `verify`, and a restore starts from it
-/// (so the check is what guards it).
+/// A checkpoint that differs from the replay is found by `verify`; a restore starts from it, so
+/// the check is what guards it.
 #[test]
 fn a_wrong_checkpoint_is_found_and_is_what_restore_uses() {
     let (clock, notifier) = (ManualClock::new(0), RecordingNotifier::default());
@@ -155,9 +158,69 @@ fn a_wrong_checkpoint_is_found_and_is_what_restore_uses() {
         .write(|tx| tx.put_checkpoint(&CheckpointRow { index: 8, state: at4.state.clone() }))
         .unwrap();
     assert!(matches!(engine.verify(), Err(EngineError::VerifyFailed(m)) if m.contains("checkpoint at 8")));
-    // Restoring to 8 now gives the state at 4: the materialized state disagrees with the replay.
+
+    // Restoring to 8 starts from the wrong checkpoint and replays nothing: the executors and
+    // channels are those at 4, not those at 8.
+    let reference = |prefix| {
+        let (clock, notifier) = (ManualClock::new(0), RecordingNotifier::default());
+        let other = start(&clock, &notifier, 0);
+        history(&other, 9);
+        other.restore(prefix).unwrap();
+        let s = other.snapshot().unwrap();
+        (s.executors, s.channels)
+    };
     engine.restore(8).unwrap();
-    assert!(matches!(engine.verify(), Err(EngineError::VerifyFailed(_))));
+    let restored = engine.snapshot().unwrap();
+    assert_eq!(restored.journal.len(), 8);
+    let state = (restored.executors, restored.channels);
+    assert_eq!(state, reference(4), "restore used the checkpoint at 8");
+    assert_ne!(state, reference(8));
+    // With the wrong checkpoint removed, `verify` still fails: the materialized state itself is
+    // wrong, not only the checkpoint.
+    engine.store().write(|tx| tx.delete_checkpoints_after(7)).unwrap();
+    assert!(matches!(engine.verify(), Err(EngineError::VerifyFailed(m)) if !m.contains("checkpoint")));
+}
+
+/// A checkpoint whose state is right but whose declared contexts are not is found by `verify`.
+/// Two histories that differ only in which executor made the last, empty, commit have the same
+/// executors and channels and different `decl`s.
+#[test]
+fn a_checkpoint_with_wrong_declarations_is_found() {
+    fn run<'a>(
+        clock: &'a ManualClock,
+        notifier: &'a RecordingNotifier,
+        last: u64,
+    ) -> (TestEngine<'a>, Vec<u8>) {
+        let engine = start(clock, notifier, 0);
+        history(&engine, 3); // records 1–3; the last is not empty
+        let cre = Identity::Gen(last);
+        let a = engine
+            .acquire(&AcquireRequest { worker: "w".into(), executor: Some(cre), lease_ms: None })
+            .unwrap()
+            .unwrap();
+        engine
+            .commit(&CommitRequest {
+                executor: cre,
+                worker: "w".into(),
+                x: a.x,
+                n: 0,
+                steps: vec![],
+                inputs: vec![],
+            })
+            .unwrap();
+        engine.checkpoint().unwrap();
+        let c = engine.store().read(|tx| tx.checkpoint_at_or_before(4)).unwrap().unwrap();
+        assert_eq!(c.index, 4);
+        (engine, c.state)
+    }
+    let (clock, notifier) = (ManualClock::new(0), RecordingNotifier::default());
+    let (engine, _) = run(&clock, &notifier, 0);
+    let (other, theirs) = run(&clock, &notifier, 1);
+    let (a, b) = (engine.snapshot().unwrap(), other.snapshot().unwrap());
+    assert_eq!((&a.executors, &a.channels), (&b.executors, &b.channels), "same state");
+    engine.verify().unwrap();
+    engine.store().write(|tx| tx.put_checkpoint(&CheckpointRow { index: 4, state: theirs.clone() })).unwrap();
+    assert!(matches!(engine.verify(), Err(EngineError::VerifyFailed(m)) if m.contains("checkpoint at 4")));
 }
 
 /// A checkpoint beyond the journal is found by `verify`.
@@ -168,4 +231,119 @@ fn a_checkpoint_beyond_the_journal_is_found() {
     history(&engine, 3);
     engine.store().write(|tx| tx.put_checkpoint(&CheckpointRow { index: 7, state: vec![0x80] })).unwrap();
     assert!(matches!(engine.verify(), Err(EngineError::VerifyFailed(m)) if m.contains("checkpoint at 7")));
+}
+
+/// A Store that fails one chosen write transaction (by its index among all writes) with a chosen
+/// fault, without running it.
+struct Failing {
+    inner: SqliteStore,
+    writes: AtomicU64,
+    plan: Mutex<Option<(u64, TxError<()>)>>,
+}
+
+impl Store for Failing {
+    type Read<'a> = SqliteTx<'a>;
+    type Write<'a> = SqliteTx<'a>;
+
+    fn read<T, E: From<StoreFault>>(
+        &self,
+        f: impl FnMut(&Self::Read<'_>) -> Result<T, E>,
+    ) -> Result<T, TxError<E>> {
+        self.inner.read(f)
+    }
+
+    fn write<T, E: From<StoreFault>>(
+        &self,
+        f: impl FnMut(&mut Self::Write<'_>) -> Result<T, E>,
+    ) -> Result<T, TxError<E>> {
+        let k = self.writes.fetch_add(1, Ordering::SeqCst);
+        let mut plan = self.plan.lock().unwrap();
+        if plan.as_ref().is_some_and(|(at, _)| *at == k) {
+            return match plan.take().unwrap().1 {
+                TxError::Unavailable(m) => Err(TxError::Unavailable(m)),
+                TxError::Indeterminate(m) => Err(TxError::Indeterminate(m)),
+                TxError::Corrupt(m) => Err(TxError::Corrupt(m)),
+                TxError::Aborted(()) => unreachable!(),
+            };
+        }
+        drop(plan);
+        self.inner.write(f)
+    }
+}
+
+/// A checkpoint that fails for want of the store does not fail the commit that made it due; the
+/// failure is counted, and the checkpoint is written after a later commit. A `Corrupt` failure is
+/// reported with the record the commit applied (`Corrupt` stops the Engine, store.md §3), and the
+/// commit stays applied.
+#[test]
+fn a_failed_checkpoint_is_counted_and_corrupt_is_reported() {
+    let clock = ManualClock::new(0);
+    let notifier = RecordingNotifier::default();
+    let inner = SqliteStore::memory().unwrap();
+    TestEngine::init(&inner, &Fifo, &&clock, &m0()).unwrap();
+    let store = Failing { inner, writes: AtomicU64::new(0), plan: Mutex::new(None) };
+    let config = EngineConfig { checkpoint_interval_records: 1 };
+    let engine = Engine::open_with(store, &clock, &notifier, Fifo, config).unwrap();
+    let e = |sign| Endpoint::new(ChannelName::Init(0), sign);
+    // A commit by gen:0, with `fault` injected into the transaction after the commit's: the
+    // checkpoint it makes due.
+    let commit = |fault: Option<TxError<()>>| {
+        let cre = Identity::Gen(0);
+        let a = engine
+            .acquire(&AcquireRequest { worker: "w".into(), executor: Some(cre), lease_ms: None })
+            .unwrap()
+            .unwrap();
+        let v = p(&["m"]);
+        let d = a.view.data.clone();
+        let steps = vec![
+            LocalStep::Comp { data: d.checked_add(&v).unwrap() },
+            LocalStep::Write { p: e(Sign::Plus), d0: d, v },
+        ];
+        let next = engine.store().writes.load(Ordering::SeqCst);
+        *engine.store().plan.lock().unwrap() = fault.map(|f| (next + 1, f));
+        let result = engine.commit(&CommitRequest {
+            executor: cre,
+            worker: "w".into(),
+            x: a.x,
+            n: 0,
+            steps,
+            inputs: vec![],
+        });
+        assert!(engine.store().plan.lock().unwrap().is_none(), "the fault was injected");
+        engine
+            .release(&ReleaseRequest { executor: cre, worker: "w".into(), x: a.x, retry_after_ms: None })
+            .unwrap();
+        result
+    };
+
+    commit(None).unwrap();
+    assert_eq!(checkpoints(&engine), [1]);
+    let r = commit(Some(TxError::Unavailable("injected".into()))).unwrap();
+    assert_eq!((r.record, engine.checkpoint_failures()), (2, 1));
+    let r = commit(Some(TxError::Indeterminate("injected".into()))).unwrap();
+    assert_eq!((r.record, engine.checkpoint_failures()), (3, 2));
+    assert_eq!(checkpoints(&engine), [1]);
+    commit(None).unwrap();
+    assert_eq!(checkpoints(&engine), [1, 4], "written again after a later commit");
+    assert_eq!(engine.checkpoint_failures(), 0);
+    match commit(Some(TxError::Corrupt("injected".into()))) {
+        Err(EngineError::Corrupt(m)) => assert!(m.contains("record 5 applied"), "{m}"),
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(engine.snapshot().unwrap().journal.len(), 5, "the commit stays applied");
+    engine.verify().unwrap();
+}
+
+fn checkpoints<S: Store>(engine: &Engine<S, &ManualClock, &RecordingNotifier, Fifo>) -> Vec<u64> {
+    let mut found = Vec::new();
+    let mut below = u64::MAX;
+    while let Some(c) = engine.store().read(|tx| tx.checkpoint_at_or_before(below)).unwrap() {
+        found.push(c.index);
+        if c.index == 0 {
+            break;
+        }
+        below = c.index - 1;
+    }
+    found.reverse();
+    found
 }

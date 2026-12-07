@@ -37,6 +37,8 @@ pub struct Engine<S, C, N, P> {
     notifier: N,
     scheduler: P,
     config: EngineConfig,
+    /// Checkpoints that failed since the last one written (§9), for operations to observe.
+    checkpoint_failures: std::sync::atomic::AtomicU64,
 }
 
 /// What a commit's transaction decided.
@@ -110,7 +112,14 @@ impl<S: Store, C: Clock, N: Notifier, P: Scheduler> Engine<S, C, N, P> {
             Some(meta) if meta.format != FORMAT => {
                 Err(EngineError::Corrupt(format!("store format {}; this Engine reads {FORMAT}", meta.format)))
             }
-            Some(_) => Ok(Self { store, clock, notifier, scheduler, config }),
+            Some(_) => Ok(Self {
+                store,
+                clock,
+                notifier,
+                scheduler,
+                config,
+                checkpoint_failures: std::sync::atomic::AtomicU64::new(0),
+            }),
         }
     }
 
@@ -328,8 +337,19 @@ impl<S: Store, C: Clock, N: Notifier, P: Scheduler> Engine<S, C, N, P> {
                 self.notifier.notify(Notice::Offerable);
                 if due {
                     // Derived data in its own transaction (§9): the commit is applied whatever
-                    // happens here, and a checkpoint that fails is due again after the next commit.
-                    let _ = self.checkpoint();
+                    // happens here. A checkpoint that fails for want of the store is due again
+                    // after the next commit and is counted; `Corrupt` stops the Engine (store.md
+                    // §3), so it is reported, with the commit's record.
+                    match self.checkpoint() {
+                        Ok(()) => {}
+                        Err(EngineError::StoreUnavailable(_) | EngineError::OutcomeUnknown(_)) => {}
+                        Err(e) => {
+                            return Err(EngineError::Corrupt(format!(
+                                "record {} applied; its checkpoint failed: {e:?}",
+                                result.record
+                            )));
+                        }
+                    }
                 }
                 Ok(result)
             }
@@ -714,6 +734,24 @@ impl<S: Store, C: Clock, N: Notifier, P: Scheduler> Engine<S, C, N, P> {
     /// Writes a checkpoint of the materialized state at the current journal length, in its own
     /// write transaction (§9). Nothing is written at length 0 (`M0` serves) or if one exists there.
     pub fn checkpoint(&self) -> Result<(), EngineError> {
+        use std::sync::atomic::Ordering;
+        let written = self.write_checkpoint();
+        match &written {
+            Ok(()) => self.checkpoint_failures.store(0, Ordering::Relaxed),
+            Err(_) => {
+                self.checkpoint_failures.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        written
+    }
+
+    /// Checkpoints that failed since the last one written; nonzero means each commit that makes
+    /// one due pays for another attempt (§9).
+    pub fn checkpoint_failures(&self) -> u64 {
+        self.checkpoint_failures.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    fn write_checkpoint(&self) -> Result<(), EngineError> {
         self.write(|tx| {
             let index = meta(tx)?.journal_length;
             if index == 0 || tx.checkpoint_at_or_before(index)?.is_some_and(|c| c.index == index) {
@@ -996,8 +1034,13 @@ fn replay<T: ReadTx + ?Sized>(
         let record = record(row)?;
         replay_record(&mut state, &record, row.index)
             .map_err(|e| EngineError::Corrupt(format!("record {} does not replay: {e:?}", row.index)))?;
-        decls.insert(record.actor, record.decl.clone());
-        decls.retain(|cre, _| state.executors.contains_key(cre));
+        // `decl` is kept for live executors only: the actor's is replaced, or removed when the
+        // record ended it (an executor ends only by its own record).
+        if state.executors.contains_key(&record.actor) {
+            decls.insert(record.actor, record.decl.clone());
+        } else {
+            decls.remove(&record.actor);
+        }
         at(row.index, &state, &decls);
     }
     Ok((state, decls))

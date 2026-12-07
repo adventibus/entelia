@@ -7,14 +7,17 @@ rust-version.workspace = true
 repository.workspace = true
 publish = false
 
+[dependencies]
+libc = "0.2"
+rusqlite = { version = "0.43", features = ["bundled"] }
+
 [dev-dependencies]
 entelia-engine = { path = "../entelia-engine" }
 entelia-store-sqlite = { path = "../entelia-store-sqlite" }
-rusqlite = { version = "0.43", features = ["bundled"] }
 tempfile = "3"
 
 # The workspace forbids `unsafe`. This test-only crate is the one exception: a SQLite VFS wrapper
-# is FFI. It ships nothing; its library is empty.
+# is FFI. It ships nothing: its library is the wrapper, used by its own tests only.
 [lints.rust]
 unsafe_code = "allow"
 

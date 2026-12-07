@@ -549,9 +549,12 @@ are retained. Since a restore keeps the prefix it restores to, a checkpoint at `
 current journal length (none at length 0, where `M0` serves, and none where one exists). The
 Engine calls it after a commit when `|J|` has grown by `checkpoint_interval_records`
 (`EngineConfig`, §16) records since the last checkpoint at or before it; `0` means never, and
-restore and `verify` replay from `M0`. The commit is acknowledged whatever happens to the
-checkpoint: a checkpoint that fails is due again after the next commit. [Implemented in Phase 5,
-increment 8.]
+restore and `verify` replay from `M0`. The commit is applied whatever happens to the checkpoint.
+A checkpoint that fails for want of the store (`store_unavailable`, `outcome_unknown`) is due
+again after the next commit; `checkpoint_failures()` counts the failures since the last checkpoint
+written, so operations can see a store that keeps refusing them. Any other failure (`Corrupt`)
+stops the Engine ([`store.md`](store.md) §3): the commit returns `Corrupt` naming the record it
+applied. [Implemented in Phase 5, increment 8.]
 
 Restore starts from `checkpoint_at_or_before(i)` (§3.6). `verify` always replays from `M0` and
 compares every retained checkpoint with the replay at its index; a checkpoint beyond the journal
@@ -596,8 +599,8 @@ declared context of each live executor that has one, in identity order (§1.3).
   learned of is found with `rights_of(worker)`, once its other acquires have returned, and released
   (or, if leased, expires); an indeterminate release or heartbeat is simply repeated (both
   are safe to repeat: a second release is `stale_right`).
-- **`verify()`** replays the journal from `M0` (or the latest checkpoint) and compares the result,
-  `decl` and `executable` with the materialized state. Used by tests and by the server command
+- **`verify()`** replays the journal from `M0` (never from a checkpoint: it checks them, §9) and
+  compares the result, `decl` and `executable` with the materialized state. Used by tests and by the server command
   `entelia-server verify`.
 
 ---
