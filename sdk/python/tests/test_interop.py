@@ -26,6 +26,7 @@ from .standard_programs import Idle, Relay, m0
 from .test_program import FAST, states, until
 
 VECTORS = json.loads((REPO / "tests" / "vectors" / "encoding" / "cbor.json").read_text())["vectors"]
+INVALID = json.loads((REPO / "tests" / "vectors" / "encoding" / "invalid.json").read_text())["vectors"]
 
 
 def from_vector(v):
@@ -43,6 +44,21 @@ def test_the_hand_written_cbor_meets_the_vectors(vector):
     value, cbor = from_vector(vector["value"]), bytes.fromhex(vector["cbor"])
     assert raw.cbor(value) == cbor
     assert raw.uncbor(cbor) == value
+
+
+@pytest.mark.parametrize("vector", INVALID, ids=[v["name"] for v in INVALID])
+def test_the_hand_written_cbor_rejects_the_invalid_vectors(vector):
+    with pytest.raises((ValueError, KeyError, IndexError, UnicodeDecodeError)):
+        raw.uncbor(bytes.fromhex(vector["cbor"]))
+
+
+def test_the_hand_written_cbor_refuses_values_outside_the_data_model():
+    deep: list = []
+    for _ in range(raw.MAX_DEPTH):
+        deep = [deep]
+    for value in ({1: "int key"}, {b"k": "bytes key"}, deep, 1.5):
+        with pytest.raises(ValueError):
+            raw.cbor(value)
 
 
 def observer(server):
@@ -86,13 +102,23 @@ def test_counter_and_ping_pong_with_an_sdk_worker_alongside(start_server):
     t = sdk.start()
     api_only = interop(server)
     done = lambda: not admin.executable() and not admin.rights()
-    api = threading.Thread(target=api_only.run, args=(done,), daemon=True)
+    failures: list[BaseException] = []
+
+    def run_api_only() -> None:
+        try:
+            api_only.run(done)
+        except BaseException as e:  # noqa: BLE001 — re-raised in the test's thread below
+            failures.append(e)
+
+    api = threading.Thread(target=run_api_only, daemon=True)
     api.start()
-    until(done, 60, "all programs rest")
+    until(lambda: done() or failures, 60, "all programs rest")
     sdk.stop()
     t.join(15)
     api.join(15)
     assert not t.is_alive() and not api.is_alive()
+    if failures:
+        raise failures[0]
     s = {e: v[1] for e, v in states(admin).items()}
     assert [s[f"gen:{k}"]["count"] for k in range(3)] == [20, 20, 20]
     assert (s["gen:3"]["count"], s["gen:4"]["count"]) == (9, 10)
@@ -132,8 +158,8 @@ def test_a_standard_program_translated_by_hand(start_server):
     assert got2() == ["a|x"]
     assert [Payload.from_json(c["plus"]["h"]) for c in admin.channels() if c["name"] == {"init": 1}] == [Payload.of("late")]
     # The same view through the SDK's translation gives the same steps.
-    acquire = next(json.loads(line)["acquire"] for line in server.transcript.path.read_text().splitlines()
-                   if line.startswith('{"acquire"') and '"gen:0"' in line)
+    acquire = next(a for a in (json.loads(line).get("acquire") for line in server.transcript.path.read_text().splitlines())
+                   if a and a["executor"] == "gen:0")
     sdk = translate(Relay(), View.from_json(acquire["view"]), acquire["right"], 0,
                     [(x_id, b"v:x"), (junk, b"junk")])
     assert [s.to_json() for s in sdk.steps] == [step_from_json(s).to_json() for s in first["steps"]]
@@ -155,3 +181,28 @@ def test_a_standard_program_translated_by_hand(start_server):
     assert states(admin)["gen:0"][1]["got"] == ["a", "x", "late", "y", "z"]
     assert ext.status("r", z)["status"] == "committed"
     assert got2() == ["a|x", "y", "late", "z"]
+    # gen:0 stays eligible (exposed, the junk input pending): an activation that commits nothing
+    # releases with the hint; one that committed releases without (worker.md §4.6).
+    api_only.run(lambda: any(not r["committed"] for r in api_only.releases))
+    assert all(r.get("retry_after_ms") == (None if r["committed"] else api_only.idle_retry_ms)
+               for r in api_only.releases), api_only.releases
+    # Every API-only Relay commit equals the SDK's translation of its pre-commit view.
+    bodies = {x_id: b"v:x", junk: b"junk", y: b"v:y", z: b"v:z"}
+    events = [json.loads(line) for line in server.transcript.path.read_text().splitlines()]
+    views = {}  # (executor, right, n) -> the view that commit n is made on
+    for e in events:
+        if "acquire" in e:
+            a = e["acquire"]
+            views[(a["executor"], a["right"], 0)] = a["view"]
+        elif "commit" in e and e["commit"]["view"] is not None:
+            c = e["commit"]
+            views[(c["executor"], c["right"], c["n"] + 1)] = c["view"]
+    mine = [e["commit"] for e in events if "commit" in e and e["commit"]["worker"] == "api-only"
+            and e["commit"]["executor"] in ("gen:0", "gen:2")]
+    assert len(mine) >= 4
+    for c in mine:
+        pending = [(i, bodies[i]) for i in (*c["inputs"], junk) if i in bodies]
+        sdk = translate(Relay(), View.from_json(views[(c["executor"], c["right"], c["n"])]), c["right"], c["n"],
+                        pending)
+        assert [s.to_json() for s in sdk.steps] == [step_from_json(s).to_json() for s in c["steps"]], c
+        assert sdk.inputs == c["inputs"]

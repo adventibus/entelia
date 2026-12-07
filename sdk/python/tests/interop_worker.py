@@ -33,7 +33,10 @@ def _head(major: int, n: int) -> bytes:
     raise ValueError("integer out of range")
 
 
-def cbor(v) -> bytes:
+MAX_DEPTH = 100  # arrays and maps nested at most this deep (architecture.md §3.7)
+
+
+def cbor(v, depth: int = 0) -> bytes:
     if v is None:
         return b"\xf6"
     if v is True:
@@ -47,17 +50,23 @@ def cbor(v) -> bytes:
     if isinstance(v, str):
         b = v.encode()
         return _head(3, len(b)) + b
+    if isinstance(v, (list, dict)) and depth >= MAX_DEPTH:
+        raise ValueError("nested too deep")
     if isinstance(v, list):
-        return _head(4, len(v)) + b"".join(cbor(x) for x in v)
+        return _head(4, len(v)) + b"".join(cbor(x, depth + 1) for x in v)
     if isinstance(v, dict):
-        items = sorted((cbor(k), cbor(x)) for k, x in v.items())
+        if not all(isinstance(k, str) for k in v):
+            raise ValueError("map keys must be text")
+        items = sorted((cbor(k), cbor(x, depth + 1)) for k, x in v.items())
         return _head(5, len(items)) + b"".join(k + x for k, x in items)
     raise ValueError(f"not in the data model: {v!r}")
 
 
 def uncbor(b: bytes):
-    def item(i: int):
+    def item(i: int, depth: int = 0):
         major, info = b[i] >> 5, b[i] & 31
+        if major in (4, 5) and depth >= MAX_DEPTH:
+            raise ValueError("nested too deep")
         i += 1
         if major == 7:
             return {20: False, 21: True, 22: None}[info], i
@@ -76,14 +85,16 @@ def uncbor(b: bytes):
         if major == 4:
             out = []
             for _ in range(n):
-                x, i = item(i)
+                x, i = item(i, depth + 1)
                 out.append(x)
             return out, i
         if major == 5:
             out = {}
             for _ in range(n):
-                k, i = item(i)
-                out[k], i = item(i)
+                k, i = item(i, depth + 1)
+                if not isinstance(k, str):
+                    raise ValueError("map keys must be text")
+                out[k], i = item(i, depth + 1)
             return out, i
         raise ValueError("not in the data model")
 
@@ -119,7 +130,7 @@ def state_of(data: list):
         return None
     try:
         v = uncbor(next(iter(c)))
-    except (ValueError, KeyError, IndexError):
+    except (ValueError, KeyError, IndexError, TypeError, UnicodeDecodeError):
         return None
     if not isinstance(v, dict) or set(v) != {"type", "state"}:
         return None
@@ -158,6 +169,8 @@ class InteropWorker:
         self.observe = observe
         self.committed = 0
         self.idle_retry_ms = idle_retry_ms
+        self.releases: list[dict] = []  # every release body sent, with "committed": whether its activation committed
+        self.deadline = float("inf")
 
     def call(self, method: str, path: str, body=None, query=None):
         conn = http.client.HTTPConnection(self.host, self.port, timeout=30)
@@ -178,9 +191,9 @@ class InteropWorker:
     def run(self, until, wait_ms: int = 300, timeout: float = 60.0) -> None:
         """Acquire, run one activation, release; until ``until()`` is true (at most ``timeout``
         seconds: a test that stalls fails instead of hanging)."""
-        deadline = time.monotonic() + timeout
+        self.deadline = time.monotonic() + timeout
         while not until():
-            assert time.monotonic() < deadline, "the interop Worker made no end within its timeout"
+            self.in_time()
             status, a = self.call("POST", "/v1/engine/acquire",
                                   {"worker": self.worker_id, "lease_ms": 30_000, "wait_ms": wait_ms})
             if status == 204:
@@ -189,12 +202,17 @@ class InteropWorker:
             right = {"executor": a["executor"], "worker": self.worker_id, "right": a["right"]}
             self.activation(right, a["n"], a["view"])
 
+    def in_time(self) -> None:
+        """Every loop checks the deadline: a stalled or spinning test fails instead of hanging."""
+        assert time.monotonic() < self.deadline, "the interop Worker made no end within its timeout"
+
     def activation(self, right: dict, n: int, view: dict) -> None:
         decoded = state_of(view["data"])
         program = {"test.counter": self.counter, "test.pingpong": self.pingpong,
                    "sp.relay": self.relay, "sp.idle": self.idle}.get(decoded[0]) if decoded else None
         before = self.committed
         while program is not None:
+            self.in_time()
             step = program(right, view, decoded[1])
             if step is None:  # nothing to commit: release
                 break
@@ -216,7 +234,9 @@ class InteropWorker:
         # An activation that committed nothing waits (or its type is not hosted here): release with
         # a hint, so the scheduler does not offer the executor straight back (worker.md §4.6).
         idle = self.committed == before
-        self.call("POST", "/v1/engine/release", {**right, "retry_after_ms": self.idle_retry_ms} if idle else right)
+        body = {**right, "retry_after_ms": self.idle_retry_ms} if idle else right
+        self.releases.append({**body, "committed": not idle})
+        self.call("POST", "/v1/engine/release", body)
 
     # sp.idle (standard_programs.Idle): declines every event and rests
     def idle(self, right, view, x):
@@ -263,6 +283,7 @@ class InteropWorker:
         steps, taken, declined, k = [], [], set(), 0
         # 2. intake: channel occurrences in canonical endpoint and message order, then inputs
         while True:
+            self.in_time()
             event = None
             for e in endpoints:
                 for m in sorted(counts(e["incoming"])):
