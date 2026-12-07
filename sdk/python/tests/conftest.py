@@ -10,6 +10,7 @@ import re
 import signal
 import socket
 import subprocess
+import threading
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -80,6 +81,7 @@ class OpenApi:
 
 OPENAPI = OpenApi()
 CHECKED: list[int] = [0]
+ORACLE_REPLAYS: list[str] = []
 
 
 NONCONFORMING: list[str] = []  # also failures a Worker thread caught: each test's teardown asserts none
@@ -92,6 +94,71 @@ def conforms(response: httpx.Response) -> None:
         NONCONFORMING.append(str(e))
         raise
     CHECKED[0] += 1
+
+
+# ---- a transcript for the oracle -------------------------------------------------------------------
+
+
+class Transcript:
+    """Records every successful acquire, commit and restore a client sees, as a response hook
+    (also from other processes: ``path`` is a JSON-lines file appended to). ``replay`` puts them in
+    the server's order and replays them on the oracle (``oracle-replay``, verification.md §8a)."""
+
+    def __init__(self, path: Path) -> None:
+        self.path = path
+        self.lock = threading.Lock()
+
+    def __call__(self, response: httpx.Response) -> None:
+        if not response.is_success or response.status_code == 204:
+            return
+        path, request = response.request.url.path, response.request
+        sent = json.loads(request.content) if request.content else {}
+        if path == "/v1/engine/acquire":
+            a = response.json()
+            event = {"acquire": {"executor": a["executor"], "worker": sent["worker"], "right": a["right"],
+                                 "view": a["view"], "observed_at": a["observed_at"]}}
+        elif path == "/v1/engine/commit":
+            c = response.json()
+            event = {"commit": {**{k: sent[k] for k in ("executor", "worker", "right", "n", "steps")},
+                                "inputs": sent.get("inputs", []), "record": c["record"], "generation": c["generation"],
+                                "view": None if c.get("ended") else c["view"]}}
+        elif path == "/v1/admin/restore":
+            event = {"restore": {"prefix": sent["prefix"], "generation": response.json()["generation"]}}
+        else:
+            return
+        with self.lock, open(self.path, "a") as f:
+            f.write(json.dumps(event) + "\n")
+
+    def events(self) -> list[dict[str, Any]]:
+        """The server's order. Restores split the run into phases (the tests restore with no
+        Worker running); within one, rights are issued in acquire order and records in commit
+        order, and an acquire observed at ``j`` comes after record ``j`` and before ``j + 1``."""
+        lines = [json.loads(line) for line in self.path.read_text().splitlines()] if self.path.exists() else []
+        phases: list[list[dict[str, Any]]] = [[]]
+        ordered: list[dict[str, Any]] = []
+        for e in lines:
+            if "restore" in e:
+                phases.append([e])
+            else:
+                phases[-1].append(e)
+        for phase in phases:
+            ordered += [e for e in phase if "restore" in e]
+            acquires = sorted((e for e in phase if "acquire" in e), key=lambda e: e["acquire"]["right"])
+            commits = sorted((e for e in phase if "commit" in e), key=lambda e: e["commit"]["record"])
+            for a in acquires:
+                while commits and commits[0]["commit"]["record"] <= a["acquire"]["observed_at"]:
+                    ordered.append(commits.pop(0))
+                ordered.append(a)
+            ordered += commits
+        return ordered
+
+
+@pytest.fixture(scope="session")
+def oracle_bin() -> Path:
+    if "ENTELIA_ORACLE_BIN" in os.environ:
+        return Path(os.environ["ENTELIA_ORACLE_BIN"])
+    subprocess.run(["cargo", "build", "-q", "-p", "entelia-test-oracle", "--bin", "oracle-replay"], cwd=REPO, check=True)
+    return REPO / "target" / "debug" / "oracle-replay"
 
 
 # ---- the server binary --------------------------------------------------------------------------------
@@ -136,6 +203,12 @@ class Server:
     port: int
     process: subprocess.Popen[bytes] | None = None
     clients: list[Any] = field(default_factory=list)
+    m0: dict[str, Any] = field(default_factory=dict)
+    transcript: Transcript | None = None  # set: every client records, and the oracle replays at the end
+
+    @property
+    def hooks(self) -> list[Any]:
+        return [conforms] + ([self.transcript] if self.transcript else [])
 
     @property
     def url(self) -> str:
@@ -183,31 +256,33 @@ class Server:
         self.start()
 
     def engine(self, **kw: Any) -> EngineClient:
-        c = EngineClient(self.url, self.token("worker.token"), hooks=[conforms], **kw)
+        c = EngineClient(self.url, self.token("worker.token"), hooks=self.hooks, **kw)
         self.clients.append(c)
         return c
 
     def admin(self) -> AdminClient:
-        c = AdminClient(self.url, self.token("admin.token"), hooks=[conforms])
+        c = AdminClient(self.url, self.token("admin.token"), hooks=self.hooks)
         self.clients.append(c)
         return c
 
     def external(self, alias: str) -> ExternalClient:
         """A client for ``alias``, whose token file is written here."""
         (self.dir / "aliases" / alias).write_text(f"{alias}-token")
-        c = ExternalClient(self.url, f"{alias}-token", hooks=[conforms])
+        c = ExternalClient(self.url, f"{alias}-token", hooks=self.hooks)
         self.clients.append(c)
         return c
 
 
 @pytest.fixture
-def start_server(server_bin: Path, tmp_path: Path):
-    """``start_server(m0, **config)``: a new store from ``m0`` and a server over it. Config keys are
-    ``"section.key"`` strings, e.g. ``{"scheduler.idle_offer_interval_ms": 500}``."""
+def start_server(server_bin: Path, oracle_bin: Path, tmp_path: Path):
+    """``start_server(m0, config, oracle=False)``: a new store from ``m0`` and a server over it.
+    Config keys are ``"section.key"`` strings, e.g. ``{"scheduler.idle_offer_interval_ms": 500}``.
+    With ``oracle``, every transition through this server's clients is recorded and replayed on
+    the oracle when the test ends."""
     servers: list[Server] = []
     NONCONFORMING.clear()
 
-    def start(m0: dict[str, Any], config: dict[str, Any] | None = None) -> Server:
+    def start(m0: dict[str, Any], config: dict[str, Any] | None = None, *, oracle: bool = False) -> Server:
         d = tmp_path / f"server{len(servers)}"
         (d / "aliases").mkdir(parents=True)
         port = free_port()
@@ -227,7 +302,7 @@ def start_server(server_bin: Path, tmp_path: Path):
         (d / "m0.json").write_text(json.dumps(m0))
         subprocess.run([str(server_bin), "init", "--initial", "m0.json", "--config", "server.toml"],
                        cwd=d, check=True, capture_output=True)
-        server = Server(server_bin, d, port)
+        server = Server(server_bin, d, port, m0=m0, transcript=Transcript(d / "transcript.jsonl") if oracle else None)
         servers.append(server)
         server.start()
         return server
@@ -235,6 +310,15 @@ def start_server(server_bin: Path, tmp_path: Path):
     yield start
     failures = []
     for server in servers:
+        if server.transcript is not None and server.process is not None:
+            snapshot = server.admin().snapshot()
+            replay = subprocess.run([str(oracle_bin)], input=json.dumps(
+                {"m0": server.m0, "events": server.transcript.events(), "snapshot": snapshot}),
+                capture_output=True, text=True, check=False)
+            if replay.returncode != 0:
+                failures.append(f"{server.dir.name}: oracle: {replay.stderr[-4000:]}")
+            else:
+                ORACLE_REPLAYS.append(replay.stdout.strip())
         for c in server.clients:
             c.close()
         try:
@@ -249,3 +333,9 @@ def start_server(server_bin: Path, tmp_path: Path):
             failures.append(f"{server.dir.name}: verify: {out.stderr}")
     failures += [f"not as the API document says: {e}" for e in NONCONFORMING]
     assert not failures, failures
+
+
+def pytest_terminal_summary(terminalreporter) -> None:
+    if ORACLE_REPLAYS:
+        events = sum(int(line.split()[0]) for line in ORACLE_REPLAYS)
+        terminalreporter.write_line(f"oracle: {len(ORACLE_REPLAYS)} runs replayed, {events} events agree")
