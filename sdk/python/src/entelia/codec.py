@@ -1,7 +1,7 @@
 """Deterministic encoding of program data (sdk.md §2, architecture.md §3.7).
 
 The data model: ``None``, ``bool``, integers from −2^64 to 2^64 − 1, ``bytes``, ``str``, lists, and
-dicts with text keys. Encoding is deterministic CBOR (RFC 8949 §4.2.1, ``cbor2`` canonical).
+dicts with text keys, nested at most ``MAX_DEPTH`` containers deep. Encoding is deterministic CBOR (RFC 8949 §4.2.1, ``cbor2`` canonical).
 Decoding is strict: it accepts exactly the bytes ``encode`` produces, so equal values have equal
 bytes and equal bytes mean equal values. The vectors in ``tests/vectors/encoding/`` bind it.
 """
@@ -18,31 +18,45 @@ Value = Any  # None | bool | int | bytes | str | list[Value] | dict[str, Value]
 
 INT_MIN = -(2**64)
 INT_MAX = 2**64 - 1
+MAX_DEPTH = 100  # arrays and maps nested at most this deep; the outermost container counts 1
 
 
 class EncodingError(ValueError):
     """A value outside the data model, or bytes that are not the encoding of one."""
 
 
-def check(v: Value, path: str = "$") -> None:
+def check(v: Value, path: str = "$", depth: int = 0) -> None:
     """Raises ``EncodingError`` unless ``v`` is in the data model."""
-    if v is None or isinstance(v, (bool, bytes, str)):
+    if v is None or isinstance(v, (bool, bytes)):
+        return
+    if isinstance(v, str):
+        _text(v, path)
         return
     if isinstance(v, int):
         if not INT_MIN <= v <= INT_MAX:
             raise EncodingError(f"{path}: integer out of range")
         return
+    if isinstance(v, (list, dict)) and depth >= MAX_DEPTH:
+        raise EncodingError(f"{path}: nested deeper than {MAX_DEPTH}")
     if isinstance(v, list):
         for i, item in enumerate(v):
-            check(item, f"{path}[{i}]")
+            check(item, f"{path}[{i}]", depth + 1)
         return
     if isinstance(v, dict):
         for key, item in v.items():
             if not isinstance(key, str):
                 raise EncodingError(f"{path}: a map key is text, not {type(key).__name__}")
-            check(item, f"{path}.{key}")
+            _text(key, path)
+            check(item, f"{path}.{key}", depth + 1)
         return
     raise EncodingError(f"{path}: {type(v).__name__} is not in the data model")
+
+
+def _text(t: str, path: str) -> None:
+    try:
+        t.encode("utf-8")
+    except UnicodeEncodeError:
+        raise EncodingError(f"{path}: text that is not UTF-8 (a lone surrogate)") from None
 
 
 def encode(v: Value) -> bytes:

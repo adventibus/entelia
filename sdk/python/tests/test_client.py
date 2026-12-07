@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import signal
 
+import httpx
 import pytest
 
 from entelia import errors
@@ -12,7 +13,7 @@ from entelia.client import EngineClient
 from entelia.execution import Execution
 from entelia.wire import Comp, Init, Payload, minus, plus
 
-from .conftest import CHECKED, ring
+from .conftest import CHECKED, conforms, ring
 
 
 def test_engine_operations(start_server):
@@ -105,7 +106,7 @@ def test_admin_operations(start_server):
 def test_authentication_and_unreachable_servers(start_server):
     server = start_server(ring(1))
     with pytest.raises(errors.Unauthorized):
-        EngineClient(server.url, "wrong").acquire("w", lease_ms=60_000)
+        EngineClient(server.url, "wrong", hooks=[conforms]).acquire("w", lease_ms=60_000)
     with pytest.raises(errors.Malformed):
         server.engine().acquire("w", lease_ms=10)
     engine = server.engine()
@@ -115,3 +116,38 @@ def test_authentication_and_unreachable_servers(start_server):
         engine.acquire("w", lease_ms=60_000)
     server.start()
     assert engine.acquire("w", lease_ms=60_000) is not None
+
+
+@pytest.mark.parametrize(
+    "answer,expected",
+    [
+        ((503, {"error": "store_unavailable", "message": "m"}), errors.Unavailable),
+        ((503, {"error": "outcome_unknown", "message": "m"}), errors.OutcomeUnknown),
+        ((502, None), errors.OutcomeUnknown),
+        ((504, "gateway"), errors.OutcomeUnknown),
+        ((500, ["not", "an", "object"]), errors.OutcomeUnknown),
+        ((418, ["not", "an", "object"]), errors.EnteliaError),
+        (httpx.ReadError("reset"), errors.OutcomeUnknown),
+        (httpx.RemoteProtocolError("Server disconnected"), errors.OutcomeUnknown),
+        (httpx.ReadTimeout("slow"), errors.OutcomeUnknown),
+        (httpx.ConnectError("refused"), errors.Unavailable),
+    ],
+    ids=repr,
+)
+def test_failures_map_to_certainly_not_applied_or_unknown(answer, expected):
+    """api.md §2.1: only a request that certainly had no effect is ``Unavailable``."""
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if isinstance(answer, Exception):
+            raise answer
+        status, body = answer
+        if body is None:
+            return httpx.Response(status)
+        if isinstance(body, str):
+            return httpx.Response(status, text=body)
+        return httpx.Response(status, json=body)
+
+    engine = EngineClient("http://engine", "t", transport=httpx.MockTransport(handler))
+    with pytest.raises(expected) as e:
+        engine.outcome(1, 0)
+    assert type(e.value) is expected

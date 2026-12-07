@@ -148,12 +148,19 @@ class Alloc:
 ChannelName = Init | Alloc
 
 
+def _index(v: JSON, least: int = 0) -> int:
+    if not isinstance(v, int) or isinstance(v, bool) or v < least:
+        raise ValueError(f"not an index: {v!r}")
+    return v
+
+
 def channel_from_json(value: JSON) -> ChannelName:
-    if set(value) == {"init"}:
-        return Init(value["init"])
-    if set(value) == {"alloc"}:
+    if isinstance(value, dict) and set(value) == {"init"}:
+        return Init(_index(value["init"]))
+    if isinstance(value, dict) and set(value) == {"alloc"} and isinstance(value["alloc"], list) \
+            and len(value["alloc"]) == 3:
         x, n, i = value["alloc"]
-        return Alloc(x, n, i)
+        return Alloc(_index(x), _index(n), _index(i, 1))
     raise ValueError(f"not a channel name: {value!r}")
 
 

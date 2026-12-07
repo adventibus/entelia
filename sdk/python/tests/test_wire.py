@@ -60,3 +60,12 @@ def test_steps_round_trip():
              Spawn(Payload.of("c"), Alloc(1, 2, 3), "-"), Dup(e, Init(7), "+"), Xfer(e, q), Close(Init(3)), Term()]
     for s in steps:
         assert step_from_json(s.to_json()) == s
+
+
+@pytest.mark.parametrize("bad", [{"init": -1}, {"init": "1"}, {"init": True}, {"alloc": [0, 0, 0]},
+                                 {"alloc": "abc"}, {"alloc": [1, 2]}, [], {"init": 1, "alloc": [1, 1, 1]}],
+                         ids=repr)
+def test_channel_names_are_parsed_strictly(bad):
+    from entelia.wire import channel_from_json
+    with pytest.raises(ValueError):
+        channel_from_json(bad)

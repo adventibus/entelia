@@ -105,29 +105,33 @@ def _apply(view: View, step: Step) -> View:
     raise TypeError(f"not a local step: {step!r}")
 
 
+def _step(observed: View, n: int, local: View | None, step: Step, index: int) -> View | None:
+    """One step at position ``index`` on the view reached so far (``None`` after ``term``), with
+    ``observed`` the view at observation: the view after it, or ``None`` after ``term``."""
+    if local is None:
+        raise IllegalStep(index, "step_after_term")
+    if isinstance(step, Term):
+        if local.endpoints:
+            raise IllegalStep(index, "term_not_empty")
+        if n != 0:
+            raise IllegalStep(index, "term_not_first_commit")
+        if not observed.closed():
+            raise IllegalStep(index, "term_view_not_closed")
+        return None
+    try:
+        return _apply(local, step)
+    except ValueError as e:
+        raise IllegalStep(index, str(e)) from None
+
+
 def check(view: View, n: int, steps: Sequence[Step]) -> View | None:
     """``LExec_n``: the view after the steps, or ``None`` after ``term``; raises ``IllegalStep``.
     At least one step (D3, ``m ≥ 1``): ``[]`` is the empty commit, not an execution."""
     if not steps:
         raise IllegalStep(0, "empty_execution")
-    closed_at_observation = view.closed()
     local: View | None = view
     for i, step in enumerate(steps, start=1):
-        if local is None:
-            raise IllegalStep(i, "step_after_term")
-        if isinstance(step, Term):
-            if local.endpoints:
-                raise IllegalStep(i, "term_not_empty")
-            if n != 0:
-                raise IllegalStep(i, "term_not_first_commit")
-            if not closed_at_observation:
-                raise IllegalStep(i, "term_view_not_closed")
-            local = None
-            continue
-        try:
-            local = _apply(local, step)
-        except ValueError as e:
-            raise IllegalStep(i, str(e)) from None
+        local = _step(view, n, local, step, i)
     return local
 
 
@@ -152,23 +156,8 @@ class Execution:
         return Alloc(self.x, self.n, len(self.steps) + 1)
 
     def add(self, step: Step) -> None:
-        """Appends any step after checking it on the current view."""
-        index = len(self.steps) + 1
-        if self.view is None:
-            raise IllegalStep(index, "step_after_term")
-        if isinstance(step, Term):
-            if self.view.endpoints:
-                raise IllegalStep(index, "term_not_empty")
-            if self.n != 0:
-                raise IllegalStep(index, "term_not_first_commit")
-            if not self.observed.closed():
-                raise IllegalStep(index, "term_view_not_closed")
-            self.view = None
-        else:
-            try:
-                self.view = _apply(self.view, step)
-            except ValueError as e:
-                raise IllegalStep(index, str(e)) from None
+        """Appends any step after checking it on the current view (the premises of ``check``)."""
+        self.view = _step(self.observed, self.n, self.view, step, len(self.steps) + 1)
         self.steps.append(step)
 
     def _current(self) -> View:
@@ -183,7 +172,10 @@ class Execution:
 
     def write(self, ep: Endpoint, value: Payload) -> None:
         """``write(p, d − value, value)``: the only decomposition the premise allows."""
-        data = self._current().data
+        view = self._current()
+        if ep not in view.endpoints:
+            raise IllegalStep(len(self.steps) + 1, "endpoint_not_owned")
+        data = view.data
         if not value <= data:
             raise IllegalStep(len(self.steps) + 1, "data_mismatch", "the value is not part of the data")
         self.add(Write(ep, data - value, value))
@@ -222,6 +214,11 @@ class Execution:
     # ---- helpers, each exactly the listed steps --------------------------------------------------
 
     def send(self, ep: Endpoint, value: Payload) -> None:
-        """``comp(d + value); write(ep, value)``."""
-        self.comp(self._current().data + value)
-        self.write(ep, value)
+        """``comp(d + value); write(ep, value)``: both steps or, when either fails, neither."""
+        view, count = self.view, len(self.steps)
+        try:
+            self.comp(self._current().data + value)
+            self.write(ep, value)
+        except IllegalStep:
+            self.view, self.steps[count:] = view, []
+            raise

@@ -14,13 +14,25 @@ from typing import Any
 import httpx
 
 from . import errors
-from .wire import JSON, CommitResult, Input, Outcome, Right, RightSummary, Step, View, b64, unb64
+from .wire import (
+    JSON,
+    CommitResult,
+    Input,
+    Outcome,
+    Right,
+    RightSummary,
+    Step,
+    View,
+    b64,
+    unb64,
+)
 
 Hook = Callable[[httpx.Response], None]
 
 
 class _Http:
-    def __init__(self, url: str, token: str | None, timeout: float, hooks: Sequence[Hook] = ()) -> None:
+    def __init__(self, url: str, token: str | None, timeout: float, hooks: Sequence[Hook] = (),
+                 transport: httpx.BaseTransport | None = None) -> None:
         headers = {"Authorization": f"Bearer {token}"} if token else {}
 
         def check(response: httpx.Response) -> None:
@@ -29,7 +41,8 @@ class _Http:
                 hook(response)
 
         self._client = httpx.Client(
-            base_url=url.rstrip("/"), headers=headers, timeout=timeout, event_hooks={"response": [check]}
+            base_url=url.rstrip("/"), headers=headers, timeout=timeout, event_hooks={"response": [check]},
+            transport=transport,
         )
         self.timeout = timeout
 
@@ -48,12 +61,16 @@ class _Http:
             raise errors.OutcomeUnknown(f"no answer: {e}") from None
         if response.is_success:
             return response
+        code, message, details = None, response.text, {}
         try:
             content = response.json()
+        except ValueError:
+            content = None
+        if isinstance(content, dict):
             code, message = content.get("error"), content.get("message", "")
             details = {k: v for k, v in content.items() if k not in ("error", "message")}
-        except ValueError:
-            code, message, details = None, response.text, {}
+        if not isinstance(code, str):
+            code = None
         cls = errors.BY_CODE.get(code or "")
         if cls is None:
             cls = errors.OutcomeUnknown if response.status_code >= 500 else errors.EnteliaError
@@ -64,8 +81,8 @@ class EngineClient:
     """The Engine API, used by Workers (api.md §3)."""
 
     def __init__(self, url: str, token: str | None = None, timeout: float = 60.0, *,
-                 hooks: Sequence[Hook] = ()) -> None:
-        self.http = _Http(url, token, timeout, hooks)
+                 hooks: Sequence[Hook] = (), transport: httpx.BaseTransport | None = None) -> None:
+        self.http = _Http(url, token, timeout, hooks, transport)
 
     def close(self) -> None:
         self.http.close()
@@ -137,8 +154,8 @@ class ExternalClient:
     """The External API of one alias (api.md §4)."""
 
     def __init__(self, url: str, token: str | None = None, timeout: float = 60.0, *,
-                 hooks: Sequence[Hook] = ()) -> None:
-        self.http = _Http(url, token, timeout, hooks)
+                 hooks: Sequence[Hook] = (), transport: httpx.BaseTransport | None = None) -> None:
+        self.http = _Http(url, token, timeout, hooks, transport)
 
     def close(self) -> None:
         self.http.close()
@@ -163,8 +180,8 @@ class AdminClient:
     """The admin plane (api.md §5)."""
 
     def __init__(self, url: str, token: str | None = None, timeout: float = 60.0, *,
-                 hooks: Sequence[Hook] = ()) -> None:
-        self.http = _Http(url, token, timeout, hooks)
+                 hooks: Sequence[Hook] = (), transport: httpx.BaseTransport | None = None) -> None:
+        self.http = _Http(url, token, timeout, hooks, transport)
 
     def close(self) -> None:
         self.http.close()

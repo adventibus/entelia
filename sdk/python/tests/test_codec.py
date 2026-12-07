@@ -74,3 +74,34 @@ def test_typed_states():
     assert codec.decode_typed(Payload([codec.encode({"type": "t"})])) is None
     assert codec.decode_typed(Payload([codec.encode({"type": 1, "state": 0})])) is None
     assert codec.decode_typed(Payload([codec.encode({"type": "t", "state": 0, "x": 1})])) is None
+
+
+def test_depth_bound_and_text():
+    deep = []
+    for _ in range(codec.MAX_DEPTH - 1):
+        deep = [deep]
+    assert codec.decode(codec.encode(deep)) == deep
+    for too_deep in ([deep], {"k": deep}):
+        with pytest.raises(codec.EncodingError):
+            codec.encode(too_deep)
+    very_deep = []
+    for _ in range(5000):
+        very_deep = [very_deep]
+    with pytest.raises(codec.EncodingError):
+        codec.encode(very_deep)
+    for bad in ["\ud800", {"\udfff": 1}]:
+        with pytest.raises(codec.EncodingError):
+            codec.encode(bad)
+
+
+def test_key_order_is_bytewise_order_of_encoded_keys():
+    """architecture.md §3.7: ``cbor2``'s canonical key order is RFC 8949 §4.2.1's."""
+    import random
+
+    rng = random.Random(3)
+    alphabet = ["a", "b", "z", "\x00", "\x7f", "é", "가", "😀", "aa", ""]
+    for _ in range(2000):
+        keys = {"".join(rng.choice(alphabet) for _ in range(rng.randint(0, 4))) for _ in range(rng.randint(1, 6))}
+        m = {k: 0 for k in keys}
+        expected = b"".join(codec.encode(k) + b"\x00" for k in sorted(keys, key=codec.encode))
+        assert codec.encode(m)[1 if len(m) < 24 else 2:] == expected

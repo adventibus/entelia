@@ -123,6 +123,38 @@ def draw(rng: random.Random, view: View, x: int, n: int) -> list:
     return steps
 
 
+def build(right, steps: list) -> tuple[tuple[int, str] | None, Execution]:
+    """The same steps through the builder's methods (each method where the step is the one it
+    builds, ``add`` otherwise): its refusal, if any, and the execution."""
+    ex = Execution(right.view, right.x, right.n)
+    try:
+        for step in steps:
+            view = ex.view
+            match step:
+                case Comp(data):
+                    ex.comp(data)
+                case Write(p, rest, value) if view is not None and value <= view.data and rest == view.data - value:
+                    ex.write(p, value)
+                case Read(p, rest, value) if view is not None and p in view.endpoints and value <= view.endpoints[p] \
+                        and rest == view.endpoints[p] - value:
+                    ex.read(p, value)
+                case Spawn(init, chan, sign):
+                    ex.spawn(init, sign, None if chan == ex.next_name() else chan)
+                case Dup(via, chan, sign):
+                    ex.dup(via, sign, None if chan == ex.next_name() else chan)
+                case Xfer(p, via):
+                    ex.xfer(p, via)
+                case Close(chan):
+                    ex.close(chan)
+                case Term():
+                    ex.term()
+                case _:
+                    ex.add(step)
+    except IllegalStep as e:
+        return (e.index, e.premise), ex
+    return None, ex
+
+
 def test_check_agrees_with_the_engine(start_server):
     server = start_server(m0())
     engine, admin = server.engine(), server.admin()
@@ -148,6 +180,11 @@ def test_check_agrees_with_the_engine(start_server):
             expected = None
         except IllegalStep as e:
             expected = (e.index, e.premise)
+            local = None
+        built, ex = build(right, steps)
+        assert built == expected, f"t={t}: builder {built}, check {expected}: {steps}"
+        assert built is not None or (ex.steps == steps and ex.view == local)
+        seen["built"] += 1
         try:
             result = engine.commit(right, steps)
         except errors.IllegalStepError as e:
@@ -173,7 +210,7 @@ def test_check_agrees_with_the_engine(start_server):
             engine.release(result.right)
             del rights[executor]
     print(dict(seen))
-    for case in ["accepted", "view compared", "not_contained", "close_nonempty", "endpoint_not_owned", "data_mismatch", "payload_mismatch", "name_in_use",
+    for case in ["built", "accepted", "view compared", "not_contained", "close_nonempty", "endpoint_not_owned", "data_mismatch", "payload_mismatch", "name_in_use",
                  "step_after_term", "term_not_empty", "term_not_first_commit", "term_view_not_closed", "term"]:
         assert seen[case] > 0, f"never reached {case}: {dict(seen)}"
 
@@ -243,3 +280,44 @@ def test_count_limit():
     with pytest.raises(IllegalStep) as e:
         check(View(big, {plus(E): Payload.of("m")}), 0, [Read(plus(E), Payload.zero, Payload.of("m"))])
     assert e.value.premise == "count_limit"
+
+
+def test_term_premises_in_order():
+    """``term_not_first_commit`` before ``term_view_not_closed`` (engine.md §4)."""
+    open_view = View(Payload.zero, {plus(E): Payload.zero})
+    with pytest.raises(IllegalStep) as e:
+        check(open_view, 1, [Xfer(plus(E), plus(E)), Term()])
+    assert (e.value.index, e.value.premise) == (2, "term_not_first_commit")
+
+
+def test_count_limit_on_write():
+    full = View(Payload.of("m"), {plus(E): Payload.zero, minus(E): Payload({b"m": 2**64 - 1})})
+    with pytest.raises(IllegalStep) as e:
+        check(full, 0, [Write(plus(E), Payload.zero, Payload.of("m"))])
+    assert e.value.premise == "count_limit"
+    with pytest.raises(IllegalStep) as e:
+        Execution(full, 0, 0).write(plus(E), Payload.of("m"))
+    assert e.value.premise == "count_limit"
+
+
+def test_builder_premise_order_and_atomic_helpers():
+    ex = Execution(VIEW, x=4, n=0)
+    with pytest.raises(IllegalStep) as e:
+        ex.write(plus(Init(9)), Payload.of("zz"))  # not owned comes before the data premise
+    assert (e.value.index, e.value.premise) == (1, "endpoint_not_owned")
+    with pytest.raises(IllegalStep) as e:
+        ex.send(plus(Init(9)), Payload.of("m"))
+    assert (e.value.index, e.value.premise) == (2, "endpoint_not_owned")
+    assert ex.steps == [] and ex.view == VIEW and ex.next_name() == Alloc(4, 0, 1)  # neither step kept
+    closed = View(Payload.zero, {plus(E): Payload.zero, minus(E): Payload.zero})
+    ex = Execution(closed, x=1, n=1)
+    ex.close(E)
+    with pytest.raises(IllegalStep) as e:
+        ex.term()
+    assert e.value.premise == "term_not_first_commit"
+    ex = Execution(closed, x=1, n=0)
+    ex.close(E)
+    ex.term()
+    with pytest.raises(IllegalStep) as e:
+        ex.comp(Payload.zero)
+    assert (e.value.index, e.value.premise) == (3, "step_after_term")

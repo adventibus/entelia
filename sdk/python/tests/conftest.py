@@ -57,18 +57,25 @@ class OpenApi:
             # The document's description: any request may be answered 401, 413 or 503 (an error).
             documented = {"$ref": "#/components/responses/Error"}
         assert documented, f"{request.method} {templates[0]}: status {response.status_code} is not documented ({response.text})"
+        if response.is_success and request.content:
+            # A request the server accepted is one the document allows.
+            body = self.resolve(operation.get("requestBody", {})).get("content", {}).get("application/json", {}).get("schema")
+            assert body, f"{request.method} {templates[0]}: a request body where none is documented"
+            self.validate(f"{request.method} {templates[0]} request", body, json.loads(request.content))
         documented = self.resolve(documented)
         schema = documented.get("content", {}).get("application/json", {}).get("schema")
         if schema is None:
             assert not response.content, f"{request.method} {templates[0]}: a body where none is documented"
             return
-        key = f"{request.method} {templates[0]} {response.status_code}"
+        self.validate(f"{request.method} {templates[0]} {response.status_code}", schema, response.json())
+
+    def validate(self, key: str, schema: Any, value: Any) -> None:
         if key not in self.validators:
             root = {"$schema": "https://json-schema.org/draft/2020-12/schema", "allOf": [schema],
                     "components": self.doc["components"]}
             self.validators[key] = jsonschema.Draft202012Validator(root)
-        errors = [f"{e.message} at {list(e.absolute_path)}" for e in self.validators[key].iter_errors(response.json())]
-        assert not errors, f"{key}: {response.text}\ndoes not match the API document: {errors}"
+        errors = [f"{e.message} at {list(e.absolute_path)}" for e in self.validators[key].iter_errors(value)]
+        assert not errors, f"{key}: {value}\ndoes not match the API document: {errors}"
 
 
 OPENAPI = OpenApi()
@@ -135,20 +142,33 @@ class Server:
             self.process = subprocess.Popen(
                 [str(self.bin), "serve", "--config", "server.toml"], cwd=self.dir, stderr=log, stdout=log
             )
+        # Ready when this server answers with this store's admin token: a request another process
+        # on the port would refuse.
         deadline = time.monotonic() + 20
-        while True:
-            try:
-                socket.create_connection(("127.0.0.1", self.port), timeout=0.2).close()
-                return
-            except OSError:
+        try:
+            while True:
+                try:
+                    headers = {"Authorization": f"Bearer {self.token('admin.token')}"}
+                    if httpx.get(f"{self.url}/v1/admin/snapshot", headers=headers, timeout=1).status_code == 200:
+                        return
+                except (httpx.TransportError, FileNotFoundError):
+                    pass
                 assert self.process.poll() is None, (self.dir / "server.log").read_text()
                 assert time.monotonic() < deadline, "the server did not start"
                 time.sleep(0.02)
+        except BaseException:
+            self.stop(signal.SIGKILL)
+            raise
 
     def stop(self, sig: int = signal.SIGTERM) -> None:
         if self.process is not None and self.process.poll() is None:
             self.process.send_signal(sig)
-            self.process.wait(timeout=20)
+            try:
+                self.process.wait(timeout=20)
+            except subprocess.TimeoutExpired:
+                self.process.kill()
+                self.process.wait()
+                raise AssertionError("the server did not stop within 20 s") from None
         self.process = None
 
     def restart(self) -> None:
@@ -200,16 +220,23 @@ def start_server(server_bin: Path, tmp_path: Path):
         subprocess.run([str(server_bin), "init", "--initial", "m0.json", "--config", "server.toml"],
                        cwd=d, check=True, capture_output=True)
         server = Server(server_bin, d, port)
-        server.start()
         servers.append(server)
+        server.start()
         return server
 
     yield start
+    failures = []
     for server in servers:
         for c in server.clients:
             c.close()
-        server.stop()
+        try:
+            server.stop()
+        except AssertionError as e:
+            failures.append(f"{server.dir.name}: {e}")
+            continue
         # Every server this test started still verifies.
         out = subprocess.run([str(server_bin), "verify", "--config", "server.toml"], cwd=server.dir,
                              capture_output=True, text=True, check=False)
-        assert out.returncode == 0, out.stderr
+        if out.returncode != 0:
+            failures.append(f"{server.dir.name}: verify: {out.stderr}")
+    assert not failures, failures
