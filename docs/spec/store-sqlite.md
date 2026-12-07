@@ -26,6 +26,10 @@ Applied on every connection:
 | `trusted_schema` | `OFF` | no functions from the schema |
 
 `PRAGMA user_version` holds the schema version (`1`); the store refuses to open another value.
+`PRAGMA application_id` counts decided indeterminate commits (§3) and has no other meaning.
+`create` writes the schema to a temporary file beside the store (with a rollback journal, so the
+closed file is complete), links it into place and syncs the directory, so a failed or concurrent
+create leaves no partial store.
 Migrations, when there are any, run in one transaction at `init` or by an explicit command, never
 implicitly at `open`.
 
@@ -39,17 +43,41 @@ implicitly at `open`.
   includes every write that returned before the read started (one process, one database file).
 - **Errors.** `SQLITE_BUSY` after the timeout and I/O errors before `COMMIT` → `Unavailable`
   (rolled back). An I/O error *during* `COMMIT` → `Indeterminate`; the backend never re-runs `f`
-  after it, and closes and reopens the writer connection before the next write transaction, so
-  that the open (WAL recovery) decides the outcome before anything else is ordered (contract §3,
-  guarantee 2). `SQLITE_CORRUPT`,
-  `SQLITE_NOTADB`, or a value that does not decode as stored → `Corrupt`.
+  after it. `SQLITE_CORRUPT`, `SQLITE_NOTADB`, a constraint violation (the caller broke the
+  contract), or a value that does not decode as stored → `Corrupt`.
+- **Deciding an indeterminate commit** (contract §3, guarantee 2). The commit's WAL frames may be
+  written without the shared WAL index counting them; readers would not see them, but recovery
+  after a crash might. Reopening the writer alone does not decide this: the readers keep the
+  database open, so no recovery runs. Instead the store is marked *undecided* before `write`
+  returns, and **no read or write transaction starts until a deciding transaction has
+  committed**: the writer (reopened) commits a transaction that changes only the header's
+  `application_id`, a count of these decisions. Its frames are written where the undecided
+  commit's frames began and differ from them, so the WAL's checksum chain, and with it any later
+  recovery, ends at the deciding transaction: the indeterminate commit is durably absent. Until the
+  deciding transaction commits, transactions return `Unavailable`. (If `COMMIT` failed after the
+  WAL index already counted the frames, the commit is visible and the deciding transaction makes it
+  durably present; either outcome is allowed.) One `SqliteStore` per file and process is assumed;
+  after a restart SQLite's recovery decides at open. Checked by an independent review with a
+  fault-injecting VFS against the bundled SQLite: without the deciding transaction the
+  indeterminate commit reappeared after a simulated crash; with it, never. The in-memory store
+  cannot reopen its connection: after an indeterminate commit or a failed `ROLLBACK` it refuses
+  every transaction (`Unavailable`).
+- A read transaction writes nothing: a failed `COMMIT` of one is `Unavailable`, never
+  `Indeterminate`.
+- A connection that a `ROLLBACK` leaves inside a transaction is replaced (the writer reopened, a
+  reader reconnected); a reader is returned to the pool even when `f` panics.
 - The single writer is this backend's way to satisfy the contract. The Engine does not know it and
   must not depend on it ([`engine.md`](engine.md) §10).
 
 ## 4. Schema (version 1)
 
-Keys are stored as text: identities `gen:<k>` / `at:<η>:<i>:<s>`, channel names `init:<k>` /
-`alloc:<x>:<n>:<i>`. Engine-encoded values are `BLOB`.
+Keys are stored as text whose byte order is the contract's key order (`ORDER BY` serves the
+ordered operations and ties of `offer_candidates`): a variant digit, then each number zero-padded
+to 20 digits — identities `gen(k)` → `0:<k>`, `at(η, r, s)` → `1:<η>:<r>:<s>`; channel names
+`init(k)` → `0:<k>`, `alloc(x, n, i)` → `1:<x>:<n>:<i>`. (Corrected in implementation: the
+earlier `gen:<k>` / `at:…` texts sort `gen:10` before `gen:2` and `at` before `gen`.) Any other
+text is `Corrupt`. Engine-encoded values are `BLOB`; integers are SQLite's signed 64 bits, which
+holds every contract integer (below `2^63`).
 
 ```sql
 CREATE TABLE meta (
@@ -182,7 +210,7 @@ Besides the conformance suite (contract §4):
 | ID | Test |
 |---|---|
 | SQ-1 | Kill the process (`SIGKILL`) at random points of a stream of transitions, reopen, run `verify`: every transition acknowledged before the kill is present, and nothing partial is |
-| SQ-2 | Fault injection with a SQLite VFS wrapper that fails a chosen `write`, `sync` or `truncate` call: the transaction is rolled back or `Indeterminate`, and after reopen the store is a committed state |
+| SQ-2 | Fault injection with a SQLite VFS wrapper that fails a chosen `write`, `sync` or `truncate` call: the transaction is rolled back or `Indeterminate`; after an `Indeterminate`, the next transaction (a read included) sees the commit absent, and so does a reopen after a simulated crash; after reopen the store is a committed state |
 | SQ-3 | Opening a database with another `user_version` or `format` fails without changing it |
 | SQ-4 | Concurrent readers during writes see only committed snapshots (WAL) |
 | SQ-5 | Backup taken under load restores to a store that passes `verify` |

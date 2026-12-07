@@ -92,11 +92,13 @@ Write operations (write transactions only):
 | `put_receipt(x, n, r)` | insert; fails if `(x, n)` exists |
 | `put_checkpoint(c)`, `delete_checkpoints_after(i)` | insert, delete |
 | `replace_resources(executors, channels)` | delete every Executor and Channel, insert the given ones |
-| `put_exposure(alias, cre)`, `delete_exposure(alias)` | upsert, delete |
+| `put_exposure(alias, cre)`, `delete_exposure(alias)` | upsert by `alias`; fails if another alias already names `cre`; delete |
 | `insert_input(i)`, `put_input(i)` | insert with a new increasing `id`; update |
 | `insert_output_if_absent(o)` | insert unless `(cre, key)` exists; reports which |
 
-Reads inside a write transaction see that transaction's earlier writes.
+Reads inside a write transaction see that transaction's earlier writes. Integer arguments that no
+stored value can have (`2^63` or more, §2.1 and [`engine.md`](engine.md) §2) are never a failure:
+a lookup by one finds nothing, and a bound (`now`, an upper index) of one covers every stored value.
 
 ### 2.3 Required access paths
 
@@ -116,17 +118,29 @@ pub trait Store: Send + Sync {
     type Read<'a>: ReadTx where Self: 'a;
     type Write<'a>: WriteTx where Self: 'a;
 
-    fn read<T>(&self, f: impl FnMut(&Self::Read<'_>) -> Result<T, Abort>) -> Result<T, StoreError>;
-    fn write<T>(&self, f: impl FnMut(&mut Self::Write<'_>) -> Result<T, Abort>) -> Result<T, StoreError>;
+    fn read<T, E: From<StoreFault>>(&self, f: impl FnMut(&Self::Read<'_>) -> Result<T, E>) -> Result<T, TxError<E>>;
+    fn write<T, E: From<StoreFault>>(&self, f: impl FnMut(&mut Self::Write<'_>) -> Result<T, E>) -> Result<T, TxError<E>>;
 }
 
-pub enum StoreError {
-    Aborted(Abort),        // f returned Err: nothing was written
+pub enum TxError<E> {
+    Aborted(E),            // f returned Err: nothing was written
     Unavailable(String),   // the transaction did not commit; nothing was written
     Indeterminate(String), // the commit may or may not have happened
-    Corrupt(String),       // the stored content violates the format; the Engine stops
+    Corrupt(String),       // stored content violates the format, or the caller broke the contract; the Engine stops
 }
+
+pub struct StoreFault { pub kind: FaultKind /* Unavailable | Corrupt */, pub message: String }
 ```
+
+`E` is the caller's error (the Engine's premise failures); every operation of §2.2 returns
+`Result<_, StoreFault>`, which `?` turns into `E`. **A failed operation poisons the transaction:**
+whatever `f` then returns, `read`/`write` report the fault (`Unavailable` or `Corrupt` by its
+kind) and nothing is written. An operation that "fails" in §2.2 (a duplicate receipt, a second
+right with the same `x`, an append at the wrong index, a second alias for one executor) is a
+contract violation by the caller — an Engine defect — and fails with `Corrupt`. `Corrupt` thus
+covers both stored content that violates the format and a caller that broke the contract; the
+Engine stops on either. The Engine checks what a request can legitimately get wrong (an alias in
+use, for example) before the operation, so no request reaches a `Corrupt` failure.
 
 **Guarantees a backend gives.**
 
@@ -180,17 +194,17 @@ per backend.
 | SC-1 | Round trip: every entity written is read back field for field; byte values exactly, including empty and large (1 MiB) values |
 | SC-2 | Read-your-writes inside one write transaction, for every operation |
 | SC-3 | Atomicity: `f` returns `Err` after `k` writes, for every `k` up to the transaction's length — the store equals its state before |
-| SC-4 | Atomicity under injected failure: a wrapper fails the `k`-th operation with `Unavailable`; the store equals its state before |
-| SC-5 | Durability across reopen: committed transactions are present after reopen; an uncommitted one (`f` still running when the store is dropped) is absent |
+| SC-4 | Atomicity on a failed operation: after `k` writes an operation fails (a duplicate receipt), `f` ignores it, writes on and returns `Ok`; the outcome is `Corrupt` and the store equals its state before. `Unavailable` faults need injection inside the backend and are its own tests |
+| SC-5 | Durability across reopen: committed transactions are present after reopen; an unfinished one (`f` panicked) is absent and the store still works. A process killed while `f` runs is the backend's own test |
 | SC-6 | Serializability: `T` threads each run `N` transactions that read a counter and two rows and write them back incremented; final values equal `T × N` and no read observes a half-applied transaction |
 | SC-7 | Snapshot reads: a read transaction running across concurrent writes returns values from one committed state |
 | SC-7a | Real-time order: a read or write transaction started after a write returned `Ok` sees that write, from every thread |
 | SC-8 | Re-execution: a backend that retries `f` leaves only the last run's writes (checked with a wrapper that forces one retry) |
-| SC-9 | Journal: `append_record` only at `journal_length + 1`; `records(from, to)` ranges; `truncate_records(i)` then appends from `i + 1` |
+| SC-9 | Journal: `append_record` only at `journal_length + 1` (otherwise `Corrupt`); `records(from, to)` ranges; `truncate_records(i)` then appends from `i + 1` |
 | SC-10 | Checkpoints: `checkpoint_at_or_before` picks the greatest `≤ i`; `delete_checkpoints_after` |
-| SC-11 | Offer candidates: only `executable`, without right, `not_before` absent or `≤ now`, with or without a preceding `clear_due_delays`; ascending `(offer_key, cre)`; `limit` respected; cost independent of the number of executable and of delayed executors beyond the page and the due-but-uncleared ones |
-| SC-12 | `channels_of` returns channels owned at either end, both ends at once included; `right_by_x`; `expired_rights` |
-| SC-13 | Uniqueness: duplicate receipt `(x, n)` fails; duplicate right `x` fails; `insert_output_if_absent` keeps the first |
+| SC-11 | Offer candidates: only `executable`, without right (also after the row of an executor holding a right is rewritten, or deleted and written again in one transaction), `not_before` absent or `≤ now`, with or without a preceding `clear_due_delays`; ascending `(offer_key, cre)`; `limit` respected; cost independent of the number of executable and of delayed executors beyond the page and the due-but-uncleared ones |
+| SC-12 | `channels_of` returns channels owned at either end, both ends at once included; `right_by_x`; `expired_rights`; arguments of `2^63` or more find nothing or bound everything, never fail |
+| SC-13 | Uniqueness: duplicate receipt `(x, n)`, duplicate right `x` and a second alias for one executor fail with `Corrupt`; `insert_output_if_absent` keeps the first |
 | SC-14 | `replace_resources` replaces all executors and channels and leaves rights, records, receipts, inputs and outputs untouched |
 | SC-15 | Input ids and output `seq` increase across transactions and across reopen |
 

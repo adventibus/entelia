@@ -8,6 +8,9 @@ pub mod encoding;
 pub mod legality;
 pub mod realization;
 pub mod resources;
+pub mod store;
+#[cfg(feature = "store-conformance")]
+pub mod store_conformance;
 pub mod value;
 
 pub use encoding::EngineValue;
