@@ -166,7 +166,7 @@ def test_heartbeats_keep_a_long_activation(start_server):
     server = start_server(m0([("test.sleeper", {"count": 0})]))
     admin = server.admin()
     statuses: list[int] = []
-    record = lambda r: r.request.url.path.endswith("/commit") and statuses.append(r.status_code)  # noqa: E731
+    record = lambda r: r.request.url.path.endswith("/commit") and statuses.append(r.status_code)
     w = worker(server, [Sleeper(2.5)], lease_ms=1_000, hooks=[record])
     t = w.start()
     until(lambda: quiet(admin), what="the sleeper rests")
@@ -321,7 +321,7 @@ def test_a_right_acquired_while_stopping_is_released_untouched(start_server):
     server = start_server(m0([("test.echo", {"seen": []})], exposure={"echo": 0}))
     admin, ext = server.admin(), server.external("echo")
     acquired: list[int] = []
-    record = lambda r: r.request.url.path.endswith("acquire") and r.status_code == 200 and acquired.append(1)  # noqa: E731
+    record = lambda r: r.request.url.path.endswith("acquire") and r.status_code == 200 and acquired.append(1)
     w = worker(server, [Echo()], wait_ms=5_000, max_activations=1, hooks=[record])
     t = w.start()
     until(lambda: acquired and not admin.rights(), what="the first, idle activation released")
