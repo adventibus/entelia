@@ -83,6 +83,10 @@ pub fn is_closed(view: &View) -> bool {
 /// `LExec_n(Λ, ŵ, Λ')`: checks `steps` on the right's view `view` with commit number `n`.
 ///
 /// Returns `Some(Λ')`, the local result, or `None` (`⊥`) when the execution ends with `term`.
+///
+/// D3 requires `m ≥ 1`; an empty `steps` is refused with [`Premise::EmptyExecution`]. A commit
+/// never calls this with no steps: it routes `[]` to the empty commit (engine.md §3.3), so that
+/// premise never reaches the API.
 pub fn check(view: &View, n: u64, steps: &[LocalStep]) -> Result<Option<View>, IllegalStep> {
     if steps.is_empty() {
         return Err(IllegalStep { index: 0, premise: Premise::EmptyExecution });

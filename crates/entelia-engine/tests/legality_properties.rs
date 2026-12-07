@@ -133,6 +133,40 @@ proptest! {
             prop_assert_eq!(&whole, &expected);
         }
     }
+
+    /// Conservation, a property a wrong effect breaks: on a closed view every write lands in the
+    /// view (p̄ ∈ O), so a legal execution without `comp` and `spawn` only moves messages between
+    /// the data and the incoming payloads. Their sum is unchanged.
+    #[test]
+    fn legal_executions_on_closed_views_conserve_messages(v in closed_view(), raw in raw_steps()) {
+        let steps: Vec<_> = guided_execution(&v, &raw)
+            .into_iter()
+            .filter(|s| !matches!(s, LocalStep::Comp { .. } | LocalStep::Spawn { .. }))
+            .collect();
+        prop_assume!(!steps.is_empty());
+        if let Ok(Some(after)) = check(&v, 0, &steps) {
+            prop_assert_eq!(total(&after), total(&v));
+        }
+    }
+}
+
+/// Views that own both ends of each of their channels.
+fn closed_view() -> impl Strategy<Value = View> {
+    (payload(), prop::collection::btree_map(channel(), (payload(), payload()), 0..3)).prop_map(
+        |(data, chans)| {
+            let mut endpoints = std::collections::BTreeMap::new();
+            for (chan, (plus, minus)) in chans {
+                endpoints.insert(Endpoint::new(chan, Sign::Plus), plus);
+                endpoints.insert(Endpoint::new(chan, Sign::Minus), minus);
+            }
+            Context { data, endpoints }
+        },
+    )
+}
+
+/// The data plus every incoming payload.
+fn total(v: &View) -> Payload {
+    v.endpoints.values().fold(v.data.clone(), |sum, h| sum.checked_add(h).unwrap())
 }
 
 #[test]

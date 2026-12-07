@@ -110,6 +110,8 @@ fn dup_adds_the_peer_end_only_when_the_executor_owns_the_dual() {
 
     assert_eq!(refused(&away, 0, &[dup(ep(0, Minus), 1, Plus)]), (1, Premise::EndpointNotOwned));
     assert_eq!(refused(&away, 0, &[dup(ep(0, Plus), 0, Plus)]), (1, Premise::NameInUse));
+    // The named channel's other end in the view is enough to make the name unusable.
+    assert_eq!(refused(&away, 0, &[dup(ep(0, Plus), 0, Minus)]), (1, Premise::NameInUse));
 
     // q̄ not in the view: f^−σ goes to the owner of q̄, outside the view.
     assert_eq!(
@@ -158,6 +160,8 @@ fn close_needs_both_ends_with_empty_payloads() {
     let close = |k| Close { e: init(k) };
 
     assert_eq!(refused(&v, 0, &[close(1)]), (1, Premise::EndpointNotOwned));
+    let minus_only = view(&[], &[(ep(1, Minus), &[])]);
+    assert_eq!(refused(&minus_only, 0, &[close(1)]), (1, Premise::EndpointNotOwned));
     assert_eq!(refused(&v, 0, &[close(3)]), (1, Premise::EndpointNotOwned));
     assert_eq!(refused(&v, 0, &[close(2)]), (1, Premise::CloseNonempty));
     let minus_full = view(&[], &[(ep(2, Plus), &[]), (ep(2, Minus), &[("m", 1)])]);
@@ -183,7 +187,7 @@ fn term_needs_an_empty_view_the_first_commit_and_a_closed_observation() {
     );
     assert_eq!(refused(&closed, 0, &[Term, Term]), (1, Premise::TermNotEmpty));
 
-    // The formal run's `term_refused`: a spawned executor's view {e⁻} is not closed. Emptying the
+    // As `term_refused` of `Distributed/Run.lean` (D-L5): a spawned executor's view {e⁻} is not closed. Emptying the
     // view locally does not help: closedness is that of the right's view at observation.
     let open = view(&[], &[(ep(0, Minus), &[])]);
     assert!(!is_closed(&open));
