@@ -416,10 +416,14 @@ well defined. The stored view, and every view the Engine returns, is therefore i
 
 ### 5.4 Replay
 
-`apply(state, realized step)` performs the state changes of the walk above for a recorded step,
-with names and targets taken from the record, and no check other than the defensive ones. Restore
-(§3.6), checkpoints (§9) and `verify` (§11) use it; the walk of §5.1 uses the same state changes,
-so realization and replay cannot diverge.
+`apply(state, actor, realized step)` performs the state changes of the walk above for a recorded
+step of the record's actor, with names and targets taken from the record. Its defensive checks are
+the premises of the step's Foundation rule (ownership by the actor, the consumed data and payloads,
+fresh allocated names, no owned endpoint at `term`); a failed check changes nothing. Restore
+(§3.6), checkpoints (§9) and `verify` (§11) use it, so a journal that is not a legal history fails
+to replay instead of producing a wrong state; the walk of §5.1 uses the same state changes, so
+realization and replay cannot diverge. A walk that fails part-way leaves the state partly changed:
+the commit's transaction is aborted, so a refused commit has no effect.
 
 ---
 

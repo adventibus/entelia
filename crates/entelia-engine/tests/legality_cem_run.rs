@@ -5,11 +5,12 @@
 
 use std::collections::BTreeMap;
 
-use entelia_engine::legality::check;
-use entelia_engine::{ChannelName, Context, Endpoint, LocalStep, Payload, Sign, View};
-use serde_json::Value;
+mod common;
+use common::vector::{CEM_RUN as RUN, local_step as step, view};
 
-const RUN: &str = include_str!("../../../tests/vectors/runs/cem-run.json");
+use entelia_engine::View;
+use entelia_engine::legality::check;
+use serde_json::Value;
 
 #[test]
 fn every_commit_of_the_formal_run_is_legal_on_its_view() {
@@ -46,79 +47,4 @@ fn every_commit_of_the_formal_run_is_legal_on_its_view() {
 
 fn right(transition: &Value) -> u64 {
     transition["right"].as_u64().unwrap()
-}
-
-/// Vector payloads are `[[key, count], …]`; a message's bytes are the UTF-8 of its key.
-fn payload(value: &Value) -> Payload {
-    let pairs = value
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|pair| (pair[0].as_str().unwrap().as_bytes().to_vec(), pair[1].as_u64().unwrap()));
-    Payload::from_pairs(pairs).unwrap()
-}
-
-fn channel(value: &Value) -> ChannelName {
-    if let Some(k) = value.get("init") {
-        return ChannelName::Init(k.as_u64().unwrap());
-    }
-    let xni = &value["alloc"];
-    ChannelName::Alloc {
-        x: xni[0].as_u64().unwrap(),
-        n: xni[1].as_u64().unwrap(),
-        i: xni[2].as_u64().unwrap(),
-    }
-}
-
-fn sign(value: &Value) -> Sign {
-    match value.as_str().unwrap() {
-        "+" => Sign::Plus,
-        "-" => Sign::Minus,
-        other => panic!("sign {other}"),
-    }
-}
-
-fn endpoint(value: &Value) -> Endpoint {
-    Endpoint::new(channel(&value["chan"]), sign(&value["sign"]))
-}
-
-fn view(value: &Value) -> View {
-    let endpoints = value["endpoints"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|entry| (endpoint(&entry["ep"]), payload(&entry["incoming"])))
-        .collect();
-    Context { data: payload(&value["data"]), endpoints }
-}
-
-/// Local steps in the API form (`api.md` §2.3).
-fn step(value: &Value) -> LocalStep {
-    match value["op"].as_str().unwrap() {
-        "comp" => LocalStep::Comp { data: payload(&value["data"]) },
-        "write" => LocalStep::Write {
-            p: endpoint(&value["ep"]),
-            d0: payload(&value["rest"]),
-            v: payload(&value["value"]),
-        },
-        "read" => LocalStep::Read {
-            p: endpoint(&value["ep"]),
-            u: payload(&value["rest"]),
-            v: payload(&value["value"]),
-        },
-        "spawn" => LocalStep::Spawn {
-            v: payload(&value["init"]),
-            e: channel(&value["chan"]),
-            sigma: sign(&value["sign"]),
-        },
-        "dup" => LocalStep::Dup {
-            q: endpoint(&value["via"]),
-            f: channel(&value["chan"]),
-            sigma: sign(&value["sign"]),
-        },
-        "xfer" => LocalStep::Xfer { p: endpoint(&value["ep"]), q: endpoint(&value["via"]) },
-        "close" => LocalStep::Close { e: channel(&value["chan"]) },
-        "term" => LocalStep::Term,
-        other => panic!("local step {other}"),
-    }
 }
