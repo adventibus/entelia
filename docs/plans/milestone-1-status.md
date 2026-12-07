@@ -19,7 +19,7 @@ destructive repository operation, release).
 | 2 | Local legality `LExec_n` (§4, D3) | #2 | merged | rule tests; 17 formal-run commits; composition and conservation properties; independent review (no blocking) |
 | 3 | Realization, `Upd^ρ`, replay (§5, D5) | #3 | merged | rule tests (arrivals, hidden endpoints, renaming, self-targets); replay checks every rule premise; the whole formal run end to end (12 observations, 17 records, restore by replay); D-T at the DEM and `u + α(p)` residual properties; term generated; mutation checks; independent review (no blocking, should-fixes applied) |
 | 4 | Store contract; `entelia-store-sqlite`; Store conformance suite (`store.md`, `store-sqlite.md`) | #5 | merged | 32 conformance tests on file and memory stores; SQ-3, WAL, pool, panic, out-of-range tests; deciding an indeterminate commit (unit tests; checked by the reviewer with a fault-injecting VFS against the bundled SQLite); backend mutations caught; independent review (one blocking, fixed and re-reviewed) |
-| 5 | Transitions over the Store: Clock, Notifier, Scheduler contracts; acquire, commit, empty commit, release, revoke, leases, restore, receipts, Executable (§2–3, §6–8, §10–15) | — | in review | the formal CEM run through the Engine compared literally, `verify` after each transition; premise order; refused commits change nothing; Executable; leases; restore and receipts; external boundary; offer events; random histories with `verify` after each transition; mutations caught |
+| 5 | Transitions over the Store: Clock, Notifier, Scheduler contracts; acquire, commit, empty commit, release, revoke, leases, restore, receipts, Executable (§2–3, §6–8, §10–15) | — | in review | the formal CEM run through the Engine compared literally, `verify` after each transition; premise order; refused commits change nothing; Executable; leases; restore and receipts; external boundary; offer events; random histories with `verify` after each transition, one right at a time and several at once; restore order, heartbeat and leases, delays, counter bound, invalid `M0`, `term` and revival; `verify` also checks records, generations and receipts; mutations caught (the review's five surviving mutants included); independent review (no blocking, should-fixes applied) |
 | 6 | Scheduling policies: `fair`, test schedulers `random`, `adversarial` (`scheduler.md`) | — | | |
 | 7 | `entelia-test-oracle`; differential and property tests over histories (`verification.md`) | — | | |
 
@@ -53,8 +53,11 @@ Phases 5–8 (durable runtime, server and API, SDK, system verification) follow 
   gets `Offerable { Created }` and, when touched by the same commit, `Touched`; `restore` rebuilds
   from `M0` until checkpoints exist (Phase 5); `init` takes the Scheduler to report the `Created`
   events of §12; `set_exposure` requires a live executor and one alias per executor
-  (`alias_in_use`), rebinding an alias is allowed; `pending_inputs` and `post_output` also refuse
-  a right whose lease has expired (`stale_right`), by the lease rule of §3.5. Engine tests run over
+  (`alias_in_use`), rebinding an alias is allowed; `pending_inputs` and `post_output` apply the
+  lease rule of §3.5 (nothing done, the right expired, `stale_right`); `next_seq` at its bound is
+  `rights_exhausted` for any transition reporting an offer event; leases are clamped below `2^63`;
+  an input listed twice in one commit is taken once. engine.md §13, §16, §17 updated (review of
+  PR #7). Engine tests run over
   SQLite in the backend's test crate, so the Engine depends on no driver.
 - **`count_limit`** (PR #2): counts are `u64`; an effect beyond `2^64 − 1` is refused before any
   effect, as a representation limit, not a D3 premise. engine.md §4, api.md §3.2, OpenAPI.

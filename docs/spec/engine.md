@@ -631,7 +631,8 @@ calls, and neither revoke nor restore undoes any effect (K4, D7).
 
 An input whose commit a restore removed stays `rolled_back`; it is not pending again (policy,
 `architecture.md` §3.9). A terminated executor's alias stays bound and its inputs stay pending
-until an operator unbinds it.
+until an operator unbinds it; if a restore revives the executor, those inputs are pending for it
+again. A lease ends the right for `pending_inputs` and `post_output` as for commit (§3.5).
 
 ---
 
@@ -690,14 +691,15 @@ depends on it.
 pub struct Engine<S: Store, C: Clock, N: Notifier, P: Scheduler> { /* store, clock, notifier, scheduler, config */ }
 
 impl<S: Store, C: Clock, N: Notifier, P: Scheduler> Engine<S, C, N, P> {
-    pub fn init(store: &S, m0: &InitialConfig) -> Result<(), EngineError>;
-    pub fn open(store: S, clock: C, notifier: N, scheduler: P, config: Config) -> Result<Self, EngineError>;
+    // init reports the Created events of §12 to the Scheduler, at the clock's time
+    pub fn init(store: &S, scheduler: &P, clock: &C, m0: &InitialConfig) -> Result<(), EngineError>;
+    pub fn open(store: S, clock: C, notifier: N, scheduler: P) -> Result<Self, EngineError>;
 
     // DEM transitions (§3)
     pub fn acquire(&self, r: AcquireRequest) -> Result<Option<Activation>, EngineError>;
     pub fn commit(&self, r: CommitRequest) -> Result<CommitResult, EngineError>;
     pub fn release(&self, r: ReleaseRequest) -> Result<(), EngineError>;
-    pub fn revoke(&self, executor: &Cre) -> Result<(), EngineError>;
+    pub fn revoke(&self, executor: &Cre) -> Result<bool, EngineError>;   // whether a right ended
     pub fn restore(&self, prefix: u64) -> Result<RestoreResult, EngineError>;
 
     // physical (§3.5, §8, §9, §13)
@@ -715,13 +717,15 @@ impl<S: Store, C: Clock, N: Notifier, P: Scheduler> Engine<S, C, N, P> {
 
     // inspection (read transactions; never an observation for programs, D-O)
     pub fn snapshot(&self) -> Result<LogicalSnapshot, EngineError>;
-    pub fn journal(&self, from: u64, limit: u32) -> Result<Vec<Record>, EngineError>;
+    pub fn journal(&self, from: u64, limit: u32) -> Result<Vec<(u64, Record)>, EngineError>;
     pub fn executable(&self) -> Result<Vec<Cre>, EngineError>;
     pub fn verify(&self) -> Result<(), EngineError>;
 }
 ```
 
-All methods are synchronous; the server runs them on a blocking thread pool. The request and result
+(Shape updated in implementation, increment 5: `init` takes the Scheduler and the Clock; `open` has
+no configuration, the policy's parameters live in the Scheduler value.) All methods are synchronous;
+the server runs them on a blocking thread pool. The request and result
 types are plain data with the logical values of §1.1.
 
 ---
@@ -733,12 +737,12 @@ types are plain data with the logical values of §1.1.
 | `not_live` | named acquire, exposure | no live executor with that identity | D6 acquire |
 | `right_held` | named acquire | the executor holds a right | D6 acquire |
 | `not_executable` | named acquire | not in `Executable_EM` | D12 |
-| `stale_right` | commit, release, pending inputs, output | no right `(worker, x[, n])` for the executor (an expired lease was revoked first) | D6, D-2 |
+| `stale_right` | commit, release, pending inputs, output | no right `(worker, x[, n])` for the executor; or its lease has expired, and the right is then expired (§3.5): commit, pending inputs and output write and return nothing, then run `expire(cre, x)` | D6, D-2 |
 | `illegal_step {index, premise}` | commit | not an `LExec_n` on the right's view | D3 |
 | `bad_prefix` | restore | `i > |J|` | E6 |
 | `unknown_alias`, `unknown_input`, `alias_in_use` | External API, exposure | — | — |
 | `realization_failed` | commit | a defensive check failed: an Engine or Store defect | D-T at the DEM |
-| `rights_exhausted` | acquire | `next_right` reached its bound; nothing issued | D6 `x ∉ Issued` |
+| `rights_exhausted` | acquire; any transition that reports an offer event (§7) | `next_right`, or the event counter `next_seq`, reached its bound (§2); nothing written | D6 `x ∉ Issued`; a representation limit for `next_seq` |
 | `store_unavailable` | any | the Store did not commit; nothing happened; the call may be retried | D7 |
 | `outcome_unknown` | any write | the Store's commit is indeterminate; settle with `outcome` (§8) before retrying | D7 |
 | `invalid_initial_config` | init | §12 | K5 |

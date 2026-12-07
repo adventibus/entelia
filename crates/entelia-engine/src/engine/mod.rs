@@ -141,7 +141,7 @@ impl<S: Store, C: Clock, N: Notifier, P: Scheduler> Engine<S, C, N, P> {
             let x = next(&mut meta.next_right)?;
             let view = observe(tx, &cre)?.ok_or(EngineError::NotLive)?;
             let observed_at = meta.journal_length;
-            let lease_expires = r.lease_ms.map(|ms| now.saturating_add(ms));
+            let lease_expires = r.lease_ms.map(|ms| lease_end(now, ms));
             tx.put_right(&RightRow {
                 cre,
                 worker: r.worker.clone(),
@@ -289,7 +289,11 @@ impl<S: Store, C: Clock, N: Notifier, P: Scheduler> Engine<S, C, N, P> {
 
             tx.put_receipt(&receipt)?;
             let mut inputs_ignored = Vec::new();
+            let mut listed = BTreeSet::new();
             for id in &r.inputs {
+                if !listed.insert(*id) {
+                    continue; // listed twice: taken once, by its first listing
+                }
                 match tx.input(*id)? {
                     Some(mut input) if input.cre == actor && input.taken.is_none() => {
                         input.taken = Some((index, generation));
@@ -396,7 +400,7 @@ impl<S: Store, C: Clock, N: Notifier, P: Scheduler> Engine<S, C, N, P> {
                             to_expire.push((*cre, *x));
                             result.ended.push((*cre, *x));
                         } else if right.lease_expires.is_some() {
-                            let lease_expires = Some(now.saturating_add(r.lease_ms));
+                            let lease_expires = Some(lease_end(now, r.lease_ms));
                             tx.put_right(&RightRow { lease_expires, ..right })?;
                             result.held.push((*cre, *x, lease_expires));
                         } else {
@@ -536,15 +540,29 @@ impl<S: Store, C: Clock, N: Notifier, P: Scheduler> Engine<S, C, N, P> {
     }
 
     /// The pending inputs of an executor, oldest first, for the holder of its right.
+    /// The lease rule of §3.5 applies: on an expired lease nothing is read, the right is expired,
+    /// and the result is `stale_right`.
     pub fn pending_inputs(&self, executor: &Cre, worker: &str, x: u64) -> Result<Vec<Input>, EngineError> {
-        self.read(|tx| {
+        let inputs = self.read(|tx| {
             let right = held(tx, executor, worker, x)?;
             if expired(&right, self.clock.now_ms()) {
-                return Err(EngineError::StaleRight);
+                return Ok(None);
             }
             let inputs = tx.pending_inputs(executor)?;
-            Ok(inputs.into_iter().map(|i| Input { id: i.id, body: i.body, submitted: i.submitted }).collect())
-        })
+            Ok(Some(
+                inputs
+                    .into_iter()
+                    .map(|i| Input { id: i.id, body: i.body, submitted: i.submitted })
+                    .collect(),
+            ))
+        })?;
+        match inputs {
+            Some(inputs) => Ok(inputs),
+            None => {
+                self.expire(executor, x)?;
+                Err(EngineError::StaleRight)
+            }
+        }
     }
 
     pub fn input_status(&self, alias: &str, id: u64) -> Result<InputStatus, EngineError> {
@@ -561,16 +579,25 @@ impl<S: Store, C: Clock, N: Notifier, P: Scheduler> Engine<S, C, N, P> {
     }
 
     /// Records an output of an executor for the holder of its right; keeps the first per key.
+    /// The lease rule of §3.5 applies: on an expired lease nothing is written, the right is
+    /// expired, and the result is `stale_right`.
     pub fn post_output(&self, r: &OutputRequest) -> Result<bool, EngineError> {
-        self.write(|tx| {
+        let stored = self.write(|tx| {
             let now = self.clock.now_ms();
             let right = held(tx, &r.executor, &r.worker, r.x)?;
             if expired(&right, now) {
-                return Err(EngineError::StaleRight);
+                return Ok(None);
             }
             let output = NewOutput { cre: r.executor, key: r.key.clone(), body: r.body.clone(), posted: now };
-            Ok(tx.insert_output_if_absent(&output)?)
-        })
+            Ok(Some(tx.insert_output_if_absent(&output)?))
+        })?;
+        match stored {
+            Some(stored) => Ok(stored),
+            None => {
+                self.expire(&r.executor, r.x)?;
+                Err(EngineError::StaleRight)
+            }
+        }
     }
 
     pub fn outputs(&self, alias: &str, after: u64, limit: u32) -> Result<Vec<Output>, EngineError> {
@@ -638,8 +665,9 @@ impl<S: Store, C: Clock, N: Notifier, P: Scheduler> Engine<S, C, N, P> {
     /// Records `from ..` (1-based), at most `limit`.
     pub fn journal(&self, from: u64, limit: u32) -> Result<Vec<(u64, Record)>, EngineError> {
         self.read(|tx| {
+            let from = from.max(1);
             let to = from.saturating_add(u64::from(limit)).saturating_sub(1);
-            let rows = if limit == 0 { Vec::new() } else { tx.records(from.max(1), to)? };
+            let rows = if limit == 0 { Vec::new() } else { tx.records(from, to)? };
             Ok(rows.iter().map(|row| Ok((row.index, record(row)?))).collect::<Result<_, StoreFault>>()?)
         })
     }
@@ -690,7 +718,20 @@ impl<S: Store, C: Clock, N: Notifier, P: Scheduler> Engine<S, C, N, P> {
                     return failed(format!("executable {:?} has no offer key", row.cre));
                 }
             }
+            if !tx.records(meta.journal_length.saturating_add(1), u64::MAX)?.is_empty() {
+                return failed("records beyond journal_length".into());
+            }
+            if let Some(row) =
+                tx.records(1, meta.journal_length)?.iter().find(|r| r.generation > meta.generation)
+            {
+                return failed(format!("record {} of a later generation", row.index));
+            }
             for right in tx.all_rights()? {
+                // The right's commits so far have receipts; its next one has none.
+                let previous = right.n.checked_sub(1).map(|n| tx.receipt(right.x, n)).transpose()?;
+                if previous.is_some_and(|r| r.is_none()) || tx.receipt(right.x, right.n)?.is_some() {
+                    return failed(format!("receipts of right {} disagree with n = {}", right.x, right.n));
+                }
                 if !state.executors.contains_key(&right.cre) {
                     return failed(format!("a right of the dead executor {:?}", right.cre));
                 }
@@ -731,6 +772,11 @@ fn held<T: ReadTx + ?Sized>(tx: &T, executor: &Cre, worker: &str, x: u64) -> Res
         Some(right) if right.worker == worker && right.x == x => Ok(right),
         _ => Err(EngineError::StaleRight),
     }
+}
+
+/// `now + lease_ms`, below `2^63` like every stored integer.
+fn lease_end(now: u64, lease_ms: u64) -> u64 {
+    now.saturating_add(lease_ms).min(COUNTER_BOUND)
 }
 
 fn expired(right: &RightRow, now: u64) -> bool {

@@ -7,8 +7,8 @@ use std::collections::BTreeMap;
 
 use entelia_engine::clock::ManualClock;
 use entelia_engine::engine::{
-    AcquireRequest, CommitRequest, Engine, EngineError, HeartbeatRequest, InitialChannel, InitialConfig,
-    InputStatus, Outcome, OutputRequest, ReleaseRequest,
+    self, AcquireRequest, CommitRequest, Engine, EngineError, HeartbeatRequest, InitialChannel,
+    InitialConfig, InputStatus, Outcome, OutputRequest, ReleaseRequest,
 };
 use entelia_engine::legality::Premise;
 use entelia_engine::notify::{Notice, RecordingNotifier};
@@ -550,4 +550,305 @@ fn transitions_report_their_offer_events() {
     assert_eq!(recorder.take(), [OfferEvent::Acquired, offerable(Revoked)]);
     engine.restore(0).unwrap();
     assert_eq!(recorder.take(), [offerable(Restored), offerable(Restored)]);
+}
+
+// ---- review additions -----------------------------------------------------------------------
+
+#[derive(Clone, Debug)]
+enum Multi {
+    Acquire(usize),
+    Commit(usize, Vec<common::RawStep>),
+    Empty(usize),
+    Release(usize),
+    Revoke(usize),
+    Restore(u64),
+}
+
+fn multi() -> impl Strategy<Value = Multi> {
+    prop_oneof![
+        3 => (0usize..4).prop_map(Multi::Acquire),
+        5 => ((0usize..4), common::raw_steps()).prop_map(|(k, raw)| Multi::Commit(k, raw)),
+        2 => (0usize..4).prop_map(Multi::Empty),
+        2 => (0usize..4).prop_map(Multi::Release),
+        1 => (0usize..4).prop_map(Multi::Revoke),
+        1 => any::<u64>().prop_map(Multi::Restore),
+    ]
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig { cases: 48, ..ProptestConfig::default() })]
+
+    /// Several rights held at once and several commits per right: executors are touched while
+    /// they hold a right (§6.2), commits apply on views older than the state (D-T at the DEM), and
+    /// `verify` passes after every transition.
+    #[test]
+    fn concurrent_rights_keep_the_materialized_state_exact(actions in prop::collection::vec(multi(), 1..60)) {
+        let (clock, notifier) = (ManualClock::new(0), RecordingNotifier::default());
+        let engine = start(&many(), &clock, &notifier);
+        let mut held: BTreeMap<Cre, (u64, u64, View)> = BTreeMap::new();
+        let live = |engine: &TestEngine<'_>| -> Vec<Cre> {
+            engine.snapshot().unwrap().executors.into_iter().map(|(c, _)| c).collect()
+        };
+        for action in actions {
+            let pick = |k: usize| { let l = live(&engine); if l.is_empty() { None } else { Some(l[k % l.len()]) } };
+            match action {
+                Multi::Acquire(k) => {
+                    let Some(cre) = pick(k) else { break };
+                    if let Ok(Some(a)) = engine.acquire(&acquire("w", Some(cre))) {
+                        held.insert(cre, (a.x, a.n, a.view));
+                    }
+                }
+                Multi::Commit(k, raw) => {
+                    let Some(cre) = pick(k) else { break };
+                    let Some((x, n, view)) = held.get(&cre).cloned() else { continue };
+                    let before = engine.snapshot().unwrap();
+                    match engine.commit(&commit(cre, "w", x, n, common::guided_execution(&view, &raw))) {
+                        Ok(r) => match r.next {
+                            Some((n, view)) => { held.insert(cre, (x, n, view)); }
+                            None => { held.remove(&cre); }
+                        },
+                        Err(EngineError::IllegalStep(_)) => prop_assert_eq!(engine.snapshot().unwrap(), before),
+                        Err(other) => prop_assert!(false, "{:?}", other),
+                    }
+                }
+                Multi::Empty(k) => {
+                    let Some(cre) = pick(k) else { break };
+                    if let Some((x, n, view)) = held.get(&cre).cloned() {
+                        engine.commit(&commit(cre, "w", x, n, vec![])).unwrap();
+                        held.insert(cre, (x, n + 1, view));
+                    }
+                }
+                Multi::Release(k) => {
+                    let Some(cre) = pick(k) else { break };
+                    if let Some((x, _, _)) = held.remove(&cre) {
+                        engine.release(&ReleaseRequest { executor: cre, worker: "w".into(), x, retry_after_ms: None }).unwrap();
+                    }
+                }
+                Multi::Revoke(k) => {
+                    let Some(cre) = pick(k) else { break };
+                    prop_assert_eq!(engine.revoke(&cre).unwrap(), held.remove(&cre).is_some());
+                }
+                Multi::Restore(seed) => {
+                    let length = engine.snapshot().unwrap().journal.len() as u64;
+                    engine.restore(seed % (length + 1)).unwrap();
+                    held.clear();
+                }
+            }
+            if let Err(e) = engine.verify() {
+                prop_assert!(false, "verify: {:?}", e);
+            }
+        }
+    }
+}
+
+/// Premise order: a held right is reported before non-executability (§3.1).
+#[test]
+fn right_held_comes_before_not_executable() {
+    let (clock, notifier) = (ManualClock::new(0), RecordingNotifier::default());
+    let engine = start(&bootstrap(), &clock, &notifier);
+    let a = engine.acquire(&acquire("w", Some(g(1)))).unwrap().unwrap();
+    engine.commit(&commit(g(1), "w", a.x, 0, vec![])).unwrap();
+    assert_eq!(engine.acquire(&acquire("v", Some(g(1)))), Err(EngineError::RightHeld));
+}
+
+/// After a restore, executable executors are offered in their previous order (§3.6 step 7), not
+/// by executor.
+#[test]
+fn restore_keeps_the_previous_offer_order() {
+    let (clock, notifier) = (ManualClock::new(0), RecordingNotifier::default());
+    let mut m0 = bootstrap();
+    m0.executors.push((2, p(&["other"])));
+    let engine = start(&m0, &clock, &notifier);
+    // Offer order becomes g(2), g(0), g(1): acquire and release g(0) then g(1).
+    for k in [0, 1] {
+        let a = engine.acquire(&acquire("w", Some(g(k)))).unwrap().unwrap();
+        engine
+            .release(&ReleaseRequest { executor: g(k), worker: "w".into(), x: a.x, retry_after_ms: None })
+            .unwrap();
+    }
+    engine.restore(0).unwrap();
+    let order: Vec<Cre> =
+        (0..3).map(|_| engine.acquire(&acquire("w", None)).unwrap().unwrap().executor).collect();
+    assert_eq!(order, [g(2), g(0), g(1)]);
+}
+
+/// A heartbeat on an expired right reports it ended and expires it (§3.5).
+#[test]
+fn heartbeat_expires_an_expired_right() {
+    let (clock, notifier) = (ManualClock::new(0), RecordingNotifier::default());
+    let engine = start(&bootstrap(), &clock, &notifier);
+    let a = engine
+        .acquire(&AcquireRequest { worker: "w".into(), executor: Some(g(0)), lease_ms: Some(10) })
+        .unwrap()
+        .unwrap();
+    clock.advance(10);
+    let beat = engine
+        .heartbeat(&HeartbeatRequest { worker: "w".into(), rights: vec![(g(0), a.x)], lease_ms: 100 })
+        .unwrap();
+    assert_eq!((beat.held, beat.ended), (vec![], vec![(g(0), a.x)]));
+    assert!(engine.rights().unwrap().is_empty());
+    // pending_inputs and post_output follow the same rule.
+    let b = engine
+        .acquire(&AcquireRequest { worker: "w".into(), executor: Some(g(0)), lease_ms: Some(10) })
+        .unwrap()
+        .unwrap();
+    clock.advance(10);
+    assert_eq!(engine.pending_inputs(&g(0), "w", b.x), Err(EngineError::StaleRight));
+    assert!(engine.rights().unwrap().is_empty(), "expired by pending_inputs");
+    let c = engine
+        .acquire(&AcquireRequest { worker: "w".into(), executor: Some(g(0)), lease_ms: Some(10) })
+        .unwrap()
+        .unwrap();
+    clock.advance(10);
+    let out = OutputRequest { executor: g(0), worker: "w".into(), x: c.x, key: "k".into(), body: vec![] };
+    assert_eq!(engine.post_output(&out), Err(EngineError::StaleRight));
+    assert!(engine.rights().unwrap().is_empty(), "expired by post_output");
+    assert!(engine.outputs("user", 0, 10).unwrap().is_empty());
+    // A lease beyond 2^63 is clamped, not a store failure.
+    let d = engine
+        .acquire(&AcquireRequest { worker: "w".into(), executor: Some(g(0)), lease_ms: Some(u64::MAX) })
+        .unwrap()
+        .unwrap();
+    assert_eq!(d.lease_expires, Some(engine::COUNTER_BOUND));
+}
+
+/// A policy's delay keeps an executor out of offered acquires until it passes; the offered
+/// acquire then clears it (`clear_due_delays`, §3.1).
+#[test]
+fn delays_hold_offers_back_and_are_cleared() {
+    #[derive(Clone, Copy)]
+    struct Delay;
+    impl Scheduler for Delay {
+        fn on_event(&self, event: &OfferEvent, meta: &mut OfferMeta, now: u64, seq: u64) {
+            if let OfferEvent::Offerable { cause } = event {
+                meta.key = seq;
+                meta.not_before = match cause {
+                    OfferCause::Released { retry_after_ms: Some(h) } => Some(now + h),
+                    _ => None,
+                };
+            }
+        }
+        fn select(&self, c: &[Candidate<'_>], _: u64) -> Option<usize> {
+            if c.is_empty() { None } else { Some(0) }
+        }
+        fn page_size(&self, _: u32) -> u32 {
+            4
+        }
+    }
+    let (clock, notifier) = (ManualClock::new(0), RecordingNotifier::default());
+    let store = SqliteStore::memory().unwrap();
+    Engine::<_, _, &RecordingNotifier, _>::init(&store, &Delay, &&clock, &bootstrap()).unwrap();
+    let engine = Engine::open(store, &clock, &notifier, Delay).unwrap();
+    for k in [0, 1] {
+        let a = engine.acquire(&acquire("w", Some(g(k)))).unwrap().unwrap();
+        engine
+            .release(&ReleaseRequest { executor: g(k), worker: "w".into(), x: a.x, retry_after_ms: Some(50) })
+            .unwrap();
+    }
+    assert_eq!(engine.acquire(&acquire("w", None)).unwrap(), None, "both delayed");
+    clock.advance(50);
+    let a = engine.acquire(&acquire("w", None)).unwrap().unwrap();
+    assert_eq!(a.executor, g(0));
+    use entelia_engine::store::{ReadTx, Store};
+    let not_before = |cre: Cre| {
+        engine
+            .store()
+            .read(|tx| Ok::<_, entelia_engine::store::StoreFault>(tx.executor(&cre)?.unwrap().not_before))
+            .unwrap()
+    };
+    assert_eq!((not_before(g(0)), not_before(g(1))), (None, None), "due delays cleared");
+}
+
+/// `next_right` at its bound refuses acquires and issues nothing (§2); one below still issues.
+#[test]
+fn rights_are_bounded() {
+    use entelia_engine::store::{ReadTx, Store, StoreFault, WriteTx};
+    let (clock, notifier) = (ManualClock::new(0), RecordingNotifier::default());
+    let engine = start(&bootstrap(), &clock, &notifier);
+    let set = |next: u64| {
+        engine
+            .store()
+            .write(|tx| {
+                let mut meta = tx.meta()?.unwrap();
+                meta.next_right = next;
+                tx.put_meta(&meta)
+            })
+            .map_err(|e: entelia_engine::store::TxError<StoreFault>| e)
+            .unwrap()
+    };
+    set(engine::COUNTER_BOUND - 1);
+    assert_eq!(engine.acquire(&acquire("w", Some(g(0)))).unwrap().unwrap().x, engine::COUNTER_BOUND - 1);
+    assert_eq!(engine.acquire(&acquire("w", Some(g(1)))), Err(EngineError::RightsExhausted));
+    // g(1) is offerable: the offered acquire selects it and is refused at the bound.
+    assert_eq!(engine.acquire(&acquire("w", None)), Err(EngineError::RightsExhausted));
+    assert_eq!(engine.snapshot().unwrap().issued, engine::COUNTER_BOUND);
+    assert_eq!(engine.rights().unwrap().len(), 1);
+}
+
+#[test]
+fn invalid_initial_configurations_are_refused() {
+    let clock = ManualClock::new(0);
+    let refused = |m0: InitialConfig| {
+        let store = SqliteStore::memory().unwrap();
+        matches!(TestEngine::init(&store, &Fifo, &&clock, &m0), Err(EngineError::InvalidInitialConfig(_)))
+    };
+    let mut twice = bootstrap();
+    twice.executors.push((0, p(&["again"])));
+    assert!(refused(twice));
+    let mut orphan = bootstrap();
+    orphan.channels.push(InitialChannel {
+        k: 1,
+        plus: (0, Payload::default()),
+        minus: (9, Payload::default()),
+    });
+    assert!(refused(orphan));
+    let mut channel_twice = bootstrap();
+    channel_twice.channels.push(channel_twice.channels[0].clone());
+    assert!(refused(channel_twice));
+    let mut ghost = bootstrap();
+    ghost.exposure.push(("ghost".into(), 9));
+    assert!(refused(ghost));
+    let mut two_aliases = bootstrap();
+    two_aliases.exposure.push(("again".into(), 0));
+    assert!(refused(two_aliases));
+    let store = SqliteStore::memory().unwrap();
+    TestEngine::init(&store, &Fifo, &&clock, &bootstrap()).unwrap();
+    assert!(matches!(
+        TestEngine::init(&store, &Fifo, &&clock, &bootstrap()),
+        Err(EngineError::InvalidInitialConfig(_))
+    ));
+}
+
+/// `term` through the Engine: the actor, its right and its offers are gone; it takes inputs;
+/// a restore before it revives it, with its alias and pending input (§3.6 step 8, §13).
+#[test]
+fn term_and_restore_of_an_exposed_executor() {
+    let (clock, notifier) = (ManualClock::new(0), RecordingNotifier::default());
+    let mut m0 = bootstrap();
+    m0.executors.push((2, p(&["leaf"])));
+    m0.exposure.push(("leaf".into(), 2));
+    let engine = start(&m0, &clock, &notifier);
+    let first = engine.submit_input("leaf", b"one").unwrap();
+    let a = engine.acquire(&acquire("w", Some(g(2)))).unwrap().unwrap();
+    let mut end = commit(g(2), "w", a.x, 0, vec![LocalStep::Term]);
+    end.inputs = vec![first];
+    let result = engine.commit(&end).unwrap();
+    assert_eq!(result.next, None);
+    assert!(engine.rights().unwrap().is_empty());
+    assert_eq!(engine.acquire(&acquire("w", Some(g(2)))), Err(EngineError::NotLive));
+    assert!(!engine.executable().unwrap().contains(&g(2)));
+    // The alias stays bound to the dead executor; its input waits.
+    let second = engine.submit_input("leaf", b"two").unwrap();
+    assert_eq!(engine.input_status("leaf", second).unwrap(), InputStatus::Pending);
+    engine.verify().unwrap();
+    // Restored before the term: live again, the first input rolled back, the second pending.
+    engine.restore(0).unwrap();
+    let b = engine.acquire(&acquire("w", Some(g(2)))).unwrap().unwrap();
+    assert_eq!(
+        engine.input_status("leaf", first).unwrap(),
+        InputStatus::RolledBack { record: 1, generation: 0 }
+    );
+    let pending: Vec<u64> = engine.pending_inputs(&g(2), "w", b.x).unwrap().iter().map(|i| i.id).collect();
+    assert_eq!(pending, [second]);
+    engine.verify().unwrap();
 }
