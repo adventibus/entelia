@@ -152,6 +152,7 @@ class StandardProgram(Generic[X]):
     def control(self, x: X) -> Ctl                         # ctl : X → S
     def is_initial(self, x: X) -> bool                     # Init ⊆ X
     def initial(self, **params) -> X                       # a constructor of initial states
+    def decode_input(self, body: bytes) -> In | None       # typed external input In (C9.2)
 
     # events and their policy (C9.2)
     def admit(self, view: View, x: X, event: Event) -> bool               # Admit(Λ, x, e)
@@ -160,8 +161,8 @@ class StandardProgram(Generic[X]):
     def rest(self, view: View, x: X) -> bool                              # Rest(Λ, x)
 
     # graphs (C9.2) and optional properties (C9.2, C9.4 P-2, P-6)
-    handler_graph: ClassVar[Graph | None] = None           # Rh ⊆ S × S
-    transition_graph: ClassVar[Graph | None] = None        # Rt ⊆ S × S
+    handler_graph: ClassVar[Graph | None] = None           # Rh ⊆ S × S; None: not declared
+    transition_graph: ClassVar[Graph | None] = None        # Rt ⊆ S × S; None: not declared
     def invariant(self, x: X) -> bool: return True         # Inv ⊆ X
     projection: ClassVar[Projection | None] = None         # π : X → X_base with R_base
 
@@ -169,7 +170,7 @@ class StandardProgram(Generic[X]):
     schedule: ClassVar[Schedule] = DefaultSchedule()
 
 @dataclass(frozen=True) class ChannelEvent:  ep: Endpoint; value: Payload     # (p, m), m a payload
-@dataclass(frozen=True) class ExternalEvent: input_id: int; body: bytes      # ι ∈ In
+@dataclass(frozen=True) class ExternalEvent: input_id: int; value: In        # ι ∈ In, decoded
 Event = ChannelEvent | ExternalEvent
 
 @dataclass(frozen=True) class Transition(Generic[X]):
@@ -190,14 +191,28 @@ Graph = Callable[[Ctl, Ctl], bool] | frozenset[tuple[Ctl, Ctl]]
 - **Control.** `control` is the projection `ctl` onto `S`; the graphs are relations on `S`. A
   program without a separate control part uses `control = lambda x: x`.
 - **Initial states.** `Init` is `is_initial`; `initial(**params)` constructs states and the SDK
-  checks `is_initial` on every state it constructs. A spawn copies a typed initial state (§4.4).
-- **Channel events carry a payload.** C9.2 and the Lean `Ev.chan (p : Ref E) (m : C)` read a
-  value `m` of the payload monoid: one occurrence or several at once. The default schedule offers
-  one occurrence per event; a schedule may offer a larger sub-payload of the incoming payload
-  (a batch, still one read and one handler step). (The SDK draft's single-message event was a
-  narrowing of C9, corrected here.)
-- **External events** are the program's typed input `In`: pending inputs of an exposed executor
-  (`api.md` §3.5), taken in by Compute (`cem.md` K4).
+  checks `is_initial` (and `invariant`) on every state it constructs. The SEM instance's initial
+  states of type `τ` are defined from the program: `Init_τ = {s | decode(s) ≠ None ∧
+  is_initial(decode(s))}`, so the program's `Init` and the instance's agree by construction (Lean
+  `InitAgree`). A spawn copies a typed initial state (§4.4); executors of `M0` with this type must
+  start in such a state (a hypothesis of P-2, P-6 and P-7, §4.5).
+- **Graphs.** `handler_graph` and `transition_graph` are `Rh` and `Rt`. A program that declares
+  neither makes no P-2 claim and the SDK checks no edge; a program that declares one is checked
+  against it, and an undeclared one of the pair is then taken as empty (every edge of that kind
+  must keep `control`).
+- **Channel events.** C9.2's prose says "a message `m` read from an observed endpoint", and P-5
+  speaks of "a message occurrence"; the Lean definition `Ev.chan (p : Ref E) (m : C)` reads a value
+  `m` of the payload monoid, so `B_τ[P]` also contains reads of several occurrences at once. The
+  SDK follows the prose by default — **the default schedule offers one occurrence per event** —
+  and allows a schedule to offer a larger sub-payload (a *batch*: one read, one handler step),
+  which is inside `B_τ[P]` as Lean defines it. For a batch, P-5 holds per occurrence: each
+  occurrence in the batch is read once, in the commit of the handler's state change (G5,
+  `c_read_written`). The difference between the prose and the Lean is noted for the formal
+  maintainers; nothing in the model changes.
+- **External events** are the program's typed input `In` (C9.2; Lean `Ev.ext (i : In)`): a pending
+  input of an exposed executor (`api.md` §3.5) whose body `decode_input` accepts, taken in by
+  Compute (`cem.md` K4). A body that does not decode is never offered as an event; it stays
+  pending (the program may log it through an output).
 - **Relations, functions.** `H` and `T` are relations; a program gives one choice (`handle`
   returns one successor, `transition` one pair or none). Any choice that is a function of
   `(Λ, x, e)` and `(Λ, x)` is an element of the relation, so the translation stays in
@@ -224,8 +239,8 @@ class Schedule(Protocol):
 - `next_event` proposes the next candidate from the view reached so far (`Λ_{i−1}`), the state
   `x_{i−1}` and the not-yet-taken external inputs; candidates `admit` declined in this commit are
   passed back so the schedule moves on. A channel event's `value` must be a sub-payload of the
-  current incoming payload of `ep`; an external event must be a pending input not yet taken in
-  this commit. `None` ends intake.
+  current incoming payload of `ep` (`view.endpoints[ep]`, i.e. `h^Λ(p)`); an external event
+  must be a pending input not yet taken in this commit, with its decoded value. `None` ends intake.
 - `take_transition` decides whether the commit asks `transition` after intake (default: yes).
 - `prefer_rest` decides, when `Rest(Λ0, x0)` holds, whether the commit is the rest even if a step
   could be built (default: no).
@@ -245,7 +260,8 @@ exactly one typed state of `τ`):
 2. **Intake**, `i = 1, 2, …`: `e_i = schedule.next_event(Λ_{i−1}, x_{i−1}, …)`; stop at `None`. If
    `admit(Λ_{i−1}, x_{i−1}, e_i)`: `x_i = handle(Λ_{i−1}, x_{i−1}, e_i)` — **`admit` and `handle`
    see the same pre-event view `Λ_{i−1}`** (Lean `Intake.chan`/`.ext`); append
-   `read(p, u, m)` with `u = h(p) − m` and `comp({⟨τ, enc(x_i)⟩})` for a channel event, only the
+   `read(p, u, m)` with `u = Λ_{i−1}.endpoints[p] − m` (the incoming payload of `p` in the view,
+   D3's `h^Λ(p) = u + m`) and `comp({⟨τ, enc(x_i)⟩})` for a channel event, only the
    `comp` for an external event (its id goes in the commit's `inputs`); `Λ_i` is the view after
    these steps. Otherwise add `e_i` to the declined set (deferred admission: the occurrence stays in
    `h(p)`, P-3).
@@ -256,6 +272,8 @@ exactly one typed state of `τ`):
 5. **Step or not.** The steps form a commit (B's step alternative) when `k ≥ 1` or a transition was
    chosen; it must be a legal local execution (checked locally, §3, and by the Engine). Otherwise,
    if `rest(Λ0, x0)`, commit `[]` (B's rest alternative); otherwise commit nothing and release.
+   This last case is the normal waiting path, for example of a program waiting for external input
+   that must not rest (K4), not an error.
 
 Both alternatives of C9.3 are therefore available exactly as stated: **rest** — `[]` when
 `Rest(Λ0, x0)`, whatever is observable; **step** — at least one handler step or a transition.
@@ -263,13 +281,15 @@ A Level 2 activation repeats translated commits while each is a step; a rest or 
 
 ### 4.4 Typed spawn
 
-A transition's fragment spawns with `Execution.spawn_typed(program, state, sign=…, chan=…)`, which
-spawns with the payload `{⟨τ', enc'(state)⟩}` of program type `τ'`. C9.3 clause 4 (Lean
+A transition's fragment spawns with `Execution.spawn_typed(program, state, sign=…, chan=…)`. With
+`v = {⟨τ', enc'(state)⟩}` of program type `τ'` and `d` the current data, it appends exactly
+`comp(d + v)` and `spawn(v, chan, sign)` (D3: a spawn copies a part of the private data without
+consuming it); the final `comp` of §4.3 then replaces the data by the parent's typed state. C9.3 clause 4 (Lean
 `Valid.children`) requires every spawn in `ô` to copy a typed initial state of some type. The SDK
 checks, for every `spawn` in a fragment (also raw `Spawn` steps): its payload is exactly one typed
 state `⟨τ', s⟩`; when `τ'` is a type the Worker hosts, `decode` of that type accepts `s` and
-`is_initial` holds; for a type it does not host, only the typed form is checked and initiality is
-the author's obligation. After the spawn the child's data is that payload (Foundation 4.9), so the
+`is_initial` (and `invariant`) holds, i.e. the payload is in `Init_τ'` (Lean `TypedInit`); for a
+type it does not host, only the typed form is checked and initiality is the author's obligation. After the spawn the child's data is that payload (Foundation 4.9), so the
 child starts in a state of its program (type preservation across the spawn).
 
 ### 4.5 Checks, guarantees and obligations
@@ -277,16 +297,17 @@ child starts in a state of its program (type preservation across the spawn).
 | C9 | What | Runtime check by the SDK | Guarantee (formal) | Author's obligation |
 |---|---|---|---|---|
 | P-1 | the translation is an SEM program | structure of the commit (§4.3), legality (`check`), no read in fragments, the final typed state, `decode(encode(x)) == x` on every state written, typed spawns (§4.4) | every execution of `P` is a CEM execution (`programs_of`) | view-agreement of `admit`, `handle`, `transition`, `rest` (clause 1) |
-| P-2 | graph conformance; refinement | each handler edge: `control(x_i) == control(x_{i−1})` or `handler_graph`; each transition edge likewise with `transition_graph`; with a projection, `π(x') == π(x)` or `R_base`; a violation refuses the commit locally | the expansion of the history follows the graph; its π-image is a base run up to stuttering (`core_graph`, `core_refine`), restores included | the graphs say what is intended |
+| P-2 | graph conformance; refinement | each handler edge: `control(x_i) == control(x_{i−1})` or `handler_graph`; each transition edge likewise with `transition_graph`; with a projection, `π(x') == π(x)` or `R_base`; a violation refuses the commit locally. No graph declared: nothing checked, P-2 not claimed | the expansion of the history follows the graph; its π-image is a base run up to stuttering (`core_graph`, `core_refine`), restores included. Hypotheses: `Valid`, `Graph`, `InitAgree` (by construction, §4.1), executors starting in typed initial states | the graphs say what is intended; `M0` executors of the type start initial; spawned states of unhosted types are initial |
 | P-3 | event handling, deferral | reads only in intake, only of admitted events (structure) | every read is an admitted, handled event (`sprog_read`); a declined occurrence stays in `h(p)` (G5) | deferred work kept in `D`; eventual handling is not claimed |
 | P-4 | state preservation | `control` unchanged on a state-preserving handler edge (part of P-2's check) | by definition | what a preserving handler changes in `D` |
-| P-5 | atomic consumption | read and handler `comp` in one commit (structure); external inputs listed in that commit's `inputs` | channel occurrences read at most once, in one record with the handler's state change (derived) | external duplicates: the input bookkeeping of `api.md` §3.5 is the external contract |
-| P-6 | invariants | `invariant` on every state of the expansion (each `x_i` and `x'`); a violation refuses the commit locally | holds at every state of the expansion, committed states included (`core_inv`) | the invariant is preserved by the edges |
-| P-7 | recovery | state decoded from the data at every activation; nothing kept in the Worker | after failure, revoke or restore, `x` decodes to a committed state of `P` (`core_history`) | progress is not claimed |
+| P-5 | atomic consumption | read and handler `comp` in one commit (structure); external inputs listed in that commit's `inputs` | channel occurrences read at most once, in one record with the handler's state change (derived; for a batch, per occurrence) | external duplicates: the input bookkeeping of `api.md` §3.5 is the external contract |
+| P-6 | invariants | `invariant` on every state of the expansion (`x0` at decode, each `x_i` and `x'`), on constructed initial states and on hosted spawned states; a violation refuses the commit locally | holds at every state of the expansion, committed states included (`core_inv`); hypotheses as P-2 | the invariant holds initially and is preserved by the edges |
+| P-7 | recovery | state decoded from the data at every activation; nothing kept in the Worker | after failure, revoke or restore, `x` decodes to a committed state of `P` (`core_history`); hypotheses as P-2 | progress is not claimed |
 
 A local check that fails is a program error: nothing is sent; the activation releases with a
 `retry_after_ms` hint (§6, `worker.md` §4.6). Checks can be disabled per Worker for measurement
-only; tests run with them on. The Engine checks legality again and nothing else of C9: C9 is a
+only; tests run with them on. With checks disabled, or in a Worker that does not make them, P-2
+and P-6 rest on the author's obligations alone: the Engine checks legality and nothing of C9. The Engine checks legality again and nothing else of C9: C9 is a
 property of programs, never of the Engine.
 
 ### 4.6 Without the SDK
