@@ -18,7 +18,7 @@ commits, recovery from Worker failure, and journal restore.
 - [`docs/specification.md`](docs/specification.md) — where each decision lives.
 - [`docs/plans/milestone-1.md`](docs/plans/milestone-1.md) — phases, gates, acceptance criteria, reset procedure.
 - [`docs/spec/`](docs/spec/) — implementation specifications (approved, Phase 3): [`engine.md`](docs/spec/engine.md), [`store.md`](docs/spec/store.md), [`store-sqlite.md`](docs/spec/store-sqlite.md), [`worker.md`](docs/spec/worker.md), [`api.md`](docs/spec/api.md) with [`api/openapi.yaml`](api/openapi.yaml), [`sdk.md`](docs/spec/sdk.md), [`scheduler.md`](docs/spec/scheduler.md), [`verification.md`](docs/spec/verification.md).
-- [`docs/spec/core-protocol.md`](docs/spec/core-protocol.md) — Milestone 2 input, not reviewed.
+- [`docs/spec/core-protocol.md`](docs/spec/core-protocol.md) — non-normative input to the post–Milestone 1 integration review.
 - [`tests/vectors/`](tests/vectors/) — normative encoding vectors and the formal CEM run as data.
 
 ## Components (planned)

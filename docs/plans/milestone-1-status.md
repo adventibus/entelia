@@ -17,13 +17,34 @@ destructive repository operation, release).
 |---|---|---|---|---|
 | 1 | Workspace, Engine values, Engine-values encoding (§1) | #1 | merged | 15 encoding vectors both ways; strict decoder; CI with dependency boundary |
 | 2 | Local legality `LExec_n` (§4, D3) | #2 | merged | rule tests; 17 formal-run commits; composition and conservation properties; independent review (no blocking) |
-| 3 | Realization, `Upd^ρ`, replay (§5, D5) | #3 | in review | rule tests (arrivals, hidden endpoints, renaming, self-targets); the whole formal run end to end (12 observations, 17 records, restore by replay); D-T at the DEM property; mutation check |
-| 4 | Contracts and transitions: Store, Clock, Notifier, Scheduler; acquire, commit, empty commit, release, revoke, leases, restore, receipts, Executable (§2–3, §6–8, §10–15) | — | next | |
-| 5 | Scheduling policies: `fair`, test schedulers `random`, `adversarial` (`scheduler.md`) | — | | |
-| 6 | `entelia-store-sqlite` and the Store conformance suite (`store.md`, `store-sqlite.md`) | — | | |
+| 3 | Realization, `Upd^ρ`, replay (§5, D5) | #3 | merged | rule tests (arrivals, hidden endpoints, renaming, self-targets); replay checks every rule premise; the whole formal run end to end (12 observations, 17 records, restore by replay); D-T at the DEM and `u + α(p)` residual properties; term generated; mutation checks; independent review (no blocking, should-fixes applied) |
+| 4 | Store contract; `entelia-store-sqlite`; Store conformance suite (`store.md`, `store-sqlite.md`) | — | next | |
+| 5 | Transitions over the Store: Clock, Notifier, Scheduler contracts; acquire, commit, empty commit, release, revoke, leases, restore, receipts, Executable (§2–3, §6–8, §10–15) | — | | |
+| 6 | Scheduling policies: `fair`, test schedulers `random`, `adversarial` (`scheduler.md`) | — | | |
 | 7 | `entelia-test-oracle`; differential and property tests over histories (`verification.md`) | — | | |
 
+The Store and its SQLite backend come before the transitions (reordered from the plan's list):
+the transitions then run on the real contract from the start, and no in-memory backend outside the
+architecture is needed (SQLite in memory serves fast tests).
+
 Phases 5–8 (durable runtime, server and API, SDK, system verification) follow the plan.
+
+## Scope and gates (maintainer, 2026-12-08)
+
+- **Parallel tracks.** Entelia-SEL is formalized in parallel from the same `v0.1.0` Core; this
+  implementation continues Milestone 1 without waiting and assumes none of SEL's open decisions.
+- **Deferred past Milestone 1:** production Core programs, the Core protocol and its encodings,
+  program-level SDK libraries and system APIs, all SEL programs (Session, Authorization, Agent,
+  Tool, Workspace, Sandbox, model and external integrations), the app. Planned after the
+  integration gate of `milestone-1.md`. No program-specific Engine endpoint or primitive.
+- **In Milestone 1:** the complete C9 Standard Program Model in the SDK, and Core composition
+  semantics realized by test-only witnesses (criteria 13–15, Phase 8).
+- **Gate before Phase 7:** review of `sdk.md` and `verification.md` §8 against C9.2–C9.4 and
+  P-1–P-7 (items in `milestone-1.md` Phase 7).
+- **Gate before Phase 8:** `spec/core-realization.md` completed (witnesses, scenarios, Core runs,
+  traceability matrix).
+- **Stop at the Milestone 1 completion gate;** no automatic continuation into Core or SEL program
+  implementation.
 
 ## Decisions taken during implementation
 
@@ -35,7 +56,10 @@ Phases 5–8 (durable runtime, server and API, SDK, system verification) follow 
   when justified. Test-only crates: `serde_json`, `proptest`.
 - **Resources trait** (PR #3): realization and replay change the resource state only through
   `realization::change::apply`, over a `Resources` trait implemented in memory (replay, tests)
-  and, from increment 4, over a Store transaction.
+  and, from increment 5, over a Store transaction.
+- **Replay checks premises** (PR #3): `change::apply` checks each Foundation rule's premises for
+  the record's actor, so replay, restore and `verify` refuse a journal that is not a legal
+  history (engine.md §5.4).
 
 ## Known issues
 

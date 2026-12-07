@@ -197,7 +197,7 @@ checkpoints. Journal only would make every view a replay; state only cannot rest
 | 1 | local executions: view tracking, step builder, local legality, canonical names `(x, n, i)` | D2, D3, K3.2 |
 | 2 | Standard Program Model and its translation | Core C9 |
 | — | Worker runtime: the K3 loop, leases, capacity, outcome of lost commits | K3, E12 |
-| 3 | Core protocol and programs — Milestone 2 | Core C3–C6 |
+| 3 | Core and SEL program libraries — after the integration gate (`plans/milestone-1.md`) | Core C3–C6, SEL |
 
 Each level composes the one below and adds no semantics. The SDK checks local legality before
 sending; the Engine checks again. Python is the first SDK, not a requirement: the API document and
@@ -215,11 +215,19 @@ It is a dev-dependency only. It verifies the current implementation; it is not a
 
 ### 2.6 Reference Workers (`examples/`)
 
-Programs, written with the SDK, that exercise the contract: a counter that rests; ping-pong over a
-channel; a spawner that allocates with canonical names and hands endpoints over in one commit; a
-two-phase ender (`xfer e e`, then `term` at `n = 0`); an exposed echo using the External API; a
-non-conforming Worker proposing illegal and stale commits; a Worker that crashes mid-activation.
-They are tests and examples, not Core programs.
+Small generic programs, written with the SDK, that exercise the contract: a counter that rests;
+ping-pong over a channel; a spawner that allocates with canonical names and hands endpoints over in
+one commit; an endpoint router (`dup` and `xfer`); a stateful Standard Program (C9 handlers,
+transitions, typed spawn); a two-phase ender (`xfer e e`, then `term` at `n = 0`); an exposed echo
+using the External API; a recoverable program (Worker failure and restore); a non-conforming
+Worker proposing illegal and stale commits; a Worker that crashes mid-activation. They are tests
+and examples.
+
+The **Core semantic witnesses** (`tests/system/`) are test-only programs for the User and Root
+bootstrap, the Generic Registry, the Generic Provider, leaf executors and session-like
+environments, with which the system tests realize Core's composition semantics
+([`spec/core-realization.md`](spec/core-realization.md)). They are ordinary Workers' programs;
+their message contracts are illustrative, not production protocols.
 
 ## 3. Decisions
 
@@ -357,8 +365,8 @@ address a Worker, while K4 has it address an executor.
 ### 3.10 Initial configuration (formal)
 
 The Engine accepts any valid `M0` (K5). `init` validates Foundation validity and initial names and
-creates the store. The Core bootstrap `{u, Root}` is one such `M0`, built by the SDK in
-Milestone 2.
+creates the store. The Core bootstrap `{u, Root}` is one such `M0`, built after the
+integration gate (`plans/milestone-1.md`).
 
 ### 3.11 Access control (choice)
 

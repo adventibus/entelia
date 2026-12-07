@@ -25,8 +25,10 @@ The workspace rules in `../CLAUDE.md` also apply (branches, versions, releases).
 - **No management primitives.** Create, register, discover, connect and stop are local executions
   of programs, never Engine operations.
 - **Scope.** Milestone 1 is the execution infrastructure (Engine, Store, API, Worker SDK), in the
-  phases of [`docs/plans/milestone-1.md`](docs/plans/milestone-1.md); Core programs are Milestone 2;
-  SEL only after its formal contracts are approved. Scope and exclusions: `docs/overview.md`.
+  phases of [`docs/plans/milestone-1.md`](docs/plans/milestone-1.md), including the complete C9
+  Standard Program Model in the SDK. Core and SEL programs, their protocols and SDK libraries come
+  after the integration gate in that plan; SEL is formalized in parallel. Scope and exclusions:
+  `docs/overview.md`.
 - **Decisions.** Each decision has one source of truth ([`docs/specification.md`](docs/specification.md)).
   Implementation choices are made in `docs/architecture.md`, not in code.
 

@@ -242,7 +242,8 @@ Not an API operation: `entelia-server init --state <file> --initial <m0.json>` c
 from any valid `M0` (K5): `{"executors": [{"id": k, "data": payload}], "channels": [{"id": k,
 "plus": {"owner": k, "payload": P}, "minus": {"owner": k, "payload": P}}], "exposure": {alias:
 k}}`, with executors `gen:k` and channels `init(k)` ([`engine.md`](engine.md) §12). The Core
-bootstrap `{u, Root}` is one such `M0`, built in Milestone 2.
+bootstrap `{u, Root}` is one such `M0`, built after the integration gate
+([`milestone-1.md`](../plans/milestone-1.md#after-milestone-1-the-integration-gate)).
 
 ## 7. Correspondence
 
