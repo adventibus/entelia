@@ -366,7 +366,9 @@ class Program(Protocol):                  # Level 1 programs
 class Worker:
     def __init__(self, engine: str, programs: list[Program | type[StandardProgram]], *,
                  token: str | None = None, worker_id: str | None = None,
-                 max_activations: int = 8, lease_ms: int = 30_000, wait_ms: int = 30_000)
+                 max_activations: int = 8, lease_ms: int = 30_000, wait_ms: int = 30_000,
+                 heartbeat_ms: int | None = None,   # default lease_ms / 3
+                 ...)                               # retry hints, backoff, checks: worker.md defaults
     def run(self) -> None                 # until stop(); handles SIGINT/SIGTERM gracefully
     def stop(self) -> None                # finish running activations, then return
 ```
@@ -380,6 +382,11 @@ class Worker:
   backoff on unavailability; `outcome_unknown` settled before any retry; release with a
   `retry_after_ms` hint on program errors. Every value (capacity, lease length, heartbeat period,
   backoff, hints) is a `Worker` parameter with the defaults of [`worker.md`](worker.md).
+- **A lost answer of an applied commit** (worker.md §4.2): when the execution used canonical names
+  the activation continues at `n + 1` with the locally computed view (the program does not
+  notice); otherwise the runtime releases and raises `CommitApplied` (an `ActivationOver`) in the
+  program, which then derives what it still had to do (outputs) from its state in a later
+  activation.
 - **Local checks** before sending: legality (`check`), canonical names when the builder chose
   them, C9 structure for Level 2. A failed local check never reaches the Engine.
 - **Graceful stop:** no new acquires; running activations finish or release.
