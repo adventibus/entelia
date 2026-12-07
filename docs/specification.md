@@ -19,7 +19,7 @@ One source of truth per decision. Other documents link to it instead of restatin
 | Verification: correspondence, formal runs, oracle, properties, conformance, concurrency, failures | [`spec/verification.md`](spec/verification.md) | Phase 3 draft |
 | Encodings (wire, program data, Engine values, store physical) | `architecture.md` §3.13; vectors in `tests/vectors/encoding/`, `tests/vectors/engine/` | Phase 3 draft |
 | Formal runs as data | `tests/vectors/runs/` | Phase 3 draft |
-| Core semantic realization: witnesses, scenarios, traceability to Core | [`spec/core-realization.md`](spec/core-realization.md) | outline; completed before Phase 8 |
+| Core semantic realization: witnesses, scenarios, traceability to Core | [`spec/core-realization.md`](spec/core-realization.md) | draft; reviewed before Phase 8 |
 | Core protocol messages | [`spec/core-protocol.md`](spec/core-protocol.md) | non-normative input to the integration review |
 | Phases, gates, acceptance criteria, reset procedure | [`plans/milestone-1.md`](plans/milestone-1.md) | draft |
 
