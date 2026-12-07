@@ -259,9 +259,23 @@ impl From<crate::cbor::DecodeError> for EngineError {
 }
 
 /// The Engine's own parameters (`architecture.md` §6). The defaults give a complete Engine.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct EngineConfig {
     /// Write a checkpoint after a commit when the journal has grown by this many records since
     /// the last one (§9); `0`: never (restore and `verify` replay from `M0`).
     pub checkpoint_interval_records: u64,
+}
+
+impl EngineConfig {
+    /// The default checkpoint interval, from the Phase 5 measurements
+    /// (`docs/measurements/phase-5.md`): a restore replays at most this many records (tens of
+    /// milliseconds), and a checkpoint of even 100 000 executors costs under 1 % of the commits
+    /// that make it due.
+    pub const DEFAULT_CHECKPOINT_INTERVAL_RECORDS: u64 = 10_000;
+}
+
+impl Default for EngineConfig {
+    fn default() -> Self {
+        Self { checkpoint_interval_records: Self::DEFAULT_CHECKPOINT_INTERVAL_RECORDS }
+    }
 }

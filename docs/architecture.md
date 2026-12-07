@@ -419,7 +419,7 @@ Not split: a separate types crate (until a second Rust consumer exists); one cra
 | Item | Decision |
 |---|---|
 | heterogeneous Worker pools | deferred; every Worker hosts every program in Milestone 1 |
-| checkpoint interval, snapshot format | measured in Phase 5 |
+| checkpoint interval, checkpoint format | decided in Phase 5: 10 000 records by default ([`measurements/phase-5.md`](measurements/phase-5.md)); format in [`spec/engine.md`](spec/engine.md) §1.3, §9 |
 | payload and view size limits | after performance and operational analysis |
 | PostgreSQL and other backends, other transports, other SDKs | outside Milestone 1; the contracts allow them |
 | Engine clustering or replication | excluded |
@@ -461,7 +461,7 @@ max_wait_ms = 30000
 recheck_ms = 1000                  # long-poll waiters re-check even without a notice
 
 [checkpoint]
-interval_records = 0               # 0 = none (Phase 4); set in Phase 5
+interval_records = 10000           # 0 = none; measured in Phase 5
 
 [log]
 level = "info"
@@ -469,6 +469,7 @@ format = "json"
 ```
 
 Defaults make `entelia-server serve --state ./state.db` a complete system (`--state` sets
-`[store] path`). Values are provisional
-until Phase 5 measurements. Worker-side policies (capacity, lease length, retry and backoff) are SDK
+`[store] path`). The checkpoint interval and the scheduler values were set by the Phase 5
+measurements ([`measurements/phase-5.md`](measurements/phase-5.md)); the server's values (lease,
+acquire, request limits) are checked in Phase 6. Worker-side policies (capacity, lease length, retry and backoff) are SDK
 parameters ([`spec/sdk.md`](spec/sdk.md) §6).

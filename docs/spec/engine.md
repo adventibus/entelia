@@ -548,7 +548,8 @@ are retained. Since a restore keeps the prefix it restores to, a checkpoint at `
 `checkpoint()` writes one in its own write transaction from the materialized state, at the
 current journal length (none at length 0, where `M0` serves, and none where one exists). The
 Engine calls it after a commit when `|J|` has grown by `checkpoint_interval_records`
-(`EngineConfig`, §16) records since the last checkpoint at or before it; `0` means never, and
+(`EngineConfig`, §16; default 10 000, from the Phase 5 measurements) records since the last
+checkpoint at or before it; `0` means never, and
 restore and `verify` replay from `M0`. The commit is applied whatever happens to the checkpoint.
 A checkpoint that fails for want of the store (`store_unavailable`, `outcome_unknown`) is due
 again after the next commit; `checkpoint_failures()` counts the failures since the last checkpoint
