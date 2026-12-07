@@ -1,0 +1,265 @@
+//! The Store contract (`docs/spec/store.md`): the logical data model, the operations of a
+//! transaction, and the guarantees every backend gives. It names no product.
+//!
+//! Engine values are stored as opaque bytes in the Engine-values encoding (engine.md §1.3); keys
+//! are typed values. Integer fields are below `2^63` (every counter is bounded there, engine.md
+//! §2), so any backend with signed 64-bit integers stores them exactly.
+
+use crate::value::{ChannelName, Cre};
+
+/// The format of the stored values this Engine reads and writes (engine.md §1.3).
+pub const FORMAT: u32 = 1;
+
+/// The one Meta row.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Meta {
+    pub format: u32,
+    pub generation: u64,
+    pub journal_length: u64,
+    pub next_right: u64,
+    pub next_seq: u64,
+    /// The initial configuration, encoded by the Engine.
+    pub m0: Vec<u8>,
+}
+
+/// A live executor.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ExecutorRow {
+    pub cre: Cre,
+    pub data: Vec<u8>,
+    pub decl: Option<Vec<u8>>,
+    pub executable: bool,
+    /// Offer metadata ([`crate::store`] keeps it, the Scheduler owns it): set for every
+    /// executable executor.
+    pub offer_key: Option<u64>,
+    pub not_before: Option<u64>,
+    pub sched_state: Vec<u8>,
+    pub touched: bool,
+    pub last_acquired: Option<u64>,
+}
+
+/// A live channel. `identity` is the encoded channel identity.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ChannelRow {
+    pub name: ChannelName,
+    pub identity: Vec<u8>,
+    pub plus_owner: Cre,
+    pub plus_h: Vec<u8>,
+    pub minus_owner: Cre,
+    pub minus_h: Vec<u8>,
+}
+
+/// A held right.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RightRow {
+    pub cre: Cre,
+    pub worker: String,
+    pub x: u64,
+    pub n: u64,
+    pub view: Vec<u8>,
+    pub observed_at: u64,
+    pub lease_expires: Option<u64>,
+}
+
+/// A journal record at `index` (1-based).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RecordRow {
+    pub index: u64,
+    pub generation: u64,
+    pub actor: Cre,
+    pub steps: Vec<u8>,
+    pub decl: Option<Vec<u8>>,
+}
+
+/// `(x, n) → (record index, generation)`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Receipt {
+    pub x: u64,
+    pub n: u64,
+    pub index: u64,
+    pub generation: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CheckpointRow {
+    pub index: u64,
+    pub state: Vec<u8>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Exposure {
+    pub alias: String,
+    pub cre: Cre,
+}
+
+/// An external input. `taken` is the `(record index, generation)` of the commit that took it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct InputRow {
+    pub id: u64,
+    pub alias: String,
+    pub cre: Cre,
+    pub body: Vec<u8>,
+    pub submitted: u64,
+    pub taken: Option<(u64, u64)>,
+}
+
+/// An input to insert; the backend assigns its id.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NewInput {
+    pub alias: String,
+    pub cre: Cre,
+    pub body: Vec<u8>,
+    pub submitted: u64,
+}
+
+/// An output; `seq` is assigned by the backend, unique and increasing.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OutputRow {
+    pub seq: u64,
+    pub cre: Cre,
+    pub key: String,
+    pub body: Vec<u8>,
+    pub posted: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NewOutput {
+    pub cre: Cre,
+    pub key: String,
+    pub body: Vec<u8>,
+    pub posted: u64,
+}
+
+/// A failure of the backend inside a transaction. The transaction is then poisoned: whatever
+/// the transaction function returns, the backend reports the fault (`store.md` §3).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StoreFault {
+    pub kind: FaultKind,
+    pub message: String,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FaultKind {
+    /// The transaction did not and will not commit.
+    Unavailable,
+    /// The stored content violates the format.
+    Corrupt,
+}
+
+impl StoreFault {
+    pub fn unavailable(message: impl Into<String>) -> Self {
+        Self { kind: FaultKind::Unavailable, message: message.into() }
+    }
+
+    pub fn corrupt(message: impl Into<String>) -> Self {
+        Self { kind: FaultKind::Corrupt, message: message.into() }
+    }
+}
+
+/// The outcome of a transaction that did not commit, or whose commit is unknown.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TxError<E> {
+    /// The transaction function returned `Err`: nothing was written.
+    Aborted(E),
+    /// The transaction did not commit: nothing was written. It may be retried.
+    Unavailable(String),
+    /// The commit may or may not have happened; either all of it or none of it is present.
+    Indeterminate(String),
+    /// The stored content violates the format; the Engine stops.
+    Corrupt(String),
+}
+
+/// Operations available in read and write transactions (`store.md` §2.2).
+pub trait ReadTx {
+    /// The Meta row, or `None` for a store that was never initialized.
+    fn meta(&self) -> Result<Option<Meta>, StoreFault>;
+    fn executor(&self, cre: &Cre) -> Result<Option<ExecutorRow>, StoreFault>;
+    fn channel(&self, name: &ChannelName) -> Result<Option<ChannelRow>, StoreFault>;
+    /// Every channel with an end owned by `cre`.
+    fn channels_of(&self, cre: &Cre) -> Result<Vec<ChannelRow>, StoreFault>;
+    fn right(&self, cre: &Cre) -> Result<Option<RightRow>, StoreFault>;
+    fn right_by_x(&self, x: u64) -> Result<Option<RightRow>, StoreFault>;
+    fn rights_of_worker(&self, worker: &str) -> Result<Vec<RightRow>, StoreFault>;
+    /// `(cre, x)` of every right with `lease_expires ≤ now`.
+    fn expired_rights(&self, now: u64) -> Result<Vec<(Cre, u64)>, StoreFault>;
+    /// Records with `from ≤ index ≤ to`, ascending.
+    fn records(&self, from: u64, to: u64) -> Result<Vec<RecordRow>, StoreFault>;
+    fn receipt(&self, x: u64, n: u64) -> Result<Option<Receipt>, StoreFault>;
+    fn checkpoint_at_or_before(&self, index: u64) -> Result<Option<CheckpointRow>, StoreFault>;
+    /// Up to `limit` executors that are executable, hold no right, and have `not_before` absent
+    /// or `≤ now`, ascending by `(offer_key, cre)`.
+    fn offer_candidates(&self, now: u64, limit: u32) -> Result<Vec<ExecutorRow>, StoreFault>;
+    fn executable_executors(&self) -> Result<Vec<Cre>, StoreFault>;
+    fn all_executors(&self) -> Result<Vec<ExecutorRow>, StoreFault>;
+    fn all_channels(&self) -> Result<Vec<ChannelRow>, StoreFault>;
+    fn all_rights(&self) -> Result<Vec<RightRow>, StoreFault>;
+    fn exposure(&self, alias: &str) -> Result<Option<Exposure>, StoreFault>;
+    fn exposure_of(&self, cre: &Cre) -> Result<Option<Exposure>, StoreFault>;
+    fn exposed_count(&self) -> Result<u32, StoreFault>;
+    fn input(&self, id: u64) -> Result<Option<InputRow>, StoreFault>;
+    /// Pending (not taken) inputs of `cre`, ascending by id.
+    fn pending_inputs(&self, cre: &Cre) -> Result<Vec<InputRow>, StoreFault>;
+    /// Outputs of `cre` with `seq > after_seq`, ascending, at most `limit`.
+    fn outputs(&self, cre: &Cre, after_seq: u64, limit: u32) -> Result<Vec<OutputRow>, StoreFault>;
+}
+
+/// Operations of write transactions (`store.md` §2.2). Reads see earlier writes.
+pub trait WriteTx: ReadTx {
+    fn put_meta(&mut self, meta: &Meta) -> Result<(), StoreFault>;
+    /// Upsert. A backend's own bookkeeping of which executors hold a right is kept.
+    fn put_executor(&mut self, executor: &ExecutorRow) -> Result<(), StoreFault>;
+    fn delete_executor(&mut self, cre: &Cre) -> Result<(), StoreFault>;
+    /// `not_before := none` for every executor with `not_before ≤ now`.
+    fn clear_due_delays(&mut self, now: u64) -> Result<(), StoreFault>;
+    fn put_channel(&mut self, channel: &ChannelRow) -> Result<(), StoreFault>;
+    fn delete_channel(&mut self, name: &ChannelName) -> Result<(), StoreFault>;
+    /// Upsert by `cre`; fails if another executor's right has the same `x`.
+    fn put_right(&mut self, right: &RightRow) -> Result<(), StoreFault>;
+    fn delete_right(&mut self, cre: &Cre) -> Result<(), StoreFault>;
+    fn delete_all_rights(&mut self) -> Result<(), StoreFault>;
+    /// Inserts at `index = journal_length + 1` of the stored records; fails otherwise.
+    fn append_record(&mut self, record: &RecordRow) -> Result<(), StoreFault>;
+    /// Deletes records with `index > i`.
+    fn truncate_records(&mut self, i: u64) -> Result<(), StoreFault>;
+    /// Inserts; fails if `(x, n)` exists.
+    fn put_receipt(&mut self, receipt: &Receipt) -> Result<(), StoreFault>;
+    fn put_checkpoint(&mut self, checkpoint: &CheckpointRow) -> Result<(), StoreFault>;
+    fn delete_checkpoints_after(&mut self, i: u64) -> Result<(), StoreFault>;
+    /// Deletes every executor and channel and inserts the given ones. Rights, records,
+    /// receipts, inputs, outputs and exposures are untouched.
+    fn replace_resources(
+        &mut self,
+        executors: &[ExecutorRow],
+        channels: &[ChannelRow],
+    ) -> Result<(), StoreFault>;
+    fn put_exposure(&mut self, exposure: &Exposure) -> Result<(), StoreFault>;
+    fn delete_exposure(&mut self, alias: &str) -> Result<(), StoreFault>;
+    /// Inserts with a new id, greater than every id before, never reused; returns it.
+    fn insert_input(&mut self, input: &NewInput) -> Result<u64, StoreFault>;
+    fn put_input(&mut self, input: &InputRow) -> Result<(), StoreFault>;
+    /// Inserts unless `(cre, key)` exists; returns whether it was inserted.
+    fn insert_output_if_absent(&mut self, output: &NewOutput) -> Result<bool, StoreFault>;
+}
+
+/// A storage backend (`store.md` §3).
+///
+/// Guarantees: atomicity, strict serializability (read transactions included), durability on
+/// `Ok`, re-execution of `f` only after a definite abort, exact values, thread safety.
+pub trait Store: Send + Sync {
+    type Read<'a>: ReadTx
+    where
+        Self: 'a;
+    type Write<'a>: WriteTx
+    where
+        Self: 'a;
+
+    fn read<T, E: From<StoreFault>>(
+        &self,
+        f: impl FnMut(&Self::Read<'_>) -> Result<T, E>,
+    ) -> Result<T, TxError<E>>;
+
+    fn write<T, E: From<StoreFault>>(
+        &self,
+        f: impl FnMut(&mut Self::Write<'_>) -> Result<T, E>,
+    ) -> Result<T, TxError<E>>;
+}

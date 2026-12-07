@@ -1,0 +1,706 @@
+//! The operations of a transaction (`store.md` §2.2) over one SQLite connection inside
+//! `BEGIN … COMMIT`. A failed operation poisons the transaction: it and every later operation
+//! return the fault, and the store reports it whatever the transaction function returns.
+
+use std::cell::RefCell;
+
+use entelia_engine::store::{
+    ChannelRow, CheckpointRow, ExecutorRow, Exposure, InputRow, Meta, NewInput, NewOutput, OutputRow, ReadTx,
+    Receipt, RecordRow, RightRow, StoreFault, WriteTx,
+};
+use entelia_engine::{ChannelName, Cre};
+use rusqlite::{Connection, ErrorCode, OptionalExtension, Row, params};
+
+use crate::keys;
+
+pub struct SqliteTx<'c> {
+    conn: &'c Connection,
+    fault: RefCell<Option<StoreFault>>,
+}
+
+impl<'c> SqliteTx<'c> {
+    pub(crate) fn new(conn: &'c Connection) -> Self {
+        Self { conn, fault: RefCell::new(None) }
+    }
+
+    pub(crate) fn fault(&self) -> Option<StoreFault> {
+        self.fault.borrow().clone()
+    }
+
+    /// Runs one operation unless the transaction is poisoned; a failure poisons it.
+    fn op<T>(&self, f: impl FnOnce(&Connection) -> Result<T, StoreFault>) -> Result<T, StoreFault> {
+        if let Some(fault) = self.fault() {
+            return Err(fault);
+        }
+        f(self.conn).inspect_err(|fault| {
+            self.fault.replace(Some(fault.clone()));
+        })
+    }
+}
+
+/// A SQLite error inside a transaction: corruption and constraint violations (the Engine broke a
+/// contract invariant) are `Corrupt`; anything else did not commit and is `Unavailable`.
+fn sql(error: rusqlite::Error) -> StoreFault {
+    match error.sqlite_error_code() {
+        Some(ErrorCode::DatabaseCorrupt | ErrorCode::NotADatabase) => StoreFault::corrupt(error.to_string()),
+        Some(ErrorCode::ConstraintViolation) => {
+            StoreFault::corrupt(format!("contract violation (constraint): {error}"))
+        }
+        _ => match error {
+            rusqlite::Error::FromSqlConversionFailure(..)
+            | rusqlite::Error::IntegralValueOutOfRange(..)
+            | rusqlite::Error::InvalidColumnType(..) => StoreFault::corrupt(error.to_string()),
+            _ => StoreFault::unavailable(error.to_string()),
+        },
+    }
+}
+
+/// Integers are stored as SQLite's signed 64-bit; contract integers are below `2^63` (store.rs).
+fn int(value: u64) -> Result<i64, StoreFault> {
+    i64::try_from(value).map_err(|_| StoreFault::corrupt(format!("integer {value} is not below 2^63")))
+}
+
+fn uint(value: i64) -> Result<u64, StoreFault> {
+    u64::try_from(value).map_err(|_| StoreFault::corrupt(format!("stored integer {value} is negative")))
+}
+
+fn opt_int(value: Option<u64>) -> Result<Option<i64>, StoreFault> {
+    value.map(int).transpose()
+}
+
+fn opt_uint(value: Option<i64>) -> Result<Option<u64>, StoreFault> {
+    value.map(uint).transpose()
+}
+
+fn flag(value: i64) -> Result<bool, StoreFault> {
+    match value {
+        0 => Ok(false),
+        1 => Ok(true),
+        _ => Err(StoreFault::corrupt(format!("stored flag {value}"))),
+    }
+}
+
+/// A row read in two stages: SQLite values, then the contract's types (which may be `Corrupt`).
+type Raw<T> = Result<T, rusqlite::Error>;
+
+const EXECUTOR: &str =
+    "cre, data, decl, executable, offer_key, not_before, sched_state, touched, last_acquired";
+
+struct RawExecutor(
+    String,
+    Vec<u8>,
+    Option<Vec<u8>>,
+    i64,
+    Option<i64>,
+    Option<i64>,
+    Vec<u8>,
+    i64,
+    Option<i64>,
+);
+
+fn raw_executor(row: &Row<'_>) -> Raw<RawExecutor> {
+    Ok(RawExecutor(
+        row.get(0)?,
+        row.get(1)?,
+        row.get(2)?,
+        row.get(3)?,
+        row.get(4)?,
+        row.get(5)?,
+        row.get(6)?,
+        row.get(7)?,
+        row.get(8)?,
+    ))
+}
+
+fn executor_row(raw: RawExecutor) -> Result<ExecutorRow, StoreFault> {
+    let RawExecutor(cre, data, decl, executable, offer_key, not_before, sched_state, touched, last_acquired) =
+        raw;
+    Ok(ExecutorRow {
+        cre: keys::parse_cre(&cre)?,
+        data,
+        decl,
+        executable: flag(executable)?,
+        offer_key: opt_uint(offer_key)?,
+        not_before: opt_uint(not_before)?,
+        sched_state,
+        touched: flag(touched)?,
+        last_acquired: opt_uint(last_acquired)?,
+    })
+}
+
+const CHANNEL: &str = "name, ref, plus_owner, plus_h, minus_owner, minus_h";
+
+type RawChannel = (String, Vec<u8>, String, Vec<u8>, String, Vec<u8>);
+
+fn raw_channel(row: &Row<'_>) -> Raw<RawChannel> {
+    Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?, row.get(5)?))
+}
+
+fn channel_row(
+    (name, identity, plus_owner, plus_h, minus_owner, minus_h): RawChannel,
+) -> Result<ChannelRow, StoreFault> {
+    Ok(ChannelRow {
+        name: keys::parse_channel(&name)?,
+        identity,
+        plus_owner: keys::parse_cre(&plus_owner)?,
+        plus_h,
+        minus_owner: keys::parse_cre(&minus_owner)?,
+        minus_h,
+    })
+}
+
+const RIGHT: &str = r#"cre, worker, x, n, view, observed_at, lease_expires"#;
+
+type RawRight = (String, String, i64, i64, Vec<u8>, i64, Option<i64>);
+
+fn raw_right(row: &Row<'_>) -> Raw<RawRight> {
+    Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?, row.get(5)?, row.get(6)?))
+}
+
+fn right_row(
+    (cre, worker, x, n, view, observed_at, lease_expires): RawRight,
+) -> Result<RightRow, StoreFault> {
+    Ok(RightRow {
+        cre: keys::parse_cre(&cre)?,
+        worker,
+        x: uint(x)?,
+        n: uint(n)?,
+        view,
+        observed_at: uint(observed_at)?,
+        lease_expires: opt_uint(lease_expires)?,
+    })
+}
+
+type RawRecord = (i64, i64, String, Vec<u8>, Option<Vec<u8>>);
+
+const INPUT: &str = "id, alias, cre, body, submitted, taken_idx, taken_generation";
+
+type RawInput = (i64, String, String, Vec<u8>, i64, Option<i64>, Option<i64>);
+
+fn raw_input(row: &Row<'_>) -> Raw<RawInput> {
+    Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?, row.get(5)?, row.get(6)?))
+}
+
+fn input_row((id, alias, cre, body, submitted, idx, generation): RawInput) -> Result<InputRow, StoreFault> {
+    let taken = match (idx, generation) {
+        (None, None) => None,
+        (Some(idx), Some(generation)) => Some((uint(idx)?, uint(generation)?)),
+        _ => return Err(StoreFault::corrupt("input taken by half")),
+    };
+    Ok(InputRow {
+        id: uint(id)?,
+        alias,
+        cre: keys::parse_cre(&cre)?,
+        body,
+        submitted: uint(submitted)?,
+        taken,
+    })
+}
+
+/// Runs a query and converts every row.
+fn all<R, T>(
+    conn: &Connection,
+    query: &str,
+    params: impl rusqlite::Params,
+    raw: impl FnMut(&Row<'_>) -> Raw<R>,
+    convert: impl Fn(R) -> Result<T, StoreFault>,
+) -> Result<Vec<T>, StoreFault> {
+    let mut statement = conn.prepare_cached(query).map_err(sql)?;
+    let rows = statement.query_map(params, raw).map_err(sql)?;
+    rows.map(|row| convert(row.map_err(sql)?)).collect()
+}
+
+/// Runs a query for at most one row and converts it.
+fn one<R, T>(
+    conn: &Connection,
+    query: &str,
+    params: impl rusqlite::Params,
+    raw: impl FnOnce(&Row<'_>) -> Raw<R>,
+    convert: impl FnOnce(R) -> Result<T, StoreFault>,
+) -> Result<Option<T>, StoreFault> {
+    let mut statement = conn.prepare_cached(query).map_err(sql)?;
+    statement.query_row(params, raw).optional().map_err(sql)?.map(convert).transpose()
+}
+
+fn execute(conn: &Connection, query: &str, params: impl rusqlite::Params) -> Result<usize, StoreFault> {
+    conn.prepare_cached(query).map_err(sql)?.execute(params).map_err(sql)
+}
+
+impl ReadTx for SqliteTx<'_> {
+    fn meta(&self) -> Result<Option<Meta>, StoreFault> {
+        self.op(|c| {
+            let query =
+                "SELECT format, generation, journal_length, next_right, next_seq, m0 FROM meta WHERE id = 1";
+            let raw = |row: &Row<'_>| -> Raw<(i64, i64, i64, i64, i64, Vec<u8>)> {
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?, row.get(5)?))
+            };
+            one(c, query, [], raw, |(format, generation, journal_length, next_right, next_seq, m0)| {
+                let format = u32::try_from(format).map_err(|_| StoreFault::corrupt("format out of range"))?;
+                Ok(Meta {
+                    format,
+                    generation: uint(generation)?,
+                    journal_length: uint(journal_length)?,
+                    next_right: uint(next_right)?,
+                    next_seq: uint(next_seq)?,
+                    m0,
+                })
+            })
+        })
+    }
+
+    fn executor(&self, cre: &Cre) -> Result<Option<ExecutorRow>, StoreFault> {
+        self.op(|c| {
+            let query = format!("SELECT {EXECUTOR} FROM executor WHERE cre = ?1");
+            one(c, &query, [keys::cre(cre)], raw_executor, executor_row)
+        })
+    }
+
+    fn channel(&self, name: &ChannelName) -> Result<Option<ChannelRow>, StoreFault> {
+        self.op(|c| {
+            let query = format!("SELECT {CHANNEL} FROM channel WHERE name = ?1");
+            one(c, &query, [keys::channel(name)], raw_channel, channel_row)
+        })
+    }
+
+    fn channels_of(&self, cre: &Cre) -> Result<Vec<ChannelRow>, StoreFault> {
+        self.op(|c| {
+            let query = format!(
+                "SELECT {CHANNEL} FROM channel WHERE plus_owner = ?1
+                 UNION SELECT {CHANNEL} FROM channel WHERE minus_owner = ?1 ORDER BY name"
+            );
+            all(c, &query, [keys::cre(cre)], raw_channel, channel_row)
+        })
+    }
+
+    fn right(&self, cre: &Cre) -> Result<Option<RightRow>, StoreFault> {
+        self.op(|c| {
+            let query = format!(r#"SELECT {RIGHT} FROM "right" WHERE cre = ?1"#);
+            one(c, &query, [keys::cre(cre)], raw_right, right_row)
+        })
+    }
+
+    fn right_by_x(&self, x: u64) -> Result<Option<RightRow>, StoreFault> {
+        self.op(|c| {
+            let query = format!(r#"SELECT {RIGHT} FROM "right" WHERE x = ?1"#);
+            one(c, &query, [int(x)?], raw_right, right_row)
+        })
+    }
+
+    fn rights_of_worker(&self, worker: &str) -> Result<Vec<RightRow>, StoreFault> {
+        self.op(|c| {
+            let query = format!(r#"SELECT {RIGHT} FROM "right" WHERE worker = ?1 ORDER BY cre"#);
+            all(c, &query, [worker], raw_right, right_row)
+        })
+    }
+
+    fn expired_rights(&self, now: u64) -> Result<Vec<(Cre, u64)>, StoreFault> {
+        self.op(|c| {
+            let query = r#"SELECT cre, x FROM "right" WHERE lease_expires IS NOT NULL AND lease_expires <= ?1
+                           ORDER BY cre"#;
+            let raw = |row: &Row<'_>| -> Raw<(String, i64)> { Ok((row.get(0)?, row.get(1)?)) };
+            all(c, query, [int(now)?], raw, |(cre, x)| Ok((keys::parse_cre(&cre)?, uint(x)?)))
+        })
+    }
+
+    fn records(&self, from: u64, to: u64) -> Result<Vec<RecordRow>, StoreFault> {
+        self.op(|c| {
+            let query = "SELECT idx, generation, actor, steps, decl FROM record
+                         WHERE idx >= ?1 AND idx <= ?2 ORDER BY idx";
+            let raw = |row: &Row<'_>| -> Raw<RawRecord> {
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?))
+            };
+            // Bounds above 2^63 − 1 select up to the end.
+            let (from, to) = (int(from.min(i64::MAX as u64))?, int(to.min(i64::MAX as u64))?);
+            all(c, query, params![from, to], raw, |(index, generation, actor, steps, decl)| {
+                Ok(RecordRow {
+                    index: uint(index)?,
+                    generation: uint(generation)?,
+                    actor: keys::parse_cre(&actor)?,
+                    steps,
+                    decl,
+                })
+            })
+        })
+    }
+
+    fn receipt(&self, x: u64, n: u64) -> Result<Option<Receipt>, StoreFault> {
+        self.op(|c| {
+            let query = "SELECT idx, generation FROM receipt WHERE x = ?1 AND n = ?2";
+            let raw = |row: &Row<'_>| -> Raw<(i64, i64)> { Ok((row.get(0)?, row.get(1)?)) };
+            one(c, query, params![int(x)?, int(n)?], raw, |(index, generation)| {
+                Ok(Receipt { x, n, index: uint(index)?, generation: uint(generation)? })
+            })
+        })
+    }
+
+    fn checkpoint_at_or_before(&self, index: u64) -> Result<Option<CheckpointRow>, StoreFault> {
+        self.op(|c| {
+            let query = "SELECT idx, state FROM checkpoint WHERE idx <= ?1 ORDER BY idx DESC LIMIT 1";
+            let raw = |row: &Row<'_>| -> Raw<(i64, Vec<u8>)> { Ok((row.get(0)?, row.get(1)?)) };
+            let index = int(index.min(i64::MAX as u64))?;
+            one(c, query, [index], raw, |(index, state)| Ok(CheckpointRow { index: uint(index)?, state }))
+        })
+    }
+
+    fn offer_candidates(&self, now: u64, limit: u32) -> Result<Vec<ExecutorRow>, StoreFault> {
+        self.op(|c| {
+            // The page of undelayed candidates through `executor_offer`, merged with the due
+            // delayed ones through `executor_delay` (store-sqlite.md §4, access paths).
+            let undelayed = format!(
+                "SELECT {EXECUTOR} FROM executor INDEXED BY executor_offer
+                 WHERE executable = 1 AND has_right = 0 AND not_before IS NULL
+                 ORDER BY offer_key, cre LIMIT ?1"
+            );
+            let due = format!(
+                "SELECT {EXECUTOR} FROM executor INDEXED BY executor_delay
+                 WHERE not_before IS NOT NULL AND not_before <= ?1 AND executable = 1 AND has_right = 0"
+            );
+            let mut rows = all(c, &undelayed, [i64::from(limit)], raw_executor, executor_row)?;
+            rows.extend(all(c, &due, [int(now)?], raw_executor, executor_row)?);
+            rows.sort_by(|a, b| (a.offer_key, a.cre).cmp(&(b.offer_key, b.cre)));
+            rows.truncate(limit as usize);
+            Ok(rows)
+        })
+    }
+
+    fn executable_executors(&self) -> Result<Vec<Cre>, StoreFault> {
+        self.op(|c| {
+            let query = "SELECT cre FROM executor WHERE executable = 1 ORDER BY cre";
+            all(c, query, [], |row| row.get::<_, String>(0), |cre| keys::parse_cre(&cre))
+        })
+    }
+
+    fn all_executors(&self) -> Result<Vec<ExecutorRow>, StoreFault> {
+        self.op(|c| {
+            let query = format!("SELECT {EXECUTOR} FROM executor ORDER BY cre");
+            all(c, &query, [], raw_executor, executor_row)
+        })
+    }
+
+    fn all_channels(&self) -> Result<Vec<ChannelRow>, StoreFault> {
+        self.op(|c| {
+            let query = format!("SELECT {CHANNEL} FROM channel ORDER BY name");
+            all(c, &query, [], raw_channel, channel_row)
+        })
+    }
+
+    fn all_rights(&self) -> Result<Vec<RightRow>, StoreFault> {
+        self.op(|c| {
+            let query = format!(r#"SELECT {RIGHT} FROM "right" ORDER BY cre"#);
+            all(c, &query, [], raw_right, right_row)
+        })
+    }
+
+    fn exposure(&self, alias: &str) -> Result<Option<Exposure>, StoreFault> {
+        self.op(|c| {
+            let query = "SELECT alias, cre FROM exposure WHERE alias = ?1";
+            let raw = |row: &Row<'_>| -> Raw<(String, String)> { Ok((row.get(0)?, row.get(1)?)) };
+            one(c, query, [alias], raw, |(alias, cre)| Ok(Exposure { alias, cre: keys::parse_cre(&cre)? }))
+        })
+    }
+
+    fn exposure_of(&self, cre: &Cre) -> Result<Option<Exposure>, StoreFault> {
+        self.op(|c| {
+            let query = "SELECT alias, cre FROM exposure WHERE cre = ?1";
+            let raw = |row: &Row<'_>| -> Raw<(String, String)> { Ok((row.get(0)?, row.get(1)?)) };
+            one(c, query, [keys::cre(cre)], raw, |(alias, cre)| {
+                Ok(Exposure { alias, cre: keys::parse_cre(&cre)? })
+            })
+        })
+    }
+
+    fn exposed_count(&self) -> Result<u32, StoreFault> {
+        self.op(|c| {
+            let count: i64 =
+                c.query_row("SELECT count(*) FROM exposure", [], |row| row.get(0)).map_err(sql)?;
+            u32::try_from(count).map_err(|_| StoreFault::corrupt("exposure count out of range"))
+        })
+    }
+
+    fn input(&self, id: u64) -> Result<Option<InputRow>, StoreFault> {
+        self.op(|c| {
+            let query = format!("SELECT {INPUT} FROM input WHERE id = ?1");
+            one(c, &query, [int(id.min(i64::MAX as u64))?], raw_input, input_row)
+        })
+    }
+
+    fn pending_inputs(&self, cre: &Cre) -> Result<Vec<InputRow>, StoreFault> {
+        self.op(|c| {
+            let query = format!("SELECT {INPUT} FROM input WHERE cre = ?1 AND taken_idx IS NULL ORDER BY id");
+            all(c, &query, [keys::cre(cre)], raw_input, input_row)
+        })
+    }
+
+    fn outputs(&self, cre: &Cre, after_seq: u64, limit: u32) -> Result<Vec<OutputRow>, StoreFault> {
+        self.op(|c| {
+            let query = "SELECT seq, cre, key, body, posted FROM output
+                         WHERE cre = ?1 AND seq > ?2 ORDER BY seq LIMIT ?3";
+            let raw = |row: &Row<'_>| -> Raw<(i64, String, String, Vec<u8>, i64)> {
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?))
+            };
+            let after = int(after_seq.min(i64::MAX as u64))?;
+            all(
+                c,
+                query,
+                params![keys::cre(cre), after, i64::from(limit)],
+                raw,
+                |(seq, cre, key, body, posted)| {
+                    Ok(OutputRow {
+                        seq: uint(seq)?,
+                        cre: keys::parse_cre(&cre)?,
+                        key,
+                        body,
+                        posted: uint(posted)?,
+                    })
+                },
+            )
+        })
+    }
+}
+
+/// Inserts or updates an executor, every column but `has_right`, which mirrors the `right`
+/// table (store-sqlite.md §4): set from it on insert, untouched on update.
+fn put_executor(c: &Connection, e: &ExecutorRow) -> Result<(), StoreFault> {
+    let query = format!(
+        r#"INSERT INTO executor ({EXECUTOR}, has_right)
+           VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, EXISTS (SELECT 1 FROM "right" WHERE cre = ?1))
+           ON CONFLICT (cre) DO UPDATE SET
+             data = excluded.data, decl = excluded.decl, executable = excluded.executable,
+             offer_key = excluded.offer_key, not_before = excluded.not_before,
+             sched_state = excluded.sched_state, touched = excluded.touched,
+             last_acquired = excluded.last_acquired"#
+    );
+    execute(
+        c,
+        &query,
+        params![
+            keys::cre(&e.cre),
+            e.data,
+            e.decl,
+            i64::from(e.executable),
+            opt_int(e.offer_key)?,
+            opt_int(e.not_before)?,
+            e.sched_state,
+            i64::from(e.touched),
+            opt_int(e.last_acquired)?,
+        ],
+    )?;
+    Ok(())
+}
+
+fn insert_channel(c: &Connection, ch: &ChannelRow, upsert: bool) -> Result<(), StoreFault> {
+    let query = format!(
+        "INSERT INTO channel ({CHANNEL}) VALUES (?1, ?2, ?3, ?4, ?5, ?6){}",
+        if upsert {
+            " ON CONFLICT (name) DO UPDATE SET ref = excluded.ref, plus_owner = excluded.plus_owner,
+              plus_h = excluded.plus_h, minus_owner = excluded.minus_owner, minus_h = excluded.minus_h"
+        } else {
+            ""
+        }
+    );
+    execute(
+        c,
+        &query,
+        params![
+            keys::channel(&ch.name),
+            ch.identity,
+            keys::cre(&ch.plus_owner),
+            ch.plus_h,
+            keys::cre(&ch.minus_owner),
+            ch.minus_h,
+        ],
+    )?;
+    Ok(())
+}
+
+fn misuse(message: impl Into<String>) -> StoreFault {
+    StoreFault::corrupt(format!("contract violation: {}", message.into()))
+}
+
+impl WriteTx for SqliteTx<'_> {
+    fn put_meta(&mut self, m: &Meta) -> Result<(), StoreFault> {
+        self.op(|c| {
+            let query = "INSERT INTO meta (id, format, generation, journal_length, next_right, next_seq, m0)
+                         VALUES (1, ?1, ?2, ?3, ?4, ?5, ?6)
+                         ON CONFLICT (id) DO UPDATE SET format = excluded.format,
+                           generation = excluded.generation, journal_length = excluded.journal_length,
+                           next_right = excluded.next_right, next_seq = excluded.next_seq, m0 = excluded.m0";
+            let values = params![
+                i64::from(m.format),
+                int(m.generation)?,
+                int(m.journal_length)?,
+                int(m.next_right)?,
+                int(m.next_seq)?,
+                m.m0
+            ];
+            execute(c, query, values).map(drop)
+        })
+    }
+
+    fn put_executor(&mut self, e: &ExecutorRow) -> Result<(), StoreFault> {
+        self.op(|c| put_executor(c, e))
+    }
+
+    fn delete_executor(&mut self, cre: &Cre) -> Result<(), StoreFault> {
+        self.op(|c| execute(c, "DELETE FROM executor WHERE cre = ?1", [keys::cre(cre)]).map(drop))
+    }
+
+    fn clear_due_delays(&mut self, now: u64) -> Result<(), StoreFault> {
+        self.op(|c| {
+            let query = "UPDATE executor INDEXED BY executor_delay SET not_before = NULL
+                         WHERE not_before IS NOT NULL AND not_before <= ?1";
+            execute(c, query, [int(now)?]).map(drop)
+        })
+    }
+
+    fn put_channel(&mut self, ch: &ChannelRow) -> Result<(), StoreFault> {
+        self.op(|c| insert_channel(c, ch, true))
+    }
+
+    fn delete_channel(&mut self, name: &ChannelName) -> Result<(), StoreFault> {
+        self.op(|c| execute(c, "DELETE FROM channel WHERE name = ?1", [keys::channel(name)]).map(drop))
+    }
+
+    fn put_right(&mut self, r: &RightRow) -> Result<(), StoreFault> {
+        self.op(|c| {
+            let query = r#"INSERT INTO "right" (cre, worker, x, n, view, observed_at, lease_expires)
+                           VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+                           ON CONFLICT (cre) DO UPDATE SET worker = excluded.worker, x = excluded.x,
+                             n = excluded.n, view = excluded.view, observed_at = excluded.observed_at,
+                             lease_expires = excluded.lease_expires"#;
+            let cre = keys::cre(&r.cre);
+            let values = params![
+                cre,
+                r.worker,
+                int(r.x)?,
+                int(r.n)?,
+                r.view,
+                int(r.observed_at)?,
+                opt_int(r.lease_expires)?
+            ];
+            execute(c, query, values)?;
+            execute(c, "UPDATE executor SET has_right = 1 WHERE cre = ?1", [cre]).map(drop)
+        })
+    }
+
+    fn delete_right(&mut self, cre: &Cre) -> Result<(), StoreFault> {
+        self.op(|c| {
+            let cre = keys::cre(cre);
+            execute(c, r#"DELETE FROM "right" WHERE cre = ?1"#, [&cre])?;
+            execute(c, "UPDATE executor SET has_right = 0 WHERE cre = ?1", [&cre]).map(drop)
+        })
+    }
+
+    fn delete_all_rights(&mut self) -> Result<(), StoreFault> {
+        self.op(|c| {
+            execute(c, r#"DELETE FROM "right""#, [])?;
+            execute(c, "UPDATE executor SET has_right = 0 WHERE has_right = 1", []).map(drop)
+        })
+    }
+
+    fn append_record(&mut self, r: &RecordRow) -> Result<(), StoreFault> {
+        self.op(|c| {
+            let last: i64 =
+                c.query_row("SELECT coalesce(max(idx), 0) FROM record", [], |row| row.get(0)).map_err(sql)?;
+            if int(r.index)? != last + 1 {
+                return Err(misuse(format!("append_record at {} after record {last}", r.index)));
+            }
+            let query =
+                "INSERT INTO record (idx, generation, actor, steps, decl) VALUES (?1, ?2, ?3, ?4, ?5)";
+            execute(
+                c,
+                query,
+                params![int(r.index)?, int(r.generation)?, keys::cre(&r.actor), r.steps, r.decl],
+            )
+            .map(drop)
+        })
+    }
+
+    fn truncate_records(&mut self, i: u64) -> Result<(), StoreFault> {
+        self.op(|c| execute(c, "DELETE FROM record WHERE idx > ?1", [int(i.min(i64::MAX as u64))?]).map(drop))
+    }
+
+    fn put_receipt(&mut self, r: &Receipt) -> Result<(), StoreFault> {
+        self.op(|c| {
+            let query = "INSERT INTO receipt (x, n, idx, generation) VALUES (?1, ?2, ?3, ?4)";
+            execute(c, query, params![int(r.x)?, int(r.n)?, int(r.index)?, int(r.generation)?]).map(drop)
+        })
+    }
+
+    fn put_checkpoint(&mut self, cp: &CheckpointRow) -> Result<(), StoreFault> {
+        self.op(|c| {
+            let query = "INSERT INTO checkpoint (idx, state) VALUES (?1, ?2)
+                         ON CONFLICT (idx) DO UPDATE SET state = excluded.state";
+            execute(c, query, params![int(cp.index)?, cp.state]).map(drop)
+        })
+    }
+
+    fn delete_checkpoints_after(&mut self, i: u64) -> Result<(), StoreFault> {
+        self.op(|c| {
+            execute(c, "DELETE FROM checkpoint WHERE idx > ?1", [int(i.min(i64::MAX as u64))?]).map(drop)
+        })
+    }
+
+    fn replace_resources(
+        &mut self,
+        executors: &[ExecutorRow],
+        channels: &[ChannelRow],
+    ) -> Result<(), StoreFault> {
+        self.op(|c| {
+            execute(c, "DELETE FROM channel", [])?;
+            execute(c, "DELETE FROM executor", [])?;
+            for e in executors {
+                put_executor(c, e)?;
+            }
+            for ch in channels {
+                insert_channel(c, ch, false)?;
+            }
+            Ok(())
+        })
+    }
+
+    fn put_exposure(&mut self, x: &Exposure) -> Result<(), StoreFault> {
+        self.op(|c| {
+            let query = "INSERT INTO exposure (alias, cre) VALUES (?1, ?2)
+                         ON CONFLICT (alias) DO UPDATE SET cre = excluded.cre";
+            execute(c, query, params![x.alias, keys::cre(&x.cre)]).map(drop)
+        })
+    }
+
+    fn delete_exposure(&mut self, alias: &str) -> Result<(), StoreFault> {
+        self.op(|c| execute(c, "DELETE FROM exposure WHERE alias = ?1", [alias]).map(drop))
+    }
+
+    fn insert_input(&mut self, i: &NewInput) -> Result<u64, StoreFault> {
+        self.op(|c| {
+            let query = "INSERT INTO input (alias, cre, body, submitted) VALUES (?1, ?2, ?3, ?4)";
+            execute(c, query, params![i.alias, keys::cre(&i.cre), i.body, int(i.submitted)?])?;
+            uint(c.last_insert_rowid())
+        })
+    }
+
+    fn put_input(&mut self, i: &InputRow) -> Result<(), StoreFault> {
+        self.op(|c| {
+            let query = "UPDATE input SET alias = ?2, cre = ?3, body = ?4, submitted = ?5,
+                           taken_idx = ?6, taken_generation = ?7 WHERE id = ?1";
+            let (idx, generation) = match i.taken {
+                Some((idx, generation)) => (Some(int(idx)?), Some(int(generation)?)),
+                None => (None, None),
+            };
+            let values =
+                params![int(i.id)?, i.alias, keys::cre(&i.cre), i.body, int(i.submitted)?, idx, generation];
+            match execute(c, query, values)? {
+                1 => Ok(()),
+                _ => Err(misuse(format!("put_input of unknown input {}", i.id))),
+            }
+        })
+    }
+
+    fn insert_output_if_absent(&mut self, o: &NewOutput) -> Result<bool, StoreFault> {
+        self.op(|c| {
+            let query = "INSERT INTO output (cre, key, body, posted) VALUES (?1, ?2, ?3, ?4)
+                         ON CONFLICT (cre, key) DO NOTHING";
+            Ok(execute(c, query, params![keys::cre(&o.cre), o.key, o.body, int(o.posted)?])? == 1)
+        })
+    }
+}

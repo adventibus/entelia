@@ -10,6 +10,10 @@ publish.workspace = true
 # Product independence (architecture.md §0.1, acceptance criterion 10): no database, network,
 # async runtime, framework or infrastructure crate (scripts/check-engine-deps.sh). General-purpose
 # libraries are added when justified by correctness, simplicity, performance or maintainability.
+[features]
+# The Store conformance suite (store.md §4), for backend test crates.
+store-conformance = []
+
 [dependencies]
 
 [dev-dependencies]

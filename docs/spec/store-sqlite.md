@@ -48,8 +48,13 @@ implicitly at `open`.
 
 ## 4. Schema (version 1)
 
-Keys are stored as text: identities `gen:<k>` / `at:<η>:<i>:<s>`, channel names `init:<k>` /
-`alloc:<x>:<n>:<i>`. Engine-encoded values are `BLOB`.
+Keys are stored as text whose byte order is the contract's key order (`ORDER BY` serves the
+ordered operations and ties of `offer_candidates`): a variant digit, then each number zero-padded
+to 20 digits — identities `gen(k)` → `0:<k>`, `at(η, r, s)` → `1:<η>:<r>:<s>`; channel names
+`init(k)` → `0:<k>`, `alloc(x, n, i)` → `1:<x>:<n>:<i>`. (Corrected in implementation: the
+earlier `gen:<k>` / `at:…` texts sort `gen:10` before `gen:2` and `at` before `gen`.) Any other
+text is `Corrupt`. Engine-encoded values are `BLOB`; integers are SQLite's signed 64 bits, which
+holds every contract integer (below `2^63`).
 
 ```sql
 CREATE TABLE meta (

@@ -57,6 +57,11 @@ Phases 5–8 (durable runtime, server and API, SDK, system verification) follow 
 - **Resources trait** (PR #3): realization and replay change the resource state only through
   `realization::change::apply`, over a `Resources` trait implemented in memory (replay, tests)
   and, from increment 5, over a Store transaction.
+- **Store failure semantics** (increment 4): `store.md` §3 shows the Rust contract — the caller's
+  error type `E: From<StoreFault>` in place of the sketch's undefined `Abort`; a failed operation
+  poisons the transaction; a contract violation by the caller is `Corrupt`. Meaning unchanged.
+- **SQLite key texts** (increment 4): order-preserving (`store-sqlite.md` §4); the spec's
+  `gen:<k>` texts did not sort in the contract's order.
 - **Replay checks premises** (PR #3): `change::apply` checks each Foundation rule's premises for
   the record's actor, so replay, restore and `verify` refuse a journal that is not a legal
   history (engine.md §5.4).

@@ -116,17 +116,26 @@ pub trait Store: Send + Sync {
     type Read<'a>: ReadTx where Self: 'a;
     type Write<'a>: WriteTx where Self: 'a;
 
-    fn read<T>(&self, f: impl FnMut(&Self::Read<'_>) -> Result<T, Abort>) -> Result<T, StoreError>;
-    fn write<T>(&self, f: impl FnMut(&mut Self::Write<'_>) -> Result<T, Abort>) -> Result<T, StoreError>;
+    fn read<T, E: From<StoreFault>>(&self, f: impl FnMut(&Self::Read<'_>) -> Result<T, E>) -> Result<T, TxError<E>>;
+    fn write<T, E: From<StoreFault>>(&self, f: impl FnMut(&mut Self::Write<'_>) -> Result<T, E>) -> Result<T, TxError<E>>;
 }
 
-pub enum StoreError {
-    Aborted(Abort),        // f returned Err: nothing was written
+pub enum TxError<E> {
+    Aborted(E),            // f returned Err: nothing was written
     Unavailable(String),   // the transaction did not commit; nothing was written
     Indeterminate(String), // the commit may or may not have happened
     Corrupt(String),       // the stored content violates the format; the Engine stops
 }
+
+pub struct StoreFault { pub kind: FaultKind /* Unavailable | Corrupt */, pub message: String }
 ```
+
+`E` is the caller's error (the Engine's premise failures); every operation of §2.2 returns
+`Result<_, StoreFault>`, which `?` turns into `E`. **A failed operation poisons the transaction:**
+whatever `f` then returns, `read`/`write` report the fault (`Unavailable` or `Corrupt` by its
+kind) and nothing is written. An operation that "fails" in §2.2 (a duplicate receipt, a second
+right with the same `x`, an append at the wrong index, a second alias for one executor) is a
+contract violation by the caller — an Engine defect — and fails with `Corrupt`.
 
 **Guarantees a backend gives.**
 

@@ -1,0 +1,19 @@
+[package]
+name = "entelia-store-sqlite"
+description = "The Entelia Store contract on SQLite"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+entelia-engine = { path = "../entelia-engine" }
+rusqlite = { version = "0.43", features = ["bundled"] }
+
+[dev-dependencies]
+entelia-engine = { path = "../entelia-engine", features = ["store-conformance"] }
+tempfile = "3"
+
+[lints]
+workspace = true

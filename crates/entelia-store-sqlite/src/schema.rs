@@ -1,0 +1,148 @@
+//! Connection settings (`store-sqlite.md` §2) and schema version 1 (§4).
+
+use std::path::Path;
+
+use rusqlite::{Connection, OpenFlags};
+
+use crate::OpenError;
+
+/// `PRAGMA user_version` of this schema.
+pub const VERSION: i64 = 1;
+
+/// Opens a connection to a file store with the settings of §2.
+pub fn connect(path: &Path, flags: OpenFlags) -> Result<Connection, OpenError> {
+    let conn = Connection::open_with_flags(path, flags | OpenFlags::SQLITE_OPEN_NO_MUTEX)?;
+    configure(&conn)?;
+    if !flags.contains(OpenFlags::SQLITE_OPEN_READ_ONLY) {
+        // WAL is a property of the file; a writer sets it, readers find it.
+        let mode: String = conn.query_row("PRAGMA journal_mode = WAL", [], |row| row.get(0))?;
+        if mode != "wal" {
+            return Err(OpenError(format!("journal_mode is {mode}, not wal")));
+        }
+    }
+    Ok(conn)
+}
+
+/// The per-connection settings of §2 other than the journal mode.
+pub fn configure(conn: &Connection) -> Result<(), OpenError> {
+    conn.execute_batch(
+        "PRAGMA synchronous = FULL;
+         PRAGMA foreign_keys = ON;
+         PRAGMA trusted_schema = OFF;",
+    )?;
+    conn.busy_timeout(std::time::Duration::from_millis(5000))?;
+    Ok(())
+}
+
+/// Refuses a database of another schema version (SQ-3), changing nothing.
+pub fn check_version(conn: &Connection) -> Result<(), OpenError> {
+    let version: i64 = conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
+    if version != VERSION {
+        return Err(OpenError(format!("schema version {version}; this build reads {VERSION}")));
+    }
+    Ok(())
+}
+
+/// Creates schema version 1 in one transaction.
+pub fn create(conn: &Connection) -> Result<(), OpenError> {
+    conn.execute_batch(&format!("BEGIN IMMEDIATE; {SCHEMA} PRAGMA user_version = {VERSION}; COMMIT;"))?;
+    Ok(())
+}
+
+const SCHEMA: &str = r#"
+CREATE TABLE meta (
+  id             INTEGER PRIMARY KEY CHECK (id = 1),
+  format         INTEGER NOT NULL,
+  generation     INTEGER NOT NULL,
+  journal_length INTEGER NOT NULL,
+  next_right     INTEGER NOT NULL,
+  next_seq       INTEGER NOT NULL,
+  m0             BLOB    NOT NULL
+) STRICT;
+
+CREATE TABLE executor (
+  cre           TEXT    PRIMARY KEY,
+  data          BLOB    NOT NULL,
+  decl          BLOB,
+  executable    INTEGER NOT NULL CHECK (executable IN (0, 1)),
+  offer_key     INTEGER,
+  not_before    INTEGER,
+  sched_state   BLOB    NOT NULL DEFAULT x'',
+  touched       INTEGER NOT NULL DEFAULT 0 CHECK (touched IN (0, 1)),
+  last_acquired INTEGER,
+  has_right     INTEGER NOT NULL DEFAULT 0 CHECK (has_right IN (0, 1))
+) STRICT;
+CREATE INDEX executor_offer ON executor (offer_key, cre)
+  WHERE executable = 1 AND has_right = 0 AND not_before IS NULL;
+CREATE INDEX executor_delay ON executor (not_before) WHERE not_before IS NOT NULL;
+
+CREATE TABLE channel (
+  name        TEXT PRIMARY KEY,
+  ref         BLOB NOT NULL,
+  plus_owner  TEXT NOT NULL REFERENCES executor (cre) DEFERRABLE INITIALLY DEFERRED,
+  plus_h      BLOB NOT NULL,
+  minus_owner TEXT NOT NULL REFERENCES executor (cre) DEFERRABLE INITIALLY DEFERRED,
+  minus_h     BLOB NOT NULL
+) STRICT;
+CREATE INDEX channel_plus  ON channel (plus_owner);
+CREATE INDEX channel_minus ON channel (minus_owner);
+
+CREATE TABLE "right" (
+  cre           TEXT    PRIMARY KEY REFERENCES executor (cre) DEFERRABLE INITIALLY DEFERRED,
+  worker        TEXT    NOT NULL,
+  x             INTEGER NOT NULL UNIQUE,
+  n             INTEGER NOT NULL,
+  view          BLOB    NOT NULL,
+  observed_at   INTEGER NOT NULL,
+  lease_expires INTEGER
+) STRICT;
+CREATE INDEX right_lease ON "right" (lease_expires) WHERE lease_expires IS NOT NULL;
+CREATE INDEX right_worker ON "right" (worker);
+
+CREATE TABLE record (
+  idx        INTEGER PRIMARY KEY,
+  generation INTEGER NOT NULL,
+  actor      TEXT    NOT NULL,
+  steps      BLOB    NOT NULL,
+  decl       BLOB
+) STRICT;
+
+CREATE TABLE receipt (
+  x          INTEGER NOT NULL,
+  n          INTEGER NOT NULL,
+  idx        INTEGER NOT NULL,
+  generation INTEGER NOT NULL,
+  PRIMARY KEY (x, n)
+) STRICT, WITHOUT ROWID;
+
+CREATE TABLE checkpoint (
+  idx   INTEGER PRIMARY KEY,
+  state BLOB    NOT NULL
+) STRICT;
+
+CREATE TABLE exposure (
+  alias TEXT PRIMARY KEY,
+  cre   TEXT NOT NULL UNIQUE
+) STRICT;
+
+CREATE TABLE input (
+  id               INTEGER PRIMARY KEY AUTOINCREMENT,
+  alias            TEXT    NOT NULL,
+  cre              TEXT    NOT NULL,
+  body             BLOB    NOT NULL,
+  submitted        INTEGER NOT NULL,
+  taken_idx        INTEGER,
+  taken_generation INTEGER
+) STRICT;
+CREATE INDEX input_pending ON input (cre, id) WHERE taken_idx IS NULL;
+
+CREATE TABLE output (
+  seq    INTEGER PRIMARY KEY AUTOINCREMENT,
+  cre    TEXT    NOT NULL,
+  key    TEXT    NOT NULL,
+  body   BLOB    NOT NULL,
+  posted INTEGER NOT NULL,
+  UNIQUE (cre, key)
+) STRICT;
+CREATE INDEX output_by_executor ON output (cre, seq);
+"#;
