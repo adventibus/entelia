@@ -241,9 +241,9 @@ struct Run {
     counts: Option<(u64, u64)>,
 }
 
-/// Creates a store, runs the child with `kill` (`SIGKILL` `sigkill_after` its readiness), and
-/// checks the store it leaves.
-fn crash(dir: &Path, kill: &str, sigkill_after: Option<Duration>) -> Run {
+/// Creates a store, runs the child with `kill` (`SIGKILL` once it has acknowledged `n`
+/// transitions and `delay` has passed, if `sigkill` is given), and checks the store it leaves.
+fn crash(dir: &Path, kill: &str, sigkill: Option<(usize, Duration)>) -> Run {
     let run = tempfile::tempdir_in(dir).unwrap();
     let state = run.path().join("state.db");
     let acks = run.path().join("acks");
@@ -266,13 +266,15 @@ fn crash(dir: &Path, kill: &str, sigkill_after: Option<Duration>) -> Run {
         .stderr(std::process::Stdio::null())
         .spawn()
         .unwrap();
-    if let Some(after) = sigkill_after {
+    if let Some((n, delay)) = sigkill {
+        // Waiting for acknowledgements, not for time, keeps the kill inside the workload
+        // whatever the speed of the disk.
         let start = Instant::now();
-        while !run.path().join("ready").exists() {
-            assert!(start.elapsed() < Duration::from_secs(30), "{kill}: the child never started");
-            std::thread::sleep(Duration::from_millis(1));
+        while std::fs::read_to_string(&acks).map_or(0, |t| t.lines().count()) < n {
+            assert!(start.elapsed() < Duration::from_secs(60), "{kill}: fewer than {n} acknowledgements");
+            std::thread::sleep(Duration::from_micros(200));
         }
-        std::thread::sleep(after);
+        std::thread::sleep(delay);
         child.kill().unwrap(); // SIGKILL
     }
     let status = child.wait().unwrap();
@@ -331,7 +333,8 @@ fn crash(dir: &Path, kill: &str, sigkill_after: Option<Duration>) -> Run {
     // acknowledged at all: then a later unacknowledged acquire may hold one.
     if let Some(x) = open.first() {
         let last = lines.last().unwrap();
-        let unseen = last[0] == "commit" || last[0] == "acquire";
+        // Only a release or a restore ends a right; the transition after a commit is the release.
+        let unseen = last[0] == "commit";
         assert!(unseen || rights.iter().any(|r| r.x == *x), "{kill}: acquired right {x} lost");
     }
     assert!(rights.len() <= 1, "{kill}: {rights:?}");
@@ -417,15 +420,14 @@ fn killed_at_every_write_and_sync() {
 fn killed_at_random_times() {
     let dir = tempfile::tempdir().unwrap();
     let mut seed = 0x9e37_79b9_7f4a_7c15u64;
-    let mut acks = Vec::new();
     for _ in 0..20 {
         seed ^= seed << 13;
         seed ^= seed >> 7;
         seed ^= seed << 17;
-        let run = crash(dir.path(), "forever", Some(Duration::from_micros(seed % 60_000)));
+        // After 1 to 60 acknowledgements, then up to 3 ms more: anywhere in a transition.
+        let n = 1 + (seed % 60) as usize;
+        let run = crash(dir.path(), "forever", Some((n, Duration::from_micros((seed >> 8) % 3_000))));
         assert_eq!(run.status.signal(), Some(SIGKILL), "{:?}", run.status);
-        acks.push(run.acks);
+        assert!(run.acks >= n, "{} acknowledgements, killed after {n}", run.acks);
     }
-    // The kills land while the workload runs, not only at its start.
-    assert!(acks.iter().filter(|a| **a > 10).count() >= 10, "acknowledgements per run: {acks:?}");
 }

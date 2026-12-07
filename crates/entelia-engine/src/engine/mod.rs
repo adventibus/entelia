@@ -1035,7 +1035,9 @@ fn replay<T: ReadTx + ?Sized>(
         replay_record(&mut state, &record, row.index)
             .map_err(|e| EngineError::Corrupt(format!("record {} does not replay: {e:?}", row.index)))?;
         // `decl` is kept for live executors only: the actor's is replaced, or removed when the
-        // record ended it (an executor ends only by its own record).
+        // record ended it. Only `term`, the last step of the actor's own record, ends an
+        // executor (D3 `term`; realization.rs deletes only the actor), so no other executor's
+        // `decl` can go stale here; `verify` would find it if one did.
         if state.executors.contains_key(&record.actor) {
             decls.insert(record.actor, record.decl.clone());
         } else {

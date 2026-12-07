@@ -554,7 +554,8 @@ A checkpoint that fails for want of the store (`store_unavailable`, `outcome_unk
 again after the next commit; `checkpoint_failures()` counts the failures since the last checkpoint
 written, so operations can see a store that keeps refusing them. Any other failure (`Corrupt`)
 stops the Engine ([`store.md`](store.md) §3): the commit returns `Corrupt` naming the record it
-applied. [Implemented in Phase 5, increment 8.]
+applied. The Engine keeps no stop flag of its own; stopping on `Corrupt` is its caller's duty
+(the server stops serving, §17). [Implemented in Phase 5, increment 8.]
 
 Restore starts from `checkpoint_at_or_before(i)` (§3.6). `verify` always replays from `M0` and
 compares every retained checkpoint with the replay at its index; a checkpoint beyond the journal
