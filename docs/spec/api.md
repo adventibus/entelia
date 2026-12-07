@@ -129,7 +129,8 @@ whose lease has expired is revoked first, by a separate revoke, so its commit fa
 `close` not in `O`), `data_mismatch` (`write`: `d ≠ rest + value`), `payload_mismatch` (`read`:
 `incoming ≠ rest + value`), `not_contained` (`spawn`: `init ⊄ d`), `name_in_use` (`spawn`, `dup`:
 an end of the name is in `O`), `close_nonempty`, `term_not_empty` (`O ≠ ∅`), `term_not_first_commit`
-(`n ≠ 0`), `term_view_not_closed`, `step_after_term`. There is no other premise:
+(`n ≠ 0`), `term_view_not_closed`, `step_after_term`; and `count_limit`, not a premise but the
+representation limit of a count above `2^64 − 1` ([`engine.md`](engine.md) §4). There is no other premise:
 the commit is applied whatever other executors committed since the observation (D-T at the DEM),
 and `Executable` is not checked (E12.3).
 
