@@ -77,6 +77,8 @@ construction. The encoder lives in `entelia-engine` (about two hundred lines, no
 | context, view | `[data, [[endpoint, incoming], …]]` |
 | realized step | `[tag, fields…]`: tags `0 comp, 1 write, 2 read, 3 spawn, 4 dup, 5 xfer, 6 redc, 7 rede`, fields in the order of §1.1 |
 | record | `[η, actor, [steps…], decl or null]` |
+| state (`M0`) | `[[[cre, data]…], [[name, identity, + owner, + h, − owner, − h]…]]`, in key order |
+| checkpoint | `[state, [[cre, decl]…]]`, the declared contexts in identity order (§9) |
 
 This is the **Engine-values** encoding, one of four kept apart (`architecture.md` §3.13): it is
 not the wire encoding (JSON, [`api.md`](api.md)), not the program-data encoding (the SDK's), and
@@ -543,10 +545,22 @@ owners and payloads, and each executor's `decl`. It is derived data, valid while
 are retained. Since a restore keeps the prefix it restores to, a checkpoint at `c ≤ i` survives
 `restore(i)`; checkpoints after `i` are dropped (§3.6).
 
-`checkpoint()` writes one in its own write transaction from the materialized state. The Engine
-calls it after a commit when `|J|` has grown by `checkpoint.interval_records` records since the last one.
-The interval is measured in Phase 5 (`architecture.md` §5). Milestone 1 Phase 4 has no
-checkpoints: restore replays from `M0`.
+`checkpoint()` writes one in its own write transaction from the materialized state, at the
+current journal length (none at length 0, where `M0` serves, and none where one exists). The
+Engine calls it after a commit when `|J|` has grown by `checkpoint_interval_records`
+(`EngineConfig`, §16) records since the last checkpoint at or before it; `0` means never, and
+restore and `verify` replay from `M0`. The commit is applied whatever happens to the checkpoint.
+A checkpoint that fails for want of the store (`store_unavailable`, `outcome_unknown`) is due
+again after the next commit; `checkpoint_failures()` counts the failures since the last checkpoint
+written, so operations can see a store that keeps refusing them. Any other failure (`Corrupt`)
+stops the Engine ([`store.md`](store.md) §3): the commit returns `Corrupt` naming the record it
+applied. The Engine keeps no stop flag of its own; stopping on `Corrupt` is its caller's duty
+(the server stops serving, §17). [Implemented in Phase 5, increment 8.]
+
+Restore starts from `checkpoint_at_or_before(i)` (§3.6). `verify` always replays from `M0` and
+compares every retained checkpoint with the replay at its index; a checkpoint beyond the journal
+is a failure. A checkpoint is encoded `[state, [[cre, decl]…]]`: `state` as `M0`'s, then the
+declared context of each live executor that has one, in identity order (§1.3).
 
 ---
 
@@ -586,8 +600,8 @@ checkpoints: restore replays from `M0`.
   learned of is found with `rights_of(worker)`, once its other acquires have returned, and released
   (or, if leased, expires); an indeterminate release or heartbeat is simply repeated (both
   are safe to repeat: a second release is `stale_right`).
-- **`verify()`** replays the journal from `M0` (or the latest checkpoint) and compares the result,
-  `decl` and `executable` with the materialized state. Used by tests and by the server command
+- **`verify()`** replays the journal from `M0` (never from a checkpoint: it checks them, §9) and
+  compares the result, `decl` and `executable` with the materialized state. Used by tests and by the server command
   `entelia-server verify`.
 
 ---
@@ -694,6 +708,8 @@ impl<S: Store, C: Clock, N: Notifier, P: Scheduler> Engine<S, C, N, P> {
     // init reports the Created events of §12 to the Scheduler, at the clock's time
     pub fn init(store: &S, scheduler: &P, clock: &C, m0: &InitialConfig) -> Result<(), EngineError>;
     pub fn open(store: S, clock: C, notifier: N, scheduler: P) -> Result<Self, EngineError>;
+    pub fn open_with(store: S, clock: C, notifier: N, scheduler: P, config: EngineConfig)
+        -> Result<Self, EngineError>;   // EngineConfig { checkpoint_interval_records } (§9)
 
     // DEM transitions (§3)
     pub fn acquire(&self, r: AcquireRequest) -> Result<Option<Activation>, EngineError>;
@@ -723,8 +739,9 @@ impl<S: Store, C: Clock, N: Notifier, P: Scheduler> Engine<S, C, N, P> {
 }
 ```
 
-(Shape updated in implementation, increment 5: `init` takes the Scheduler and the Clock; `open` has
-no configuration, the policy's parameters live in the Scheduler value.) All methods are synchronous;
+(Shape updated in implementation, increment 5: `init` takes the Scheduler and the Clock; the
+policy's parameters live in the Scheduler value. Increment 8: `open_with` takes the Engine's own
+parameters, `EngineConfig`; `open` uses its defaults.) All methods are synchronous;
 the server runs them on a blocking thread pool. The request and result
 types are plain data with the logical values of §1.1.
 

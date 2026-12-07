@@ -257,3 +257,11 @@ impl From<crate::cbor::DecodeError> for EngineError {
         EngineError::Corrupt(format!("stored value does not decode: {error:?}"))
     }
 }
+
+/// The Engine's own parameters (`architecture.md` §6). The defaults give a complete Engine.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct EngineConfig {
+    /// Write a checkpoint after a commit when the journal has grown by this many records since
+    /// the last one (§9); `0`: never (restore and `verify` replay from `M0`).
+    pub checkpoint_interval_records: u64,
+}
