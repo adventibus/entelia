@@ -5,6 +5,7 @@
 
 pub mod cbor;
 pub mod encoding;
+pub mod legality;
 pub mod value;
 
 pub use encoding::EngineValue;

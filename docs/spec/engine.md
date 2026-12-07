@@ -327,6 +327,11 @@ check(Λ, n, steps):
 - Error result: `(index i, premise)`, where premise is one of `endpoint_not_owned`,
   `data_mismatch`, `payload_mismatch`, `not_contained`, `name_in_use`, `close_nonempty`,
   `term_not_empty`, `term_not_first_commit`, `term_view_not_closed`, `step_after_term`.
+- **Representation limit [I].** Counts are `u64`. A step whose effect would make a count exceed
+  `2^64 − 1` (the sum in `read`'s `d + v` or in `write`'s `h(p̄) + v`) is refused with
+  `count_limit` before any effect. This is not a D3 premise but a limit of the representation,
+  like `rights_exhausted` (§2); a premise of the form `x = y + z` whose sum is not representable is
+  simply false (`data_mismatch`, `payload_mismatch`).
 
 The SDK runs the same algorithm before sending ([`sdk.md`](sdk.md) §3); the Engine never trusts it.
 
