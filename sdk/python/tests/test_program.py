@@ -610,3 +610,21 @@ def test_an_input_is_rolled_back_with_its_record(start_server):
     run(server, [Inbox], lambda a: states(a)["gen:0"][1]["total"] == 5)
     assert ext.status("in", again)["status"] == "committed"
     assert ext.status("in", five)["status"] == "rolled_back"
+
+
+def test_a_transition_outside_its_graph_is_refused():
+    """P-2 for transitions: ``open → jammed`` is not in ``Rt`` (nor ``Rh``)."""
+
+    class StuckDoor(Door):
+        type = "sp.door.stuck"
+
+        def transition(self, view, x):
+            return Transition({**x, "ctl": "jammed"}) if x["ctl"] == "open" else None
+
+        def invariant(self, x):
+            return True
+
+    stuck = StuckDoor()
+    x0 = stuck.make_initial()
+    with pytest.raises(ProgramError, match="transition edge 'open' -> 'jammed' outside the graph"):
+        translate(stuck, view(stuck, x0, {minus(E): Payload.of("open"), plus(F): Payload.zero}), x=1, n=0)
