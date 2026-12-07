@@ -271,14 +271,19 @@ class Lossy(StandardProgram[dict]):
 
 class Picky(StandardProgram[dict]):
     """Admits ``b`` only in phase 1; a transition moves to phase 1 once ``a`` was read. The ``b``
-    waiting at the start is declined in the first commit and taken by a later one."""
+    waiting at the start is declined in the first commit and taken by a later one. ``pause``
+    slows the handler of ``b`` (to kill a Worker in it)."""
 
     type = "sp.picky"
+    pause = 0.0
 
     def admit(self, view, x, event):
         return text(event) != "b" or x["phase"] == 1
 
     def handle(self, view, x, event):
+        if self.pause and text(event) == "b":
+            SPY("handle b", self, x, event, view)
+            time.sleep(self.pause)
         return {**x, "read": x["read"] + [text(event)]}
 
     def transition(self, view, x):
@@ -292,11 +297,12 @@ class Picky(StandardProgram[dict]):
 
 class Worklist(StandardProgram[dict]):
     """Deferred work (P-3): its handler only queues a job in ``D``; a later transition does it
-    (sends the job's result), one job per commit. ``pause`` slows the handler (to kill a Worker
-    in it)."""
+    (sends the job's result), one job per commit. ``pause`` slows the handler, ``work_pause``
+    every transition after the first job is done (to kill a Worker in them)."""
 
     type = "sp.worklist"
     pause = 0.0
+    work_pause = 0.0
 
     def handle(self, view, x, event):
         if self.pause:
@@ -307,6 +313,9 @@ class Worklist(StandardProgram[dict]):
     def transition(self, view, x):
         if not x["queue"]:
             return None
+        if self.work_pause and x["done"]:
+            SPY("work", self, x, None, view)
+            time.sleep(self.work_pause)
         job, rest = x["queue"][0], x["queue"][1:]
         [out] = [p for p in view.endpoints if p.sign == "+"]
 

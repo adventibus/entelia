@@ -244,14 +244,14 @@ transcript and are killed only while no request is in flight.
 
 | C9 | Test |
 |---|---|
-| translation (C9.3) | for sample programs, the steps of each commit equal C9.3's: intake fragments `[read, comp]` / `[comp]`, then `ô`, then the final `comp`, none after `term`; `admit` and `handle` receive the same pre-event view (a program that records the views it was given); the final state is `t.state` even when it is falsy (`0`, `""`, `[]`, `None`), and `x_k` when no transition is taken |
-| typed input | an external input whose body `decode_input` rejects is never offered and stays pending; one it accepts reaches `handle` decoded |
+| translation (C9.3) | for sample programs, the steps of each commit equal C9.3's: intake fragments `[read, comp]` / `[comp]`, then `ô`, then the final `comp`, none after `term`; `admit` and `handle` receive the same pre-event view (a program that records the views it was given); the final state is `t.state` even when it is falsy (`0`, `""`, `[]`; `None` is not a state and is refused), and `x_k` when no transition is taken |
+| typed input | an external input whose body `decode_input` rejects is never offered and stays pending, and the Worker does not spin on it: activations that commit nothing release with the idle hint, so the executor is acquired a bounded number of times; one it accepts reaches `handle` decoded; a schedule cannot change its value; a rest while one is pending is refused (K4) |
 | P-1 | the data after every commit is exactly one typed state of `τ`; `decode(encode(x)) == x` on every written state; commits are legal (`check` agrees with the Engine); a program whose `encode` is not injective is refused locally |
 | several handlers | one commit takes in several events (channel and external, mixed); each handler sees the view after the previous reads; a batch event (a payload of several occurrences in one read) by a custom schedule |
 | handler-only commit | intake only, no transition: one record with reads and `comp`s, `x' = x_k` |
 | transition-only commit | no event admitted, a transition taken (also one that keeps the state): a step, not a rest |
 | neither | no event admitted, no transition: rest if `Rest(Λ0, x0)`, else nothing is committed and the right is released; `prefer_rest` makes the rest win over a possible step |
-| P-2 graph | a program without graphs is not checked (and claims nothing); a program with `Rh` and `Rt`; every committed expansion follows them (checked by decoding the journal's comps); a program whose handler or transition leaves the graph is refused locally and nothing is committed; with a projection, the π-image of the expansion is a base run up to stuttering |
+| P-2 graph | a program without graphs is not checked (and claims nothing); a program with `Rh` and `Rt`; every committed expansion follows them (checked by decoding the journal's comps); a program whose handler or transition leaves the graph is refused locally and nothing is committed, also when it changes the state it was given in place; with a projection, the π-image of the expansion is a base run up to stuttering |
 | P-3 deferred admission | an event `admit` declines stays in `h(p)` and is taken by a later commit; it is never lost across Worker kill and restore to a prefix before it was read |
 | P-3 deferred work | an admitted event kept in `D` by its handler and acted on by a later transition, across a Worker kill between the two commits |
 | P-4 | a state-preserving handler leaves `control` unchanged; a handler that changes `control` outside `Rh` is refused |

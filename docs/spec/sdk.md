@@ -152,7 +152,7 @@ class StandardProgram(Generic[X]):
 
     # state, codec and control (C9.2; Lean get, enc, ctl)
     def encode(self, x: X) -> Value                        # enc, into the codec's data model (§2)
-    def decode(self, v: Value) -> X | None                 # get; None: not a state of this program
+    def decode(self, v: Value) -> X | None                 # get; None: not a state of this program (so None is never a state)
     def control(self, x: X) -> Ctl                         # ctl : X → S
     def is_initial(self, x: X) -> bool                     # Init ⊆ X
     def initial(self, **params) -> X                       # a constructor of initial states
@@ -310,6 +310,15 @@ child starts in a state of its program (type preservation across the spawn).
 | P-6 | invariants | `invariant` on every state of the expansion (`x0` at decode, each `x_i` and `x'`), on constructed initial states and on hosted spawned states; a violation refuses the commit locally | holds at every state of the expansion, committed states included (`core_inv`); hypotheses as P-2 | the invariant holds initially and is preserved by the edges |
 | P-7 | recovery | state decoded from the data at every activation; nothing kept in the Worker | after failure, revoke or restore, `x` decodes to a committed state of `P` (`core_history`); hypotheses as P-2 | progress is not claimed |
 
+`None` is never a state: `decode` returns it for "not a state", so an initial, handled or
+transition state `None`, or one `decode(encode(x))` gives back as `None`, is refused (P-1). Each
+of `admit`, `handle`, `transition` and the schedule receives its own copy of `x_{i−1}`: changing
+it in place changes nothing, and every edge is checked between the state before and the state
+returned. An external event the schedule returns must be one of the pending inputs it was given,
+with that input's decoded value. A Level 2 activation never rests while a pending input decodes
+(`decode_input` is not `None`): the rest would leave the input waiting on an executor that no
+longer runs (K4); such a rest is a program error.
+
 A local check that fails is a program error: nothing is sent; the activation releases with a
 `retry_after_ms` hint (§6, `worker.md` §4.6). Checks can be disabled per Worker for measurement
 only; tests run with them on. With checks disabled, or in a Worker that does not make them, P-2
@@ -379,7 +388,9 @@ class Worker:
 - **Dispatch** by the type decoded from the data (K3 step 3). Unknown type or undecodable data →
   release with a `retry_after_ms` hint ([`worker.md`](worker.md) §4.6).
 - **Level 2** programs run one translated commit per call and repeat while they make progress; the
-  runtime releases when a commit would be neither a step nor a rest.
+  runtime releases when a commit would be neither a step nor a rest, with the `retry_after_ms`
+  hint `idle_retry_ms` (default 1 000) when the activation committed nothing at all
+  ([`worker.md`](worker.md) §4.6).
 - **Failure handling** is [`worker.md`](worker.md) §4: heartbeats every `lease_ms / 3`; lost
   responses settled by `outcome`; resubmission of the same `(x, n)` only on `possible: true`;
   backoff on unavailability; `outcome_unknown` settled before any retry; release with a

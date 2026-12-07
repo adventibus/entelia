@@ -11,6 +11,7 @@ with at least one handler step or a transition. What can be checked at run time 
 
 from __future__ import annotations
 
+import copy
 from collections.abc import Callable, Hashable, Mapping, Sequence
 from collections.abc import Set as AbstractSet
 from dataclasses import dataclass, field
@@ -169,7 +170,7 @@ class StandardProgram(Generic[X]):
         decoded = codec.decode_typed(data)
         if decoded is None or decoded[0] != self.type:
             return None
-        return self.decode(decoded[1])
+        return self.decode(decoded[1])  # None: not a state of this type
 
     def make_initial(self, **params: Any) -> X:
         """``initial(**params)``, checked to be initial (and to satisfy the invariant)."""
@@ -178,6 +179,8 @@ class StandardProgram(Generic[X]):
         return x
 
     def check_initial(self, x: X) -> None:
+        if x is None:
+            raise ProgramError(f"{self.type}: None is not a state")
         if not self.is_initial(x):
             raise ProgramError(f"{self.type}: not an initial state: {x!r}")
         if not self.invariant(x):
@@ -190,6 +193,8 @@ class StandardProgram(Generic[X]):
             back = self.decode(codec.decode(codec.encode(self.encode(x))))
         except codec.EncodingError as e:
             raise ProgramError(f"{self.type}: a state outside the data model: {e}") from None
+        if x is None or back is None:  # None means "not a state" (state_of)
+            raise ProgramError(f"{self.type}: None is not a state (decode(encode(x)) gave {back!r})")
         if back != x:
             raise ProgramError(f"{self.type}: decode(encode(x)) != x for {x!r} (got {back!r})")
 
@@ -280,21 +285,24 @@ def translate(
     xi = x0
     while True:
         remaining = [e for e in external if e.input_id not in taken]
-        event = schedule.next_event(ex.view, xi, remaining, frozenset(declined))
+        event = schedule.next_event(ex.view, copy.deepcopy(xi), remaining, frozenset(declined))
         if event is None:
             break
         before = ex.view
         if isinstance(event, ChannelEvent):
             if event.ep not in before.endpoints or not event.value or not event.value <= before.endpoints[event.ep]:
                 raise ProgramError(f"the schedule offered {event!r}, which has not arrived")
-        elif event not in remaining:
-            raise ProgramError(f"the schedule offered {event!r}, not a pending input left")
+        else:
+            pending = next((e for e in remaining if e.input_id == getattr(event, "input_id", None)), None)
+            if pending is None or pending.value != event.value:
+                raise ProgramError(f"the schedule offered {event!r}, not a pending input left")
+            event = pending
         if event in declined:
             raise ProgramError(f"the schedule offered a declined event again: {event!r}")
-        if not program.admit(before, xi, event):
+        if not program.admit(before, copy.deepcopy(xi), event):
             declined.add(event)  # deferred admission: the occurrence stays in h(p) (P-3)
             continue
-        x1 = program.handle(before, xi, event)
+        x1 = program.handle(before, copy.deepcopy(xi), event)
         if checks:
             _edge(program, program.handler_graph, "handler", xi, x1)
         _state(program, x1, checks)
@@ -313,7 +321,7 @@ def translate(
     # 3. Transition, on the view Λ_k reached by intake.
     t = None
     if schedule.take_transition(ex.view, xi, len(events)):
-        t = program.transition(ex.view, xi)
+        t = program.transition(ex.view, copy.deepcopy(xi))
     if t is not None:
         start = len(ex.steps)
         try:
@@ -348,17 +356,26 @@ def translate(
 
 
 def run_standard(program: StandardProgram, act: Activation, hosted: Mapping[str, StandardProgram] | None = None,
-                 *, checks: bool = True) -> None:
+                 *, checks: bool = True) -> bool:
     """A Level 2 activation (sdk.md §4.3, §6): translated commits while each is a step; a rest
     ends it; when a commit would be neither, it returns and the runtime releases. It also returns
-    when the Worker is stopping."""
+    when the Worker is stopping. True when it returns having committed nothing: the runtime then
+    releases with a hint, so an executor that waits does not come straight back.
+
+    A rest while a pending input decodes is refused (K4): the input would wait on an executor
+    that no longer runs."""
     takes_input = type(program).decode_input is not StandardProgram.decode_input
+    idle = True
     while not act.ended and not act.stopping:
         inputs = [(i.id, i.body) for i in act.inputs()] if takes_input else []
         commit = translate(program, act.view, act.right.x, act.right.n, inputs, hosted=hosted, checks=checks)
         if commit.kind == "none":
-            return
+            return idle
         if commit.kind == "rest":
+            if any(program.decode_input(body) is not None for _, body in inputs):
+                raise ProgramError(f"{program.type}: a rest with a pending input left (K4)")
             act.rest()
-            return
+            return False
         act.commit(commit.steps, commit.inputs)
+        idle = False
+    return False

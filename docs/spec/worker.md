@@ -120,6 +120,7 @@ moment of the failure is settled by §4.2. A long-poll acquire ends; the Worker 
 | no program for the decoded type, or no decodable type | release with `retry_after_ms` (default 60 000): another Worker may host it; the executor stays executable |
 | the program raises, or exceeds the Worker's own time limit | release with `retry_after_ms` (default 5 000, doubling per consecutive failure of the same executor in this Worker, cap 300 000) |
 | `422 illegal_step` | as above, and log the step index and premise |
+| a Level 2 activation that commits nothing (no step, no rest: the program waits, for example for an input it does not yet take) | release with `retry_after_ms` (default 1 000): the executor may still be eligible (a pending body the program does not take, an occurrence it declines), and without a hint the Worker would acquire it again at once |
 
 `retry_after_ms` is a hint to the Engine's scheduling policy, which may honour, bound or ignore it
 ([`scheduler.md`](scheduler.md) §4); it never removes the executor from `Executable` (E-X2). The

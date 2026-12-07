@@ -151,6 +151,7 @@ class Worker:
         wait_ms: int = 30_000,
         unknown_type_retry_ms: int = 60_000,
         error_retry_ms: int = 5_000,
+        idle_retry_ms: int = 1_000,
         max_error_retry_ms: int = 300_000,
         backoff: Backoff | None = None,
         checks: bool = True,
@@ -172,6 +173,7 @@ class Worker:
         self.wait_ms = wait_ms
         self.unknown_type_retry_ms = unknown_type_retry_ms
         self.error_retry_ms = error_retry_ms
+        self.idle_retry_ms = idle_retry_ms
         self.max_error_retry_ms = max_error_retry_ms
         self.backoff = backoff or Backoff()
         self.checks = checks
@@ -326,7 +328,8 @@ class Worker:
             else:
                 try:
                     if isinstance(program, StandardProgram):
-                        run_standard(program, act, self.hosted, checks=self.checks)
+                        if run_standard(program, act, self.hosted, checks=self.checks):
+                            hint = self.idle_retry_ms  # nothing to do: a waiting executor
                     else:
                         program.run(act)
                     self._failures.pop(right.executor, None)

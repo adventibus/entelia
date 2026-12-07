@@ -412,9 +412,11 @@ def test_deferred_admission_survives_a_restore(start_server):
     assert states(admin)["gen:0"][1] == {"phase": 1, "read": ["a", "b"]}
 
 
-def kill_in_handler(server, tmp_path: Path, programs: str, until_spied: str):
-    """A Worker process whose handler sleeps; killed (``SIGKILL``) while it is in the handler.
-    It records its transitions in the server's transcript."""
+def kill_in_handler(server, tmp_path: Path, programs: str, until_spied: str,
+                    setup: str = "sp.Worklist.pause = 30.0"):
+    """A Worker process whose handler sleeps (``setup``); killed (``SIGKILL``) while it is in the
+    handler (once the spy saw ``until_spied``). It records its transitions in the server's
+    transcript."""
     script = tmp_path / "doomed.py"
     script.write_text(
         "import sys\n"
@@ -424,7 +426,7 @@ def kill_in_handler(server, tmp_path: Path, programs: str, until_spied: str):
         "from tests.conftest import Transcript\n"
         "from tests import standard_programs as sp\n"
         "from pathlib import Path\n"
-        "sp.Worklist.pause = 30.0\n"
+        f"{setup}\n"
         "class Mark(sp.Spy):\n"
         "    def __call__(self, what, program, x, event, view):\n"
         "        Path(sys.argv[3]).write_text(what)\n"
@@ -628,3 +630,226 @@ def test_a_transition_outside_its_graph_is_refused():
     x0 = stuck.make_initial()
     with pytest.raises(ProgramError, match="transition edge 'open' -> 'jammed' outside the graph"):
         translate(stuck, view(stuck, x0, {minus(E): Payload.of("open"), plus(F): Payload.zero}), x=1, n=0)
+
+
+# ---- review additions: None states, copies, inputs, idle releases, kills, restores ----------------
+
+
+def test_none_is_never_a_state():
+    """``None`` means "not a state" (``state_of``): refused as an initial state, as a handler's
+    or a transition's state, and when ``decode`` gives it back."""
+    collect = Collect()
+    with pytest.raises(ProgramError, match="None is not a state"):
+        collect.check_initial(None)
+    collect.final = None
+    with pytest.raises(ProgramError, match="None is not a state"):
+        translate(collect, view(collect, ["a", "b"], {minus(E): Payload.of("c")}), x=1, n=0)
+
+    class Forgetful(Collect):
+        type = "sp.forgetful"
+
+        def decode(self, v):
+            return None if v == ["a"] else v
+
+    forgetful = Forgetful()
+    with pytest.raises(ProgramError, match="None is not a state"):
+        translate(forgetful, view(forgetful, [], {minus(E): Payload.of("a")}), x=1, n=0)
+
+
+def test_a_state_changed_in_place_is_still_checked():
+    """``admit``, ``handle`` and ``transition`` get their own copy of ``x_i``: a handler that
+    changes it in place cannot make the edge check compare a state with itself (P-2)."""
+
+    class InPlace(Door):
+        type = "sp.door.in-place"
+
+        def invariant(self, x):
+            return True
+
+        def handle(self, view, x, event):
+            x["ctl"] = "jammed"
+            return x
+
+    door = InPlace()
+    x0 = door.make_initial()
+    with pytest.raises(ProgramError, match="handler"):
+        translate(door, view(door, x0, {minus(E): Payload.of("open"), plus(F): Payload.zero}), x=1, n=0)
+    assert x0 == door.make_initial()
+
+    class Meddler(Door):
+        type = "sp.door.meddler"
+
+        def admit(self, view, x, event):
+            x["ctl"] = "open"  # changes its copy only
+            return True
+
+    meddler = Meddler()
+    c = translate(meddler, view(meddler, meddler.make_initial(), {minus(E): Payload.of("open"), plus(F): Payload.zero}),
+                  x=1, n=0)
+    assert [s["ctl"] for s in c.states] == ["closed", "open", "closed"]
+
+
+def test_a_schedule_cannot_change_an_input():
+    """The schedule picks a pending input; its value is the decoded body, not one it makes up."""
+    from entelia.program import ExternalEvent
+
+    class Forger(DefaultSchedule):
+        def next_event(self, view, x, external, declined):
+            return ExternalEvent(external[0].input_id, 1000) if external and not declined else None
+
+    program = type("ForgedInbox", (Inbox,), {"schedule": Forger(), "type": "sp.inbox.forged"})()
+    with pytest.raises(ProgramError, match="not a pending input"):
+        translate(program, view(program, {"total": 0, "words": []}), x=1, n=0, inputs=[(4, b"n:5")])
+
+
+class FakeActivation:
+    """Just what ``run_standard`` reads of an ``Activation``."""
+
+    def __init__(self, program, x, inputs):
+        self.view, self.ended, self.stopping = view(program, x), False, False
+        self.right = type("R", (), {"x": 1, "n": 0})()
+        self._inputs, self.rests, self.commits = inputs, 0, []
+
+    def inputs(self):
+        return [type("I", (), {"id": i, "body": b})() for i, b in self._inputs]
+
+    def rest(self):
+        self.rests += 1
+        self.ended = True
+
+    def commit(self, steps, inputs):
+        self.commits.append((steps, inputs))
+        self.ended = True
+
+
+def test_a_rest_with_a_pending_input_is_refused():
+    """K4: an executor never rests while an input it would take waits; a body that is not an
+    input of the program does not count. Doing nothing is reported, for the release hint."""
+    from entelia.program import run_standard
+
+    class Sleepy(Inbox):
+        type = "sp.inbox.sleepy"
+
+        def admit(self, view, x, event):
+            return False
+
+        def rest(self, view, x):
+            return True
+
+    with pytest.raises(ProgramError, match="K4"):
+        run_standard(Sleepy(), FakeActivation(Sleepy(), {"total": 0, "words": []}, [(1, b"n:5")]))
+    act = FakeActivation(Sleepy(), {"total": 0, "words": []}, [(1, b"junk")])
+    assert run_standard(Sleepy(), act) is False and act.rests == 1
+    act = FakeActivation(Inbox(), {"total": 0, "words": []}, [(1, b"junk")])
+    assert run_standard(Inbox(), act) is True and act.commits == [] and act.rests == 0
+    act = FakeActivation(Inbox(), {"total": 0, "words": []}, [(1, b"n:2")])
+    assert run_standard(Inbox(), act) is False and act.commits[0][1] == [1]
+
+
+def acquires(server, executor: str) -> int:
+    return sum(1 for line in server.transcript.path.read_text().splitlines()
+               if "acquire" in line and json.loads(line)["acquire"]["executor"] == executor)
+
+
+def test_an_input_the_program_does_not_take_does_not_spin(start_server):
+    """A pending body ``decode_input`` refuses keeps the executor eligible; each activation that
+    does nothing releases with ``idle_retry_ms``, so it is offered at that pace, not in a loop."""
+    server = start_server(m0([("sp.inbox", {"total": 0, "words": []})], exposure={"in": 0}), oracle=True)
+    ext = server.external("in")
+    junk = ext.submit("in", b"junk")
+    w = Worker(server.url, [Inbox], client=server.engine(), **{**FAST, "idle_retry_ms": 500})
+    t = w.start()
+    try:
+        time.sleep(2.5)
+        assert 2 <= acquires(server, "gen:0") <= 7
+        five = ext.submit("in", b"n:5")  # taken once the hint has passed
+        until(lambda: states(server.admin())["gen:0"][1]["total"] == 5, 10, "the input is taken")
+    finally:
+        w.stop()
+        t.join(15)
+    assert ext.status("in", junk)["status"] == "pending"
+    assert ext.status("in", five)["status"] == "committed"
+
+
+def test_mixed_and_batched_intake_on_the_server(start_server):
+    """Channel and external events in one commit, one at a time and in batches (P-5: the inputs
+    are taken by exactly the record that reads the messages with them)."""
+    server = start_server(m0([("sp.inbox", {"total": 0, "words": []}), ("sp.idle", {}),
+                              ("sp.inbox.batch", {"total": 0, "words": []}), ("sp.idle", {})],
+                             [(1, 0, [], ["w", "v"]), (3, 2, [], ["x", "y", "x"])],
+                             exposure={"in": 0, "batch": 2}), oracle=True)
+    ext, admin = server.external("in"), server.admin()
+    one = [ext.submit("in", b"n:5"), ext.submit("in", b"n:7")]
+    two = [server.external("batch").submit("batch", b"n:3")]
+    run(server, [Inbox, BatchInbox, Idle],
+        lambda a: states(a)["gen:0"][1]["total"] == 12 and states(a)["gen:2"][1]["total"] == 3)
+    assert states(admin)["gen:0"][1] == {"total": 12, "words": ["v", "w"]}
+    assert states(admin)["gen:2"][1] == {"total": 3, "words": ["x", "x", "y"]}
+    [c] = [c for c in commits(server, "gen:0") if c["steps"]]
+    assert c["inputs"] == one
+    assert [type(s).__name__ for s in c["parsed"]] == ["Read", "Comp", "Read", "Comp", "Comp", "Comp", "Comp"]
+    [b] = [c for c in commits(server, "gen:2") if c["steps"]]
+    assert b["inputs"] == two
+    assert [type(s).__name__ for s in b["parsed"]] == ["Read", "Comp", "Comp", "Comp"]
+
+
+def test_deferred_work_survives_a_kill_between_queueing_and_working(start_server, tmp_path: Path):
+    """P-3: jobs queued in ``D`` by one commit; the Worker killed in the transition that does the
+    second: the queue is in the state, and the job is done exactly once by a later Worker."""
+    server = start_server(m0([("sp.worklist", {"queue": [], "done": []}), ("sp.idle", {})],
+                             [(1, 0, [], ["j1", "j2"]), (0, 1)]), oracle=True)
+    admin = server.admin()
+    kill_in_handler(server, tmp_path, "sp.Worklist, sp.Idle", "work", setup="sp.Worklist.work_pause = 30.0")
+    assert states(admin)["gen:0"][1] == {"queue": ["j2"], "done": ["j1"]}
+    assert incoming(admin, 0, "minus") == Payload.zero  # both read by the queueing commit
+    assert incoming(admin, 1, "minus") == Payload.of("done:j1")
+    run(server, [Worklist, Idle])
+    assert states(admin)["gen:0"][1] == {"queue": [], "done": ["j1", "j2"]}
+    assert incoming(admin, 1, "minus") == Payload.of("done:j1", "done:j2")
+
+
+def test_deferred_admission_survives_a_kill(start_server, tmp_path: Path):
+    """P-3, P-5: ``b`` declined first, then the Worker is killed in the handler that admits it:
+    ``b`` still waits in ``h(p)`` and is read by a later Worker, once."""
+    server = start_server(m0([("sp.picky", {"phase": 0, "read": []}), ("sp.idle", {})], [(1, 0, [], ["a", "b"])]),
+                          oracle=True)
+    admin = server.admin()
+    kill_in_handler(server, tmp_path, "sp.Picky, sp.Idle", "handle b", setup="sp.Picky.pause = 30.0")
+    assert states(admin)["gen:0"][1] == {"phase": 1, "read": ["a"]}
+    assert incoming(admin, 0, "minus") == Payload.of("b")
+    run(server, [Picky, Idle])
+    assert states(admin)["gen:0"][1] == {"phase": 1, "read": ["a", "b"]}
+    assert incoming(admin, 0, "minus") == Payload.zero
+
+
+def test_projection_and_invariant_across_a_restore(start_server):
+    """P-6 after a restore: the state a kept record wrote satisfies the invariant, and the run
+    continued from it is again a base run up to stuttering."""
+    door = Door()
+    server = start_server(m0([("sp.door", door.make_initial()), ("sp.idle", {})],
+                             [(1, 0, [], ["open", "x", "open", "y"]), (0, 1)]), oracle=True)
+    admin = server.admin()
+    run(server, [Door, Idle])
+    first = [c for c in commits(server, "gen:0") if c["steps"]][0]
+    admin.restore(first["record"])
+    kept = states(admin)["gen:0"][1]
+    assert door.invariant(kept) and kept["opened"] == 1
+    before = len(commits(server, "gen:0"))
+    run(server, [Door, Idle])
+    xs = [kept] + [x for c in commits(server, "gen:0")[before:] for x in expansion(door, c)]
+    for a, b in itertools.pairwise(xs):
+        assert a["ctl"] == b["ctl"] or (a["ctl"], b["ctl"]) in Door.handler_graph | Door.transition_graph
+        assert b["opened"] in (a["opened"], a["opened"] + 1) and door.invariant(b)
+    assert xs[-1] == states(admin)["gen:0"][1] and xs[-1]["count"] == 4 and xs[-1]["ctl"] == "closed"
+
+
+def test_each_executor_is_checked_against_its_own_type(start_server):
+    """P-1 per ``τ``: one Worker hosts a correct and a lossy program; only the lossy one's
+    commits are refused, the other runs on."""
+    server = start_server(m0([("sp.ledger", {"total": 0, "items": []}), ("sp.idle", {}),
+                              ("sp.lossy", {"n": 0}), ("sp.idle", {})],
+                             [(1, 0, [], ["2", "3"]), (3, 2, [], ["s"])]), oracle=True)
+    admin = server.admin()
+    run(server, [Ledger, Lossy, Idle], lambda a: states(a)["gen:0"][1]["total"] == 5 and quiet_but(a, "gen:2"))
+    assert commits(server, "gen:2") == []
+    assert incoming(admin, 1, "minus") == Payload.of("s")
