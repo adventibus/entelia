@@ -129,7 +129,9 @@ class Witness(StandardProgram[dict]):
                 and (x["wait"] is None or ep(x["wait"][1]) is not None))
 
     def rest(self, view, x):
-        return True  # waits for a channel message: a pending child may rest (C6.1)
+        # waits for a channel message: a pending child may rest (C6.1); ``"rests": False`` keeps an
+        # executor executable (it releases instead), for a test that acquires it by name
+        return x.get("rests", True)
 
     # -- intake --
 
@@ -149,6 +151,9 @@ class Witness(StandardProgram[dict]):
             return {**x, "wait": None, "plan": x["plan"][1:], "log": [*x["log"], v]}
         if v[0] == "echo" and len(v) == 2 and self.serves:
             return {**x, "out": [*x["out"], [via, v[1]]]}
+        if v[0] == "slot" and len(v) == 3 and isinstance(v[1], str) and owned(view, v[2]):
+            # a peer names an endpoint it handed over in the same commit (C3.3): kept as a slot
+            return {**x, "slots": {**x["slots"], v[1]: v[2]}, "log": [*x["log"], v]}
         if v[0] == "forward" and len(v) == 3:  # scenario 3's policy message: kept as a slot
             return {**x, "slots": {**x["slots"], f"fwd:{v[1]}": v[2]}, "log": [*x["log"], v]}
         return self.request(view, x, event.ep, v)
@@ -248,6 +253,28 @@ class Witness(StandardProgram[dict]):
                 return None
             slots = {k: v for k, v in x["slots"].items() if k != a[1]}
             return Transition({**x, "plan": rest, "slots": slots}, lambda ex: ex.xfer(ep(e), ep(over)))
+        if kind == "share":  # ["share", slot, over slot, name]: xfer it and name it, one commit (C3.3)
+            e, over = self.endpoint_of(x, a[1]), self.endpoint_of(x, a[2])
+            if e is None or over is None or not owned(view, e) or not owned(view, over):
+                return None
+            slots = {k: v for k, v in x["slots"].items() if k != a[1]}
+
+            def share(ex):
+                ex.xfer(ep(e), ep(over))
+                ex.send(ep(over), msg(["slot", a[3], e]))
+
+            return Transition({**x, "plan": rest, "slots": slots, "log": [*x["log"], ["shared", e]]}, share)
+        if kind == "introduce":  # ["introduce", to slot, target slot, name]: connect two peers
+            to, target = self.endpoint_of(x, a[1]), self.endpoint_of(x, a[2])
+            if to is None or target is None or not owned(view, to) or not owned(view, target):
+                return None
+
+            def introduce(ex):  # dup across the target (it gets one end), the other end to the peer
+                e = ex.dup(ep(target))
+                ex.xfer(e, ep(to))
+                ex.send(ep(to), msg(["slot", a[3], ref(e)]))
+
+            return Transition({**x, "plan": rest}, introduce)
         raise ProgramError(f"{self.type}: unknown plan action {a!r}")
 
     def regvia(self, x, rest, r: Endpoint, n: str, s: Endpoint) -> Transition:

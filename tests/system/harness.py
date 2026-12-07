@@ -73,6 +73,14 @@ class System:
         p.send_signal(signal.SIGKILL)
         p.wait()
 
+    def stop_workers(self) -> None:
+        """Stops every Worker gracefully (SIGTERM) and waits for it."""
+        for name, p in list(self.workers.items()):
+            p.send_signal(signal.SIGTERM)
+        for name, p in list(self.workers.items()):
+            p.wait(20)
+            del self.workers[name]
+
     def shutdown(self) -> list[str]:
         """Stops every Worker (SIGTERM: a graceful stop), and reports program failures they logged."""
         problems = []
@@ -156,7 +164,8 @@ class System:
     def _quiet(self, exposed: tuple[str, ...] = ()) -> bool:
         """Nothing executable but ``u`` (and the ``exposed`` executors, which an exposure keeps
         executable), no right held on the others, and ``u`` has no item left."""
-        users = {**self.of_type(w.USER), **{x: None for x in exposed}}
+        never = {x for x, (_, st) in self.states().items() if isinstance(st, dict) and st.get("rests") is False}
+        users = {**self.of_type(w.USER), **{x: None for x in (*exposed, *never)}}
         held = [r for r in self.admin.rights() if r["executor"] not in users]  # rights before executable
         return (not held and all(not s["items"] for s in self.of_type(w.USER).values())
                 and {e["executor"] for e in self.admin.executable()} <= set(users))
