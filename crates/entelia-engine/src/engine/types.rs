@@ -269,8 +269,8 @@ pub struct EngineConfig {
 impl EngineConfig {
     /// The default checkpoint interval, from the Phase 5 measurements
     /// (`docs/measurements/phase-5.md`): a restore replays at most this many records (tens of
-    /// milliseconds), and a checkpoint of even 100 000 executors costs under 1 % of the commits
-    /// that make it due.
+    /// milliseconds), and a checkpoint of even 100 000 executors costs about 2 % of the commits
+    /// that make it due on a disk with ≈ 1 ms `fsync` (it holds the writer for its duration).
     pub const DEFAULT_CHECKPOINT_INTERVAL_RECORDS: u64 = 10_000;
 }
 

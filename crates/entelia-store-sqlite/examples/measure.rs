@@ -108,8 +108,20 @@ fn main() {
     let scale = if quick { 10 } else { 1 };
     let sections: Vec<u32> = std::env::args().filter_map(|a| a.parse().ok()).collect();
     let want = |k: u32| sections.is_empty() || sections.contains(&k);
-    // On the target directory's disk, not a tmpfs: the fsync cost is part of what is measured.
-    let dir = tempfile::tempdir_in(concat!(env!("CARGO_MANIFEST_DIR"), "/../../target")).unwrap();
+    // On a real disk, not a tmpfs: the fsync cost is part of what is measured. The directory is
+    // `ENTELIA_MEASURE_DIR`, else the workspace's `target`; its filesystem is printed.
+    let base = std::env::var_os("ENTELIA_MEASURE_DIR")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| concat!(env!("CARGO_MANIFEST_DIR"), "/../../target").into());
+    std::fs::create_dir_all(&base).unwrap();
+    let dir = tempfile::tempdir_in(&base).unwrap();
+    let filesystem = std::process::Command::new("stat")
+        .args(["-f", "-c", "%T"])
+        .arg(dir.path())
+        .output()
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+        .unwrap_or_else(|_| "unknown".into());
+    println!("store directory on a {filesystem} filesystem");
     let all: [fn(&tempfile::TempDir, bool, u64); 5] = [section1, section2, section3, section4, section5];
     for (k, run) in (1..).zip(all) {
         if want(k) {

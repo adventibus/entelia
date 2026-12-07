@@ -469,7 +469,7 @@ format = "json"
 ```
 
 Defaults make `entelia-server serve --state ./state.db` a complete system (`--state` sets
-`[store] path`). The checkpoint interval and the scheduler values were set by the Phase 5
+`[store] path`). The checkpoint interval was set, and the scheduler values were kept, by the Phase 5
 measurements ([`measurements/phase-5.md`](measurements/phase-5.md)); the server's values (lease,
 acquire, request limits) are checked in Phase 6. Worker-side policies (capacity, lease length, retry and backoff) are SDK
 parameters ([`spec/sdk.md`](spec/sdk.md) §6).

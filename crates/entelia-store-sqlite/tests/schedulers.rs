@@ -501,6 +501,11 @@ fn a_selection_outside_the_list_offers_nothing() {
 /// of two acquires per acquirer for the order in which concurrent acquires are counted here. At
 /// the end, every executor not acquired since it became offerable has waited no longer than the
 /// same bound, so none waits unboundedly; and `verify` passes.
+///
+/// Here the waits (≈ `N` acquires, seconds on the clock) dwarf the hint and idle delays, so the
+/// delay terms of the bound are never what limits a wait: this test checks the order (keys, page,
+/// `select`). The delay terms are checked by `fair_follows_retry_hints_up_to_the_bound` and
+/// `fair_offers_idle_exposed_executors_once_per_interval` above.
 #[test]
 fn fair_starves_no_executor_at_scale() {
     use std::collections::HashMap;

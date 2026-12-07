@@ -21,7 +21,7 @@ unsafe_code = "forbid"
 all = { level = "warn", priority = -1 }
 
 # The property, differential and scale tests run long histories; light optimization makes the test
-# suite several times faster without changing what is checked (debug assertions and overflow
+# suite faster without changing what is checked (debug assertions and overflow
 # checks stay on).
 [profile.test]
 opt-level = 1

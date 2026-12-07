@@ -30,8 +30,9 @@ per owned endpoint) and one release: three write transactions.
 | release | 1.00 | 1.99 | 3.92 |
 
 311 activations/s. Every transition costs about one `fsync` of the WAL (≈ 1 ms on this disk);
-the Engine's own work is a small fraction of it: on a RAM disk the same run does about 5 700
-activations/s (0.07 ms per transition).
+the Engine's own work for these transitions is a small fraction of it: with the store on a RAM
+disk (`ENTELIA_MEASURE_DIR` on a tmpfs) the same run does several thousand activations/s
+(≈ 0.06–0.07 ms per transition).
 
 ## 2. Concurrent Workers
 
@@ -74,7 +75,10 @@ offered acquires, each released at once.
 | 10 000 | 1.63 | 9.35 | 10.51 |
 | 100 000 | 2.30 | 3.47 | 8.47 |
 
-The cost hardly depends on `n`: the Engine lists the first `E + 1` candidates by key from an index
+The cost hardly depends on `n` (on a RAM disk: ≈ 0.6 ms at 1 000 and at 10 000). It is not
+negligible Engine work, though: building and offering a page of `E + 1 = 101` candidates costs
+about 0.5 ms more than section 1's acquire, which on this disk the `fsync` partly masks. It grows
+with the number of exposed executors `E`, not with `n`. The Engine lists the first `E + 1` candidates by key from an index
 (`scheduler.md` §2, rule 4), never all executable executors. The 10 000-executor starvation test
 (`scheduler.md` §6, `fair_starves_no_executor_at_scale`) checks the matching fairness bound.
 
@@ -89,7 +93,7 @@ checkpoint and rebuilds from `M0`).
 | 10 000 | 16.6 | 368 | 88.7 |
 | 100 000 | 175.4 | 4 133 | 945.3 |
 
-A checkpoint costs time and space in proportion to the state, about 1.7 ms and 41 bytes per
+A checkpoint costs time and space in proportion to the state, about 1.7 µs and 41 bytes per
 executor here. A restore rewrites the whole materialized state, so with many executors it costs
 far more than the replay itself, whatever the interval.
 
@@ -97,8 +101,10 @@ far more than the replay itself, whatever the interval.
 
 - **Default checkpoint interval: 10 000 records** (`EngineConfig::default()`, `[checkpoint]
   interval_records`). A restore then replays at most 10 000 records (≈ 20 ms here). A checkpoint
-  of 100 000 executors (175 ms, 4 MB) every 10 000 commits adds under 1 % to their cost and about
-  400 bytes per record of storage, comparable to the journal itself. A shorter interval buys
+  of 100 000 executors (175 ms, 4 MB) every 10 000 commits adds about 2 % to their cost on this
+  disk (more on a faster one, where commits are cheaper) and about 400 bytes per record of
+  storage. While it is written it holds the single writer, so every Worker's transitions wait
+  that long (≈ 175 ms at 100 000 executors) once per interval. A shorter interval buys
   little: restore time is dominated by rewriting the state once the state is large. `0` (none)
   stays available.
 - **Checkpoints are kept** while their prefix is retained (engine.md §9); none are pruned. With
