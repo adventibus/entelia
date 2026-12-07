@@ -63,6 +63,12 @@ def worker(server, programs, **kw) -> Worker:
     return Worker(server.url, programs, client=client, **{**FAST, **kw})
 
 
+def joined(t: threading.Thread) -> None:
+    """``run`` returned after ``stop`` (no hang)."""
+    t.join(15)
+    assert not t.is_alive(), "the Worker did not stop"
+
+
 def quiet(admin) -> bool:
     """Nothing executable and no right held: every program has rested."""
     return not admin.executable() and not admin.rights()
@@ -82,7 +88,7 @@ def test_programs_run_to_completion_on_two_workers(start_server):
     for w in workers:
         w.stop()
     for t in threads:
-        t.join(10)
+        joined(t)
     s = states(admin)
     assert [s[f"gen:{k}"]["count"] for k in range(3)] == [15, 15, 15]
     assert (s["gen:3"]["count"], s["gen:4"]["count"]) == (9, 10)
@@ -135,7 +141,7 @@ def test_lost_commits_are_settled_without_duplicates(start_server, mode):
     t = w.start()
     until(lambda: quiet(admin), what="the counters rest")
     w.stop()
-    t.join(10)
+    joined(t)
     lost = lossy.lost[f"{mode} /v1/engine/commit"]
     assert lost >= 4
     assert [states(admin)[f"gen:{k}"]["count"] for k in range(2)] == [12, 12]
@@ -156,7 +162,7 @@ def test_a_lost_acquire_response_releases_the_unknown_right(start_server):
     t = w.start()
     until(lambda: lossy.lost["after /v1/engine/acquire"] >= 3, what="lost acquires")
     w.stop()
-    t.join(10)
+    joined(t)
     # Each unknown right was released: none is held, and nothing was committed under one.
     assert admin.rights() == []
     assert commits_per_actor(admin) == Tally()
@@ -171,7 +177,7 @@ def test_heartbeats_keep_a_long_activation(start_server):
     t = w.start()
     until(lambda: quiet(admin), what="the sleeper rests")
     w.stop()
-    t.join(10)
+    joined(t)
     assert states(admin)["gen:0"] == {"count": 1}
     # The commit after 2.5 s under a 1 s lease was accepted: the lease was renewed meanwhile.
     assert statuses and set(statuses) == {200}, statuses
@@ -182,19 +188,23 @@ def test_a_revoked_activation_ends_and_the_executor_continues(start_server):
     admin = server.admin()
     sent: list[str] = []
     record = lambda r: sent.append(r.request.url.path)
-    w = worker(server, [Sleeper(2.0)], lease_ms=1_500, hooks=[record])
+    statuses: list[tuple[str, int]] = []
+    w = worker(server, [Sleeper(2.0)], lease_ms=1_500,
+               hooks=[record, lambda r: statuses.append((r.request.url.path, r.status_code))])
     t = w.start()
     until(lambda: admin.rights(), what="an activation")
     first = admin.rights()[0]["right"]
     admin.revoke("gen:0")
     until(lambda: quiet(admin), what="a second activation completes")
     w.stop()
-    t.join(10)
+    joined(t)
     assert states(admin)["gen:0"] == {"count": 1}
     journal = admin.journal()["records"]
     assert all(r["steps"] == [] or r["actor"] == "gen:0" for r in journal)
     # The first activation's commit was never applied: the count was made by a later right.
     assert server.engine().outcome(first, 0).status == "not_applied"
+    # The heartbeat saw the revoke: the first activation's commit was not even sent.
+    assert ("/v1/engine/commit", 409) not in statuses, statuses
 
 
 def test_program_failures_release_with_doubling_hints(start_server):
@@ -211,7 +221,7 @@ def test_program_failures_release_with_doubling_hints(start_server):
     t = w.start()
     until(lambda: sum(b["executor"] == "gen:0" for b in bodies) >= 4, what="repeated failures")
     w.stop()
-    t.join(10)
+    joined(t)
     hints = {e: [b.get("retry_after_ms") for b in bodies if b["executor"] == e and b["path"].endswith("release")]
              for e in ("gen:0", "gen:1", "gen:2")}
     assert hints["gen:0"][:4] == [50, 100, 200, 200], hints
@@ -229,7 +239,7 @@ def test_without_local_checks_the_engine_refuses(start_server):
     t = w.start()
     until(lambda: statuses, what="a commit")
     w.stop()
-    t.join(10)
+    joined(t)
     assert set(statuses) == {422}
 
 
@@ -240,7 +250,7 @@ def test_capacity_bounds_concurrent_activations(start_server):
     t = w.start()
     until(lambda: quiet(admin), what="all sleepers rest")
     w.stop()
-    t.join(10)
+    joined(t)
     assert w.peak == 2
     assert all(s == {"count": 1} for s in states(admin).values())
 
@@ -256,7 +266,7 @@ def test_a_server_restart_is_survived(start_server):
     server.start()
     until(lambda: quiet(admin), timeout=60, what="the counters rest after the restart")
     w.stop()
-    t.join(10)
+    joined(t)
     assert commits_per_actor(admin) == Tally({"gen:0": 30, "gen:1": 30})
 
 
@@ -281,7 +291,7 @@ def test_a_killed_worker_is_replaced(start_server, tmp_path: Path):
     t = w.start()
     until(lambda: quiet(admin), timeout=60, what="the heir finishes")
     w.stop()
-    t.join(10)
+    joined(t)
     assert held, "the killed Worker held rights"
     assert commits_per_actor(admin) == Tally({"gen:0": 40, "gen:1": 40, "gen:2": 40})
 
@@ -294,7 +304,7 @@ def test_an_exposed_executor_takes_inputs_and_posts_outputs(start_server):
     ids = [ext.submit("echo", f"m{k}".encode()) for k in range(5)]
     until(lambda: len(ext.outputs("echo")) == 5, what="five outputs")
     w.stop()
-    t.join(10)
+    joined(t)
     outputs = {o["key"]: o["output"] for o in ext.outputs("echo")}
     assert outputs == {f"echo-{i}": f"echo:m{k}".encode() for k, i in enumerate(ids)}
     assert states(admin)["gen:0"]["seen"] == [f"m{k}" for k in range(5)]
@@ -332,3 +342,164 @@ def test_a_right_acquired_while_stopping_is_released_untouched(start_server):
     assert len(acquired) == 2, "the long-poll returned a right after stop()"
     assert admin.rights() == [], "released"
     assert ext.status("echo", id) == {"status": "pending"}, "not run"
+
+
+def first(n: int, path: str, mode: str):
+    """Loses the first ``n`` requests to ``path`` (``mode`` as ``Lossy``)."""
+    count = [0]
+
+    def rule(request: httpx.Request):
+        if request.url.path == path:
+            count[0] += 1
+            if count[0] <= n:
+                return mode
+        return None
+
+    return rule
+
+
+def test_concurrent_lost_acquires_are_settled_without_a_deadlock(start_server):
+    """worker.md §4.2a with several slots: the answers of six acquires, most of them in flight at
+    once, are lost; every unknown right is released, the programs complete, ``stop`` returns."""
+    server = start_server(m0([("test.counter", {"count": 0})] * 3))
+    admin = server.admin()
+    lossy = Lossy(first(6, "/v1/engine/acquire", "after"))
+    w = worker(server, [Counter(5)], transport=lossy, max_activations=4)
+    t = w.start()
+    until(lambda: lossy.lost["after /v1/engine/acquire"] == 6 and quiet(admin), what="settled and done")
+    w.stop()
+    joined(t)
+    assert commits_per_actor(admin) == Tally({"gen:0": 5, "gen:1": 5, "gen:2": 5})
+    assert admin.rights() == []
+
+
+def test_a_lost_commit_answer_of_an_exposed_executor_keeps_its_outputs(start_server):
+    """An applied commit whose answer was lost: with canonical names the activation continues
+    (worker.md §4.2), so the outputs after it are still posted."""
+    server = start_server(m0([("test.echo", {"seen": []})], exposure={"echo": 0}))
+    ext = server.external("echo")
+    ids = [ext.submit("echo", f"m{k}".encode()) for k in range(3)]
+    lossy = Lossy(first(1, "/v1/engine/commit", "after"))
+    w = worker(server, [Echo()], transport=lossy)
+    t = w.start()
+    until(lambda: len(ext.outputs("echo")) == 3, what="three outputs")
+    w.stop()
+    joined(t)
+    assert lossy.lost["after /v1/engine/commit"] == 1
+    assert {o["key"] for o in ext.outputs("echo")} == {f"echo-{i}" for i in ids}
+
+
+class SlowFirstCommit(httpx.BaseTransport):
+    """The first commit is applied but its answer lost, and the outcome query then answers (as
+    if before the commit was applied) ``not_applied, possible``: the resend meets ``409``."""
+
+    def __init__(self) -> None:
+        self.inner = httpx.HTTPTransport()
+        self.commits = 0
+        self.faked = 0
+        self.statuses: list[int] = []
+
+    def handle_request(self, request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        if path.startswith("/v1/engine/commits/") and self.faked == 0:
+            self.faked += 1
+            return httpx.Response(200, json={"status": "not_applied", "possible": True}, request=request)
+        response = self.inner.handle_request(request)
+        if path == "/v1/engine/commit":
+            self.commits += 1
+            response.read()
+            self.statuses.append(response.status_code)
+            if self.commits == 1:
+                raise httpx.ReadTimeout("response lost")
+        return response
+
+
+def test_a_409_after_a_lost_answer_is_settled(start_server):
+    """worker.md §4.1: a ``409`` after an attempt whose answer was lost goes through §4.2; the
+    commit was applied, so the activation continues and nothing waits for a lease."""
+    server = start_server(m0([("test.counter", {"count": 0})]))
+    admin = server.admin()
+    transport = SlowFirstCommit()
+    w = worker(server, [Counter(4)], transport=transport)  # the default 30 s lease
+    t = w.start()
+    until(lambda: quiet(admin), timeout=10, what="done without waiting for a lease")
+    w.stop()
+    joined(t)
+    assert transport.statuses[:2] == [200, 409]
+    assert commits_per_actor(admin) == Tally({"gen:0": 4})
+
+
+def test_settling_never_releases_a_right_in_use(start_server):
+    """A settler and a slot that just received a right: the right is known in the same step,
+    so the settler does not release it (the activation's commits are all accepted)."""
+    server = start_server(m0([("test.counter", {"count": 0})] * 4))
+    admin = server.admin()
+    statuses: list[int] = []
+    record = lambda r: r.request.url.path == "/v1/engine/commit" and statuses.append(r.status_code)
+    lossy = Lossy(every(2, "/v1/engine/acquire", "after"))
+    w = worker(server, [Counter(6, pause=0.02)], transport=lossy, max_activations=4, hooks=[record])
+    t = w.start()
+    until(lambda: quiet(admin), timeout=60, what="done")
+    w.stop()
+    joined(t)
+    assert set(statuses) == {200}, statuses
+    assert commits_per_actor(admin) == Tally({f"gen:{k}": 6 for k in range(4)})
+
+
+class NeverPossible(httpx.BaseTransport):
+    """The first commit is lost on the way, and the right is revoked before the outcome query,
+    which then says ``not_applied, possible: false``: the Worker must not resend it."""
+
+    def __init__(self, admin) -> None:
+        self.inner = httpx.HTTPTransport()
+        self.admin = admin
+        self.commits: list[int] = []
+        self.revoked = False
+
+    def handle_request(self, request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        if path == "/v1/engine/commit" and not self.commits:
+            self.commits.append(0)
+            raise httpx.WriteError("lost on the way")
+        if path.startswith("/v1/engine/commits/") and not self.revoked:
+            self.revoked = True
+            self.admin.revoke("gen:0")
+        response = self.inner.handle_request(request)
+        if path == "/v1/engine/commit":
+            response.read()
+            self.commits.append(response.status_code)
+        return response
+
+
+def test_not_possible_is_never_resent(start_server):
+    server = start_server(m0([("test.counter", {"count": 0})]))
+    admin = server.admin()
+    transport = NeverPossible(server.admin())
+    w = worker(server, [Counter(3)], transport=transport)
+    t = w.start()
+    until(lambda: quiet(admin), what="done")
+    w.stop()
+    joined(t)
+    assert commits_per_actor(admin) == Tally({"gen:0": 3})
+    # The lost one, never resent (no 409), then three applied and the rest.
+    assert transport.commits == [0, 200, 200, 200, 200]
+
+
+def test_backoff_grows_while_the_engine_is_unreachable():
+    """worker.md §4.5: exponential backoff (here 20 ms doubling to 200 ms), not a fixed delay."""
+    attempts = [0]
+
+    def refuse(request: httpx.Request) -> httpx.Response:
+        attempts[0] += 1
+        raise httpx.ConnectError("refused")
+
+    from entelia.client import EngineClient
+
+    client = EngineClient("http://engine", "t", transport=httpx.MockTransport(refuse))
+    w = Worker("http://engine", [Counter(1)], client=client, max_activations=1, **FAST)
+    t = w.start()
+    time.sleep(1.5)
+    w.stop()
+    joined(t)
+    # Growing: ~10 attempts in 1.5 s; a fixed 10–20 ms delay would make ~100.
+    assert 4 <= attempts[0] <= 20, attempts[0]

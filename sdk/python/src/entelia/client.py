@@ -124,10 +124,11 @@ class EngineClient:
             body["retry_after_ms"] = retry_after_ms
         self.http.request("POST", "/v1/engine/release", body=body)
 
-    def heartbeat(self, worker: str, rights: Sequence[Right], lease_ms: int) -> list[Right]:
+    def heartbeat(self, worker: str, rights: Sequence[Right], lease_ms: int,
+                  timeout: float | None = None) -> list[Right]:
         """Renews the leases of ``rights``; returns those that have ended."""
         body = {"worker": worker, "lease_ms": lease_ms, "rights": [r.ref() for r in rights]}
-        ended = self.http.request("POST", "/v1/engine/heartbeat", body=body).json()["ended"]
+        ended = self.http.request("POST", "/v1/engine/heartbeat", body=body, timeout=timeout).json()["ended"]
         gone = {(e["executor"], e["right"]) for e in ended}
         return [r for r in rights if (r.executor, r.x) in gone]
 
