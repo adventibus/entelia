@@ -51,6 +51,12 @@ architecture is needed (SQLite in memory serves fast tests).
 
 Phases 5–8 (durable runtime, server and API, SDK, system verification) follow the plan.
 
+## Phase 8 — Reference programs, Core semantic realization, system tests
+
+| # | Increment | PR | State | Verification |
+|---|---|---|---|---|
+| 15 | Reference Workers (`examples/python`, architecture.md §2.6): counter, ping-pong, spawner, router, a Standard Program dispatcher, ender, exposed echo, recoverable tally, non-conforming Worker, crashing Worker | #19 | merged | each against a real server on the oracle, every response checked against the API document, every Worker free of program failures: a counter's commits then its rest; ping-pong; one commit of spawn, spawn, dup, xfer with the peer channel's canonical name `alloc(x, 0, 4)` written into the children's initial states before the commit, its ends owned by the two children; a router hands each client a fresh, distinct channel to the service and never carries their messages; typed jobs spawned by a Standard Program with graphs and an invariant; return by `xfer e e`, then `term` at `n = 0`, the channel closed by its keeper; External API inputs taken in by one commit and each output posted only after the commit that took its input (K4); a Worker process killed in a handler and a restore to a prefix, each number taken once, in canonical order; illegal commits (`endpoint_not_owned`, `payload_mismatch`, `term` while owning) and stale ones (an old `n`, a released right) refused with nothing applied; a Worker process exiting in an activation, its lease ending the right, the work continued and each step committed once; stable over repeated runs; CI step |
+
 ## Scope and gates (maintainer, 2026-12-08)
 
 - **Parallel tracks.** Entelia-SEL is formalized in parallel from the same `v0.1.0` Core; this

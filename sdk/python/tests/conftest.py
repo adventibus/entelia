@@ -22,8 +22,10 @@ import pytest
 import yaml
 
 from entelia.client import AdminClient, EngineClient, ExternalClient
+from entelia.errors import EnteliaError
 
 REPO = Path(__file__).resolve().parents[3]
+ORACLE_TIMEOUT_S = 120  # the replay at teardown; normal runs take well under a second
 
 
 # ---- OpenAPI conformance ---------------------------------------------------------------------------
@@ -311,14 +313,22 @@ def start_server(server_bin: Path, oracle_bin: Path, tmp_path: Path):
     failures = []
     for server in servers:
         if server.transcript is not None and server.process is not None:
-            snapshot = server.admin().snapshot()
-            replay = subprocess.run([str(oracle_bin)], input=json.dumps(
-                {"m0": server.m0, "events": server.transcript.events(), "snapshot": snapshot}),
-                capture_output=True, text=True, check=False)
-            if replay.returncode != 0:
-                failures.append(f"{server.dir.name}: oracle: {replay.stderr[-4000:]}")
+            try:
+                snapshot = server.admin().snapshot()
+                # Bounded: a runaway test (thousands of commits) fails here instead of stalling.
+                replay = subprocess.run([str(oracle_bin)], input=json.dumps(
+                    {"m0": server.m0, "events": server.transcript.events(), "snapshot": snapshot}),
+                    capture_output=True, text=True, check=False, timeout=ORACLE_TIMEOUT_S)
+            except (EnteliaError, httpx.HTTPError) as e:  # the server stays to be stopped and verified below
+                failures.append(f"{server.dir.name}: snapshot: {e}")
+            except subprocess.TimeoutExpired:
+                failures.append(f"{server.dir.name}: oracle: no answer within {ORACLE_TIMEOUT_S} s "
+                                f"({len(server.transcript.events())} events)")
             else:
-                ORACLE_REPLAYS.append(replay.stdout.strip())
+                if replay.returncode != 0:
+                    failures.append(f"{server.dir.name}: oracle: {replay.stderr[-4000:]}")
+                else:
+                    ORACLE_REPLAYS.append(replay.stdout.strip())
         for c in server.clients:
             c.close()
         try:

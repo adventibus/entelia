@@ -38,3 +38,6 @@ jobs:
           uv venv --python 3.11
           uv pip install -e ".[test]"
           .venv/bin/pytest -q
+      - name: Reference Workers (examples/python)
+        working-directory: examples/python
+        run: ../../sdk/python/.venv/bin/pytest -q
