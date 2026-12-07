@@ -219,10 +219,14 @@ def test_program_failures_release_with_doubling_hints(start_server):
     w = worker(server, [Faulty()], hooks=[record], error_retry_ms=50, max_error_retry_ms=200,
                unknown_type_retry_ms=777, max_activations=1)
     t = w.start()
-    until(lambda: sum(b["executor"] == "gen:0" for b in bodies) >= 4, what="repeated failures")
+    counts = lambda: [sum(b["executor"] == e for b in list(bodies)) for e in ("gen:0", "gen:1", "gen:2")]
+    until(lambda: (lambda c: c[0] >= 4 and c[1] >= 2 and c[2] >= 1)(counts()), what="repeated failures")
+    # Releases before the stop only: a right acquired while stopping is released untouched, with
+    # no hint (sdk.md §6, graceful stop).
+    before = list(bodies)
     w.stop()
     joined(t)
-    hints = {e: [b.get("retry_after_ms") for b in bodies if b["executor"] == e and b["path"].endswith("release")]
+    hints = {e: [b.get("retry_after_ms") for b in before if b["executor"] == e and b["path"].endswith("release")]
              for e in ("gen:0", "gen:1", "gen:2")}
     assert hints["gen:0"][:4] == [50, 100, 200, 200], hints
     assert hints["gen:1"][:2] == [50, 100], hints

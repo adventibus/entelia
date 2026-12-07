@@ -393,3 +393,32 @@ class Parent(StandardProgram[dict]):
 
     def rest(self, view, x):
         return True
+
+
+class Relay(StandardProgram[dict]):
+    """Collects channel messages and typed external inputs (``v:<text>``) in ``got``; declines
+    ``late`` while it holds fewer than two (deferred admission); a transition forwards what it
+    has not forwarded yet, joined by ``|``, through its endpoint ``+``. Rests unless exposed (K4).
+    ``tests/interop_worker.py`` translates it by hand."""
+
+    type = "sp.relay"
+
+    def decode_input(self, body):
+        return body[2:].decode() if body.startswith(b"v:") else None
+
+    def admit(self, view, x, event):
+        return not (isinstance(event, ChannelEvent) and text(event) == "late" and len(x["got"]) < 2)
+
+    def handle(self, view, x, event):
+        value = text(event) if isinstance(event, ChannelEvent) else event.value
+        return {**x, "got": x["got"] + [value]}
+
+    def transition(self, view, x):
+        out = [p for p in view.endpoints if p.sign == "+"]
+        if not out or len(x["got"]) <= x["sent"]:
+            return None
+        v = Payload.of("|".join(x["got"][x["sent"]:]))
+        return Transition({**x, "sent": len(x["got"])}, lambda ex: ex.send(out[0], v))
+
+    def rest(self, view, x):
+        return not x["exposed"]
