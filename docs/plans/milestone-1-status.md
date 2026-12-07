@@ -66,7 +66,20 @@ Phases 5–8 (durable runtime, server and API, SDK, system verification) follow 
   occurrence", while Lean `Ev.chan (p) (m : C)` allows a payload; the SDK defaults to one
   occurrence per event and allows batches as a schedule option inside `B_τ[P]`.
 - **Gate before Phase 8:** `spec/core-realization.md` completed (witnesses, scenarios, Core runs,
-  traceability matrix).
+  traceability matrix). **Done (independent review against `v0.1.0`, 2026-12-08):** every cited
+  Lean name checked at `9d3b2d1`; corrected: the Core runs' scenarios (Run A's use of a granted
+  capability, Run B's non-empty initial table and restore before a lookup answer, Run D's ordinary
+  provisioning by a registry, Run E's child-side return and `term`), obligation kinds of contract R
+  and P (C5.2(1)–(3), C4.2 rows), X1 through the same endpoint, the frame hypotheses of R-5,
+  X4.1, V-2′ and C6.4 checked before their conclusions, C6.4 stated as one assertion, progress
+  labelled [impl], R-2/V-0 scope (not on extension commits), the self-request and the shared
+  provider specified, inputs of a killed Worker stay pending. No Engine or API change needed.
+  Notes for the formal maintainers, no change requested: the C12.3 closing review's row
+  "Environment correctness (X4.1–X4.3) … run C" overstates (`observed_ownership` is applied in no
+  run); the R-5 prose omits the Lean hypothesis `NoOtherMove lw S [q̄, c̄, g, ḡ]` (only C12.3
+  mentions it); C3.5 cites `term_refused`, a concrete example in `Distributed/Run.lean` (the
+  general result is `D_I`/`d_I`); in C6.1's environment-clause table a sentence between the E1 and
+  E2 rows breaks the Markdown table.
 - **Stop at the Milestone 1 completion gate;** no automatic continuation into Core or SEL program
   implementation.
 
