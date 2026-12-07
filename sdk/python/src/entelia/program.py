@@ -270,7 +270,7 @@ def translate(
     schedule = program.schedule
 
     # 1. Rest, when the schedule prefers it.
-    if program.rest(view, x0) and schedule.prefer_rest(view, x0):
+    if program.rest(view, copy.deepcopy(x0)) and schedule.prefer_rest(view, copy.deepcopy(x0)):
         return Commit("rest", states=[x0])
 
     # 2. Intake: admit and handle see the same pre-event view Λ_{i−1}.
@@ -320,7 +320,7 @@ def translate(
 
     # 3. Transition, on the view Λ_k reached by intake.
     t = None
-    if schedule.take_transition(ex.view, xi, len(events)):
+    if schedule.take_transition(ex.view, copy.deepcopy(xi), len(events)):
         t = program.transition(ex.view, copy.deepcopy(xi))
     if t is not None:
         start = len(ex.steps)
@@ -350,7 +350,7 @@ def translate(
     # 5. A step needs a handler step or a transition; otherwise the rest, or nothing.
     if events or t is not None:
         return Commit("step", ex.steps, taken, states, events)
-    if program.rest(view, x0):
+    if program.rest(view, copy.deepcopy(x0)):
         return Commit("rest", states=[x0])
     return Commit("none", states=[x0])
 
