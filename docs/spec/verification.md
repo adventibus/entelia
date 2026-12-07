@@ -74,7 +74,10 @@ implement: it is the CEM instance only (K2). Their scenarios (arrivals kept by a
 proposal refused, a spawn on a locally reused name, self-targets of `dup` and `xfer`, `term` only
 from a closed view at `n = 0`, an empty commit and executability, a restore ending rights) are
 re-expressed as CEM scenario tests in `tests/scenarios/`, each naming the Lean step it mirrors.
-They are tests written by us, not transcriptions, and are labelled so.
+They are tests written by us, not transcriptions, and are labelled so. Both scenarios
+(`execution-run.json`, `distributed-run.json`; the Engine-level part of `Specialized/Run.lean` is
+the DEM run) and `cem-run.json` are replayed on the Engine and the oracle in lockstep, with the
+logical snapshots compared after every transition.
 
 ## 4. Independent oracle and differential testing
 
