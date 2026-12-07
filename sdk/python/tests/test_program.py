@@ -912,3 +912,37 @@ def test_a_fragment_ending_in_term_is_taken_only_by_a_first_commit():
     assert c.kind == "step" and c.steps == [Term()]
     c = translate(p, view(p, {"ending": False}), x=1, n=0, inputs=[(9, b"end")])
     assert [type(s).__name__ for s in c.steps] == ["Comp", "Term"]
+
+
+def test_a_dropped_term_is_rolled_back_and_never_becomes_a_rest():
+    """The dropped fragment leaves none of its steps; with nothing taken in, the commit is
+    nothing (release), not a rest, even for a program whose rest holds (it would stay dormant)."""
+
+    class Closing(StandardProgram):
+        type = "sp.closing"
+
+        def decode_input(self, body):
+            return body.decode() if body == b"end" else None
+
+        def handle(self, view, x, event):
+            return {"ending": True}
+
+        def rest(self, view, x):
+            return not view.endpoints
+
+        def transition(self, view, x):
+            if not x["ending"]:
+                return None
+            scratch = Payload.of("scratch")
+
+            def fragment(ex):
+                ex.comp(scratch)
+                ex.term()
+
+            return Transition({"ending": True}, fragment)
+
+    p = Closing()
+    c = translate(p, view(p, {"ending": False}), x=1, n=1, inputs=[(4, b"end")])
+    assert c.kind == "step" and c.steps == [Comp(typed(p, {"ending": True}))] * 2
+    assert translate(p, view(p, {"ending": True}), x=1, n=1).kind == "none"
+    assert translate(p, view(p, {"ending": True}), x=1, n=0).steps == [Comp(Payload.of("scratch")), Term()]

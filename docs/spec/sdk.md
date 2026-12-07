@@ -274,12 +274,15 @@ exactly one typed state of `τ`):
 3. **Transition.** If `schedule.take_transition(Λ_k, x_k, k)`: `t = transition(Λ_k, x_k)`; if `t`
    is not `None`, run `t.fragment(execution)` on the view `Λ_k`. A fragment that ends with `term`
    is taken only by the activation's first commit (`term` needs `n = 0`, engine.md §4): at a later
-   commit it is dropped as if no transition were chosen, so the commit is intake only or nothing,
-   the activation releases, and the next activation's first commit takes it.
+   commit it is dropped as if no transition were chosen, so the commit is intake only or nothing
+   (never the rest: an executor that rests may stay dormant for good), the activation releases,
+   and the next activation's first commit takes it. A fragment must therefore have no effect
+   outside the execution it builds.
 4. **Final state.** `x' = t.state if t is not None else x_k`; when `t.state` is a function, `x'`
    is its value on the execution after the fragment — for a state that names channels the
    fragment allocated (a registry's entry `D(n) = q` for the spawn end `q` of the same commit,
-   C5.1), whose canonical names `alloc(x, n, i)` are known only there (K3.2). The checks of §4.5
+   C5.1), whose canonical names `alloc(x, n, i)` are known only there (K3.2). It is called once and
+   must depend only on the fragment's steps and add none. The checks of §4.5
    apply to that `x'`. Append `comp({⟨τ, enc(x')⟩})`
    unless the fragment ended with `term` (then nothing; Lean `Fin`).
 5. **Step or not.** The steps form a commit (B's step alternative) when `k ≥ 1` or a transition was
