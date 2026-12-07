@@ -705,6 +705,14 @@ impl<S: Store, C: Clock, N: Notifier, P: Scheduler> Engine<S, C, N, P> {
         })
     }
 
+    /// The current generation and journal length (inspection).
+    pub fn position(&self) -> Result<(u64, u64), EngineError> {
+        self.read(|tx| {
+            let m = meta(tx)?;
+            Ok((m.generation, m.journal_length))
+        })
+    }
+
     /// Records `from ..` (1-based), at most `limit`.
     pub fn journal(&self, from: u64, limit: u32) -> Result<Vec<(u64, Record)>, EngineError> {
         self.read(|tx| {

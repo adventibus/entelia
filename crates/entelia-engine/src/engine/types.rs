@@ -226,7 +226,9 @@ impl EngineError {
             EngineError::StoreUnavailable(_) => "store_unavailable",
             EngineError::OutcomeUnknown(_) => "outcome_unknown",
             EngineError::InvalidInitialConfig(_) => "invalid_initial_config",
-            // No API code: the server answers 500 and stops (engine.md §17, store.md §3).
+            // No API code of its own: the transition may have applied (a commit whose checkpoint
+            // failed, engine.md §9), so the server answers `503 outcome_unknown` and stops (api.md
+            // §2.1, store.md §3).
             EngineError::Corrupt(_) | EngineError::VerifyFailed(_) => "internal",
         }
     }

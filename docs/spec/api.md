@@ -32,12 +32,18 @@ long-lived special right (K4).
 - **Authentication [I]:** `Authorization: Bearer <token>`. Three credentials: the worker token for
   `/v1/engine/*`, the admin token for `/v1/admin/*`, and one token per alias for
   `/v1/external/{alias}/*`. Wrong or missing token: `401`. Tokens protect access to the API and are
-  not a program contract (`architecture.md` §3.11).
+  not a program contract (`architecture.md` §3.11). The worker and admin tokens are read from
+  their files at start (a missing file is created with a random token, readable by its owner
+  only); an alias's token is the file named after the alias in `external_token_dir`, read at each
+  request, so aliases are granted and withdrawn without a restart (no file: `401`).
 - **Errors:** status code plus a body `{"error": <code>, "message": <text>, ...details}`. The codes
   are those of [`engine.md`](engine.md) §17 plus `malformed`, `unauthorized`, `too_large`.
 - **Unavailability, two kinds.** `503 store_unavailable`: the request had no effect; it may be
   retried. `503 outcome_unknown`: the request may or may not have taken effect; settle it as below
-  before anything else.
+  before anything else. A corrupt store or a failed Engine check (`Corrupt`, engine.md §9, §17)
+  is also answered `503 outcome_unknown`, and the server then stops: later requests get
+  `503 store_unavailable` until it is restarted (after `entelia-server verify`), and the outcome
+  is settled against the restarted server.
 
 | Operation | After `outcome_unknown` |
 |---|---|

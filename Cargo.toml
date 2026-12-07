@@ -2,6 +2,7 @@
 resolver = "3"
 members = [
     "crates/entelia-engine",
+    "crates/entelia-server",
     "crates/entelia-sqlite-faults",
     "crates/entelia-store-sqlite",
     "crates/entelia-test-oracle",
