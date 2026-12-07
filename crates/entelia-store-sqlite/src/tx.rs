@@ -370,7 +370,7 @@ impl ReadTx for SqliteTx<'_> {
             );
             let mut rows = all(c, &undelayed, [i64::from(limit)], raw_executor, executor_row)?;
             rows.extend(all(c, &due, [bound(now)], raw_executor, executor_row)?);
-            rows.sort_by(|a, b| (a.offer_key, a.cre).cmp(&(b.offer_key, b.cre)));
+            rows.sort_by_key(|a| (a.offer_key, a.cre));
             rows.truncate(limit as usize);
             Ok(rows)
         })
