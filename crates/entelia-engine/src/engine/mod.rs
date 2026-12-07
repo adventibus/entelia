@@ -823,8 +823,10 @@ fn emit<P: Scheduler + ?Sized, W: WriteTx + ?Sized>(
         OfferMeta { key: row.offer_key.unwrap_or(0), not_before: row.not_before, state: row.sched_state };
     let seq = next(&mut meta.next_seq)?;
     scheduler.on_event(event, &mut offer, now, seq);
-    row.offer_key = Some(offer.key);
-    row.not_before = offer.not_before;
+    // Stored integers are below 2^63 (store.md §2.1); a policy's larger values are clamped, so no
+    // policy can stop the Engine (scheduler.md §2, rule 2).
+    row.offer_key = Some(offer.key.min(COUNTER_BOUND));
+    row.not_before = offer.not_before.map(|t| t.min(COUNTER_BOUND));
     row.sched_state = offer.state;
     match event {
         OfferEvent::Acquired => {

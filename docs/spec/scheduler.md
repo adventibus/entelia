@@ -71,6 +71,10 @@ pub trait Scheduler: Send + Sync {
 1. `on_event` and `select` are pure functions of their arguments. They run inside the Engine's
    transaction functions, which a Store may run more than once ([`store.md`](store.md) §3).
 2. They change only `OfferMeta`. The Engine writes it with the transition that caused the event.
+   `key` and `not_before` are stored like every integer of the Store, below `2^63`
+   ([`store.md`](store.md) §2.1): the Engine clamps larger values to `2^63 − 1`, so no value of
+   `key` or `not_before` can make a transition fail. (Clarified in implementation, increment 6.)
+   A policy must still keep `state` small, return, and not panic.
 3. `seq` is a counter the Engine provides, increasing across all events (Store meta `next_seq`), so
    a policy can order by arrival without a clock.
 4. The Engine lists candidates with `Store::offer_candidates(now, page_size)`: executable, no right,
@@ -78,7 +82,7 @@ pub trait Scheduler: Send + Sync {
    executors; a policy expresses its order through `key` and its delays through `not_before`.
 5. The selected candidate is acquired by the Engine's acquire transition in the same transaction
    ([`engine.md`](engine.md) §3.1), premises re-checked.
-6. If `select` returns none, the acquire returns none; the server's long-poll waits and tries again
+6. If `select` returns none, or an index outside the listed candidates, the acquire returns none; the server's long-poll waits and tries again
    ([`engine.md`](engine.md) §15).
 
 **Where the contract sits.** The trait and the types are in `entelia-engine`. The Engine calls it;
