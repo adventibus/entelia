@@ -1,0 +1,129 @@
+"""Level 1 programs for the Worker tests, and an ``M0`` builder with typed states."""
+
+from __future__ import annotations
+
+import base64
+import time
+from typing import Any
+
+from entelia import codec
+from entelia.wire import Init, Payload, Write, plus
+from entelia.worker import Activation
+
+
+def m0(executors: list[tuple[str, Any]], channels: list[tuple[int, int]] = (), exposure: dict[str, int] | None = None):
+    """``M0`` (api.md §6): executor ``k`` holds the typed state ``executors[k]``; channel ``k``
+    joins ``channels[k] = (owner of +, owner of −)``."""
+
+    def payload(p: Payload) -> list[dict[str, Any]]:
+        return [{"msg": base64.b64encode(m).decode(), "count": c} for m, c in p.items()]
+
+    return {
+        "executors": [{"id": k, "data": payload(codec.typed(t, s))} for k, (t, s) in enumerate(executors)],
+        "channels": [
+            {"id": k, "plus": {"owner": a, "payload": []}, "minus": {"owner": b, "payload": []}}
+            for k, (a, b) in enumerate(channels)
+        ],
+        "exposure": exposure or {},
+    }
+
+
+class Counter:
+    """Counts to ``limit``, one commit per step, then rests."""
+
+    type = "test.counter"
+
+    def __init__(self, limit: int = 20, pause: float = 0.0) -> None:
+        self.limit = limit
+        self.pause = pause
+
+    def run(self, act: Activation) -> None:
+        while True:
+            _, state = act.state
+            if state["count"] >= self.limit:
+                act.rest()
+                return
+            time.sleep(self.pause)
+            ex = act.execution()
+            ex.comp(codec.typed(self.type, {"count": state["count"] + 1}))
+            act.commit(ex)
+
+
+class PingPong:
+    """Two players on one channel: each counts the balls it receives and returns the ball until it
+    has received ``rally``; the one whose state says ``serve`` starts."""
+
+    type = "test.pingpong"
+
+    def __init__(self, rally: int = 10) -> None:
+        self.rally = rally
+
+    def run(self, act: Activation) -> None:
+        _, x = act.state
+        [p] = act.view.endpoints
+        incoming = act.view.endpoints[p]
+        ex = act.execution()
+        if x["serve"] and not x["served"]:
+            x = {**x, "served": True}
+            ex.comp(codec.typed(self.type, x))
+            ex.send(p, Payload.of("ball"))
+        elif incoming:
+            ex.read(p, incoming)
+            x = {**x, "count": x["count"] + len(incoming)}
+            ex.comp(codec.typed(self.type, x))
+            if x["count"] < self.rally:
+                ex.send(p, Payload.of("ball"))
+        else:
+            act.rest()
+            return
+        act.commit(ex)
+
+
+class Sleeper:
+    """Sleeps ``seconds`` in its activation, then counts once and rests the next time."""
+
+    type = "test.sleeper"
+
+    def __init__(self, seconds: float) -> None:
+        self.seconds = seconds
+
+    def run(self, act: Activation) -> None:
+        _, state = act.state
+        if state["count"] >= 1:
+            act.rest()
+            return
+        time.sleep(self.seconds)
+        ex = act.execution()
+        ex.comp(codec.typed(self.type, {"count": state["count"] + 1}))
+        act.commit(ex)
+
+
+class Faulty:
+    """Fails as its state says: ``raise`` (an exception) or ``illegal`` (a step whose premise fails)."""
+
+    type = "test.faulty"
+
+    def run(self, act: Activation) -> None:
+        _, state = act.state
+        if state["mode"] == "raise":
+            raise RuntimeError("the program failed")
+        act.commit([Write(plus(Init(99)), Payload.zero, Payload.zero)])
+
+
+class Echo:
+    """An exposed executor: takes in every pending input (``comp``), commits listing them, then
+    posts one output per input, keyed by the input's id (K4: after the commit)."""
+
+    type = "test.echo"
+
+    def run(self, act: Activation) -> None:
+        inputs = act.inputs()
+        if not inputs:
+            return  # nothing to do: release, never rest (K4)
+        _, state = act.state
+        seen = state["seen"] + [i.body.decode() for i in inputs]
+        ex = act.execution()
+        ex.comp(codec.typed(self.type, {"seen": seen}))
+        act.commit(ex, inputs=[i.id for i in inputs])
+        for i in inputs:
+            act.output(f"echo-{i.id}", b"echo:" + i.body)
