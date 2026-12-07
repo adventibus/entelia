@@ -5,9 +5,11 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use entelia_engine::legality::check;
-use entelia_engine::realization::{Position, RealizationError, realize, updated_view};
+use entelia_engine::realization::{Position, RealizationError, change, realize, replay_record, updated_view};
 use entelia_engine::resources::{Channel, End, MemoryResources, context, infallible};
-use entelia_engine::{ChannelName, Cre, Endpoint, Identity, LocalStep, Payload, RealizedStep, Sign, View};
+use entelia_engine::{
+    ChannelName, Cre, Endpoint, Identity, LocalStep, Payload, RealizedStep, Record, Sign, View,
+};
 
 use LocalStep::*;
 use Sign::{Minus, Plus};
@@ -226,4 +228,101 @@ fn arrivals_beyond_the_count_range_are_a_count_limit() {
     let write = Write { p: ep(0, Plus), d0: p(&[]), v: p(&[("m", 1)]) };
     assert_eq!(check(&view, 0, std::slice::from_ref(&write)).map(|v| v.is_some()), Ok(true));
     assert_eq!(realize(&mut s, at(0, 0), &view, &[write]), Err(RealizationError::CountLimit { step: 1 }));
+}
+
+/// Replays a one-record journal of `actor` and returns the failed check, if any. A failure must
+/// leave the state as it was before the failing step (here: before the record).
+fn replay_fails(s: &MemoryResources, actor: Cre, steps: Vec<RealizedStep>) -> Option<&'static str> {
+    let mut t = s.clone();
+    let record = Record { generation: 0, actor, steps, decl: None };
+    match replay_record(&mut t, &record, 1) {
+        Ok(()) => None,
+        Err(change::Error::Failed(check)) => {
+            assert_eq!(&t, s, "a failed step changes nothing");
+            Some(check)
+        }
+        Err(other) => panic!("{other:?}"),
+    }
+}
+
+#[test]
+fn replay_refuses_records_that_break_a_rule_premise() {
+    // A owns init(0)⁺ (h = {}), B owns init(0)⁻ (h = {m}); A has data {s}; init(1) is A–A, empty.
+    let s = state([&[("s", 1)], &[], &[]], &[(0, A, &[], B, &[("m", 1)]), (1, A, &[], A, &[])]);
+    let fails = |actor, steps| replay_fails(&s, actor, steps);
+
+    // Write (Rule 4.9): by the owner of p, consuming exactly d0 + v.
+    let write =
+        |d0: &[(&str, u64)], v: &[(&str, u64)]| RealizedStep::Write { p: ep(0, Plus), d0: p(d0), v: p(v) };
+    assert_eq!(fails(A, vec![write(&[], &[("s", 1)])]), None);
+    assert!(fails(B, vec![write(&[], &[("s", 1)])]).is_some(), "not the owner");
+    assert!(fails(A, vec![write(&[], &[("t", 1)])]).is_some(), "data is not d0 + v");
+
+    // Read (Rule 4.10): the reader owns q̄ and the payload is exactly u + v.
+    let read =
+        |u: &[(&str, u64)], v: &[(&str, u64)]| RealizedStep::Read { q: ep(0, Minus), u: p(u), v: p(v) };
+    assert_eq!(fails(A, vec![read(&[], &[("m", 1)])]), None);
+    assert!(fails(A, vec![read(&[("m", 1)], &[("m", 1)])]).is_some(), "h is not u + v");
+    assert!(fails(A, vec![read(&[("x", 1)], &[])]).is_some(), "h is not u + v");
+    assert!(fails(B, vec![read(&[], &[("m", 1)])]).is_some(), "the reader does not own q̄");
+
+    // Comp, Spawn, Dup, Rede: the step's actor is the record's.
+    let comp = RealizedStep::Comp { actor: A, data: p(&[]) };
+    assert_eq!(fails(A, vec![comp.clone()]), None);
+    assert!(fails(B, vec![comp]).is_some());
+
+    // Spawn (Rule 5.4): v within the actor's data; fresh child and channel.
+    let fresh = ChannelName::Alloc { x: 0, n: 0, i: 1 };
+    let child = Identity::At { generation: 0, record: 1, step: 1 };
+    let spawn =
+        |child, v: &[(&str, u64)], e| RealizedStep::Spawn { actor: A, child, v: p(v), e, sigma: Plus };
+    assert_eq!(fails(A, vec![spawn(child, &[("s", 1)], fresh)]), None);
+    assert!(fails(A, vec![spawn(child, &[("t", 1)], fresh)]).is_some(), "v not within the data");
+    assert!(fails(A, vec![spawn(B, &[], fresh)]).is_some(), "the child exists");
+    assert!(fails(A, vec![spawn(child, &[], init(0))]).is_some(), "the channel exists");
+
+    // Dup (Rule 5.5): the actor owns q, the target owns q̄, the name is fresh.
+    let dup = |target, q, f| RealizedStep::Dup { actor: A, target, q, f, sigma: Plus };
+    assert_eq!(fails(A, vec![dup(B, ep(0, Plus), fresh)]), None);
+    assert!(fails(A, vec![dup(C, ep(0, Plus), fresh)]).is_some(), "the target is not q̄'s owner");
+    assert!(fails(A, vec![dup(A, ep(0, Minus), fresh)]).is_some(), "the actor does not own q");
+    assert!(fails(A, vec![dup(B, ep(0, Plus), init(1))]).is_some(), "the name exists");
+
+    // Xfer (Rule 5.6): the actor owns p and q; the target owns q̄; p = q is allowed.
+    let xfer = |p, q, target| RealizedStep::Xfer { p, q, target };
+    assert_eq!(fails(A, vec![xfer(ep(1, Plus), ep(0, Plus), B)]), None);
+    assert_eq!(fails(A, vec![xfer(ep(0, Plus), ep(0, Plus), B)]), None);
+    assert!(fails(A, vec![xfer(ep(1, Plus), ep(0, Plus), C)]).is_some(), "the target is not q̄'s owner");
+    assert!(fails(A, vec![xfer(ep(0, Minus), ep(1, Plus), A)]).is_some(), "the actor does not own p");
+
+    // Redc (Rule 4.14): both ends at the actor, both payloads empty.
+    assert_eq!(fails(A, vec![RealizedStep::Redc { e: init(1) }]), None);
+    assert!(fails(A, vec![RealizedStep::Redc { e: init(0) }]).is_some(), "B owns an end");
+    let mut full = s.clone();
+    full.channels.get_mut(&init(1)).unwrap().plus.h = p(&[("m", 1)]);
+    assert!(
+        replay_fails(&full, A, vec![RealizedStep::Redc { e: init(1) }]).is_some(),
+        "a payload is not empty"
+    );
+
+    // Rede (Rule 4.15): only an executor that owns no endpoint ends.
+    assert!(fails(A, vec![RealizedStep::Rede { actor: A }]).is_some(), "A owns endpoints");
+    assert_eq!(fails(C, vec![RealizedStep::Rede { actor: C }]), None);
+    assert!(fails(A, vec![RealizedStep::Rede { actor: C }]).is_some(), "not the record's actor");
+}
+
+#[test]
+fn a_refused_step_changes_nothing_itself() {
+    // realize changes the state step by step; on Err the caller discards it (engine.md §5.1).
+    let mut s = state([&[("m", 1)], &[], &[]], &[(0, A, &[], B, &[])]);
+    let view = observe(&s, A);
+    s.channels.get_mut(&init(0)).unwrap().plus.h = p(&[("m", u64::MAX)]);
+    let steps = [Comp { data: p(&[("m", 1)]) }, Write { p: ep(0, Plus), d0: p(&[]), v: p(&[("m", 1)]) }];
+    assert!(check(&view, 0, &steps).is_ok());
+    let before = s.clone();
+    let err = realize(&mut s, at(0, 0), &view, &steps).unwrap_err();
+    assert_eq!(err, RealizationError::CountLimit { step: 2 });
+    // The refused write changed nothing; the earlier comp kept the data, so the state is as
+    // before. (Earlier steps' changes are the caller's to discard, by aborting the transaction.)
+    assert_eq!(s, before);
 }

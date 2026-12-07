@@ -24,10 +24,13 @@ proptest! {
         prop_assert_eq!(whole, expected);
     }
 
-    /// The same, on executions built to be mostly legal, split at every position.
+    /// The same, on executions built to be mostly legal, split at every position. Executions
+    /// ending with `term` are left out: its premise "the right's view is closed" refers to the
+    /// view the execution starts from, which a suffix checked alone does not know.
     #[test]
     fn legality_composes_on_guided_executions(v in view(), raw in raw_steps()) {
         let steps = guided_execution(&v, &raw);
+        prop_assume!(steps.last() != Some(&LocalStep::Term));
         let whole = check(&v, 0, &steps);
         for cut in 1..steps.len() {
             let (first, second) = steps.split_at(cut);

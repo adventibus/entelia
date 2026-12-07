@@ -46,13 +46,17 @@ pub enum RealizationError<E> {
     /// for every reachable state. An Engine or Store defect, never a conflict (D-T at the DEM).
     Failed { step: usize, check: &'static str },
     /// A count would exceed `2^64 − 1` in the actual state: the representation limit of
-    /// engine.md §4, refused before the commit has any effect.
+    /// engine.md §4. The commit is refused; its transaction is aborted, so it has no effect.
     CountLimit { step: usize },
     /// The resource state could not be read or written.
     Resources(E),
 }
 
 /// Walks `steps` (an `LExec_n` on `view`, checked before) on the actual state (§5.1).
+///
+/// The state is changed step by step. On `Err` it may be partly changed: the caller discards it
+/// (the Engine aborts the Store transaction the walk ran in), so a refused commit has no effect.
+/// Each step's premises are checked by [`change::apply`] before that step changes anything.
 pub fn realize<R: Resources>(
     resources: &mut R,
     at: Position,
@@ -79,18 +83,15 @@ pub fn realize<R: Resources>(
         let step = match step {
             LocalStep::Comp { data } => {
                 let step = RealizedStep::Comp { actor: a, data: data.clone() };
-                change::apply(resources, &step, at.generation, at.record, i).map_err(|e| w.lift(e))?;
+                change::apply(resources, &a, &step, at.generation, at.record, i).map_err(|e| w.lift(e))?;
                 step
             }
             LocalStep::Write { p, d0, v } => {
                 let p = actual(*p);
                 let channel = w.channel(resources, p.chan)?;
-                w.require(channel.end(p.sign).owner == a, "the actor owns the written endpoint")?;
-                let data = w.data(resources, &a)?;
-                w.require(d0.checked_add(v).is_ok_and(|sum| sum == data), "the actor's data is d0 + v")?;
                 touched.insert(channel.end(p.sign.flip()).owner);
                 let step = RealizedStep::Write { p, d0: d0.clone(), v: v.clone() };
-                change::apply(resources, &step, at.generation, at.record, i).map_err(|e| w.lift(e))?;
+                change::apply(resources, &a, &step, at.generation, at.record, i).map_err(|e| w.lift(e))?;
                 step
             }
             LocalStep::Read { p, u: _, v } => {
@@ -99,76 +100,54 @@ pub fn realize<R: Resources>(
                 let p = actual(*p);
                 let q = p.dual();
                 let channel = w.channel(resources, p.chan)?;
-                w.require(channel.end(p.sign).owner == a, "the actor owns the reading endpoint")?;
                 let residual = channel.end(q.sign).h.checked_sub(v);
                 let residual = w.some(residual, "the read value is in the actual payload (Rel 3)")?;
                 let step = RealizedStep::Read { q, u: residual, v: v.clone() };
-                change::apply(resources, &step, at.generation, at.record, i).map_err(|e| w.lift(e))?;
+                change::apply(resources, &a, &step, at.generation, at.record, i).map_err(|e| w.lift(e))?;
                 step
             }
             LocalStep::Spawn { v, e, sigma } => {
                 let fresh = ChannelName::Alloc { x: at.x, n: at.n, i };
                 let child = Identity::At { generation: at.generation, record: at.record, step: i };
-                let data = w.data(resources, &a)?;
-                w.require(data.contains(v), "the child's data is part of the actor's (Rule 5.4)")?;
-                w.absent(resources, fresh, child)?;
                 rho.insert(*e, fresh);
                 touched.insert(child);
                 children.push(child);
                 let step = RealizedStep::Spawn { actor: a, child, v: v.clone(), e: fresh, sigma: *sigma };
-                change::apply(resources, &step, at.generation, at.record, i).map_err(|e| w.lift(e))?;
+                change::apply(resources, &a, &step, at.generation, at.record, i).map_err(|e| w.lift(e))?;
                 step
             }
             LocalStep::Dup { q, f, sigma } => {
                 let q = actual(*q);
                 let fresh = ChannelName::Alloc { x: at.x, n: at.n, i };
                 let channel = w.channel(resources, q.chan)?;
-                w.require(channel.end(q.sign).owner == a, "the actor owns the duplicated endpoint")?;
-                if resources.channel(&fresh).map_err(RealizationError::Resources)?.is_some() {
-                    return Err(w.fail("the allocated name is fresh"));
-                }
                 // The target is the current owner of q̄, possibly the actor (Rule 5.5).
                 let target = channel.end(q.sign.flip()).owner;
                 rho.insert(*f, fresh);
                 touched.insert(target);
                 let step = RealizedStep::Dup { actor: a, target, q, f: fresh, sigma: *sigma };
-                change::apply(resources, &step, at.generation, at.record, i).map_err(|e| w.lift(e))?;
+                change::apply(resources, &a, &step, at.generation, at.record, i).map_err(|e| w.lift(e))?;
                 step
             }
             LocalStep::Xfer { p, q } => {
                 let (p, q) = (actual(*p), actual(*q));
-                let carried = w.channel(resources, p.chan)?;
-                w.require(carried.end(p.sign).owner == a, "the actor owns the transferred endpoint")?;
                 let carrier = w.channel(resources, q.chan)?;
-                w.require(carrier.end(q.sign).owner == a, "the actor owns the carrying endpoint")?;
                 // The target is the current owner of q̄, possibly the actor (Rule 5.6).
                 let target = carrier.end(q.sign.flip()).owner;
                 touched.insert(target);
                 let step = RealizedStep::Xfer { p, q, target };
-                change::apply(resources, &step, at.generation, at.record, i).map_err(|e| w.lift(e))?;
+                change::apply(resources, &a, &step, at.generation, at.record, i).map_err(|e| w.lift(e))?;
                 step
             }
             LocalStep::Close { e } => {
                 let e = rho.get(e).copied().unwrap_or(*e);
-                let channel = w.channel(resources, e)?;
-                w.require(
-                    channel.plus.owner == a && channel.minus.owner == a,
-                    "the actor owns both ends (Rel 4)",
-                )?;
-                w.require(
-                    channel.plus.h.is_empty() && channel.minus.h.is_empty(),
-                    "both payloads are empty (Rel 4)",
-                )?;
                 let step = RealizedStep::Redc { e };
-                change::apply(resources, &step, at.generation, at.record, i).map_err(|e| w.lift(e))?;
+                change::apply(resources, &a, &step, at.generation, at.record, i).map_err(|e| w.lift(e))?;
                 step
             }
             LocalStep::Term => {
-                let owned = resources.channels_of(&a).map_err(RealizationError::Resources)?;
-                w.require(owned.is_empty(), "the actor owns no endpoint (TermSide, D-I)")?;
                 ended = true;
                 let step = RealizedStep::Rede { actor: a };
-                change::apply(resources, &step, at.generation, at.record, i).map_err(|e| w.lift(e))?;
+                change::apply(resources, &a, &step, at.generation, at.record, i).map_err(|e| w.lift(e))?;
                 step
             }
         };
@@ -201,10 +180,6 @@ impl Walk {
         RealizationError::Failed { step: self.step, check }
     }
 
-    fn require<E>(&self, holds: bool, check: &'static str) -> Result<(), RealizationError<E>> {
-        if holds { Ok(()) } else { Err(self.fail(check)) }
-    }
-
     fn some<T, E>(&self, value: Option<T>, check: &'static str) -> Result<T, RealizationError<E>> {
         value.ok_or_else(|| self.fail(check))
     }
@@ -218,23 +193,6 @@ impl Walk {
         self.some(channel, "the named channel is live")
     }
 
-    fn data<R: Resources>(&self, resources: &R, cre: &Cre) -> Result<Payload, RealizationError<R::Error>> {
-        let data = resources.executor(cre).map_err(RealizationError::Resources)?;
-        self.some(data, "the actor is live")
-    }
-
-    /// The names a spawn allocates are fresh (they are: `x` is never reissued, D-3).
-    fn absent<R: Resources>(
-        &self,
-        resources: &R,
-        channel: ChannelName,
-        child: Cre,
-    ) -> Result<(), RealizationError<R::Error>> {
-        let used = resources.channel(&channel).map_err(RealizationError::Resources)?.is_some()
-            || resources.executor(&child).map_err(RealizationError::Resources)?.is_some();
-        self.require(!used, "the allocated names are fresh")
-    }
-
     fn lift<E>(&self, error: change::Error<E>) -> RealizationError<E> {
         match error {
             change::Error::Failed(check) => self.fail(check),
@@ -245,8 +203,11 @@ impl Walk {
 }
 
 /// The state change of one realized step (Foundation Rules 4.8–4.10, 4.14–4.15, 5.4–5.6), shared
-/// by realization and replay. Names and targets come from the step; the only checks are those
-/// without which the change is undefined.
+/// by realization and replay. Names and targets come from the step. Before changing anything,
+/// `apply` checks the premises of the step's rule for the record's actor (the defensive checks of
+/// engine.md §5.4): ownership, the data and payloads the rule consumes, freshness of allocated
+/// names, and an emptied executor at `term`. A journal that is not a legal history therefore
+/// fails on replay instead of producing a wrong state. A failed check leaves the state unchanged.
 pub mod change {
     use super::*;
 
@@ -264,67 +225,96 @@ pub mod change {
         }
     }
 
-    /// Applies `step`, the step at `position` (1-based) of record `record` in generation
-    /// `generation`. Allocations get the identity `at(generation, record, position)` (E4).
+    /// Applies `step` of `actor`, the step at `position` (1-based) of record `record` in
+    /// generation `generation`. Allocations get the identity `at(generation, record, position)`
+    /// (E4).
     pub fn apply<R: Resources>(
         resources: &mut R,
+        actor: &Cre,
         step: &RealizedStep,
         generation: u64,
         record: u64,
         position: u64,
     ) -> Result<(), Error<R::Error>> {
         match step {
-            RealizedStep::Comp { actor, data } => {
-                live(resources, actor)?;
-                resources.put_executor(actor, data)?;
+            RealizedStep::Comp { actor: a, data } => {
+                // Rule 4.8: a[d] → a[d'].
+                same(a, actor)?;
+                live(resources, a)?;
+                resources.put_executor(a, data)?;
             }
             RealizedStep::Write { p, d0, v } => {
                 // Rule 4.9: a[d0 + v] + p[u] → a[d0] + p[u + v], for o(p) = a.
                 let mut channel = existing(resources, p.chan)?;
-                let owner = channel.end(p.sign).owner;
-                live(resources, &owner)?;
+                require(channel.end(p.sign).owner == *actor, "the actor owns the written endpoint")?;
+                let data = live(resources, actor)?;
+                let consumed = d0.checked_add(v).map_err(|_| Error::CountLimit)?;
+                require(consumed == data, "the actor's data is d0 + v")?;
                 let end = channel.end_mut(p.sign);
                 end.h = end.h.checked_add(v).map_err(|_| Error::CountLimit)?;
-                resources.put_executor(&owner, d0)?;
+                resources.put_executor(actor, d0)?;
                 resources.put_channel(&channel)?;
             }
             RealizedStep::Read { q, u, v } => {
                 // Rule 4.10: q[u + v] + b[d] → q[u] + b[d + v], for o(q̄) = b.
                 let mut channel = existing(resources, q.chan)?;
-                let reader = channel.end(q.sign.flip()).owner;
-                let data = live(resources, &reader)?;
+                require(channel.end(q.sign.flip()).owner == *actor, "the actor owns the reading endpoint")?;
+                let payload = u.checked_add(v).map_err(|_| Error::CountLimit)?;
+                require(channel.end(q.sign).h == payload, "the read payload is u + v")?;
+                let data = live(resources, actor)?;
                 let data = data.checked_add(v).map_err(|_| Error::CountLimit)?;
                 channel.end_mut(q.sign).h = u.clone();
-                resources.put_executor(&reader, &data)?;
+                resources.put_executor(actor, &data)?;
                 resources.put_channel(&channel)?;
             }
-            RealizedStep::Spawn { actor, child, v, e, sigma } => {
+            RealizedStep::Spawn { actor: a, child, v, e, sigma } => {
                 // Rule 5.4: the parent keeps its data; the child gets v and the other end.
-                live(resources, actor)?;
+                same(a, actor)?;
+                let data = live(resources, a)?;
+                require(data.contains(v), "the child's data is part of the actor's")?;
+                fresh(resources, e)?;
+                require(resources.executor(child)?.is_none(), "the child's name is fresh")?;
                 resources.put_executor(child, v)?;
                 let identity = Identity::At { generation, record, step: position };
-                resources.put_channel(&new_channel(*e, identity, *sigma, *actor, *child))?;
+                resources.put_channel(&new_channel(*e, identity, *sigma, *a, *child))?;
             }
-            RealizedStep::Dup { actor, target, q: _, f, sigma } => {
+            RealizedStep::Dup { actor: a, target, q, f, sigma } => {
                 // Rule 5.5: a new channel between the actor and the owner of q̄.
+                same(a, actor)?;
+                live(resources, a)?;
+                let channel = existing(resources, q.chan)?;
+                require(channel.end(q.sign).owner == *a, "the actor owns the duplicated endpoint")?;
+                require(channel.end(q.sign.flip()).owner == *target, "the target owns the dual endpoint")?;
+                fresh(resources, f)?;
                 let identity = Identity::At { generation, record, step: position };
-                resources.put_channel(&new_channel(*f, identity, *sigma, *actor, *target))?;
+                resources.put_channel(&new_channel(*f, identity, *sigma, *a, *target))?;
             }
-            RealizedStep::Xfer { p, q: _, target } => {
-                // Rule 5.6: o' = o[p ↦ target]; payloads unchanged.
+            RealizedStep::Xfer { p, q, target } => {
+                // Rule 5.6: o' = o[p ↦ target]; payloads unchanged. p = q is allowed.
+                let carrier = existing(resources, q.chan)?;
+                require(carrier.end(q.sign).owner == *actor, "the actor owns the carrying endpoint")?;
+                require(carrier.end(q.sign.flip()).owner == *target, "the target owns the dual endpoint")?;
                 let mut channel = existing(resources, p.chan)?;
+                require(channel.end(p.sign).owner == *actor, "the actor owns the transferred endpoint")?;
                 channel.end_mut(p.sign).owner = *target;
                 resources.put_channel(&channel)?;
             }
             RealizedStep::Redc { e } => {
-                // Rule 4.14.
-                existing(resources, *e)?;
+                // Rule 4.14: both ends at the actor, both payloads empty.
+                let channel = existing(resources, *e)?;
+                require(
+                    channel.plus.owner == *actor && channel.minus.owner == *actor,
+                    "the actor owns both ends",
+                )?;
+                require(channel.plus.h.is_empty() && channel.minus.h.is_empty(), "both payloads are empty")?;
                 resources.delete_channel(e)?;
             }
-            RealizedStep::Rede { actor } => {
-                // Rule 4.15.
-                live(resources, actor)?;
-                resources.delete_executor(actor)?;
+            RealizedStep::Rede { actor: a } => {
+                // Rule 4.15: an executor that owns no endpoint ends.
+                same(a, actor)?;
+                live(resources, a)?;
+                require(resources.channels_of(a)?.is_empty(), "the actor owns no endpoint")?;
+                resources.delete_executor(a)?;
             }
         }
         Ok(())
@@ -344,6 +334,18 @@ pub mod change {
         channel
     }
 
+    fn require<E>(holds: bool, check: &'static str) -> Result<(), Error<E>> {
+        if holds { Ok(()) } else { Err(Error::Failed(check)) }
+    }
+
+    fn same<E>(step_actor: &Cre, actor: &Cre) -> Result<(), Error<E>> {
+        require(step_actor == actor, "the step's actor is the record's")
+    }
+
+    fn fresh<R: Resources>(resources: &R, name: &ChannelName) -> Result<(), Error<R::Error>> {
+        require(resources.channel(name)?.is_none(), "the allocated name is fresh")
+    }
+
     fn existing<R: Resources>(resources: &R, name: ChannelName) -> Result<Channel, Error<R::Error>> {
         resources.channel(&name)?.ok_or(Error::Failed("the named channel is live"))
     }
@@ -361,7 +363,7 @@ pub fn replay_record<R: Resources>(
     index: u64,
 ) -> Result<(), change::Error<R::Error>> {
     for (position, step) in record.steps.iter().enumerate() {
-        change::apply(resources, step, record.generation, index, position as u64 + 1)?;
+        change::apply(resources, &record.actor, step, record.generation, index, position as u64 + 1)?;
     }
     Ok(())
 }

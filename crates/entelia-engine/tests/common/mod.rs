@@ -2,7 +2,7 @@
 //! many are not, and view-guided executions that are mostly legal.
 #![allow(dead_code)]
 
-use entelia_engine::legality::check;
+use entelia_engine::legality::{check, is_closed};
 use entelia_engine::{ChannelName, Context, Endpoint, LocalStep, Payload, Sign, View};
 use proptest::prelude::*;
 
@@ -85,7 +85,8 @@ pub fn split(total: &Payload, seed: u64) -> (Payload, Payload) {
 /// One raw step: the choices for a guided step, a random step, and whether to use the random one.
 pub type RawStep = ((u8, usize, usize, u64), LocalStep, bool);
 
-/// Executions built step by step on the reached view: mostly legal, some perturbed.
+/// Executions built step by step on the reached view: mostly legal, some perturbed, some ending
+/// with `term` (for `n = 0`).
 pub fn guided_execution(v: &View, raw: &[RawStep]) -> Vec<LocalStep> {
     let mut steps = Vec::new();
     for (choice, random, perturb) in raw {
@@ -94,6 +95,11 @@ pub fn guided_execution(v: &View, raw: &[RawStep]) -> Vec<LocalStep> {
             _ if steps.is_empty() => v.clone(),
             _ => break,
         };
+        // `term` where its premise holds: nothing owned, n = 0, the right's view closed.
+        if choice.0 % 7 == 0 && !*perturb && reached.endpoints.is_empty() && is_closed(v) {
+            steps.push(LocalStep::Term);
+            break;
+        }
         steps.push(guided(&reached, *choice, random.clone(), *perturb));
     }
     steps
