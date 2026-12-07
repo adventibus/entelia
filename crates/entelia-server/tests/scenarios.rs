@@ -203,35 +203,6 @@ async fn no_busy_loop_on_idle_exposed_executors() {
     assert!(acquired.values().all(|&k| k >= 2), "offered again after the interval: {acquired:?}");
     // The idle waits were long polls, not spins.
     assert!(requests < 40, "{requests} acquire requests in {window:?}");
-
-    // An input makes its executor eligible at once, and wakes a waiting acquire.
-    let s = Arc::new(s);
-    s.alias_token("x1", "x1-secret");
-    let waiter = {
-        let s = Arc::clone(&s);
-        tokio::spawn(async move {
-            let start = Instant::now();
-            let r = s
-                .engine_post("acquire", &json!({"worker": "w", "lease_ms": 60_000, "wait_ms": 20_000}))
-                .await;
-            (r, start.elapsed())
-        })
-    };
-    tokio::time::sleep(Duration::from_millis(50)).await;
-    let path = "/v1/external/x1/inputs";
-    let (status, _) = s
-        .call(
-            Method::POST,
-            "/v1/external/{alias}/inputs",
-            path,
-            Some("x1-secret"),
-            Some(&json!({"input": "AA=="})),
-        )
-        .await;
-    assert_eq!(status, StatusCode::ACCEPTED);
-    let ((status, a), waited) = waiter.await.unwrap();
-    assert_eq!((status, a["executor"].as_str()), (StatusCode::OK, Some("gen:1")));
-    assert!(waited < Duration::from_millis(interval), "woken by the input: {waited:?}");
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -251,5 +222,114 @@ async fn a_corrupt_store_stops_the_server() {
         (status, body["error"].as_str()),
         (StatusCode::SERVICE_UNAVAILABLE, Some("store_unavailable"))
     );
-    tokio::time::timeout(Duration::from_secs(10), serving).await.expect("the server stops").unwrap().unwrap();
+    let result =
+        tokio::time::timeout(Duration::from_secs(10), serving).await.expect("the server stops").unwrap();
+    // A failure, so a supervisor restarts it and alerts (and the process exits non-zero).
+    assert!(result.unwrap_err().to_string().contains("verify"));
+}
+
+/// A waiting offered acquire, started now: its answer and how long it waited.
+fn waiter(s: &Arc<Server>, wait_ms: u64) -> tokio::task::JoinHandle<((StatusCode, Value), Duration)> {
+    let s = Arc::clone(s);
+    tokio::spawn(async move {
+        let start = Instant::now();
+        let r = s
+            .engine_post("acquire", &json!({"worker": "waiter", "lease_ms": 60_000, "wait_ms": wait_ms}))
+            .await;
+        (r, start.elapsed())
+    })
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_input_wakes_a_waiting_acquire() {
+    // An idle exposed executor, its idle interval far away, no re-check soon: only the input's
+    // notice can wake the waiter in time.
+    let s = Arc::new(Server::start(&ring(1, 1), |c| {
+        c.scheduler.idle_offer_interval_ms = 600_000;
+        c.acquire.recheck_ms = 20_000;
+    }));
+    s.alias_token("x0", "x0-secret");
+    let (_, a) = s.acquire("w", None, Some(60_000)).await;
+    assert_eq!(s.release(&a, "w").await, StatusCode::NO_CONTENT);
+    let w = waiter(&s, 20_000);
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(!w.is_finished(), "nothing is offerable before the input");
+    let path = "/v1/external/x0/inputs";
+    let (status, _) = s
+        .call(
+            Method::POST,
+            "/v1/external/{alias}/inputs",
+            path,
+            Some("x0-secret"),
+            Some(&json!({"input": "AA=="})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::ACCEPTED);
+    let ((status, b), waited) = w.await.unwrap();
+    assert_eq!((status, b["executor"].as_str()), (StatusCode::OK, Some("gen:0")));
+    assert!(waited < Duration::from_secs(5), "woken by the input: {waited:?}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_waiter_rechecks_without_a_notice() {
+    // An idle exposed executor becomes eligible when its interval passes: no transition, no notice.
+    let s = Arc::new(Server::start(&ring(1, 1), |c| {
+        c.scheduler.idle_offer_interval_ms = 600;
+        c.acquire.recheck_ms = 100;
+    }));
+    let (_, a) = s.acquire("w", None, Some(60_000)).await;
+    assert_eq!(s.release(&a, "w").await, StatusCode::NO_CONTENT);
+    let ((status, _), waited) = waiter(&s, 20_000).await.unwrap();
+    assert_eq!(status, StatusCode::OK);
+    assert!(waited < Duration::from_secs(3), "found by a re-check after the interval: {waited:?}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn one_transition_with_two_offers_wakes_two_waiters() {
+    // gen:1 and gen:2 declare and are not executable; gen:0 then writes to gen:1 and spawns a
+    // child in one commit: two offers from one notice. Re-checks are far away.
+    let s = Arc::new(Server::start(&ring(3, 0), |c| c.acquire.recheck_ms = 20_000));
+    let (_, a) = s.acquire("w", Some("gen:0"), Some(60_000)).await;
+    for k in [1, 2] {
+        let (_, b) = s.acquire("w", Some(&format!("gen:{k}")), Some(60_000)).await;
+        assert_eq!(s.commit(&b, "w", 0, json!([])).await.0, StatusCode::OK);
+        assert_eq!(s.release(&b, "w").await, StatusCode::NO_CONTENT);
+    }
+    let waiters = [waiter(&s, 20_000), waiter(&s, 20_000)];
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let ep = json!({"chan": {"init": 0}, "sign": "+"});
+    let steps = json!([
+        {"op": "spawn", "init": payload(&["e0"]), "chan": {"alloc": [a["right"], 0, 1]}, "sign": "+"},
+        {"op": "write", "ep": ep, "rest": [], "value": payload(&["e0"])},
+    ]);
+    let (status, c) = s.commit(&a, "w", 0, steps).await;
+    assert_eq!(status, StatusCode::OK, "{c}");
+    let mut offered = vec![];
+    for w in waiters {
+        let ((status, b), waited) = w.await.unwrap();
+        assert_eq!(status, StatusCode::OK);
+        assert!(waited < Duration::from_secs(5), "woken by the notice or passed on: {waited:?}");
+        offered.push(b["executor"].as_str().unwrap().to_string());
+    }
+    offered.sort();
+    assert_eq!(offered[0], "at:0:3:1");
+    assert_eq!(offered[1], "gen:1");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_shutdown_ends_waiting_acquires() {
+    let s = Arc::new(Server::start(&ring(1, 0), |_| {}));
+    let (_, _held) = s.acquire("w", None, Some(60_000)).await;
+    let w = waiter(&s, 30_000);
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    s.app.drain();
+    let ((status, _), waited) = w.await.unwrap();
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    assert!(waited < Duration::from_secs(2), "{waited:?}");
+    // New acquires do not wait either.
+    let start = Instant::now();
+    let (status, _) =
+        s.engine_post("acquire", &json!({"worker": "x", "lease_ms": 60_000, "wait_ms": 30_000})).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    assert!(start.elapsed() < Duration::from_secs(2));
 }

@@ -11,6 +11,7 @@ use std::time::{Duration, Instant};
 use axum::extract::{FromRequest, FromRequestParts, Path, Query, Request, State};
 use axum::http::request::Parts;
 use axum::http::{HeaderMap, StatusCode, header};
+use axum::middleware::{Next, from_fn_with_state};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post, put};
 use axum::{Json, Router};
@@ -45,6 +46,9 @@ pub struct App {
     /// `stopping` tells the server to shut down.
     pub stopped: AtomicBool,
     pub stopping: Notify,
+    /// Set at a shutdown signal: waiting acquires answer `204` at once, so the shutdown does not
+    /// wait for them.
+    pub draining: AtomicBool,
 }
 
 impl App {
@@ -77,6 +81,13 @@ impl App {
         self.stopped.store(true, Ordering::SeqCst);
         // One waiter (`serve`); a permit is kept if it is not waiting yet.
         self.stopping.notify_one();
+        self.waiters.offers().notify_waiters();
+    }
+
+    /// Ends every waiting acquire (`204`); new acquires do not wait.
+    pub fn drain(&self) {
+        self.draining.store(true, Ordering::SeqCst);
+        self.waiters.offers().notify_waiters();
     }
 }
 
@@ -124,6 +135,8 @@ impl From<EngineError> for ApiError {
             // The Engine stops (store.md §3): whether the request took effect is unknown to the
             // caller (a commit may be applied with its checkpoint failed, engine.md §9).
             EngineError::Corrupt(_) | EngineError::VerifyFailed(_) => {
+                // The details are in the server's log, not for clients.
+                let message = "the server stopped on an internal failure; the outcome is unknown";
                 return ApiError::new(S::SERVICE_UNAVAILABLE, "outcome_unknown", message);
             }
         };
@@ -158,12 +171,16 @@ impl<T: DeserializeOwned> FromRequest<Arc<App>> for Body<T> {
 
     async fn from_request(req: Request, app: &Arc<App>) -> Result<Self> {
         let limit = usize::try_from(app.config.server.max_request_bytes).unwrap_or(usize::MAX);
-        let bytes = axum::body::to_bytes(req.into_body(), limit).await.map_err(|_| {
-            ApiError::new(
-                StatusCode::PAYLOAD_TOO_LARGE,
-                "too_large",
-                format!("the body exceeds {limit} bytes"),
-            )
+        let bytes = axum::body::to_bytes(req.into_body(), limit).await.map_err(|e| {
+            let mut source: Option<&(dyn std::error::Error + 'static)> = Some(&e);
+            while let Some(error) = source {
+                if error.is::<http_body_util::LengthLimitError>() {
+                    let message = format!("the body exceeds {limit} bytes");
+                    return ApiError::new(StatusCode::PAYLOAD_TOO_LARGE, "too_large", message);
+                }
+                source = error.source();
+            }
+            ApiError::malformed(format!("the body could not be read: {e}"))
         })?;
         serde_json::from_slice(&bytes).map(Body).map_err(|e| ApiError::malformed(e.to_string()))
     }
@@ -200,7 +217,10 @@ impl<T: DeserializeOwned + Send, S: Send + Sync> FromRequestParts<S> for P<T> {
 // ---- authentication (architecture.md §3.11) ------------------------------------------------------
 
 fn bearer(headers: &HeaderMap) -> Option<&str> {
-    headers.get(header::AUTHORIZATION)?.to_str().ok()?.strip_prefix("Bearer ")
+    // The scheme is case-insensitive (RFC 7235 §2.1).
+    let value = headers.get(header::AUTHORIZATION)?.to_str().ok()?;
+    let (scheme, token) = value.split_once(' ')?;
+    scheme.eq_ignore_ascii_case("bearer").then_some(token.trim_start())
 }
 
 /// Compares without an early exit on the first differing byte.
@@ -216,14 +236,48 @@ fn require(headers: &HeaderMap, expected: &str) -> Result<()> {
     }
 }
 
-/// An alias's token is the content of `<external_token_dir>/<alias>`, read at each request so
-/// that aliases can be added while serving. The alias is checked against the API's pattern first,
-/// so it never names another path.
-fn require_alias(app: &App, headers: &HeaderMap, alias: &str) -> Result<()> {
-    check_alias(alias)?;
-    let token =
-        std::fs::read_to_string(app.external_token_dir.join(alias)).map_err(|_| ApiError::unauthorized())?;
-    require(headers, token.trim())
+/// The worker plane's token, checked before the request is read any further.
+async fn worker_auth(State(app): State<Arc<App>>, request: Request, next: Next) -> Response {
+    match require(request.headers(), &app.worker_token) {
+        Ok(()) => next.run(request).await,
+        Err(e) => e.into_response(),
+    }
+}
+
+/// The admin plane's token, checked before the request is read any further.
+async fn admin_auth(State(app): State<Arc<App>>, request: Request, next: Next) -> Response {
+    match require(request.headers(), &app.admin_token) {
+        Ok(()) => next.run(request).await,
+        Err(e) => e.into_response(),
+    }
+}
+
+/// An alias's token is the content of `<external_token_dir>/<alias>`, read at each request so that
+/// aliases are granted and withdrawn while serving; a missing or empty file grants nothing. The
+/// alias is checked against the API's pattern first, so it never names another path.
+async fn alias_auth(
+    State(app): State<Arc<App>>,
+    Path(params): Path<std::collections::HashMap<String, String>>,
+    request: Request,
+    next: Next,
+) -> Response {
+    let given = bearer(request.headers()).map(str::to_string);
+    let check = async {
+        let alias = params.get("alias").ok_or_else(|| ApiError::malformed("no alias"))?;
+        check_alias(alias)?;
+        let expected = tokio::fs::read_to_string(app.external_token_dir.join(alias))
+            .await
+            .map_err(|_| ApiError::unauthorized())?;
+        let expected = expected.trim();
+        match given {
+            Some(given) if !expected.is_empty() && same_token(&given, expected) => Ok(()),
+            _ => Err(ApiError::unauthorized()),
+        }
+    };
+    match check.await {
+        Ok(()) => next.run(request).await,
+        Err(e) => e.into_response(),
+    }
 }
 
 /// `^[a-z0-9][a-z0-9._-]{0,63}$` (`api/openapi.yaml`).
@@ -285,7 +339,7 @@ fn right_ref(cre: &Identity, x: u64) -> Value {
 // ---- router --------------------------------------------------------------------------------------
 
 pub fn router(app: Arc<App>) -> Router {
-    Router::new()
+    let engine = Router::new()
         .route("/v1/engine/acquire", post(acquire))
         .route("/v1/engine/commit", post(commit))
         .route("/v1/engine/release", post(release))
@@ -294,9 +348,13 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/v1/engine/commits/{right}/{n}", get(commit_outcome))
         .route("/v1/engine/inputs", get(pending_inputs))
         .route("/v1/engine/outputs", post(post_output))
+        .route_layer(from_fn_with_state(Arc::clone(&app), worker_auth));
+    let external = Router::new()
         .route("/v1/external/{alias}/inputs", post(submit_input))
         .route("/v1/external/{alias}/inputs/{id}", get(input_status))
         .route("/v1/external/{alias}/outputs", get(read_outputs))
+        .route_layer(from_fn_with_state(Arc::clone(&app), alias_auth));
+    let admin = Router::new()
         .route("/v1/admin/revoke", post(revoke))
         .route("/v1/admin/restore", post(restore))
         .route("/v1/admin/exposure/{alias}", put(set_exposure).delete(delete_exposure))
@@ -306,6 +364,11 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/v1/admin/channels", get(list_channels))
         .route("/v1/admin/rights", get(list_rights))
         .route("/v1/admin/snapshot", get(snapshot))
+        .route_layer(from_fn_with_state(Arc::clone(&app), admin_auth));
+    Router::new()
+        .merge(engine)
+        .merge(external)
+        .merge(admin)
         .fallback(|| async { ApiError::new(StatusCode::NOT_FOUND, "malformed", "no such operation") })
         .with_state(app)
 }
@@ -323,12 +386,7 @@ struct AcquireBody {
 
 /// §3.1. Without `executor`, a long-poll: the offer is retried when a notice arrives and at least
 /// every `acquire.recheck_ms`, until `wait_ms` has passed (engine.md §15).
-async fn acquire(
-    State(app): State<Arc<App>>,
-    headers: HeaderMap,
-    Body(b): Body<AcquireBody>,
-) -> Result<Response> {
-    require(&headers, &app.worker_token)?;
+async fn acquire(State(app): State<Arc<App>>, Body(b): Body<AcquireBody>) -> Result<Response> {
     let lease_ms = match b.lease_ms {
         Some(ms) => Some(lease(&app, ms)?),
         None if app.config.lease.allow_unleased => None,
@@ -347,16 +405,23 @@ async fn acquire(
     let deadline = Instant::now() + Duration::from_millis(wait_ms);
     let recheck = Duration::from_millis(app.config.acquire.recheck_ms);
     loop {
-        // Registered before the attempt, so a notice sent during it is not missed.
+        // Registered before the attempt, so a notice sent during it is not missed. A named acquire
+        // does not wait, so it does not register (it would take a wake-up meant for a waiter).
         let notified = app.waiters.offers().notified();
         tokio::pin!(notified);
-        notified.as_mut().enable();
+        if !named {
+            notified.as_mut().enable();
+        }
         let r = request.clone();
         if let Some(a) = app.call(move |e| e.acquire(&r)).await? {
+            if !named {
+                // The wake-up this waiter may have taken could stand for more than one offer.
+                app.waiters.offers().notify_one();
+            }
             return Ok(Json(activation(&a)).into_response());
         }
         let now = Instant::now();
-        if named || now >= deadline {
+        if named || now >= deadline || app.draining.load(Ordering::SeqCst) {
             return Ok(StatusCode::NO_CONTENT.into_response());
         }
         let _ = tokio::time::timeout((deadline - now).min(recheck), notified).await;
@@ -376,12 +441,7 @@ struct CommitBody {
 }
 
 /// §3.2.
-async fn commit(
-    State(app): State<Arc<App>>,
-    headers: HeaderMap,
-    Body(b): Body<CommitBody>,
-) -> Result<Json<Value>> {
-    require(&headers, &app.worker_token)?;
+async fn commit(State(app): State<Arc<App>>, Body(b): Body<CommitBody>) -> Result<Json<Value>> {
     let request = CommitRequest {
         executor: executor(&b.executor)?,
         worker: worker(&b.worker)?,
@@ -421,12 +481,7 @@ struct ReleaseBody {
 }
 
 /// §3.3.
-async fn release(
-    State(app): State<Arc<App>>,
-    headers: HeaderMap,
-    Body(b): Body<ReleaseBody>,
-) -> Result<StatusCode> {
-    require(&headers, &app.worker_token)?;
+async fn release(State(app): State<Arc<App>>, Body(b): Body<ReleaseBody>) -> Result<StatusCode> {
     if b.retry_after_ms.is_some_and(|ms| ms > 86_400_000) {
         return Err(ApiError::malformed("retry_after_ms: at most 86400000"));
     }
@@ -456,12 +511,7 @@ struct HeartbeatBody {
 }
 
 /// §3.4.
-async fn heartbeat(
-    State(app): State<Arc<App>>,
-    headers: HeaderMap,
-    Body(b): Body<HeartbeatBody>,
-) -> Result<Json<Value>> {
-    require(&headers, &app.worker_token)?;
+async fn heartbeat(State(app): State<Arc<App>>, Body(b): Body<HeartbeatBody>) -> Result<Json<Value>> {
     let request = HeartbeatRequest {
         worker: worker(&b.worker)?,
         lease_ms: lease(&app, b.lease_ms)?,
@@ -478,12 +528,7 @@ struct WorkerQuery {
 }
 
 /// §3.4a.
-async fn worker_rights(
-    State(app): State<Arc<App>>,
-    headers: HeaderMap,
-    Q(q): Q<WorkerQuery>,
-) -> Result<Json<Value>> {
-    require(&headers, &app.worker_token)?;
+async fn worker_rights(State(app): State<Arc<App>>, Q(q): Q<WorkerQuery>) -> Result<Json<Value>> {
     let w = worker(&q.worker)?;
     let rights = app.call(move |e| e.rights_of(&w)).await?;
     let rights: Vec<Value> = rights
@@ -500,12 +545,7 @@ async fn worker_rights(
 }
 
 /// §3.5.
-async fn commit_outcome(
-    State(app): State<Arc<App>>,
-    headers: HeaderMap,
-    P((x, n)): P<(u64, u64)>,
-) -> Result<Json<Value>> {
-    require(&headers, &app.worker_token)?;
+async fn commit_outcome(State(app): State<Arc<App>>, P((x, n)): P<(u64, u64)>) -> Result<Json<Value>> {
     let outcome = app.call(move |e| e.outcome(x, n)).await?;
     Ok(Json(match outcome {
         Outcome::Applied { record, generation } => {
@@ -527,12 +567,7 @@ struct HeldQuery {
 }
 
 /// §3.6.
-async fn pending_inputs(
-    State(app): State<Arc<App>>,
-    headers: HeaderMap,
-    Q(q): Q<HeldQuery>,
-) -> Result<Json<Value>> {
-    require(&headers, &app.worker_token)?;
+async fn pending_inputs(State(app): State<Arc<App>>, Q(q): Q<HeldQuery>) -> Result<Json<Value>> {
     let (cre, w, x) = (executor(&q.executor)?, worker(&q.worker)?, q.right);
     let inputs = app.call(move |e| e.pending_inputs(&cre, &w, x)).await?;
     let inputs: Vec<Value> = inputs
@@ -553,12 +588,7 @@ struct OutputBody {
 }
 
 /// §3.7.
-async fn post_output(
-    State(app): State<Arc<App>>,
-    headers: HeaderMap,
-    Body(b): Body<OutputBody>,
-) -> Result<Json<Value>> {
-    require(&headers, &app.worker_token)?;
+async fn post_output(State(app): State<Arc<App>>, Body(b): Body<OutputBody>) -> Result<Json<Value>> {
     if !(1..=256).contains(&b.key.chars().count()) {
         return Err(ApiError::malformed("key: 1 to 256 characters"));
     }
@@ -583,22 +613,15 @@ struct InputBody {
 
 async fn submit_input(
     State(app): State<Arc<App>>,
-    headers: HeaderMap,
     P(alias): P<String>,
     Body(b): Body<InputBody>,
 ) -> Result<Response> {
-    require_alias(&app, &headers, &alias)?;
     let input = wire::parse_bytes(&b.input).map_err(ApiError::malformed)?;
     let id = app.call(move |e| e.submit_input(&alias, &input)).await?;
     Ok((StatusCode::ACCEPTED, Json(json!({"id": id}))).into_response())
 }
 
-async fn input_status(
-    State(app): State<Arc<App>>,
-    headers: HeaderMap,
-    P((alias, id)): P<(String, u64)>,
-) -> Result<Json<Value>> {
-    require_alias(&app, &headers, &alias)?;
+async fn input_status(State(app): State<Arc<App>>, P((alias, id)): P<(String, u64)>) -> Result<Json<Value>> {
     let status = app.call(move |e| e.input_status(&alias, id)).await?;
     Ok(Json(match status {
         InputStatus::Pending => json!({"status": "pending"}),
@@ -621,11 +644,9 @@ struct OutputsQuery {
 
 async fn read_outputs(
     State(app): State<Arc<App>>,
-    headers: HeaderMap,
     P(alias): P<String>,
     Q(q): Q<OutputsQuery>,
 ) -> Result<Json<Value>> {
-    require_alias(&app, &headers, &alias)?;
     let limit = q.limit.unwrap_or(100);
     if !(1..=1000).contains(&limit) {
         return Err(ApiError::malformed("limit: 1 to 1000"));
@@ -646,12 +667,7 @@ struct ExecutorBody {
     executor: String,
 }
 
-async fn revoke(
-    State(app): State<Arc<App>>,
-    headers: HeaderMap,
-    Body(b): Body<ExecutorBody>,
-) -> Result<StatusCode> {
-    require(&headers, &app.admin_token)?;
+async fn revoke(State(app): State<Arc<App>>, Body(b): Body<ExecutorBody>) -> Result<StatusCode> {
     let cre = executor(&b.executor)?;
     app.call(move |e| e.revoke(&cre)).await?;
     Ok(StatusCode::NO_CONTENT)
@@ -663,12 +679,7 @@ struct RestoreBody {
     prefix: u64,
 }
 
-async fn restore(
-    State(app): State<Arc<App>>,
-    headers: HeaderMap,
-    Body(b): Body<RestoreBody>,
-) -> Result<Json<Value>> {
-    require(&headers, &app.admin_token)?;
+async fn restore(State(app): State<Arc<App>>, Body(b): Body<RestoreBody>) -> Result<Json<Value>> {
     let r = app.call(move |e| e.restore(b.prefix)).await?;
     tracing::info!(prefix = b.prefix, generation = r.generation, "restored");
     Ok(Json(json!({"generation": r.generation, "journal_length": r.journal_length})))
@@ -676,33 +687,26 @@ async fn restore(
 
 async fn set_exposure(
     State(app): State<Arc<App>>,
-    headers: HeaderMap,
     P(alias): P<String>,
     Body(b): Body<ExecutorBody>,
 ) -> Result<StatusCode> {
-    require(&headers, &app.admin_token)?;
     check_alias(&alias)?;
     let cre = executor(&b.executor)?;
     app.call(move |e| e.set_exposure(&alias, Some(&cre))).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
-async fn delete_exposure(
-    State(app): State<Arc<App>>,
-    headers: HeaderMap,
-    P(alias): P<String>,
-) -> Result<StatusCode> {
-    require(&headers, &app.admin_token)?;
+async fn delete_exposure(State(app): State<Arc<App>>, P(alias): P<String>) -> Result<StatusCode> {
     check_alias(&alias)?;
     app.call(move |e| e.set_exposure(&alias, None)).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
-async fn list_executable(State(app): State<Arc<App>>, headers: HeaderMap) -> Result<Json<Value>> {
-    require(&headers, &app.admin_token)?;
-    let (executable, rights) = app.call(|e| Ok((e.executable()?, e.rights()?))).await?;
-    let held: std::collections::BTreeSet<Cre> = rights.iter().map(|r| r.executor).collect();
-    let listed: Vec<Value> = executable
+async fn list_executable(State(app): State<Arc<App>>) -> Result<Json<Value>> {
+    let s = app.call(|e| e.inspect()).await?;
+    let held: std::collections::BTreeSet<Cre> = s.rights.iter().map(|(r, _)| r.executor).collect();
+    let listed: Vec<Value> = s
+        .executable
         .iter()
         .map(|c| json!({"executor": wire::identity(c), "right_held": held.contains(c)}))
         .collect();
@@ -716,26 +720,21 @@ struct JournalQuery {
     limit: Option<u32>,
 }
 
-async fn read_journal(
-    State(app): State<Arc<App>>,
-    headers: HeaderMap,
-    Q(q): Q<JournalQuery>,
-) -> Result<Json<Value>> {
-    require(&headers, &app.admin_token)?;
+async fn read_journal(State(app): State<Arc<App>>, Q(q): Q<JournalQuery>) -> Result<Json<Value>> {
     let from = q.from.unwrap_or(1);
     let limit = q.limit.unwrap_or(100);
     if from == 0 || !(1..=1000).contains(&limit) {
         return Err(ApiError::malformed("from: at least 1; limit: 1 to 1000"));
     }
-    let ((generation, length), records) =
-        app.call(move |e| Ok((e.position()?, e.journal(from, limit)?))).await?;
-    let records: Vec<Value> = records.iter().map(|(i, r)| wire::record(*i, r)).collect();
-    Ok(Json(json!({"generation": generation, "journal_length": length, "records": records})))
+    let page = app.call(move |e| e.journal_page(from, limit)).await?;
+    let records: Vec<Value> = page.records.iter().map(|(i, r)| wire::record(*i, r)).collect();
+    Ok(Json(
+        json!({"generation": page.generation, "journal_length": page.journal_length, "records": records}),
+    ))
 }
 
-async fn list_executors(State(app): State<Arc<App>>, headers: HeaderMap) -> Result<Json<Value>> {
-    require(&headers, &app.admin_token)?;
-    let s = app.call(|e| e.snapshot()).await?;
+async fn list_executors(State(app): State<Arc<App>>) -> Result<Json<Value>> {
+    let s = app.call(|e| e.inspect()).await?;
     let executable: std::collections::BTreeSet<&Cre> = s.executable.iter().collect();
     let executors: Vec<Value> = s
         .executors
@@ -747,9 +746,8 @@ async fn list_executors(State(app): State<Arc<App>>, headers: HeaderMap) -> Resu
     Ok(Json(json!({"executors": executors})))
 }
 
-async fn list_channels(State(app): State<Arc<App>>, headers: HeaderMap) -> Result<Json<Value>> {
-    require(&headers, &app.admin_token)?;
-    let s = app.call(|e| e.snapshot()).await?;
+async fn list_channels(State(app): State<Arc<App>>) -> Result<Json<Value>> {
+    let s = app.call(|e| e.inspect()).await?;
     let end = |(owner, h): &(Identity, entelia_engine::Payload)| json!({"owner": wire::identity(owner), "h": wire::payload(h)});
     let channels: Vec<Value> = s
         .channels
@@ -767,26 +765,19 @@ struct RightsQuery {
     worker: Option<String>,
 }
 
-async fn list_rights(
-    State(app): State<Arc<App>>,
-    headers: HeaderMap,
-    Q(q): Q<RightsQuery>,
-) -> Result<Json<Value>> {
-    require(&headers, &app.admin_token)?;
+async fn list_rights(State(app): State<Arc<App>>, Q(q): Q<RightsQuery>) -> Result<Json<Value>> {
     let only = q.worker.as_deref().map(worker).transpose()?;
-    let (s, rights) = app.call(|e| Ok((e.snapshot()?, e.rights()?))).await?;
-    let leases: std::collections::BTreeMap<u64, Option<u64>> =
-        rights.iter().map(|r| (r.x, r.lease_expires)).collect();
+    let s = app.call(|e| e.inspect()).await?;
     let listed: Vec<Value> = s
         .rights
         .iter()
-        .filter(|r| only.as_ref().is_none_or(|w| *w == r.worker))
-        .map(|r| {
+        .filter(|(r, _)| only.as_ref().is_none_or(|w| *w == r.worker))
+        .map(|(r, lease)| {
             let mut v = json!({
                 "executor": wire::identity(&r.executor), "worker": r.worker, "right": r.x, "n": r.n,
                 "view": wire::view(&r.view), "observed_at": r.observed_at,
             });
-            if let Some(Some(expires)) = leases.get(&r.x) {
+            if let Some(expires) = lease {
                 v["lease_expires_ms"] = json!(expires);
             }
             v
@@ -795,8 +786,7 @@ async fn list_rights(
     Ok(Json(json!({"rights": listed})))
 }
 
-async fn snapshot(State(app): State<Arc<App>>, headers: HeaderMap) -> Result<Json<Value>> {
-    require(&headers, &app.admin_token)?;
+async fn snapshot(State(app): State<Arc<App>>) -> Result<Json<Value>> {
     let s = app.call(|e| e.snapshot()).await?;
     Ok(Json(wire::snapshot(&s)))
 }

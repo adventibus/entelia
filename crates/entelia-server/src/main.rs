@@ -1,6 +1,6 @@
 //! `entelia-server`: `init`, `serve`, `verify`, `backup` (`architecture.md` §2.3, §6).
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use entelia_engine::clock::SystemClock;
@@ -86,7 +86,8 @@ fn run(args: Args) -> Result<(), String> {
             let store = SqliteStore::create(&config.store.path)
                 .map_err(|e| format!("cannot create {}: {e:?}", config.store.path.display()))?;
             ServerEngine::init(&store, &serve::scheduler(&config), &SystemClock, &m0).map_err(|e| {
-                let _ = std::fs::remove_file(&config.store.path);
+                drop(store);
+                remove_store(&config.store.path);
                 format!("invalid initial configuration: {e:?}")
             })?;
             println!("initialized {}", config.store.path.display());
@@ -121,12 +122,25 @@ fn run(args: Args) -> Result<(), String> {
                 store: entelia_server::config::StoreConfig { path: dest.into(), ..config.store },
                 ..config
             };
-            let engine: ServerEngine = serve::open_engine(&copy, Waiters::default())?;
-            engine.verify().map_err(|e| format!("the backup does not verify: {e:?}"))?;
+            let verified = serve::open_engine(&copy, Waiters::default())
+                .and_then(|engine: ServerEngine| engine.verify().map_err(|e| format!("{e:?}")));
+            if let Err(e) = verified {
+                remove_store(Path::new(dest));
+                return Err(format!("the backup does not verify (removed): {e}"));
+            }
             println!("backed up to {dest} (verified)");
             Ok(())
         }
         other => Err(format!("unknown command {other}")),
+    }
+}
+
+/// Removes a store file and SQLite's companion files.
+fn remove_store(path: &Path) {
+    for suffix in ["", "-wal", "-shm", "-journal"] {
+        let mut name = path.as_os_str().to_owned();
+        name.push(suffix);
+        let _ = std::fs::remove_file(PathBuf::from(name));
     }
 }
 

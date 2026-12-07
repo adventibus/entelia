@@ -161,6 +161,7 @@ impl Default for LogConfig {
 /// The API's bounds (`api.md` §2.1): the configuration may narrow them, never widen them.
 const LEASE_BOUNDS: (u64, u64) = (1_000, 600_000);
 const MAX_WAIT_MS: u64 = 30_000;
+const MAX_REQUEST_BYTES: u64 = 16 * 1024 * 1024;
 
 impl Config {
     /// Parses and validates a configuration file's text.
@@ -201,8 +202,12 @@ impl Config {
         if self.acquire.recheck_ms == 0 {
             return fail("acquire.recheck_ms: must be at least 1".into());
         }
-        if self.server.max_request_bytes == 0 {
-            return fail("server.max_request_bytes: must be at least 1".into());
+        if !(1..=MAX_REQUEST_BYTES).contains(&self.server.max_request_bytes) {
+            return fail(format!("server.max_request_bytes: 1 to {MAX_REQUEST_BYTES}"));
+        }
+        if self.scheduler.idle_offer_interval_ms == 0 {
+            // 0 would offer idle exposed executors on every acquire (scheduler.md §3).
+            return fail("scheduler.idle_offer_interval_ms: must be at least 1".into());
         }
         if self.server.listen.parse::<std::net::SocketAddr>().is_err() {
             return fail(format!("server.listen: not an address and port: {:?}", self.server.listen));
@@ -272,6 +277,8 @@ format = "json"
             "[lease]\nunleased_on_start = \"forget\"",
             "[acquire]\nmax_wait_ms = 60000",
             "[acquire]\nrecheck_ms = 0",
+            "[server]\nmax_request_bytes = 16777217",
+            "[scheduler]\nidle_offer_interval_ms = 0",
             "[server]\nlisten = \"nowhere\"",
             "[server]\nport = 1",
             "[log]\nlevel = \"loud\"",

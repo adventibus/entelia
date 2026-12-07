@@ -661,47 +661,43 @@ impl<S: Store, C: Clock, N: Notifier, P: Scheduler> Engine<S, C, N, P> {
         self.read(|tx| {
             let meta = meta(tx)?;
             let journal = tx.records(1, meta.journal_length)?.iter().map(record).collect::<Result<_, _>>()?;
-            let executors = tx
-                .all_executors()?
-                .iter()
-                .map(|row| Ok((row.cre, decode(&row.data, "data")?)))
-                .collect::<Result<_, StoreFault>>()?;
-            let channels = tx
-                .all_channels()?
-                .iter()
-                .map(|row| {
-                    let c = channel(row)?;
-                    Ok(SnapshotChannel {
-                        name: c.name,
-                        identity: c.identity,
-                        plus: (c.plus.owner, c.plus.h),
-                        minus: (c.minus.owner, c.minus.h),
-                    })
-                })
-                .collect::<Result<_, StoreFault>>()?;
-            let rights = tx
-                .all_rights()?
-                .into_iter()
-                .map(|r| {
-                    Ok(SnapshotRight {
-                        executor: r.cre,
-                        view: decode(&r.view, "view")?,
-                        worker: r.worker,
-                        x: r.x,
-                        n: r.n,
-                        observed_at: r.observed_at,
-                    })
-                })
-                .collect::<Result<_, StoreFault>>()?;
+            let state = state(tx)?;
             Ok(LogicalSnapshot {
                 generation: meta.generation,
                 journal,
-                executors,
-                channels,
-                rights,
+                executors: state.executors,
+                channels: state.channels,
+                rights: state.rights.into_iter().map(|(r, _)| r).collect(),
                 issued: meta.next_right,
-                executable: tx.executable_executors()?,
+                executable: state.executable,
             })
+        })
+    }
+
+    /// The current state without the journal, with each right's lease, in one read transaction:
+    /// what the admin listings show (`api.md` §5). Its cost does not grow with the journal.
+    pub fn inspect(&self) -> Result<Inspection, EngineError> {
+        self.read(|tx| {
+            let meta = meta(tx)?;
+            let state = state(tx)?;
+            Ok(Inspection {
+                generation: meta.generation,
+                journal_length: meta.journal_length,
+                executors: state.executors,
+                channels: state.channels,
+                rights: state.rights,
+                executable: state.executable,
+            })
+        })
+    }
+
+    /// The generation, the journal length and records `from ..` (at most `limit`), in one read
+    /// transaction.
+    pub fn journal_page(&self, from: u64, limit: u32) -> Result<JournalPage, EngineError> {
+        self.read(|tx| {
+            let m = meta(tx)?;
+            let records = records_from(tx, from, limit)?;
+            Ok(JournalPage { generation: m.generation, journal_length: m.journal_length, records })
         })
     }
 
@@ -715,12 +711,7 @@ impl<S: Store, C: Clock, N: Notifier, P: Scheduler> Engine<S, C, N, P> {
 
     /// Records `from ..` (1-based), at most `limit`.
     pub fn journal(&self, from: u64, limit: u32) -> Result<Vec<(u64, Record)>, EngineError> {
-        self.read(|tx| {
-            let from = from.max(1);
-            let to = from.saturating_add(u64::from(limit)).saturating_sub(1);
-            let rows = if limit == 0 { Vec::new() } else { tx.records(from, to)? };
-            Ok(rows.iter().map(|row| Ok((row.index, record(row)?))).collect::<Result<_, StoreFault>>()?)
-        })
+        self.read(|tx| records_from(tx, from, limit))
     }
 
     /// `Executable_EM`: every executable executor, with or without a right.
@@ -926,6 +917,63 @@ fn summary(r: RightRow) -> RightSummary {
         observed_at: r.observed_at,
         lease_expires: r.lease_expires,
     }
+}
+
+/// Records `from ..` (1-based), at most `limit`.
+fn records_from<T: ReadTx + ?Sized>(
+    tx: &T,
+    from: u64,
+    limit: u32,
+) -> Result<Vec<(u64, Record)>, EngineError> {
+    let from = from.max(1);
+    let to = from.saturating_add(u64::from(limit)).saturating_sub(1);
+    let rows = if limit == 0 { Vec::new() } else { tx.records(from, to)? };
+    Ok(rows.iter().map(|row| Ok((row.index, record(row)?))).collect::<Result<_, StoreFault>>()?)
+}
+
+/// The materialized state as the snapshot and the inspection show it.
+struct State {
+    executors: Vec<(Cre, crate::Payload)>,
+    channels: Vec<SnapshotChannel>,
+    rights: Vec<(SnapshotRight, Option<u64>)>,
+    executable: Vec<Cre>,
+}
+
+fn state<T: ReadTx + ?Sized>(tx: &T) -> Result<State, EngineError> {
+    let executors = tx
+        .all_executors()?
+        .iter()
+        .map(|row| Ok((row.cre, decode(&row.data, "data")?)))
+        .collect::<Result<_, StoreFault>>()?;
+    let channels = tx
+        .all_channels()?
+        .iter()
+        .map(|row| {
+            let c = channel(row)?;
+            Ok(SnapshotChannel {
+                name: c.name,
+                identity: c.identity,
+                plus: (c.plus.owner, c.plus.h),
+                minus: (c.minus.owner, c.minus.h),
+            })
+        })
+        .collect::<Result<_, StoreFault>>()?;
+    let rights = tx
+        .all_rights()?
+        .into_iter()
+        .map(|r| {
+            let right = SnapshotRight {
+                executor: r.cre,
+                view: decode(&r.view, "view")?,
+                worker: r.worker,
+                x: r.x,
+                n: r.n,
+                observed_at: r.observed_at,
+            };
+            Ok((right, r.lease_expires))
+        })
+        .collect::<Result<_, StoreFault>>()?;
+    Ok(State { executors, channels, rights, executable: tx.executable_executors()? })
 }
 
 fn record(row: &RecordRow) -> Result<Record, StoreFault> {

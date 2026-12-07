@@ -308,3 +308,130 @@ async fn offered_acquire_waits_for_an_offer() {
     assert_eq!((status, b["executor"].as_str()), (StatusCode::OK, Some("gen:0")));
     assert!(waited < std::time::Duration::from_secs(5), "woken by the notice: {waited:?}");
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn authentication_comes_before_anything_else() {
+    let s = Server::start(&ring(2, 1), |c| c.server.max_request_bytes = 4096);
+    // Every operation, without a token: 401, whatever the body or the path parameters.
+    let bad_body = json!({"bogus": 1});
+    let big = json!({"pad": "x".repeat(10_000)});
+    let routes: [(Method, &str, &str); 20] = [
+        (Method::POST, "/v1/engine/acquire", "/v1/engine/acquire"),
+        (Method::POST, "/v1/engine/commit", "/v1/engine/commit"),
+        (Method::POST, "/v1/engine/release", "/v1/engine/release"),
+        (Method::POST, "/v1/engine/heartbeat", "/v1/engine/heartbeat"),
+        (Method::GET, "/v1/engine/rights", "/v1/engine/rights"),
+        (Method::GET, "/v1/engine/commits/{right}/{n}", "/v1/engine/commits/x/y"),
+        (Method::GET, "/v1/engine/inputs", "/v1/engine/inputs"),
+        (Method::POST, "/v1/engine/outputs", "/v1/engine/outputs"),
+        (Method::POST, "/v1/external/{alias}/inputs", "/v1/external/x0/inputs"),
+        (Method::GET, "/v1/external/{alias}/inputs/{id}", "/v1/external/x0/inputs/zz"),
+        (Method::GET, "/v1/external/{alias}/outputs", "/v1/external/x0/outputs?after=q"),
+        (Method::POST, "/v1/admin/revoke", "/v1/admin/revoke"),
+        (Method::POST, "/v1/admin/restore", "/v1/admin/restore"),
+        (Method::PUT, "/v1/admin/exposure/{alias}", "/v1/admin/exposure/x0"),
+        (Method::GET, "/v1/admin/executable", "/v1/admin/executable"),
+        (Method::GET, "/v1/admin/journal", "/v1/admin/journal?from=zero"),
+        (Method::GET, "/v1/admin/executors", "/v1/admin/executors"),
+        (Method::GET, "/v1/admin/channels", "/v1/admin/channels"),
+        (Method::GET, "/v1/admin/rights", "/v1/admin/rights"),
+        (Method::GET, "/v1/admin/snapshot", "/v1/admin/snapshot"),
+    ];
+    for (method, template, path) in routes {
+        let body = (method != Method::GET).then_some(&bad_body);
+        for token in [None, Some("wrong"), Some("")] {
+            let (status, e) = s.call(method.clone(), template, path, token, body).await;
+            assert_eq!(
+                (status, e["error"].as_str()),
+                (StatusCode::UNAUTHORIZED, Some("unauthorized")),
+                "{method} {path}"
+            );
+        }
+        if method != Method::GET {
+            let (status, _) = s.call(method.clone(), template, path, None, Some(&big)).await;
+            assert_eq!(status, StatusCode::UNAUTHORIZED, "{method} {path}: too large but unauthenticated");
+        }
+    }
+    // Each plane's token is refused on the others.
+    let (status, _) = s
+        .call(Method::POST, "/v1/engine/release", "/v1/engine/release", Some(ADMIN_TOKEN), Some(&bad_body))
+        .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    let (status, _) =
+        s.call(Method::GET, "/v1/admin/rights", "/v1/admin/rights", Some(WORKER_TOKEN), None).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    // An alias never names another path: an encoded `../worker.token` is refused before any file is read.
+    let t = "/v1/external/{alias}/inputs";
+    let input = json!({"input": b64(b"x")});
+    for path in
+        ["/v1/external/..%2Fworker.token/inputs", "/v1/external/.hidden/inputs", "/v1/external/X0/inputs"]
+    {
+        let (status, e) = s.call(Method::POST, t, path, Some(WORKER_TOKEN), Some(&input)).await;
+        assert_eq!((status, e["error"].as_str()), (StatusCode::BAD_REQUEST, Some("malformed")), "{path}");
+    }
+    // An empty alias token file grants nothing, not even to an empty token.
+    s.alias_token("x0", "");
+    for token in [Some(""), Some("x")] {
+        let (status, _) = s.call(Method::POST, t, "/v1/external/x0/inputs", token, Some(&input)).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+    }
+    // The scheme is case-insensitive.
+    s.alias_token("x0", "x0-secret");
+    let request = axum::http::Request::builder()
+        .method(Method::POST)
+        .uri("/v1/external/x0/inputs")
+        .header("authorization", "bearer x0-secret")
+        .header("content-type", "application/json")
+        .body(axum::body::Body::from(input.to_string()))
+        .unwrap();
+    let response =
+        tower::ServiceExt::oneshot(entelia_server::http::router(std::sync::Arc::clone(&s.app)), request)
+            .await
+            .unwrap();
+    assert_eq!(response.status(), StatusCode::ACCEPTED);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn every_bound_is_enforced() {
+    let s = Server::start(&ring(2, 1), |_| {});
+    s.alias_token("x0", "x0-secret");
+    let (_, a) = s.acquire("w", Some("gen:0"), Some(60_000)).await;
+    let r = json!({"executor": "gen:0", "right": a["right"]});
+    let base = json!({"executor": "gen:0", "worker": "w", "right": a["right"]});
+    let with = |extra: Value| {
+        let mut b = base.clone();
+        b.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+        b
+    };
+    for (op, body) in [
+        ("heartbeat", json!({"worker": "w", "lease_ms": 999, "rights": [r]})),
+        ("heartbeat", json!({"worker": "w", "lease_ms": 600_001, "rights": [r]})),
+        ("outputs", with(json!({"key": "", "output": "AA=="}))),
+        ("outputs", with(json!({"key": "k".repeat(257), "output": "AA=="}))),
+        ("release", with(json!({"retry_after_ms": 86_400_001u64}))),
+    ] {
+        let (status, e) = s.engine_post(op, &body).await;
+        assert_eq!(
+            (status, e["error"].as_str()),
+            (StatusCode::BAD_REQUEST, Some("malformed")),
+            "{op} {body}"
+        );
+    }
+    let t = "/v1/external/{alias}/outputs";
+    for q in ["limit=0", "limit=1001"] {
+        let path = format!("/v1/external/x0/outputs?{q}");
+        let (status, _) = s.call(Method::GET, t, &path, Some("x0-secret"), None).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{q}");
+    }
+    // The limits themselves are accepted.
+    let (status, _) =
+        s.engine_post("outputs", &with(json!({"key": "k".repeat(256), "output": "AA=="}))).await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, _) =
+        s.call(Method::GET, t, "/v1/external/x0/outputs?limit=1000", Some("x0-secret"), None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        s.engine_post("release", &with(json!({"retry_after_ms": 86_400_000u64}))).await.0,
+        StatusCode::NO_CONTENT
+    );
+}

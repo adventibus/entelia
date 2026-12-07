@@ -192,6 +192,7 @@ dependencies = [
  "entelia-store-sqlite",
  "entelia-test-oracle",
  "getrandom 0.3.4",
+ "http-body-util",
  "jsonschema",
  "serde",
  "serde_json",

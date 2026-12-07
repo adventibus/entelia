@@ -79,6 +79,7 @@ pub fn build(config: Config) -> Result<Arc<App>, String> {
         admin_token,
         stopped: AtomicBool::new(false),
         stopping: Notify::new(),
+        draining: AtomicBool::new(false),
     }))
 }
 
@@ -110,7 +111,9 @@ pub async fn reaper(app: Arc<App>) {
     }
 }
 
-/// Serves on `listener` until ctrl-c, SIGTERM or a corrupt store.
+/// Serves on `listener` until ctrl-c, SIGTERM or a corrupt store. Waiting acquires end at once
+/// (`204`); requests in progress finish. After a corrupt store it returns an error, so the process
+/// exits with a failure status.
 pub async fn serve(app: Arc<App>, listener: tokio::net::TcpListener) -> std::io::Result<()> {
     let reaper = tokio::spawn(reaper(Arc::clone(&app)));
     let stopping = Arc::clone(&app);
@@ -119,10 +122,17 @@ pub async fn serve(app: Arc<App>, listener: tokio::net::TcpListener) -> std::io:
             _ = signal() => tracing::info!("shutting down"),
             _ = stopping.stopping.notified() => tracing::error!("stopping: the store reported corruption"),
         }
+        stopping.drain();
     };
     let result = axum::serve(listener, router(Arc::clone(&app))).with_graceful_shutdown(shutdown).await;
     reaper.abort();
-    result
+    result?;
+    if app.stopped.load(std::sync::atomic::Ordering::SeqCst) {
+        return Err(std::io::Error::other(
+            "stopped: the store reported corruption or failed a check; run `entelia-server verify`",
+        ));
+    }
+    Ok(())
 }
 
 async fn signal() {

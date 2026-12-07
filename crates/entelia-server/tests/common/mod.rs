@@ -209,7 +209,12 @@ type Validators = Mutex<HashMap<String, Arc<jsonschema::Validator>>>;
 pub fn conforms(method: &Method, template: &str, status: StatusCode, body: &Value) {
     let operation = &spec()["paths"][template][method.as_str().to_lowercase()];
     assert!(operation.is_object(), "{method} {template} is not in the API document");
-    let documented = &operation["responses"][status.as_str()];
+    // The document's description: any request may be answered 401, 413 or 503 (as an error).
+    let anywhere = json!({"$ref": "#/components/responses/Error"});
+    let documented = match &operation["responses"][status.as_str()] {
+        Value::Null if matches!(status.as_u16(), 401 | 413 | 503) => &anywhere,
+        documented => documented,
+    };
     assert!(documented.is_object(), "{method} {template}: status {status} is not documented ({body})");
     let response = resolve(documented);
     let Some(schema) = response.pointer("/content/application~1json/schema") else {
