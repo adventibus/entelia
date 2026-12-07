@@ -10,6 +10,7 @@ mod schema;
 mod tx;
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Condvar, Mutex, MutexGuard};
 
 use entelia_engine::store::{FaultKind, Store, StoreFault, TxError};
@@ -43,12 +44,15 @@ pub struct SqliteStore {
     /// `None` for an in-memory store, whose one connection serves reads too.
     readers: Option<Pool>,
     path: Option<PathBuf>,
+    /// A commit returned `Indeterminate` and its outcome is not yet decided. Until it is, no read
+    /// or write transaction runs (store.md §3, guarantee 2; store-sqlite.md §3).
+    undecided: AtomicBool,
 }
 
 struct Writer {
     conn: Connection,
-    /// After an indeterminate commit the connection is reopened before the next write, so that
-    /// opening (WAL recovery) decides the outcome first (store-sqlite.md §3).
+    /// The connection is reopened before its next use: after an I/O error at `COMMIT`, or when a
+    /// `ROLLBACK` left it inside a transaction.
     reopen: bool,
 }
 
@@ -58,14 +62,34 @@ struct Pool {
 }
 
 impl SqliteStore {
-    /// Creates a new store file with the schema. Fails if the file exists.
+    /// Creates a new store file with the schema. Fails if the file exists. The schema is written
+    /// to a temporary file beside it, which is then linked into place, so a failure leaves no
+    /// partial store and two concurrent creates cannot both succeed.
     pub fn create(path: &Path) -> Result<Self, OpenError> {
         if path.exists() {
             return Err(OpenError(format!("{} exists", path.display())));
         }
-        let conn = schema::connect(path, OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_CREATE)?;
-        schema::create(&conn)?;
-        drop(conn);
+        let mut temporary = path.as_os_str().to_owned();
+        temporary.push(format!(".creating-{}", std::process::id()));
+        let temporary = PathBuf::from(temporary);
+        let created = (|| {
+            let conn = schema::connect(
+                &temporary,
+                OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_CREATE,
+            )?;
+            schema::create(&conn)?;
+            // Closing the last connection checkpoints the WAL into the file and removes it.
+            conn.close().map_err(|(_, error)| OpenError::from(error))?;
+            // A hard link fails if `path` exists: no store is ever replaced.
+            std::fs::hard_link(&temporary, path)
+                .map_err(|error| OpenError(format!("{}: {error}", path.display())))
+        })();
+        for leftover in ["", "-wal", "-shm"] {
+            let mut name = temporary.as_os_str().to_owned();
+            name.push(leftover);
+            let _ = std::fs::remove_file(PathBuf::from(name));
+        }
+        created?;
         Self::open(path)
     }
 
@@ -80,6 +104,7 @@ impl SqliteStore {
             writer: Mutex::new(Writer { conn, reopen: false }),
             readers: Some(Pool { idle: Mutex::new(readers), available: Condvar::new() }),
             path: Some(path.to_path_buf()),
+            undecided: AtomicBool::new(false),
         })
     }
 
@@ -88,7 +113,12 @@ impl SqliteStore {
         let conn = Connection::open_in_memory()?;
         schema::configure(&conn)?;
         schema::create(&conn)?;
-        Ok(Self { writer: Mutex::new(Writer { conn, reopen: false }), readers: None, path: None })
+        Ok(Self {
+            writer: Mutex::new(Writer { conn, reopen: false }),
+            readers: None,
+            path: None,
+            undecided: AtomicBool::new(false),
+        })
     }
 
     /// The database file, or `None` in memory.
@@ -100,6 +130,47 @@ impl SqliteStore {
         self.writer.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
+    /// The writer, reopened if it must be, with any undecided commit decided.
+    fn ready_writer(&self) -> Result<MutexGuard<'_, Writer>, String> {
+        let mut writer = self.writer();
+        if writer.reopen {
+            let Some(path) = &self.path else {
+                return Err("the in-memory store's connection failed".into());
+            };
+            let conn = schema::connect(path, OpenFlags::SQLITE_OPEN_READ_WRITE).map_err(|e| e.0)?;
+            *writer = Writer { conn, reopen: false };
+        }
+        if self.undecided.load(Ordering::SeqCst) {
+            self.decide(&mut writer)?;
+        }
+        Ok(writer)
+    }
+
+    /// Decides an indeterminate commit as absent, durably: a committed write transaction that
+    /// changes nothing logical, only the header's `application_id`, which counts these decisions.
+    /// Its WAL frames are written where the undecided commit's frames began (the WAL index never
+    /// counted them) and differ from them (page 1 carries the new count), so recovery after a
+    /// crash ends at this transaction and never reaches the undecided one. Until it commits, every
+    /// transaction is refused `Unavailable`.
+    fn decide(&self, writer: &mut Writer) -> Result<(), String> {
+        let fence = |conn: &Connection| -> rusqlite::Result<()> {
+            conn.execute_batch("BEGIN IMMEDIATE")?;
+            let count: i64 = conn.query_row("PRAGMA application_id", [], |row| row.get(0))?;
+            conn.execute_batch(&format!("PRAGMA application_id = {}; COMMIT;", (count + 1) % (1 << 31)))
+        };
+        match fence(&writer.conn) {
+            Ok(()) => {
+                self.undecided.store(false, Ordering::SeqCst);
+                Ok(())
+            }
+            Err(error) => {
+                rollback(&writer.conn);
+                writer.reopen = true;
+                Err(format!("an earlier commit is still undecided: {error}"))
+            }
+        }
+    }
+
     /// Runs `f` in one transaction on `conn`: `BEGIN …`, `f`, then `COMMIT` or `ROLLBACK`.
     fn run<'c, T, E: From<StoreFault>>(
         conn: &'c Connection,
@@ -107,7 +178,7 @@ impl SqliteStore {
         f: impl FnOnce(&mut SqliteTx<'c>) -> Result<T, E>,
     ) -> (Result<T, TxError<E>>, bool) {
         if let Err(error) = conn.execute_batch(begin) {
-            return (Err(TxError::Unavailable(error.to_string())), false);
+            return (Err(from_fault(tx::sql(error))), !conn.is_autocommit());
         }
         // Rolls back if `f` panics, so the connection never stays inside a transaction.
         let guard = RollbackOnUnwind(conn);
@@ -115,30 +186,26 @@ impl SqliteStore {
         let result = f(&mut tx);
         std::mem::forget(guard);
         if let Some(fault) = tx.fault() {
-            rollback(conn);
-            return (Err(from_fault(fault)), false);
+            return (Err(from_fault(fault)), !rollback(conn));
         }
         let value = match result {
             Ok(value) => value,
-            Err(error) => {
-                rollback(conn);
-                return (Err(TxError::Aborted(error)), false);
-            }
+            Err(error) => return (Err(TxError::Aborted(error)), !rollback(conn)),
         };
         match conn.execute_batch("COMMIT") {
             Ok(()) => (Ok(value), false),
             Err(error) => {
                 let message = error.to_string();
                 let code = error.sqlite_error_code();
-                rollback(conn);
+                let clean = rollback(conn);
                 match code {
                     // Not committed: the transaction is still open and is rolled back.
                     Some(ErrorCode::DatabaseBusy | ErrorCode::DatabaseLocked) => {
-                        (Err(TxError::Unavailable(message)), false)
+                        (Err(TxError::Unavailable(message)), !clean)
                     }
                     // A deferred constraint failed: an Engine defect, never retried.
                     Some(ErrorCode::ConstraintViolation) => {
-                        (Err(TxError::Corrupt(format!("constraint at commit: {message}"))), false)
+                        (Err(TxError::Corrupt(format!("constraint at commit: {message}"))), !clean)
                     }
                     // An I/O error during COMMIT: present or absent, unknown which.
                     _ => (Err(TxError::Indeterminate(message)), true),
@@ -156,9 +223,37 @@ impl Drop for RollbackOnUnwind<'_> {
     }
 }
 
-fn rollback(conn: &Connection) {
+/// Ends an open transaction; returns whether the connection is outside a transaction afterwards.
+fn rollback(conn: &Connection) -> bool {
     if !conn.is_autocommit() {
         let _ = conn.execute_batch("ROLLBACK");
+    }
+    conn.is_autocommit()
+}
+
+/// A connection borrowed from the read pool; returned on drop, even when `f` panics.
+struct Borrowed<'p> {
+    pool: &'p Pool,
+    conn: Option<Connection>,
+    path: &'p Path,
+}
+
+impl Drop for Borrowed<'_> {
+    fn drop(&mut self) {
+        let Some(mut conn) = self.conn.take() else { return };
+        if !rollback(&conn) {
+            // Never return a connection inside a transaction; replace it if possible.
+            match schema::connect(self.path, OpenFlags::SQLITE_OPEN_READ_ONLY) {
+                Ok(fresh) => conn = fresh,
+                Err(_) => {
+                    // The pool shrinks by one; readers still have the others or the writer's order.
+                    self.pool.available.notify_one();
+                    return;
+                }
+            }
+        }
+        self.pool.idle.lock().unwrap_or_else(|p| p.into_inner()).push(conn);
+        self.pool.available.notify_one();
     }
 }
 
@@ -177,10 +272,16 @@ impl Store for SqliteStore {
         &self,
         mut f: impl FnMut(&Self::Read<'_>) -> Result<T, E>,
     ) -> Result<T, TxError<E>> {
-        let Some(pool) = &self.readers else {
-            let writer = self.writer();
-            return Self::run(&writer.conn, "BEGIN", |tx| f(tx)).0;
+        let (Some(pool), Some(path)) = (&self.readers, &self.path) else {
+            let mut writer = self.ready_writer().map_err(TxError::Unavailable)?;
+            let (result, reopen) = Self::run(&writer.conn, "BEGIN", |tx| f(tx));
+            writer.reopen |= reopen;
+            return result;
         };
+        // A read never starts while a commit is undecided: deciding takes the writer.
+        if self.undecided.load(Ordering::SeqCst) {
+            drop(self.ready_writer().map_err(TxError::Unavailable)?);
+        }
         let conn = {
             let mut idle = pool.idle.lock().unwrap_or_else(|p| p.into_inner());
             loop {
@@ -190,29 +291,84 @@ impl Store for SqliteStore {
                 idle = pool.available.wait(idle).unwrap_or_else(|p| p.into_inner());
             }
         };
-        let result = Self::run(&conn, "BEGIN", |tx| f(tx)).0;
-        pool.idle.lock().unwrap_or_else(|p| p.into_inner()).push(conn);
-        pool.available.notify_one();
-        result
+        let borrowed = Borrowed { pool, conn: Some(conn), path };
+        let conn = borrowed.conn.as_ref().expect("borrowed connection");
+        Self::run(conn, "BEGIN", |tx| f(tx)).0
     }
 
     fn write<T, E: From<StoreFault>>(
         &self,
         mut f: impl FnMut(&mut Self::Write<'_>) -> Result<T, E>,
     ) -> Result<T, TxError<E>> {
-        let mut writer = self.writer();
-        if writer.reopen {
-            let Some(path) = &self.path else {
-                return Err(TxError::Corrupt("in-memory store after an indeterminate commit".into()));
-            };
-            match schema::connect(path, OpenFlags::SQLITE_OPEN_READ_WRITE) {
-                Ok(conn) => *writer = Writer { conn, reopen: false },
-                Err(error) => return Err(TxError::Unavailable(error.to_string())),
-            }
-        }
+        let mut writer = self.ready_writer().map_err(TxError::Unavailable)?;
         // SQLite needs no retry: `f` runs exactly once (store.md §3, guarantee 4).
         let (result, reopen) = Self::run(&writer.conn, "BEGIN IMMEDIATE", |tx| f(tx));
-        writer.reopen = reopen;
+        writer.reopen |= reopen;
+        if matches!(result, Err(TxError::Indeterminate(_))) {
+            // Set before `write` returns and the writer is released: no later transaction runs
+            // until the outcome is decided.
+            self.undecided.store(true, Ordering::SeqCst);
+        }
         result
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use entelia_engine::store::{Meta, ReadTx, WriteTx};
+
+    fn decisions(store: &SqliteStore) -> i64 {
+        let raw = Connection::open(store.path().unwrap()).unwrap();
+        raw.query_row("PRAGMA application_id", [], |row| row.get(0)).unwrap()
+    }
+
+    fn meta(generation: u64) -> Meta {
+        Meta { format: 1, generation, journal_length: 0, next_right: 0, next_seq: 0, m0: vec![] }
+    }
+
+    /// After an `Indeterminate` commit (simulated: the flag `write` sets), the next transaction,
+    /// a read included, first commits the deciding transaction; nothing logical changes.
+    #[test]
+    fn an_undecided_commit_is_decided_before_any_later_transaction() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SqliteStore::create(&dir.path().join("state.db")).unwrap();
+        store.write(|tx| tx.put_meta(&meta(3))).unwrap();
+        assert_eq!(decisions(&store), 0);
+
+        store.undecided.store(true, Ordering::SeqCst);
+        let read = store.read(|tx| Ok::<_, StoreFault>(tx.meta()?.map(|m| m.generation)));
+        assert_eq!(read, Ok(Some(3)));
+        assert!(!store.undecided.load(Ordering::SeqCst));
+        assert_eq!(decisions(&store), 1, "the read waited for a durable decision");
+
+        store.undecided.store(true, Ordering::SeqCst);
+        store.write(|tx| tx.put_meta(&meta(4))).unwrap();
+        assert_eq!(decisions(&store), 2);
+        assert_eq!(store.read(|tx| Ok::<_, StoreFault>(tx.meta()?.map(|m| m.generation))), Ok(Some(4)));
+        assert_eq!(decisions(&store), 2, "decided once");
+    }
+
+    /// If the decision cannot commit, transactions are refused `Unavailable` and nothing runs.
+    #[test]
+    fn transactions_are_refused_while_the_decision_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SqliteStore::create(&dir.path().join("state.db")).unwrap();
+        store.undecided.store(true, Ordering::SeqCst);
+        // Another connection holds the write lock past the busy timeout's reach: shorten it.
+        store.writer().conn.busy_timeout(std::time::Duration::from_millis(10)).unwrap();
+        let blocker = Connection::open(store.path().unwrap()).unwrap();
+        blocker.execute_batch("BEGIN IMMEDIATE").unwrap();
+        let mut ran = false;
+        let result = store.read(|_| {
+            ran = true;
+            Ok::<_, StoreFault>(())
+        });
+        assert!(matches!(result, Err(TxError::Unavailable(_))), "{result:?}");
+        assert!(!ran);
+        blocker.execute_batch("ROLLBACK").unwrap();
+        // The writer was marked for reopening; the reopened one decides.
+        assert_eq!(store.read(|_| Ok::<_, StoreFault>(1)), Ok(1));
+        assert_eq!(decisions(&store), 1);
     }
 }

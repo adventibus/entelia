@@ -41,6 +41,28 @@ impl From<StoreFault> for TestError {
 
 type Outcome<T> = Result<T, TxError<TestError>>;
 
+/// Sets its flag when dropped, so a thread that panics still releases the threads waiting on it.
+struct SetOnDrop<'a>(&'a AtomicBool);
+
+impl Drop for SetOnDrop<'_> {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::SeqCst);
+    }
+}
+
+/// Counts up when dropped (see [`SetOnDrop`]).
+struct CountOnDrop<'a>(&'a AtomicU64);
+
+impl Drop for CountOnDrop<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+fn is_corrupt<T: std::fmt::Debug>(outcome: &Outcome<T>) -> bool {
+    matches!(outcome, Err(TxError::Corrupt(_)))
+}
+
 fn write<S: Store, T>(store: &S, mut f: impl FnMut(&mut S::Write<'_>) -> Result<T, StoreFault>) -> T {
     store.write(|tx| f(tx).map_err(TestError::from)).expect("write transaction commits")
 }
@@ -365,7 +387,8 @@ pub fn sc03_atomicity_on_abort<H: Harness>(h: &H) {
 
 /// SC-4: a failed operation poisons the transaction: whatever `f` returns, the store reports the
 /// fault and is as before. The failure is a real one, a duplicate receipt (`store.md` §2.2),
-/// at every position.
+/// at every position; a contract violation is `Corrupt` (§3). `Unavailable` faults need fault
+/// injection inside the backend and are its own tests (`store-sqlite.md` SQ-2).
 pub fn sc04_atomicity_on_failure<H: Harness>(h: &H) {
     let store = h.fresh();
     populate(&store);
@@ -382,16 +405,14 @@ pub fn sc04_atomicity_on_failure<H: Harness>(h: &H) {
             let _ = tx.put_meta(&meta(77));
             Ok(())
         });
-        assert!(
-            matches!(outcome, Err(TxError::Unavailable(_) | TxError::Corrupt(_))),
-            "k = {k}: {outcome:?}"
-        );
+        assert!(is_corrupt(&outcome), "k = {k}: {outcome:?}");
         assert_eq!(snapshot(&store), before, "nothing written after a failure at k = {k}");
     }
 }
 
 /// SC-5: committed transactions survive reopen; one whose `f` never finished (it panicked) is
-/// absent, and the store still works.
+/// absent, and the store still works. A process killed while `f` runs is the backend's own test
+/// (`store-sqlite.md` SQ-1).
 pub fn sc05_durability_across_reopen<H: Harness>(h: &H) {
     let store = h.fresh();
     populate(&store);
@@ -428,9 +449,11 @@ pub fn sc06_serializability<H: Harness>(h: &H) {
         tx.put_executor(&executor(g(1), None))
     });
     let done = AtomicBool::new(false);
+    let finished = AtomicU64::new(0);
     std::thread::scope(|scope| {
         for _ in 0..T {
             scope.spawn(|| {
+                let _finished = CountOnDrop(&finished);
                 for _ in 0..N {
                     write(&store, |tx| {
                         let mut m = tx.meta()?.expect("meta");
@@ -447,7 +470,7 @@ pub fn sc06_serializability<H: Harness>(h: &H) {
             });
         }
         scope.spawn(|| {
-            while !done.load(Ordering::Relaxed) {
+            while !done.load(Ordering::SeqCst) {
                 read(&store, |tx| {
                     let m = tx.meta()?.expect("meta");
                     let a = tx.executor(&g(0))?.expect("row a").last_acquired.unwrap_or(0);
@@ -457,12 +480,12 @@ pub fn sc06_serializability<H: Harness>(h: &H) {
                 });
             }
         });
-        // The reader stops once every writer is done: scoped writer handles are joined first.
-        std::thread::yield_now();
-        while read(&store, |tx| Ok(tx.meta()?.expect("meta").next_seq)) < 3 + T * N {
+        // The reader stops once every writer has ended, normally or by a panic, which the
+        // scope then reports.
+        let _done = SetOnDrop(&done);
+        while finished.load(Ordering::SeqCst) < T {
             std::thread::yield_now();
         }
-        done.store(true, Ordering::Relaxed);
     });
     let m = read(&store, |tx| tx.meta()).expect("meta");
     assert_eq!(m.next_seq, 3 + T * N);
@@ -481,15 +504,15 @@ pub fn sc07_snapshot_reads<H: Harness>(h: &H) {
     let stop = AtomicBool::new(false);
     std::thread::scope(|scope| {
         scope.spawn(|| {
+            let _stop = SetOnDrop(&stop);
             for i in 1..=200u64 {
                 write(&store, |tx| {
                     tx.put_executor(&ExecutorRow { last_acquired: Some(i), ..executor(g(0), None) })?;
                     tx.put_executor(&ExecutorRow { last_acquired: Some(i), ..executor(g(1), None) })
                 });
             }
-            stop.store(true, Ordering::Relaxed);
         });
-        while !stop.load(Ordering::Relaxed) {
+        while !stop.load(Ordering::SeqCst) {
             read(&store, |tx| {
                 let a = tx.executor(&g(0))?.expect("a").last_acquired;
                 std::thread::yield_now();
@@ -608,7 +631,7 @@ pub fn sc09_journal<H: Harness>(h: &H) {
         Ok(())
     });
     write(&store, |tx| tx.truncate_records(1));
-    assert!(store.write(|tx| Ok::<_, TestError>(tx.append_record(&record(3))?)).is_err());
+    assert!(is_corrupt(&store.write(|tx| Ok::<_, TestError>(tx.append_record(&record(3))?))));
     write(&store, |tx| tx.append_record(&RecordRow { generation: 2, ..record(2) }));
     assert_eq!(
         read(&store, |tx| tx.records(0, 9)).iter().map(|r| (r.index, r.generation)).collect::<Vec<_>>(),
@@ -682,6 +705,20 @@ pub fn sc11_offer_candidates<H: Harness>(h: &H) {
     assert_eq!(offers(150, 100), vec![g(4), g(5), g(1), g(10), at(0, 1, 1)]);
     write(&store, |tx| tx.delete_all_rights());
     assert_eq!(offers(150, 100), vec![g(4), g(7), g(2), g(5), g(1), g(10), at(0, 1, 1)]);
+    // An executor that holds a right stays hidden from offers when its row is rewritten, and when
+    // it is deleted and written again in one transaction.
+    write(&store, |tx| {
+        tx.put_right(&right(g(4), 4, "w", None))?;
+        tx.put_executor(&ExecutorRow { data: bytes(1, 2), ..executor(g(4), Some(0)) })
+    });
+    assert_eq!(offers(150, 100), vec![g(7), g(2), g(5), g(1), g(10), at(0, 1, 1)]);
+    write(&store, |tx| {
+        tx.delete_executor(&g(4))?;
+        tx.put_executor(&executor(g(4), Some(0)))
+    });
+    assert_eq!(offers(150, 100), vec![g(7), g(2), g(5), g(1), g(10), at(0, 1, 1)]);
+    write(&store, |tx| tx.delete_right(&g(4)));
+    assert_eq!(offers(150, 100), vec![g(4), g(7), g(2), g(5), g(1), g(10), at(0, 1, 1)]);
     let executable = read(&store, |tx| tx.executable_executors());
     let mut sorted = executable.clone();
     sorted.sort();
@@ -727,6 +764,16 @@ pub fn sc12_lookups<H: Harness>(h: &H) {
         assert!(expired(9)?.is_empty());
         assert_eq!(expired(10)?, BTreeSet::from([(g(0), 4)]));
         assert_eq!(expired(u64::MAX >> 1)?, BTreeSet::from([(g(0), 4), (g(1), 5)]));
+        // Arguments no stored value can have (2^63 or more) find nothing or bound nothing;
+        // they are never a failure.
+        assert_eq!(expired(u64::MAX)?, BTreeSet::from([(g(0), 4), (g(1), 5)]));
+        assert_eq!(tx.right_by_x(1 << 63)?, None);
+        assert_eq!(tx.receipt(1, u64::MAX)?, None);
+        assert_eq!(tx.receipt(u64::MAX, 0)?, None);
+        assert_eq!(tx.input(u64::MAX)?, None);
+        assert!(tx.records(u64::MAX, u64::MAX)?.is_empty());
+        assert!(tx.outputs(&g(0), u64::MAX, 10)?.is_empty());
+        assert_eq!(tx.offer_candidates(u64::MAX, 10)?.len(), tx.offer_candidates(1 << 40, 10)?.len());
         Ok(())
     });
 }
@@ -739,7 +786,7 @@ pub fn sc13_uniqueness<H: Harness>(h: &H) {
     let before = snapshot(&store);
     let fails = |f: &dyn Fn(&mut dyn WriteTx) -> Result<(), StoreFault>| {
         let outcome: Outcome<()> = store.write(|tx| Ok(f(tx)?));
-        assert!(outcome.is_err(), "{outcome:?}");
+        assert!(is_corrupt(&outcome), "{outcome:?}");
         assert_eq!(snapshot(&store), before);
     };
     fails(&|tx| tx.put_receipt(&Receipt { x: 1, n: 0, index: 3, generation: 0 }));

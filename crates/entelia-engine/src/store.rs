@@ -142,7 +142,7 @@ pub struct StoreFault {
 pub enum FaultKind {
     /// The transaction did not and will not commit.
     Unavailable,
-    /// The stored content violates the format.
+    /// The stored content violates the format, or the caller broke the contract (`store.md` §3).
     Corrupt,
 }
 
@@ -165,7 +165,7 @@ pub enum TxError<E> {
     Unavailable(String),
     /// The commit may or may not have happened; either all of it or none of it is present.
     Indeterminate(String),
-    /// The stored content violates the format; the Engine stops.
+    /// The stored content violates the format, or the caller broke the contract; the Engine stops.
     Corrupt(String),
 }
 
@@ -232,6 +232,7 @@ pub trait WriteTx: ReadTx {
         executors: &[ExecutorRow],
         channels: &[ChannelRow],
     ) -> Result<(), StoreFault>;
+    /// Upsert by alias; fails if another alias already names the executor.
     fn put_exposure(&mut self, exposure: &Exposure) -> Result<(), StoreFault>;
     fn delete_exposure(&mut self, alias: &str) -> Result<(), StoreFault>;
     /// Inserts with a new id, greater than every id before, never reused; returns it.

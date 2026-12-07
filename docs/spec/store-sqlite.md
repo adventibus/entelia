@@ -26,6 +26,9 @@ Applied on every connection:
 | `trusted_schema` | `OFF` | no functions from the schema |
 
 `PRAGMA user_version` holds the schema version (`1`); the store refuses to open another value.
+`PRAGMA application_id` counts decided indeterminate commits (§3) and has no other meaning.
+`create` writes the schema to a temporary file beside the store and links it into place, so a
+failed or concurrent create leaves no partial store.
 Migrations, when there are any, run in one transaction at `init` or by an explicit command, never
 implicitly at `open`.
 
@@ -39,10 +42,20 @@ implicitly at `open`.
   includes every write that returned before the read started (one process, one database file).
 - **Errors.** `SQLITE_BUSY` after the timeout and I/O errors before `COMMIT` → `Unavailable`
   (rolled back). An I/O error *during* `COMMIT` → `Indeterminate`; the backend never re-runs `f`
-  after it, and closes and reopens the writer connection before the next write transaction, so
-  that the open (WAL recovery) decides the outcome before anything else is ordered (contract §3,
-  guarantee 2). `SQLITE_CORRUPT`,
-  `SQLITE_NOTADB`, or a value that does not decode as stored → `Corrupt`.
+  after it. `SQLITE_CORRUPT`, `SQLITE_NOTADB`, a constraint violation (the caller broke the
+  contract), or a value that does not decode as stored → `Corrupt`.
+- **Deciding an indeterminate commit** (contract §3, guarantee 2). The commit's WAL frames may be
+  written without the shared WAL index counting them; readers would not see them, but recovery
+  after a crash might. Reopening the writer alone does not decide this: the readers keep the
+  database open, so no recovery runs. Instead the store is marked *undecided* before `write`
+  returns, and **no read or write transaction starts until a deciding transaction has
+  committed**: the writer (reopened) commits a transaction that changes only the header's
+  `application_id`, a count of these decisions. Its frames are written where the undecided
+  commit's frames began and differ from them, so the WAL's checksum chain, and with it any later
+  recovery, ends at the deciding transaction: the indeterminate commit is durably absent. Until the
+  deciding transaction commits, transactions return `Unavailable`.
+- A connection that a `ROLLBACK` leaves inside a transaction is replaced (the writer reopened, a
+  reader reconnected); a reader is returned to the pool even when `f` panics.
 - The single writer is this backend's way to satisfy the contract. The Engine does not know it and
   must not depend on it ([`engine.md`](engine.md) §10).
 
@@ -187,7 +200,7 @@ Besides the conformance suite (contract §4):
 | ID | Test |
 |---|---|
 | SQ-1 | Kill the process (`SIGKILL`) at random points of a stream of transitions, reopen, run `verify`: every transition acknowledged before the kill is present, and nothing partial is |
-| SQ-2 | Fault injection with a SQLite VFS wrapper that fails a chosen `write`, `sync` or `truncate` call: the transaction is rolled back or `Indeterminate`, and after reopen the store is a committed state |
+| SQ-2 | Fault injection with a SQLite VFS wrapper that fails a chosen `write`, `sync` or `truncate` call: the transaction is rolled back or `Indeterminate`; after an `Indeterminate`, the next transaction (a read included) sees the commit absent, and so does a reopen after a simulated crash; after reopen the store is a committed state |
 | SQ-3 | Opening a database with another `user_version` or `format` fails without changing it |
 | SQ-4 | Concurrent readers during writes see only committed snapshots (WAL) |
 | SQ-5 | Backup taken under load restores to a store that passes `verify` |

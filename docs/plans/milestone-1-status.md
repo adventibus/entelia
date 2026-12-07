@@ -59,7 +59,17 @@ Phases 5–8 (durable runtime, server and API, SDK, system verification) follow 
   and, from increment 5, over a Store transaction.
 - **Store failure semantics** (increment 4): `store.md` §3 shows the Rust contract — the caller's
   error type `E: From<StoreFault>` in place of the sketch's undefined `Abort`; a failed operation
-  poisons the transaction; a contract violation by the caller is `Corrupt`. Meaning unchanged.
+  poisons the transaction. **Change in meaning** (review of PR #5): `Corrupt` now also covers a
+  caller that broke the contract (it was only "stored content violates the format"), and
+  `put_exposure` fails on a second alias for one executor (it was a plain upsert); the Engine
+  checks `alias_in_use` before writing. Lookups by values of `2^63` or more find nothing instead
+  of failing.
+- **Indeterminate commits on SQLite** (review of PR #5): reopening the writer did not decide an
+  indeterminate commit (the readers keep the WAL index alive), and reads were not held back. The
+  store is now marked undecided, and no transaction starts until a deciding no-op commit (a count
+  in `application_id`) has overwritten the orphaned WAL frames (`store-sqlite.md` §3). The
+  unit tests simulate the flag; the I/O fault itself is tested with SQ-2 (fault-injecting VFS,
+  Phase 5).
 - **SQLite key texts** (increment 4): order-preserving (`store-sqlite.md` §4); the spec's
   `gen:<k>` texts did not sort in the contract's order.
 - **Replay checks premises** (PR #3): `change::apply` checks each Foundation rule's premises for

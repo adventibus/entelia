@@ -40,7 +40,7 @@ impl<'c> SqliteTx<'c> {
 
 /// A SQLite error inside a transaction: corruption and constraint violations (the Engine broke a
 /// contract invariant) are `Corrupt`; anything else did not commit and is `Unavailable`.
-fn sql(error: rusqlite::Error) -> StoreFault {
+pub(crate) fn sql(error: rusqlite::Error) -> StoreFault {
     match error.sqlite_error_code() {
         Some(ErrorCode::DatabaseCorrupt | ErrorCode::NotADatabase) => StoreFault::corrupt(error.to_string()),
         Some(ErrorCode::ConstraintViolation) => {
@@ -58,6 +58,16 @@ fn sql(error: rusqlite::Error) -> StoreFault {
 /// Integers are stored as SQLite's signed 64-bit; contract integers are below `2^63` (store.rs).
 fn int(value: u64) -> Result<i64, StoreFault> {
     i64::try_from(value).map_err(|_| StoreFault::corrupt(format!("integer {value} is not below 2^63")))
+}
+
+/// A value to look up: one of `2^63` or more is stored nowhere, so the lookup finds nothing.
+fn lookup(value: u64) -> Option<i64> {
+    i64::try_from(value).ok()
+}
+
+/// A bound (a time, an upper index): one of `2^63` or more covers every stored value.
+fn bound(value: u64) -> i64 {
+    i64::try_from(value).unwrap_or(i64::MAX)
 }
 
 fn uint(value: i64) -> Result<u64, StoreFault> {
@@ -281,8 +291,9 @@ impl ReadTx for SqliteTx<'_> {
 
     fn right_by_x(&self, x: u64) -> Result<Option<RightRow>, StoreFault> {
         self.op(|c| {
+            let Some(x) = lookup(x) else { return Ok(None) };
             let query = format!(r#"SELECT {RIGHT} FROM "right" WHERE x = ?1"#);
-            one(c, &query, [int(x)?], raw_right, right_row)
+            one(c, &query, [x], raw_right, right_row)
         })
     }
 
@@ -298,7 +309,7 @@ impl ReadTx for SqliteTx<'_> {
             let query = r#"SELECT cre, x FROM "right" WHERE lease_expires IS NOT NULL AND lease_expires <= ?1
                            ORDER BY cre"#;
             let raw = |row: &Row<'_>| -> Raw<(String, i64)> { Ok((row.get(0)?, row.get(1)?)) };
-            all(c, query, [int(now)?], raw, |(cre, x)| Ok((keys::parse_cre(&cre)?, uint(x)?)))
+            all(c, query, [bound(now)], raw, |(cre, x)| Ok((keys::parse_cre(&cre)?, uint(x)?)))
         })
     }
 
@@ -309,8 +320,9 @@ impl ReadTx for SqliteTx<'_> {
             let raw = |row: &Row<'_>| -> Raw<RawRecord> {
                 Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?))
             };
-            // Bounds above 2^63 − 1 select up to the end.
-            let (from, to) = (int(from.min(i64::MAX as u64))?, int(to.min(i64::MAX as u64))?);
+            // No record has an index of 2^63 or more; an upper bound there selects up to the end.
+            let Some(from) = lookup(from) else { return Ok(Vec::new()) };
+            let to = bound(to);
             all(c, query, params![from, to], raw, |(index, generation, actor, steps, decl)| {
                 Ok(RecordRow {
                     index: uint(index)?,
@@ -327,7 +339,8 @@ impl ReadTx for SqliteTx<'_> {
         self.op(|c| {
             let query = "SELECT idx, generation FROM receipt WHERE x = ?1 AND n = ?2";
             let raw = |row: &Row<'_>| -> Raw<(i64, i64)> { Ok((row.get(0)?, row.get(1)?)) };
-            one(c, query, params![int(x)?, int(n)?], raw, |(index, generation)| {
+            let (Some(xi), Some(ni)) = (lookup(x), lookup(n)) else { return Ok(None) };
+            one(c, query, params![xi, ni], raw, |(index, generation)| {
                 Ok(Receipt { x, n, index: uint(index)?, generation: uint(generation)? })
             })
         })
@@ -337,7 +350,7 @@ impl ReadTx for SqliteTx<'_> {
         self.op(|c| {
             let query = "SELECT idx, state FROM checkpoint WHERE idx <= ?1 ORDER BY idx DESC LIMIT 1";
             let raw = |row: &Row<'_>| -> Raw<(i64, Vec<u8>)> { Ok((row.get(0)?, row.get(1)?)) };
-            let index = int(index.min(i64::MAX as u64))?;
+            let index = bound(index);
             one(c, query, [index], raw, |(index, state)| Ok(CheckpointRow { index: uint(index)?, state }))
         })
     }
@@ -356,7 +369,7 @@ impl ReadTx for SqliteTx<'_> {
                  WHERE not_before IS NOT NULL AND not_before <= ?1 AND executable = 1 AND has_right = 0"
             );
             let mut rows = all(c, &undelayed, [i64::from(limit)], raw_executor, executor_row)?;
-            rows.extend(all(c, &due, [int(now)?], raw_executor, executor_row)?);
+            rows.extend(all(c, &due, [bound(now)], raw_executor, executor_row)?);
             rows.sort_by(|a, b| (a.offer_key, a.cre).cmp(&(b.offer_key, b.cre)));
             rows.truncate(limit as usize);
             Ok(rows)
@@ -420,7 +433,8 @@ impl ReadTx for SqliteTx<'_> {
     fn input(&self, id: u64) -> Result<Option<InputRow>, StoreFault> {
         self.op(|c| {
             let query = format!("SELECT {INPUT} FROM input WHERE id = ?1");
-            one(c, &query, [int(id.min(i64::MAX as u64))?], raw_input, input_row)
+            let Some(id) = lookup(id) else { return Ok(None) };
+            one(c, &query, [id], raw_input, input_row)
         })
     }
 
@@ -438,7 +452,7 @@ impl ReadTx for SqliteTx<'_> {
             let raw = |row: &Row<'_>| -> Raw<(i64, String, String, Vec<u8>, i64)> {
                 Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?))
             };
-            let after = int(after_seq.min(i64::MAX as u64))?;
+            let after = bound(after_seq);
             all(
                 c,
                 query,
@@ -549,7 +563,7 @@ impl WriteTx for SqliteTx<'_> {
         self.op(|c| {
             let query = "UPDATE executor INDEXED BY executor_delay SET not_before = NULL
                          WHERE not_before IS NOT NULL AND not_before <= ?1";
-            execute(c, query, [int(now)?]).map(drop)
+            execute(c, query, [bound(now)]).map(drop)
         })
     }
 
@@ -617,7 +631,7 @@ impl WriteTx for SqliteTx<'_> {
     }
 
     fn truncate_records(&mut self, i: u64) -> Result<(), StoreFault> {
-        self.op(|c| execute(c, "DELETE FROM record WHERE idx > ?1", [int(i.min(i64::MAX as u64))?]).map(drop))
+        self.op(|c| execute(c, "DELETE FROM record WHERE idx > ?1", [bound(i)]).map(drop))
     }
 
     fn put_receipt(&mut self, r: &Receipt) -> Result<(), StoreFault> {
@@ -636,9 +650,7 @@ impl WriteTx for SqliteTx<'_> {
     }
 
     fn delete_checkpoints_after(&mut self, i: u64) -> Result<(), StoreFault> {
-        self.op(|c| {
-            execute(c, "DELETE FROM checkpoint WHERE idx > ?1", [int(i.min(i64::MAX as u64))?]).map(drop)
-        })
+        self.op(|c| execute(c, "DELETE FROM checkpoint WHERE idx > ?1", [bound(i)]).map(drop))
     }
 
     fn replace_resources(
@@ -650,6 +662,17 @@ impl WriteTx for SqliteTx<'_> {
             execute(c, "DELETE FROM channel", [])?;
             execute(c, "DELETE FROM executor", [])?;
             for e in executors {
+                // Plain insert: a duplicate executor is a contract violation, like a duplicate channel.
+                let exists: bool = c
+                    .query_row(
+                        "SELECT EXISTS (SELECT 1 FROM executor WHERE cre = ?1)",
+                        [keys::cre(&e.cre)],
+                        |r| r.get(0),
+                    )
+                    .map_err(sql)?;
+                if exists {
+                    return Err(misuse(format!("replace_resources: executor {:?} given twice", e.cre)));
+                }
                 put_executor(c, e)?;
             }
             for ch in channels {

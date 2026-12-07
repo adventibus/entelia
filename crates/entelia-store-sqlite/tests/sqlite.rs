@@ -114,3 +114,36 @@ fn integers_at_or_above_two_to_the_63_are_refused() {
     assert!(matches!(outcome, Err(TxError::Corrupt(_))), "{outcome:?}");
     assert_eq!(generation(&store), None);
 }
+
+/// A panic inside a read returns its connection to the pool: reads keep working after more
+/// panics than the pool has connections.
+#[test]
+fn panicking_reads_do_not_drain_the_pool() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = SqliteStore::create(&dir.path().join("state.db")).unwrap();
+    store.write(|tx| tx.put_meta(&meta(2))).unwrap();
+    for _ in 0..10 {
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            store.read(|tx| -> Result<(), StoreFault> {
+                tx.meta()?;
+                panic!("inside a read")
+            })
+        }));
+        assert!(panicked.is_err());
+    }
+    assert_eq!(generation(&store), Some(2));
+}
+
+/// `create` leaves no temporary files beside the store.
+#[test]
+fn create_leaves_only_the_store() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("state.db");
+    drop(SqliteStore::create(&path).unwrap());
+    let mut names: Vec<_> = std::fs::read_dir(dir.path())
+        .unwrap()
+        .map(|e| e.unwrap().file_name().into_string().unwrap())
+        .collect();
+    names.sort();
+    assert!(names.iter().all(|n| n.starts_with("state.db") && !n.contains("creating")), "{names:?}");
+}
