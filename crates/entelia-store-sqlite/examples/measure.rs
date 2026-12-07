@@ -1,0 +1,266 @@
+//! Phase 5 measurements (`milestone-1.md`): throughput and latency of the Engine over the SQLite
+//! store on a file, the cost of checkpoints, restore time by checkpoint interval, and offered
+//! acquires among many executors. Results are recorded in `docs/measurements/phase-5.md`.
+//!
+//! `cargo run --release -p entelia-store-sqlite --example measure [-- [quick] [section…]]`, where a
+//! section is a number 1–5; none selects all.
+
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use entelia_engine::clock::SystemClock;
+use entelia_engine::engine::{
+    AcquireRequest, CommitRequest, Engine, EngineConfig, InitialChannel, InitialConfig, ReleaseRequest,
+};
+use entelia_engine::notify::NoNotifier;
+use entelia_engine::scheduler::Fair;
+use entelia_engine::store::{ReadTx, Store};
+use entelia_engine::{LocalStep, Payload, Sign};
+use entelia_store_sqlite::SqliteStore;
+
+type Bench = Engine<SqliteStore, SystemClock, NoNotifier, Fair>;
+
+fn p(key: &str) -> Payload {
+    Payload::single(key.as_bytes().to_vec())
+}
+
+/// `n` executors in a ring of channels, the first `exposed` of them exposed.
+fn ring(n: u64, exposed: u64) -> InitialConfig {
+    InitialConfig {
+        executors: (0..n).map(|k| (k, p(&format!("e{k}")))).collect(),
+        channels: (0..n)
+            .map(|k| InitialChannel {
+                k,
+                plus: (k, Payload::default()),
+                minus: ((k + 1) % n, Payload::default()),
+            })
+            .collect(),
+        exposure: (0..exposed).map(|k| (format!("x{k}"), k)).collect(),
+    }
+}
+
+fn open(dir: &std::path::Path, m0: &InitialConfig, interval: u64) -> Bench {
+    let path = dir.join("state.db");
+    let store = SqliteStore::create(&path).unwrap();
+    Bench::init(&store, &Fair::default(), &SystemClock, m0).unwrap();
+    let config = EngineConfig { checkpoint_interval_records: interval };
+    Engine::open_with(store, SystemClock, NoNotifier, Fair::default(), config).unwrap()
+}
+
+/// One activation: an offered acquire, a commit that reads what arrived and writes one message
+/// on its `+` endpoint, a release. Returns the three latencies.
+fn cycle(engine: &Bench, worker: &str, round: u64) -> Option<[Duration; 3]> {
+    let t0 = Instant::now();
+    let a = engine
+        .acquire(&AcquireRequest { worker: worker.into(), executor: None, lease_ms: Some(60_000) })
+        .unwrap()?;
+    let t1 = Instant::now();
+    let mut steps = Vec::new();
+    for (ep, incoming) in &a.view.endpoints {
+        if !incoming.is_empty() {
+            steps.push(LocalStep::Read { p: *ep, u: Payload::default(), v: incoming.clone() });
+        }
+    }
+    // Keep data small: the data becomes the executor's name plus one counter message.
+    let plus = a.view.endpoints.keys().find(|e| e.sign == Sign::Plus).copied();
+    let v = p(&format!("m{round}"));
+    let kept = p(&format!("{worker}:{round}"));
+    steps.push(LocalStep::Comp { data: kept.checked_add(&v).unwrap() });
+    if let Some(ep) = plus {
+        steps.push(LocalStep::Write { p: ep, d0: kept, v });
+    }
+    let commit =
+        CommitRequest { executor: a.executor, worker: worker.into(), x: a.x, n: 0, steps, inputs: vec![] };
+    engine.commit(&commit).unwrap();
+    let t2 = Instant::now();
+    engine
+        .release(&ReleaseRequest {
+            executor: a.executor,
+            worker: worker.into(),
+            x: a.x,
+            retry_after_ms: None,
+        })
+        .unwrap();
+    let t3 = Instant::now();
+    Some([t1 - t0, t2 - t1, t3 - t2])
+}
+
+fn percentile(sorted: &[Duration], q: f64) -> Duration {
+    sorted[((sorted.len() - 1) as f64 * q).round() as usize]
+}
+
+fn ms(d: Duration) -> String {
+    format!("{:.2}", d.as_secs_f64() * 1e3)
+}
+
+fn report(name: &str, samples: &mut [Duration]) {
+    samples.sort();
+    println!(
+        "| {name} | {} | {} | {} |",
+        ms(percentile(samples, 0.5)),
+        ms(percentile(samples, 0.99)),
+        ms(*samples.last().unwrap())
+    );
+}
+
+fn main() {
+    let quick = std::env::args().any(|a| a == "quick");
+    let scale = if quick { 10 } else { 1 };
+    let sections: Vec<u32> = std::env::args().filter_map(|a| a.parse().ok()).collect();
+    let want = |k: u32| sections.is_empty() || sections.contains(&k);
+    // On a real disk, not a tmpfs: the fsync cost is part of what is measured. The directory is
+    // `ENTELIA_MEASURE_DIR`, else the workspace's `target`; its filesystem is printed.
+    let base = std::env::var_os("ENTELIA_MEASURE_DIR")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| concat!(env!("CARGO_MANIFEST_DIR"), "/../../target").into());
+    std::fs::create_dir_all(&base).unwrap();
+    let dir = tempfile::tempdir_in(&base).unwrap();
+    let filesystem = std::process::Command::new("stat")
+        .args(["-f", "-c", "%T"])
+        .arg(dir.path())
+        .output()
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+        .unwrap_or_else(|_| "unknown".into());
+    println!("store directory on a {filesystem} filesystem");
+    let all: [fn(&tempfile::TempDir, bool, u64); 5] = [section1, section2, section3, section4, section5];
+    for (k, run) in (1..).zip(all) {
+        if want(k) {
+            run(&dir, quick, scale);
+        }
+    }
+}
+
+fn section1(dir: &tempfile::TempDir, _quick: bool, scale: u64) {
+    // 1. One Worker, sequential activations: latency of each transition, cycles per second.
+    let cycles = 5_000 / scale;
+    let engine = open(&dir.path().join("seq").tap_mkdir(), &ring(100, 0), 0);
+    let mut lat: [Vec<Duration>; 3] = Default::default();
+    let start = Instant::now();
+    for round in 0..cycles {
+        let l = cycle(&engine, "w", round).expect("offered");
+        for i in 0..3 {
+            lat[i].push(l[i]);
+        }
+    }
+    let elapsed = start.elapsed();
+    println!("## One Worker, {cycles} activations over 100 executors (file store, synchronous = FULL)\n");
+    println!("{:.0} activations/s (3 write transactions each)\n", cycles as f64 / elapsed.as_secs_f64());
+    println!("| transition | p50 ms | p99 ms | max ms |\n|---|---|---|---|");
+    for (name, samples) in ["acquire (offered)", "commit", "release"].iter().zip(lat.iter_mut()) {
+        report(name, samples);
+    }
+}
+
+fn section2(dir: &tempfile::TempDir, _quick: bool, scale: u64) {
+    // 2. Concurrent Workers.
+    for workers in [4u64, 16] {
+        let engine =
+            Arc::new(open(&dir.path().join(format!("par{workers}")).tap_mkdir(), &ring(1_000, 0), 0));
+        let per = 2_000 / scale / workers;
+        let start = Instant::now();
+        let handles: Vec<_> = (0..workers)
+            .map(|w| {
+                let engine = Arc::clone(&engine);
+                std::thread::spawn(move || {
+                    let mut done = 0;
+                    for round in 0..per {
+                        done += usize::from(cycle(&engine, &format!("w{w}"), round).is_some());
+                    }
+                    done
+                })
+            })
+            .collect();
+        let done: usize = handles.into_iter().map(|h| h.join().unwrap()).sum();
+        println!(
+            "\n{workers} Workers over 1 000 executors: {:.0} activations/s ({done} activations)",
+            done as f64 / start.elapsed().as_secs_f64()
+        );
+    }
+}
+
+fn section3(dir: &tempfile::TempDir, _quick: bool, scale: u64) {
+    // 3. Checkpoint interval: commit cost, restore time, verify time.
+    let records = 20_000 / scale;
+    println!("\n## Checkpoint interval, journal of {records} records over 100 executors\n");
+    println!(
+        "| interval | activations/s | checkpoints | restore to |J| − 1 (ms) | restore to |J|/2 (ms) | verify (ms) |"
+    );
+    println!("|---|---|---|---|---|---|---|");
+    for interval in [0, 100, 1_000, 10_000] {
+        let engine = open(&dir.path().join(format!("ckpt{interval}")).tap_mkdir(), &ring(100, 0), interval);
+        let start = Instant::now();
+        for round in 0..records {
+            cycle(&engine, "w", round).expect("offered");
+        }
+        let rate = records as f64 / start.elapsed().as_secs_f64();
+        let checkpoints = records.checked_div(interval).unwrap_or(0);
+        let t = Instant::now();
+        engine.verify().unwrap();
+        let verify = t.elapsed();
+        let t = Instant::now();
+        engine.restore(records - 1).unwrap();
+        let near = t.elapsed();
+        let t = Instant::now();
+        engine.restore(records / 2).unwrap();
+        let half = t.elapsed();
+        println!("| {interval} | {rate:.0} | {checkpoints} | {} | {} | {} |", ms(near), ms(half), ms(verify));
+    }
+}
+
+fn section4(dir: &tempfile::TempDir, quick: bool, scale: u64) {
+    // 4. Offered acquires among many executable executors (the page is E + 1, not all of them).
+    println!("\n## Offered acquire among n executable executors (100 of them exposed and idle)\n");
+    println!("| n | p50 ms | p99 ms | max ms |\n|---|---|---|---|");
+    for n in if quick { vec![1_000u64, 10_000] } else { vec![1_000u64, 10_000, 100_000] } {
+        let engine = open(&dir.path().join(format!("offer{n}")).tap_mkdir(), &ring(n, 100), 0);
+        let mut samples = Vec::new();
+        for _ in 0..(2_000 / scale) {
+            let t = Instant::now();
+            let a = engine
+                .acquire(&AcquireRequest { worker: "w".into(), executor: None, lease_ms: Some(60_000) })
+                .unwrap()
+                .expect("offered");
+            samples.push(t.elapsed());
+            engine
+                .release(&ReleaseRequest {
+                    executor: a.executor,
+                    worker: "w".into(),
+                    x: a.x,
+                    retry_after_ms: None,
+                })
+                .unwrap();
+        }
+        report(&n.to_string(), &mut samples);
+    }
+}
+
+fn section5(dir: &tempfile::TempDir, quick: bool, _scale: u64) {
+    // 5. The cost of one checkpoint and of a restore as the state grows.
+    println!("\n## State size: one checkpoint and one restore among n executors (100 records)\n");
+    println!("| n | checkpoint (ms) | checkpoint size (KiB) | restore to 99 (ms) |\n|---|---|---|---|");
+    for n in if quick { vec![1_000u64, 10_000] } else { vec![1_000u64, 10_000, 100_000] } {
+        let engine = open(&dir.path().join(format!("state{n}")).tap_mkdir(), &ring(n, 0), 0);
+        for round in 0..100 {
+            cycle(&engine, "w", round).expect("offered");
+        }
+        let t = Instant::now();
+        engine.checkpoint().unwrap();
+        let write = t.elapsed();
+        let size = engine.store().read(|tx| tx.checkpoint_at_or_before(100)).unwrap().unwrap().state.len();
+        let t = Instant::now();
+        engine.restore(99).unwrap();
+        let restore = t.elapsed();
+        println!("| {n} | {} | {} | {} |", ms(write), size / 1024, ms(restore));
+    }
+}
+
+trait TapMkdir {
+    fn tap_mkdir(self) -> Self;
+}
+
+impl TapMkdir for std::path::PathBuf {
+    fn tap_mkdir(self) -> Self {
+        std::fs::create_dir_all(&self).unwrap();
+        self
+    }
+}

@@ -115,7 +115,7 @@ from spinning on them while keeping them offered at least every `idle_offer_inte
 | `idle_offer_interval_ms` | `60000` | longest interval between offers of an idle exposed executor |
 | `max_retry_delay_ms` | `300000` | bound on a release's `retry_after_ms` hint |
 
-Defaults are provisional and set after Phase 5 measurements.
+Defaults kept after the Phase 5 measurements ([`measurements/phase-5.md`](../measurements/phase-5.md)): an offered acquire costs the same whatever they are and however many executors exist; they bound waits, a deployment choice.
 
 ## 4. `retry_after_ms` is a hint
 
@@ -160,7 +160,7 @@ Scheduler may trade fairness for something else, and safety is unaffected.
 | **No logical effect** | for the same sequence of named acquires, commits, releases with and without hints, and restores, the logical snapshots are equal whatever the policy |
 | `fair` order | FIFO by entry into `Executable_DEM`; returns go to the back |
 | `fair` starvation, small | with continuous acquires, an executor that stays offerable is acquired within the bound of §5 |
-| `fair` starvation, at scale | 10 000 executors, 100 of them exposed, new executors and new messages arriving continuously, 16 concurrent acquirers: the largest number of acquires any offerable executor waits stays below the number of offerable executors ahead of it at entry, plus `E`, plus the delays of hints and idle intervals; no executor waits unboundedly |
+| `fair` starvation, at scale (`fair_starves_no_executor_at_scale`) | 10 000 executors, 100 of them exposed, new executors and new messages arriving continuously, 16 concurrent acquirers: the largest number of acquires any offerable executor waits stays below the number of offerable executors ahead of it at entry, plus `E`, plus the delays of hints and idle intervals; no executor waits unboundedly |
 | `fair` retry | a hint delays the next offer by `min(h, max_retry_delay_ms)` and never longer |
 | `fair` idle | an idle exposed executor is offered at most once per interval and at least once per interval while Workers ask |
 | Lost notifications | with a Notifier that drops every notice, Workers still acquire within the long-poll recheck interval |
