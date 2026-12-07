@@ -503,3 +503,72 @@ def test_backoff_grows_while_the_engine_is_unreachable():
     joined(t)
     # Growing: ~10 attempts in 1.5 s; a fixed 10–20 ms delay would make ~100.
     assert 4 <= attempts[0] <= 20, attempts[0]
+
+
+class Answers(httpx.BaseTransport):
+    """Answers requests to ``path`` with ``answer(request, k)`` (``None``: the server's own)."""
+
+    def __init__(self, path: str, answer) -> None:
+        self.inner = httpx.HTTPTransport()
+        self.path = path
+        self.answer = answer
+        self.count = 0
+
+    def handle_request(self, request: httpx.Request) -> httpx.Response:
+        if request.url.path == self.path:
+            self.count += 1
+            fake = self.answer(request, self.count)
+            if fake is not None:
+                return fake
+        return self.inner.handle_request(request)
+
+
+def test_a_commit_the_engine_cannot_realize_is_not_resent_forever(start_server):
+    """``500 realization_failed`` on every commit: settled once (not applied), then released as an
+    Engine fault with the error hint; a bounded number of attempts, and ``stop`` returns."""
+    server = start_server(m0([("test.counter", {"count": 0})]))
+    admin = server.admin()
+    failing = Answers("/v1/engine/commit", lambda r, k: httpx.Response(
+        500, json={"error": "realization_failed", "message": "injected"}, request=r))
+    w = worker(server, [Counter(3)], transport=failing)
+    t = w.start()
+    time.sleep(2.0)
+    w.stop()
+    joined(t)
+    assert 1 <= failing.count <= 12, failing.count  # a few, with doubling hints; not thousands
+    assert admin.rights() == []
+    assert commits_per_actor(admin) == Tally()
+
+
+def test_a_garbled_acquire_answer_does_not_stall_settling(start_server):
+    """A 200 that is not JSON (a proxy's page) on one acquire, a lost answer on the next: the
+    slot survives, the uncertain acquire is settled, the program completes."""
+    from entelia.client import EngineClient
+
+    server = start_server(m0([("test.counter", {"count": 0})] * 2))
+    admin = server.admin()
+
+    def garble(request, k):
+        if k == 1:
+            return httpx.Response(200, text="<html>proxy</html>", request=request)
+        return None
+
+    count = [0]
+
+    def lose_second(request):
+        if request.url.path == "/v1/engine/acquire":
+            count[0] += 1
+            return "after" if count[0] == 2 else None
+        return None
+
+    lossy = Lossy(lose_second)
+    garbler = Answers("/v1/engine/acquire", garble)
+    lossy.inner = garbler
+    client = EngineClient(server.url, server.token("worker.token"), transport=lossy)  # no API check: garbled on purpose
+    w = Worker(server.url, [Counter(4)], client=client, max_activations=2, **FAST)
+    t = w.start()
+    until(lambda: quiet(admin) and commits_per_actor(admin).total() == 8, what="done")
+    w.stop()
+    joined(t)
+    assert admin.rights() == []
+    assert garbler.count >= 2 and lossy.lost["after /v1/engine/acquire"] == 1

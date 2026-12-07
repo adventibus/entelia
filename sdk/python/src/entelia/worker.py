@@ -178,7 +178,8 @@ class Worker:
         self._active: dict[int, Activation] = {}  # x -> running activation
         self._acquiring = 0  # acquires in flight
         self._settlers = 0  # uncertain acquires being settled: no new acquires meanwhile
-        self._known: set[int] = set()  # rights this Worker holds and knows of (worker.md §4.2a)
+        self._known: set[int] = set()
+        self._slot_state = threading.local()  # rights this Worker holds and knows of (worker.md §4.2a)
         self._failures: dict[str, int] = {}  # executor -> consecutive program failures
         self.running = 0  # activations running now (for observation)
         self.peak = 0
@@ -216,9 +217,10 @@ class Worker:
         delays = self.backoff.delays()
         while not self._stopping.is_set():
             right = self._acquire(delays)
+            if self._answered:
+                delays = self.backoff.delays()  # an answer (a right or 204): the backoff starts again
             if right is None:
                 continue
-            delays = self.backoff.delays()  # an answer: the backoff starts again
             if self._stopping.is_set():
                 self._release(right)
                 self._forget(right.x)
@@ -233,8 +235,10 @@ class Worker:
                 return None
             self._acquiring += 1
         right = None
+        self._slot_state.answered = False
         try:
             right = self.client.acquire(self.worker_id, lease_ms=self.lease_ms, wait_ms=self.wait_ms)
+            self._slot_state.answered = True
         except errors.OutcomeUnknown:
             with self._lock:  # leave the count first: settlers wait for the others to return
                 self._acquiring -= 1
@@ -242,6 +246,9 @@ class Worker:
                 self._lock.notify_all()
             try:
                 self._settle_acquires()
+            except Exception as e:  # noqa: BLE001 — unseen rights then end by their leases
+                log.error("settling an uncertain acquire failed: %r", e)
+                self._sleep(next(delays))
             finally:
                 with self._lock:
                     self._settlers -= 1
@@ -252,9 +259,9 @@ class Worker:
             log.warning("acquire: %s", e)
             self._sleep(next(delays))
             return None
-        except errors.EnteliaError as e:  # a configuration fault (token, request): keep trying, loudly
+        except Exception as e:  # noqa: BLE001 — a refusal (token, request) or a garbled answer: keep trying, loudly
             self._left()
-            log.error("acquire refused: %s", e)
+            log.error("acquire failed: %r", e)
             self._sleep(next(delays))
             return None
         with self._lock:  # known in the same step as leaving the count (no settler sees it unknown)
@@ -263,6 +270,10 @@ class Worker:
                 self._known.add(right.x)
             self._lock.notify_all()
         return right
+
+    @property
+    def _answered(self) -> bool:
+        return getattr(self._slot_state, "answered", False)
 
     def _left(self) -> None:
         with self._lock:
@@ -279,6 +290,8 @@ class Worker:
         with self._lock:
             while self._acquiring > 0 and not self._stopping.is_set():
                 self._lock.wait(0.2)
+        with self._lock:  # before the listing: a right forgotten meanwhile is not released twice
+            known = set(self._known)
         held = None
         for delay in self.backoff.delays():
             try:
@@ -287,8 +300,6 @@ class Worker:
             except (errors.Unavailable, errors.OutcomeUnknown):
                 if self._sleep(delay):
                     return  # stopping: unseen rights end by their leases
-        with self._lock:
-            known = set(self._known)
         for r in held or []:
             if r.x not in known:
                 unknown = Right(r.executor, self.worker_id, r.x, r.n, View(Payload.zero), 0)
@@ -362,10 +373,14 @@ class Worker:
                 raise ActivationOver("stale right") from None
             except errors.IllegalStepError as e:
                 raise ProgramError(f"the Engine refused step {e.index}: {e.premise}") from None
-            except (errors.OutcomeUnknown, errors.RealizationFailed):  # unknown: §4.2
+            except (errors.OutcomeUnknown, errors.RealizationFailed) as e:  # unknown: §4.2
                 uncertain = True
                 outcome = self._settle_commit(right)
                 if outcome == "resend":
+                    if isinstance(e, errors.RealizationFailed):  # an Engine fault; it would repeat
+                        raise ProgramError(f"the Engine could not realize the commit: {e}") from None
+                    if self._sleep(next(delays)):
+                        raise ActivationOver("stopping") from None  # not applied: still held, released
                     continue
                 self._settled(act, steps, outcome)
                 return

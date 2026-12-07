@@ -82,8 +82,15 @@ OPENAPI = OpenApi()
 CHECKED: list[int] = [0]
 
 
+NONCONFORMING: list[str] = []  # also failures a Worker thread caught: each test's teardown asserts none
+
+
 def conforms(response: httpx.Response) -> None:
-    OPENAPI.check(response)
+    try:
+        OPENAPI.check(response)
+    except AssertionError as e:
+        NONCONFORMING.append(str(e))
+        raise
     CHECKED[0] += 1
 
 
@@ -198,6 +205,7 @@ def start_server(server_bin: Path, tmp_path: Path):
     """``start_server(m0, **config)``: a new store from ``m0`` and a server over it. Config keys are
     ``"section.key"`` strings, e.g. ``{"scheduler.idle_offer_interval_ms": 500}``."""
     servers: list[Server] = []
+    NONCONFORMING.clear()
 
     def start(m0: dict[str, Any], config: dict[str, Any] | None = None) -> Server:
         d = tmp_path / f"server{len(servers)}"
@@ -239,4 +247,5 @@ def start_server(server_bin: Path, tmp_path: Path):
                              capture_output=True, text=True, check=False)
         if out.returncode != 0:
             failures.append(f"{server.dir.name}: verify: {out.stderr}")
+    failures += [f"not as the API document says: {e}" for e in NONCONFORMING]
     assert not failures, failures
