@@ -8,7 +8,8 @@ repository.workspace = true
 publish.workspace = true
 
 # Product independence (architecture.md §0.1, acceptance criterion 10): no database, network,
-# async runtime or framework crate. Runtime dependencies: none.
+# async runtime, framework or infrastructure crate (scripts/check-engine-deps.sh). General-purpose
+# libraries are added when justified by correctness, simplicity, performance or maintainability.
 [dependencies]
 
 [dev-dependencies]
