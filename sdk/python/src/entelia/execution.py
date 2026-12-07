@@ -1,0 +1,227 @@
+"""Level 1: local executions with local legality (sdk.md §3, engine.md §4, D3).
+
+``check(view, n, steps)`` is the Engine's ``LExec_n`` algorithm, with its premise names in its
+order: the SDK refuses before sending what the Engine would refuse. ``Execution`` builds a legal
+local execution one step at a time; each method is one local step (or exactly the listed steps for
+a helper) and adds no rule of its own. The Engine checks everything again.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Sequence
+
+from .wire import (
+    Alloc,
+    ChannelName,
+    Close,
+    Comp,
+    Dup,
+    Endpoint,
+    Payload,
+    Read,
+    Sign,
+    Spawn,
+    Step,
+    Term,
+    View,
+    Write,
+    Xfer,
+    minus,
+    plus,
+)
+
+
+class IllegalStep(Exception):
+    """A local step whose premise fails: ``index`` is 1-based, ``premise`` one of engine.md §4."""
+
+    def __init__(self, index: int, premise: str, detail: str = "") -> None:
+        super().__init__(f"step {index}: {premise}" + (f" ({detail})" if detail else ""))
+        self.index = index
+        self.premise = premise
+
+
+def _sum_is(a: Payload, b: Payload, total: Payload) -> bool:
+    return (a + b) == total
+
+
+def _apply(view: View, step: Step) -> View:
+    """One step other than ``term`` on the view reached so far: its premise, then its effect.
+    Raises ``ValueError(premise)`` when the premise fails."""
+    endpoints = dict(view.endpoints)
+    match step:
+        case Comp(data):
+            return View(data, endpoints)
+        case Write(p, rest, value):
+            if p not in endpoints:
+                raise ValueError("endpoint_not_owned")
+            if not _sum_is(rest, value, view.data):
+                raise ValueError("data_mismatch")
+            if p.dual in endpoints:
+                incoming = endpoints[p.dual] + value
+                if not incoming.fits():
+                    raise ValueError("count_limit")
+                endpoints[p.dual] = incoming
+            return View(rest, endpoints)
+        case Read(p, rest, value):
+            if p not in endpoints:
+                raise ValueError("endpoint_not_owned")
+            if not _sum_is(rest, value, endpoints[p]):
+                raise ValueError("payload_mismatch")
+            data = view.data + value
+            if not data.fits():
+                raise ValueError("count_limit")
+            endpoints[p] = rest
+            return View(data, endpoints)
+        case Spawn(init, chan, sign):
+            if not init <= view.data:
+                raise ValueError("not_contained")
+            if view.names(chan):
+                raise ValueError("name_in_use")
+            endpoints[Endpoint(chan, sign)] = Payload.zero
+            return View(view.data, endpoints)
+        case Dup(via, chan, sign):
+            if via not in endpoints:
+                raise ValueError("endpoint_not_owned")
+            if view.names(chan):
+                raise ValueError("name_in_use")
+            endpoints[Endpoint(chan, sign)] = Payload.zero
+            if via.dual in endpoints:
+                endpoints[Endpoint(chan, sign).dual] = Payload.zero
+            return View(view.data, endpoints)
+        case Xfer(p, via):
+            if p not in endpoints or via not in endpoints:
+                raise ValueError("endpoint_not_owned")
+            if via.dual not in endpoints:
+                del endpoints[p]
+            return View(view.data, endpoints)
+        case Close(chan):
+            if plus(chan) not in endpoints or minus(chan) not in endpoints:
+                raise ValueError("endpoint_not_owned")
+            if endpoints[plus(chan)] or endpoints[minus(chan)]:
+                raise ValueError("close_nonempty")
+            del endpoints[plus(chan)]
+            del endpoints[minus(chan)]
+            return View(view.data, endpoints)
+    raise TypeError(f"not a local step: {step!r}")
+
+
+def check(view: View, n: int, steps: Sequence[Step]) -> View | None:
+    """``LExec_n``: the view after the steps, or ``None`` after ``term``; raises ``IllegalStep``.
+    At least one step (D3, ``m ≥ 1``): ``[]`` is the empty commit, not an execution."""
+    if not steps:
+        raise IllegalStep(0, "empty_execution")
+    closed_at_observation = view.closed()
+    local: View | None = view
+    for i, step in enumerate(steps, start=1):
+        if local is None:
+            raise IllegalStep(i, "step_after_term")
+        if isinstance(step, Term):
+            if local.endpoints:
+                raise IllegalStep(i, "term_not_empty")
+            if n != 0:
+                raise IllegalStep(i, "term_not_first_commit")
+            if not closed_at_observation:
+                raise IllegalStep(i, "term_view_not_closed")
+            local = None
+            continue
+        try:
+            local = _apply(local, step)
+        except ValueError as e:
+            raise IllegalStep(i, str(e)) from None
+    return local
+
+
+class Execution:
+    """A local execution under the right ``(x, n)`` on ``view``, built step by step.
+
+    ``view`` is the view reached so far (``None`` after ``term``), ``steps`` the steps. Each method
+    checks its premise on the current view (raising ``IllegalStep`` with the position the step
+    would take) and appends the step.
+    """
+
+    def __init__(self, view: View, x: int, n: int) -> None:
+        self.observed = view
+        self.view: View | None = view
+        self.x = x
+        self.n = n
+        self.steps: list[Step] = []
+
+    def next_name(self) -> Alloc:
+        """``alloc(x, n, i)`` for the next step's position ``i``: the name the Engine gives the
+        channel a spawn or dup there allocates (K3.2)."""
+        return Alloc(self.x, self.n, len(self.steps) + 1)
+
+    def add(self, step: Step) -> None:
+        """Appends any step after checking it on the current view."""
+        index = len(self.steps) + 1
+        if self.view is None:
+            raise IllegalStep(index, "step_after_term")
+        if isinstance(step, Term):
+            if self.view.endpoints:
+                raise IllegalStep(index, "term_not_empty")
+            if self.n != 0:
+                raise IllegalStep(index, "term_not_first_commit")
+            if not self.observed.closed():
+                raise IllegalStep(index, "term_view_not_closed")
+            self.view = None
+        else:
+            try:
+                self.view = _apply(self.view, step)
+            except ValueError as e:
+                raise IllegalStep(index, str(e)) from None
+        self.steps.append(step)
+
+    def _current(self) -> View:
+        if self.view is None:
+            raise IllegalStep(len(self.steps) + 1, "step_after_term")
+        return self.view
+
+    # ---- one method per local step (D3) ----------------------------------------------------------
+
+    def comp(self, data: Payload) -> None:
+        self.add(Comp(data))
+
+    def write(self, ep: Endpoint, value: Payload) -> None:
+        """``write(p, d − value, value)``: the only decomposition the premise allows."""
+        data = self._current().data
+        if not value <= data:
+            raise IllegalStep(len(self.steps) + 1, "data_mismatch", "the value is not part of the data")
+        self.add(Write(ep, data - value, value))
+
+    def read(self, ep: Endpoint, value: Payload) -> None:
+        """``read(p, h(p) − value, value)``."""
+        view = self._current()
+        if ep not in view.endpoints:
+            raise IllegalStep(len(self.steps) + 1, "endpoint_not_owned")
+        incoming = view.endpoints[ep]
+        if not value <= incoming:
+            raise IllegalStep(len(self.steps) + 1, "payload_mismatch", "the value has not arrived")
+        self.add(Read(ep, incoming - value, value))
+
+    def spawn(self, init: Payload, sign: Sign = "+", chan: ChannelName | None = None) -> Endpoint:
+        """A new executor with data ``init`` (a part of the data, which is kept); returns the
+        parent's end of the new channel (canonical name unless ``chan`` is given)."""
+        chan = self.next_name() if chan is None else chan
+        self.add(Spawn(init, chan, sign))
+        return Endpoint(chan, sign)
+
+    def dup(self, via: Endpoint, sign: Sign = "+", chan: ChannelName | None = None) -> Endpoint:
+        chan = self.next_name() if chan is None else chan
+        self.add(Dup(via, chan, sign))
+        return Endpoint(chan, sign)
+
+    def xfer(self, ep: Endpoint, via: Endpoint) -> None:
+        self.add(Xfer(ep, via))
+
+    def close(self, chan: ChannelName) -> None:
+        self.add(Close(chan))
+
+    def term(self) -> None:
+        self.add(Term())
+
+    # ---- helpers, each exactly the listed steps --------------------------------------------------
+
+    def send(self, ep: Endpoint, value: Payload) -> None:
+        """``comp(d + value); write(ep, value)``."""
+        self.comp(self._current().data + value)
+        self.write(ep, value)

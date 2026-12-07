@@ -1,0 +1,117 @@
+"""Level 0 (sdk.md §5): every operation through the clients, and errors as the exceptions named
+after the API codes; every response checked against the API document (conftest)."""
+
+from __future__ import annotations
+
+import signal
+
+import pytest
+
+from entelia import errors
+from entelia.client import EngineClient
+from entelia.execution import Execution
+from entelia.wire import Comp, Init, Payload, minus, plus
+
+from .conftest import CHECKED, ring
+
+
+def test_engine_operations(start_server):
+    server = start_server(ring(3))
+    engine = server.engine()
+    before = CHECKED[0]
+
+    right = engine.acquire("w", lease_ms=60_000)
+    assert right.executor == "gen:0" and right.n == 0 and right.view.data == Payload.of("e0")
+    assert set(right.view.endpoints) == {plus(Init(0)), minus(Init(2))}
+    with pytest.raises(errors.RightHeld):
+        engine.acquire("w2", executor="gen:0", lease_ms=60_000)
+    with pytest.raises(errors.NotLive):
+        engine.acquire("w2", executor="gen:9", lease_ms=60_000)
+    assert engine.acquire("w2", executor="gen:1", lease_ms=60_000).executor == "gen:1"
+
+    ex = Execution(right.view, right.x, right.n)
+    ex.send(plus(Init(0)), Payload.of("m"))
+    result = engine.commit(right, ex.steps)
+    assert (result.record, result.generation, result.ended) == (1, 0, False)
+    assert result.right.n == 1 and result.right.view == ex.view
+    with pytest.raises(errors.StaleRight):
+        engine.commit(right, ex.steps)  # the same (right, n) again
+    assert engine.outcome(right.x, 0).status == "applied"
+    o = engine.outcome(right.x, 1)
+    assert (o.status, o.possible) == ("not_applied", True)
+
+    with pytest.raises(errors.IllegalStepError) as e:
+        engine.commit(result.right, [ex.steps[1]])  # the write again: the data no longer matches
+    assert (e.value.index, e.value.premise, e.value.status) == (1, "data_mismatch", 422)
+
+    assert engine.heartbeat("w", [result.right], 30_000) == []
+    assert [(r.executor, r.n) for r in engine.rights("w")] == [("gen:0", 1)]
+    engine.release(result.right, retry_after_ms=10)
+    assert engine.heartbeat("w", [result.right], 30_000) == [result.right]
+    with pytest.raises(errors.StaleRight):
+        engine.release(result.right)
+    assert CHECKED[0] - before >= 14
+
+
+def test_external_and_outputs(start_server):
+    server = start_server(ring(2, exposed=1))
+    engine, x0 = server.engine(), server.external("x0")
+    id = x0.submit("x0", b"hello")
+    assert x0.status("x0", id) == {"status": "pending"}
+    right = engine.acquire("w", executor="gen:0", lease_ms=60_000)
+    [pending] = engine.pending_inputs(right)
+    assert (pending.id, pending.body) == (id, b"hello")
+    ex = Execution(right.view, right.x, right.n)
+    ex.comp(right.view.data + Payload([pending.body]))
+    result = engine.commit(right, ex.steps, inputs=[id, 99])
+    assert result.inputs_ignored == (99,)
+    assert x0.status("x0", id)["status"] == "committed"
+    assert engine.post_output(result.right, "k", b"bye") is True
+    assert engine.post_output(result.right, "k", b"other") is False
+    [out] = x0.outputs("x0")
+    assert (out["seq"], out["key"], out["output"]) == (1, "k", b"bye")
+    assert x0.outputs("x0", after=1) == []
+    with pytest.raises(errors.UnknownInput):
+        x0.status("x0", 77)
+    server.external("x5")
+    with pytest.raises(errors.UnknownAlias):
+        server.external("x5").submit("x5", b"?")
+
+
+def test_admin_operations(start_server):
+    server = start_server(ring(3))
+    engine, admin = server.engine(), server.admin()
+    right = engine.acquire("w", executor="gen:2", lease_ms=60_000)
+    engine.commit(right, [Comp(Payload.of("x"))])
+    assert {e["executor"] for e in admin.executable()} >= {"gen:0", "gen:1"}
+    assert admin.rights("w")[0]["executor"] == "gen:2"
+    assert len(admin.executors()) == 3 and len(admin.channels()) == 3
+    journal = admin.journal(from_=1, limit=5)
+    assert journal["journal_length"] == 1 and len(journal["records"]) == 1
+    admin.set_exposure("user", "gen:1")
+    with pytest.raises(errors.AliasInUse):
+        admin.set_exposure("other", "gen:1")
+    admin.delete_exposure("user")
+    admin.revoke("gen:2")
+    admin.revoke("gen:2")
+    assert admin.rights() == []
+    with pytest.raises(errors.BadPrefix):
+        admin.restore(5)
+    assert admin.restore(0) == (1, 0)
+    assert engine.outcome(right.x, 0).status == "rolled_back"
+    assert admin.snapshot()["generation"] == 1
+
+
+def test_authentication_and_unreachable_servers(start_server):
+    server = start_server(ring(1))
+    with pytest.raises(errors.Unauthorized):
+        EngineClient(server.url, "wrong").acquire("w", lease_ms=60_000)
+    with pytest.raises(errors.Malformed):
+        server.engine().acquire("w", lease_ms=10)
+    engine = server.engine()
+    server.stop(signal.SIGKILL)
+    # No connection: certainly no effect.
+    with pytest.raises(errors.Unavailable):
+        engine.acquire("w", lease_ms=60_000)
+    server.start()
+    assert engine.acquire("w", lease_ms=60_000) is not None
