@@ -853,3 +853,62 @@ def test_each_executor_is_checked_against_its_own_type(start_server):
     run(server, [Ledger, Lossy, Idle], lambda a: states(a)["gen:0"][1]["total"] == 5 and quiet_but(a, "gen:2"))
     assert commits(server, "gen:2") == []
     assert incoming(admin, 1, "minus") == Payload.of("s")
+
+
+def test_a_transition_state_naming_the_fragments_channels():
+    """``Transition.state`` as a function of the execution: the state records the canonical name
+    of a channel the fragment allocated (``alloc(x, n, i)``, K3.2); every check applies to it."""
+
+    class Keeper(StandardProgram):
+        type = "sp.keeper"
+
+        def invariant(self, x):
+            return all(isinstance(c, list) for c in x["children"])
+
+        def transition(self, view, x):
+            if x["children"]:
+                return None
+            ends = []
+
+            def fragment(ex):
+                ends.append(ex.spawn_typed(Child, Child().make_initial(name="k")))
+
+            return Transition(lambda ex: {"children": [ends[0].to_json()["chan"]["alloc"]]}, fragment)
+
+    keeper = Keeper()
+    c = translate(keeper, view(keeper, {"children": []}), x=7, n=3, hosted={"sp.child": Child()})
+    assert [type(s).__name__ for s in c.steps] == ["Comp", "Spawn", "Comp"]
+    assert c.steps[1].chan == Alloc(7, 3, 2)
+    assert c.states[-1] == {"children": [[7, 3, 2]]}
+    assert codec.decode_typed(c.steps[-1].data) == ("sp.keeper", {"children": [[7, 3, 2]]})
+    keeper.invariant = lambda x: x["children"] == []
+    with pytest.raises(ProgramError, match="invariant"):
+        translate(keeper, view(keeper, {"children": []}), x=7, n=3, hosted={"sp.child": Child()})
+
+
+def test_a_fragment_ending_in_term_is_taken_only_by_a_first_commit():
+    """``term`` needs ``n = 0``: at a later commit the ending fragment is dropped (the commit is
+    intake only, or nothing and the activation releases); the next first commit takes it."""
+
+    class Ending(StandardProgram):
+        type = "sp.ending"
+
+        def decode_input(self, body):
+            return body.decode() if body == b"end" else None
+
+        def handle(self, view, x, event):
+            return {"ending": True}
+
+        def transition(self, view, x):
+            return Transition({"ending": True}, lambda ex: ex.term()) if x["ending"] else None
+
+    p = Ending()
+    c = translate(p, view(p, {"ending": False}), x=1, n=2, inputs=[(9, b"end")])
+    assert [type(s).__name__ for s in c.steps] == ["Comp", "Comp"] and c.inputs == [9]
+    assert c.states[-1] == {"ending": True}
+    c = translate(p, view(p, {"ending": True}), x=1, n=1)
+    assert c.kind == "none" and c.steps == []
+    c = translate(p, view(p, {"ending": True}), x=1, n=0)
+    assert c.kind == "step" and c.steps == [Term()]
+    c = translate(p, view(p, {"ending": False}), x=1, n=0, inputs=[(9, b"end")])
+    assert [type(s).__name__ for s in c.steps] == ["Comp", "Term"]
