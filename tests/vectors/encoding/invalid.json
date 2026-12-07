@@ -1,0 +1,81 @@
+{
+  "description": "Byte strings a conforming decoder must reject (outside the data model or not deterministic).",
+  "vectors": [
+    {
+      "name": "int 0 in two bytes (not shortest)",
+      "cbor": "1800"
+    },
+    {
+      "name": "int 23 in two bytes",
+      "cbor": "1817"
+    },
+    {
+      "name": "negative not shortest",
+      "cbor": "3800"
+    },
+    {
+      "name": "length not shortest (text)",
+      "cbor": "780161"
+    },
+    {
+      "name": "indefinite-length array",
+      "cbor": "9f01ff"
+    },
+    {
+      "name": "indefinite-length text",
+      "cbor": "7f6161ff"
+    },
+    {
+      "name": "map keys unsorted",
+      "cbor": "a2616201616102"
+    },
+    {
+      "name": "duplicate map keys",
+      "cbor": "a2616101616102"
+    },
+    {
+      "name": "non-text map key (int)",
+      "cbor": "a10101"
+    },
+    {
+      "name": "non-text map key (bytes)",
+      "cbor": "a1416101"
+    },
+    {
+      "name": "float 1.0 (half)",
+      "cbor": "f93c00"
+    },
+    {
+      "name": "float 1.5 (double)",
+      "cbor": "fb3ff8000000000000"
+    },
+    {
+      "name": "tag 0 (date string)",
+      "cbor": "c074323031332d30332d32315432303a30343a30305a"
+    },
+    {
+      "name": "bignum tag 2",
+      "cbor": "c249010000000000000000"
+    },
+    {
+      "name": "undefined",
+      "cbor": "f7"
+    },
+    {
+      "name": "simple value 16",
+      "cbor": "f0"
+    },
+    {
+      "name": "invalid UTF-8 text",
+      "cbor": "62c328"
+    },
+    {
+      "name": "trailing bytes",
+      "cbor": "0100"
+    },
+    {
+      "name": "truncated",
+      "cbor": "1901"
+    }
+  ]
+}

@@ -1,0 +1,297 @@
+{
+  "description": "Program data encoding: deterministic CBOR (RFC 8949 §4.2.1) over the restricted data model of docs/architecture.md §3.7. Each value with its exact encoding. Value JSON: numbers and strings as JSON; {\"bytes\": hex}; {\"map\": [[key, value], ...]} in insertion order (the encoding orders keys); {\"int\": decimal} for integers beyond ±2^53.",
+  "vectors": [
+    {
+      "name": "zero",
+      "value": 0,
+      "cbor": "00"
+    },
+    {
+      "name": "int 23",
+      "value": 23,
+      "cbor": "17"
+    },
+    {
+      "name": "int 24",
+      "value": 24,
+      "cbor": "1818"
+    },
+    {
+      "name": "int 255",
+      "value": 255,
+      "cbor": "18ff"
+    },
+    {
+      "name": "int 256",
+      "value": 256,
+      "cbor": "190100"
+    },
+    {
+      "name": "int 65535",
+      "value": 65535,
+      "cbor": "19ffff"
+    },
+    {
+      "name": "int 65536",
+      "value": 65536,
+      "cbor": "1a00010000"
+    },
+    {
+      "name": "int 2^32-1",
+      "value": 4294967295,
+      "cbor": "1affffffff"
+    },
+    {
+      "name": "int 2^32",
+      "value": 4294967296,
+      "cbor": "1b0000000100000000"
+    },
+    {
+      "name": "int 2^64-1",
+      "value": {
+        "int": "18446744073709551615"
+      },
+      "cbor": "1bffffffffffffffff"
+    },
+    {
+      "name": "int -1",
+      "value": -1,
+      "cbor": "20"
+    },
+    {
+      "name": "int -24",
+      "value": -24,
+      "cbor": "37"
+    },
+    {
+      "name": "int -25",
+      "value": -25,
+      "cbor": "3818"
+    },
+    {
+      "name": "int -2^64",
+      "value": {
+        "int": "-18446744073709551616"
+      },
+      "cbor": "3bffffffffffffffff"
+    },
+    {
+      "name": "false",
+      "value": false,
+      "cbor": "f4"
+    },
+    {
+      "name": "true",
+      "value": true,
+      "cbor": "f5"
+    },
+    {
+      "name": "null",
+      "value": null,
+      "cbor": "f6"
+    },
+    {
+      "name": "empty bytes",
+      "value": {
+        "bytes": ""
+      },
+      "cbor": "40"
+    },
+    {
+      "name": "bytes",
+      "value": {
+        "bytes": "0001ff"
+      },
+      "cbor": "430001ff"
+    },
+    {
+      "name": "empty text",
+      "value": "",
+      "cbor": "60"
+    },
+    {
+      "name": "text ascii",
+      "value": "entelia",
+      "cbor": "67656e74656c6961"
+    },
+    {
+      "name": "text non-ascii, not normalized (e + combining acute)",
+      "value": "é",
+      "cbor": "6365cc81"
+    },
+    {
+      "name": "text precomposed é",
+      "value": "é",
+      "cbor": "62c3a9"
+    },
+    {
+      "name": "empty array",
+      "value": [],
+      "cbor": "80"
+    },
+    {
+      "name": "nested array",
+      "value": [
+        1,
+        [
+          2,
+          [
+            3,
+            {
+              "bytes": "78"
+            }
+          ]
+        ],
+        "y"
+      ],
+      "cbor": "83018202820341786179"
+    },
+    {
+      "name": "empty map",
+      "value": {
+        "map": []
+      },
+      "cbor": "a0"
+    },
+    {
+      "name": "map keys ordered bytewise: shorter first",
+      "value": {
+        "map": [
+          [
+            "bb",
+            1
+          ],
+          [
+            "a",
+            2
+          ],
+          [
+            "c",
+            3
+          ]
+        ]
+      },
+      "cbor": "a361610261630362626201"
+    },
+    {
+      "name": "map keys ordered bytewise: 24-byte key after 23-byte key",
+      "value": {
+        "map": [
+          [
+            "kkkkkkkkkkkkkkkkkkkkkkkk",
+            1
+          ],
+          [
+            "kkkkkkkkkkkkkkkkkkkkkkk",
+            2
+          ]
+        ]
+      },
+      "cbor": "a2776b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b0278186b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b01"
+    },
+    {
+      "name": "map keys ordered bytewise: non-ascii",
+      "value": {
+        "map": [
+          [
+            "é",
+            1
+          ],
+          [
+            "z",
+            2
+          ],
+          [
+            "e",
+            3
+          ]
+        ]
+      },
+      "cbor": "a3616503617a0262c3a901"
+    },
+    {
+      "name": "typed state",
+      "value": {
+        "map": [
+          [
+            "type",
+            "example.counter"
+          ],
+          [
+            "state",
+            {
+              "map": [
+                [
+                  "count",
+                  3
+                ],
+                [
+                  "label",
+                  "c"
+                ]
+              ]
+            }
+          ]
+        ]
+      },
+      "cbor": "a264747970656f6578616d706c652e636f756e746572657374617465a265636f756e7403656c6162656c6163"
+    },
+    {
+      "name": "core-style message",
+      "value": {
+        "map": [
+          [
+            "core",
+            "lookup"
+          ],
+          [
+            "name",
+            "printer"
+          ]
+        ]
+      },
+      "cbor": "a264636f7265666c6f6f6b7570646e616d65677072696e746572"
+    },
+    {
+      "name": "long text (300 bytes)",
+      "value": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+      "cbor": "79012c787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878"
+    },
+    {
+      "name": "long array (30 items)",
+      "value": [
+        0,
+        1,
+        2,
+        3,
+        4,
+        5,
+        6,
+        7,
+        8,
+        9,
+        10,
+        11,
+        12,
+        13,
+        14,
+        15,
+        16,
+        17,
+        18,
+        19,
+        20,
+        21,
+        22,
+        23,
+        24,
+        25,
+        26,
+        27,
+        28,
+        29
+      ],
+      "cbor": "981e000102030405060708090a0b0c0d0e0f101112131415161718181819181a181b181c181d"
+    }
+  ]
+}

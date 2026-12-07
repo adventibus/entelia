@@ -1,0 +1,753 @@
+# Engine specification
+
+**Status:** approved (Phase 3, 2026-12-07). Implements `entelia-formal` `v0.1.0` (`9d3b2d1`)
+in the crate `entelia-engine`. Decisions it applies: [`../architecture.md`](../architecture.md) §3.
+Store contract: [`store.md`](store.md). API binding: [`api.md`](api.md).
+
+Every rule below is labelled:
+
+- **[F]** fixed by the formal specification (section cited; nothing added);
+- **[I]** an implementation decision the formal specification leaves open (alternatives in
+  `architecture.md` or here);
+- **[P]** a product-specific detail. The Engine has none: products appear only in
+  [`store-sqlite.md`](store-sqlite.md) and the server.
+
+The Engine is one library. Its state is the Store's content; it keeps no semantic state in memory
+between calls, so any number of calls may run concurrently and a restart loses nothing (D7).
+
+---
+
+## 1. Values
+
+### 1.1 Logical values [F]
+
+| Value | Definition | Formal |
+|---|---|---|
+| message | a byte string; equal iff the bytes are equal; never decoded | K2.1, K4 |
+| payload | a finite multiset of messages; `+` is multiset union, `0` is empty | K2.1 |
+| channel name | `init(k)`, `k ∈ ℕ`, for a channel of `M0`; `alloc(x, n, i)` for an allocation | K3.1 |
+| endpoint | `(chan, sign)`, `sign ∈ {+, −}`; `p̄` flips the sign | M4 |
+| executor identity (`Cre`) | `gen(k)` for executor `k` of `M0`; `at(η, i, s)` for the executor spawned at step `s` of record `i` in generation `η` | E4.1 |
+| channel identity (`Ref`) | `gen(k)` for `init(k)`; `at(η, i, s)` for the channel allocated at step `s` of record `i` | E4.1 |
+| context | `(d, O, (h(p̄))_{p ∈ O})`: data, owned endpoints, incoming payloads | E12, Def. 5.2 |
+| view | a context together with the right that holds it; only `O` and the incoming payloads of `O` are meaningful | D2 |
+| local step | `comp`, `write`, `read`, `spawn`, `dup`, `xfer`, `close`, `term` on local names | D3 |
+| realized step | `comp(a, d')`, `write(p, d0, v)`, `read(q, u, v)`, `spawn(a, c, v, e, σ)`, `dup(a, c, q, f, σ)`, `xfer(p, q, c)`, `redc(e)`, `rede(a)` on actual names | D5, Foundation |
+| record | `(η, actor, steps, decl)`: generation, actor identity, realized steps, and the declared context iff `steps = []` | E3, E12.3 |
+
+`h(p)` is the payload written **through** `p` and not yet read: a write on `p` adds to `h(p)`
+(Rule 4.9), and the owner of `p̄` reads it as the incoming payload of `p̄` (Rule 4.10). A realized
+`read(q, u, v)` names `q`, the endpoint whose payload is read, which is the dual of the reader's
+endpoint (D5 table).
+
+**Executor labels.** The Foundation's executor labels are free choices (fresh labels, D5). The
+Engine uses the identity as the label: `gen(k)` for `M0`'s executor `k`, and the child's
+`at(η, |J| + 1, s)` at a spawn. Identities are never reused (generations separate restored
+branches, E6), so they are fresh labels. [I]
+
+### 1.2 Canonical forms and orders [I]
+
+Needed so that equal values have equal bytes (the context comparison of §6 compares bytes) and so
+that API output is deterministic.
+
+- **Message order:** lexicographic on bytes; a proper prefix comes first.
+- **Payload:** a list of `(message, count)` sorted by message, distinct messages, `count ≥ 1`.
+  Inputs in any order, with repeated messages, are normalized by summing.
+- **Channel-name order:** every `init(k)` before every `alloc(…)`; `init` by `k`; `alloc` by
+  `(x, n, i)` lexicographically.
+- **Endpoint order:** by channel name, then `+` before `−`.
+- **Identity order:** every `gen(k)` before every `at(…)`; `gen` by `k`; `at` by `(η, i, s)`.
+- **Context and view:** the data payload, then the owned endpoints in endpoint order, each with its
+  incoming payload.
+
+### 1.3 Stored encoding [I]
+
+The Engine encodes the values it stores (data, payloads, views, declared contexts, realized steps,
+`M0`, checkpoints) with its own encoder, a subset of CBOR (RFC 8949): definite-length arrays,
+unsigned integers in shortest form, byte strings, text strings; no maps, tags or floats.
+Structures are positional arrays in the canonical orders of §1.2, so encoding is deterministic by
+construction. The encoder lives in `entelia-engine` (about two hundred lines, no dependency).
+
+| Value | Encoding |
+|---|---|
+| payload | `[[msg, count], …]` |
+| channel name | `[0, k]` / `[1, x, n, i]` |
+| endpoint | `[chan, 0]` for `+`, `[chan, 1]` for `−` |
+| identity | `[0, k]` / `[1, η, i, s]` |
+| context, view | `[data, [[endpoint, incoming], …]]` |
+| realized step | `[tag, fields…]`: tags `0 comp, 1 write, 2 read, 3 spawn, 4 dup, 5 xfer, 6 redc, 7 rede`, fields in the order of §1.1 |
+| record | `[η, actor, [steps…], decl or null]` |
+
+This is the **Engine-values** encoding, one of four kept apart (`architecture.md` §3.13): it is
+not the wire encoding (JSON, [`api.md`](api.md)), not the program-data encoding (the SDK's), and
+not a backend's physical layout. A backend stores these bytes opaquely and never decodes them; its
+keys are typed contract values, not these bytes. A format number in the Store's meta
+(`format = 1`) guards it; the Engine refuses to open a store of another format.
+
+**Why an own encoder.** Product independence does not exclude libraries; the reason is that the
+structures are few and fixed and their canonical form must hold by construction (§6.1). The
+encoder supports exactly the table above, nothing more. Its output is ordinary CBOR, so
+`tests/vectors/engine/values.json` — produced by an independent CBOR library from the same
+structures — checks it byte for byte, in both directions. *Alternatives:* a CBOR crate with a
+canonical mode (acceptable if Phase 4 shows the own encoder is not simpler; the vectors bind either
+way); JSON (not canonical without extra rules, larger).
+
+---
+
+## 2. What the Engine keeps
+
+The logical data model and its operations are the Store contract's ([`store.md`](store.md) §2).
+The Engine's view of it:
+
+| Part | Content | Kind |
+|---|---|---|
+| meta | generation `η`, `next_right`, `next_seq`, journal length, `M0`, format | `η`, `M0`: EM state [F]; `next_right` realizes `Issued` [I]; `next_seq`: physical |
+| executors | per live executor: identity, data; `decl` (declared context or none), `executable`; offer metadata (Scheduler-owned key, `not_before`, policy state) and `touched`, `last_acquired` | data: EM state [F]; `decl`, `executable`: derived from the journal [F, E12.3]; offer fields: physical [I] |
+| channels | per live channel: name, identity, and for each end its owner and `h` | EM state [F] |
+| rights | per executor with a right: worker, `x`, `n`, view, `j`; lease expiry | DEM state [F]; lease: physical [I] |
+| journal | records `1..|J|` | EM state [F] |
+| receipts | `(x, n) → (record index, generation)` | physical [I] |
+| checkpoints | the resource state and `decl`s at a journal index | physical, derived [I] |
+| exposure, inbox, outbox | External API bookkeeping (§13) | physical [I] |
+
+**`Issued` [I].** Right identities are issued in order `0, 1, 2, …`; `next_right` is the next one.
+Then `Issued = {0, …, next_right − 1}`, `x ∉ Issued ⇔ x ≥ next_right`. Reading `next_right`,
+issuing `x` and writing `next_right + 1` happen in the acquire's own transaction, so an identity is
+issued once or not at all. Restore keeps `next_right` (D6) and a restart reads it from the Store, so
+no identity is reused. When `next_right` reaches `2^63 − 1` (the largest value every API binding
+represents), acquire fails with `rights_exhausted` and issues nothing — never a wraparound. The same
+rule holds for the physical counter `next_seq`. This is one admissible choice of fresh `x`; the formal concrete CEM run issues
+rights in the same order, so its records compare literally.
+
+**Materialized state [I].** The executor and channel tables hold `Replay(M0, J)` at all times
+(E5); every transition updates them in the same transaction as the journal. `decl` and
+`executable` are kept equal to their definitions over the journal (§6). Tests check both against a
+replay (§14, [`verification.md`](verification.md)).
+
+---
+
+## 3. Transitions
+
+Each transition is **one Store write transaction** (D7): all its reads, checks and writes happen in
+it, and it either commits whole or changes nothing. The Store may run the transaction function
+more than once (serialization retry, [`store.md`](store.md) §3); the functions below have no effect
+outside the transaction, so a retry is invisible. After the transaction commits, the Engine calls
+the Notifier (§15).
+
+Premises are checked in the order given; the first that fails decides the error, and nothing is
+written.
+
+### 3.1 Acquire — `acquire(worker, executor?, lease_ms?)`
+
+**D6 acquire [F]:** `Right(cre) = ⊥`; `Live(cre)`; `cre ∈ Executable_EM` (D12); `x ∉ Issued`. Effect:
+`Right(cre) := (w, x, 0, Observe(k, a), |J|)`; `Issued += x`.
+
+*Named* (`executor` given):
+
+1. the executor is live — else `not_live`;
+2. it holds no right — else `right_held`;
+3. `executable` — else `not_executable`.
+
+*Offered* (`executor` absent): first `clear_due_delays(now)` (physical: a `not_before` that has
+passed is removed, which changes no listing), then select `cre` through the Scheduler (§7) inside
+the same transaction.
+No candidate → the result is `none` (the server long-polls, [`api.md`](api.md) §3.1). The
+selected executor meets 1–3 by construction.
+
+Then, for both:
+
+4. If `next_right` is at its bound (§2): fail with `rights_exhausted`, writing nothing. Else
+   `x := next_right`; `next_right := x + 1`, in this transaction.
+5. `Λ := Observe(cre)`: the executor's data; every endpoint it owns (channel rows where it owns an
+   end); for each owned `p`, `incoming(p) := h(p̄)` read from the same channel row. [F, D2]
+6. `j := |J|`.
+7. Write the right `(worker, x, 0, Λ, j)` with `lease_expires := now + lease_ms` if `lease_ms`
+   is given (else no lease). [I, §3.5]
+8. Offer metadata [I]: `last_acquired := now`, `touched := false`; Scheduler event `Acquired` (§7).
+
+Result: `(cre, x, n = 0, Λ, observed_at = j)`.
+
+### 3.2 Commit — `commit(executor, worker, x, n, steps, inputs)`
+
+**D6 commit [F]:** premises 1 `Right(cre) = (w, x, n, Λ, j)`; 2 `a = Live(cre)`; 3
+`LExec_n(Λ, ŵ, Λ')`; 4 `Realize(k, a, cre, j, ŵ, w, ρ)`. Effect: the EM commit, then the right
+advances to `(w, x, n + 1, Λ'', j)` with `Upd^ρ(Λ', Λ'')`, or ends if `Λ' = ⊥`.
+
+1. **Expired lease [I].** If the executor's right is `(worker, x, n)` and its lease has
+   `lease_expires ≤ now`, the commit's transaction writes nothing and ends; the Engine then runs
+   `expire(cre, x)` (§3.5) and returns `stale_right`. The lease is never a premise of commit; it
+   only decides that the right ends before the commit is considered.
+2. **Right.** The executor has a right equal to `(worker, x, n)` — else `stale_right`. Premise 2
+   follows: a right exists only for a live executor (a `term` ends it). [F]
+3. **Empty commit.** If `steps = []`, continue with §3.3.
+4. **Legality.** `LExec_n` on the right's view, by the algorithm of §4. It reads nothing from the
+   Store. Failure → `illegal_step` with the step index and the failed premise. [F, D3]
+5. **Realization.** By the algorithm of §5 on the actual state, producing the realized steps, the
+   new resource state, `ρ`, and the set of touched executors. A failed defensive check →
+   `realization_failed`, an Engine defect, never a conflict (D-T at the DEM). [F, D5]
+6. **Record.** Append record `|J| + 1 = (η, cre, realized steps, none)`. [F, E3]
+7. **Right.** If the execution ends with `term`: delete the right. Else write
+   `(worker, x, n + 1, Λ'', j)` with `Λ'' = Upd^ρ(Λ')` (§5.3). The lease is unchanged. [F]
+8. **Executable** for the actor and the touched executors (§6.2). [F, E12.3]
+9. **Receipt** `(x, n) → (|J| + 1, η)`. [I, `architecture.md` §3.8]
+10. **Inputs.** Mark each listed input that is pending for this executor as taken by
+    `(|J| + 1, η)`; return the others in `inputs_ignored` (§13). [I]
+
+Result: `(record index, generation, n + 1, Λ'')`, or `(record index, generation, ended)`, with
+`inputs_ignored`.
+
+The commit is **never** checked against `executable` (E12.3, D12), and there is no other premise:
+a legal `LExec_n` under the held right is applied whatever others committed since `j` (D-T at the
+DEM).
+
+### 3.3 Empty commit — `steps = []`
+
+**D6 empty commit [F]:** premises 1–2 above; record `(a, (), V)` with `V` the right's view restricted
+to its endpoints (`Rep(Λ, V)`); the right becomes `(w, x, n + 1, Λ, j)`, view unchanged.
+
+1. `decl := Λ` as a context (its data, its endpoints, their incoming payloads; §1.2). The stored
+   view is already in actual names (§5.3), so no renaming applies. [F, D12]
+2. Append record `(η, cre, [], decl)`.
+3. Right `(worker, x, n + 1, Λ, j)`.
+4. Executor: `decl := decl`; `executable := (ctx(cre) ≠ decl)` (§6). The actual context is not
+   checked against anything else. [F]
+5. Receipt `(x, n) → (|J| + 1, η)`.
+6. Inputs listed with an empty commit are not marked; they are all returned in `inputs_ignored`:
+   an empty execution takes nothing in. [I]
+
+### 3.4 Release — `release(executor, worker, x, retry_after_ms?)`
+
+**D6 release [F]:** premise `Right(cre) = (w, x, ·, ·, ·)`; effect `Right(cre) := ⊥`.
+
+1. The executor has a right with worker `worker` and identity `x` — else `stale_right`.
+2. Delete the right.
+3. Offer metadata [I]: if `executable`, Scheduler event `Offerable { Released { retry_after_ms } }`
+   (§7). `retry_after_ms` is a **hint** to the scheduling policy, not part of the transition: the
+   release is D6 release with or without it; it never changes `Executable` (E-X2) and is never
+   journaled. The default policy honours it up to a configured bound ([`scheduler.md`](scheduler.md) §4).
+
+### 3.5 Revoke — `revoke(executor)`; lease expiry
+
+**D6 revoke [F]:** no premise; `Right(cre) := ⊥`.
+
+1. Delete the right if any. Revoking an executor without a right changes nothing and succeeds.
+2. Offer metadata: if `executable`, Scheduler event `Offerable { Revoked }` (or `LeaseExpired`).
+
+**Leases [I].** `expire(cre, x)` is a revoke guarded by the lease, in its own transaction: if the
+executor's right still has identity `x` and `lease_expires ≤ now`, it is the revoke above (event
+`LeaseExpired`); otherwise it changes nothing. So an expiry never ends a right issued after the
+expired one was seen. `expire_leases()` lists `expired_rights(now)` and runs `expire(cre, x)` for
+each; the server calls it every `lease.reaper_interval_ms` (the reaper). Commit and heartbeat apply
+the same rule to the right they touch: they read it in their own transaction, write nothing for an
+expired right, and after their transaction the Engine runs `expire(cre, x)` and reports the right
+as ended (`stale_right` for commit). The lease is never a premise of commit. A commit and an expiry
+of one right are ordered by their transactions — the commit is applied and the right then ends, or
+the right ends and the commit is refused (D-2); never both, never part.
+
+`heartbeat(worker, [(executor, x)…], lease_ms)` renews, in one transaction, each listed right that
+is held by `worker` with identity `x` and whose lease has not expired; a listed unleased right is
+reported held and stays unleased. The others are returned as ended (expired ones after
+`expire(cre, x)`). Renewal is physical: it changes no DEM state.
+
+**Unleased rights** (no `lease_ms`) are accepted only if the server allows them
+(`lease.allow_unleased`, for tests and trusted setups). They have no automatic failure recovery:
+only release, `term`, revoke or restore ends them (and the start rule of §11).
+
+### 3.6 Restore — `restore(i)`
+
+**D6 restore [F], E6:** premise `i ≤ |J|`. Effect: `k := (Replay(M0, J≤i), J≤i, η + 1)`; every
+right ends (D-5); `Issued` is unchanged.
+
+1. `i ≤ journal_length` — else `bad_prefix`.
+2. **Rebuild** [F, E5]. Start from `checkpoint_at_or_before(i)` at index `c`, or from `M0` with
+   `c = 0`; apply records `c + 1 … i` with `apply` (§5.4). Track, per executor, its last record
+   since its allocation, so that `decl` is that record's context if it is empty and none otherwise
+   (none for an executor without a record). Result: executors with data and `decl`, channels with
+   identities, owners and payloads.
+3. **Previous order** [I]. Read the current `offer_key` of every executor that is live both before
+   and after (step 7 uses it). This read precedes step 5.
+4. `delete_all_rights()`. [F, D-5]
+5. `replace_resources(executors, channels)`: each executor with its `decl` and
+   `executable := decl = none ∨ enc(ctx) ≠ decl` (§6.1); offer fields empty (`touched := false`,
+   no `last_acquired`, no `not_before`).
+6. `truncate_records(i)`; `delete_checkpoints_after(i)`; meta `generation := η + 1`,
+   `journal_length := i`; `next_right` and `next_seq` unchanged. [F, E6; D6 keeps `Issued`]
+7. **Offers** [I]. Scheduler event `Offerable { Restored }` for every executable executor, in
+   ascending order of its previous `offer_key` (step 3), then those without one by `cre`. Events
+   take increasing `seq`, so a policy that orders by arrival keeps the earlier relative order.
+8. **Unchanged** [I]: receipts (a removed record's receipt now answers `rolled_back`, §8), inputs
+   and outputs (an input taken by a removed record stays `rolled_back`, §13), and exposures. An
+   alias bound to an executor the restore removed stays bound, as for a terminated executor (§13):
+   the executor is not live, so it is never offered, and its inputs wait until an operator unbinds
+   the alias. A removed identity never becomes live again: new allocations carry generation
+   `η + 1` (E-D3).
+
+Result: `(generation = η + 1, journal_length = i)`. After the transaction the Engine notifies
+(§15). The restore is one write transaction, ordered against every other transition (§10); its
+duration is proportional to the records replayed since the checkpoint and the size of the state.
+
+---
+
+## 4. Local legality — `LExec_n` [F, D3]
+
+A pure function of the right's view `Λ`, its number `n` and the steps. It reads nothing else.
+
+```
+check(Λ, n, steps):
+  closed0 := every p in Λ.O has p̄ in Λ.O          # the right's view, before any step
+  V := copy of Λ   (data d, endpoint map O: endpoint → incoming payload)
+  for t at position i = 1..m:
+    if a previous step was term: fail(i, "term must be last")
+    case t of
+      comp(d'):            V.d := d'                                   # ℓ unrestricted (K2.2)
+      write(p, d0, v):     require p ∈ O; require V.d = d0 + v
+                           V.d := d0; if p̄ ∈ O: V.O[p̄] += v
+      read(p, u, v):       require p ∈ O; require V.O[p] = u + v
+                           V.O[p] := u; V.d := V.d + v
+      spawn(v, e, σ):      require v ⊆ V.d; require e⁺ ∉ O and e⁻ ∉ O
+                           V.O[e^σ] := 0                               # data unchanged (Rule 5.4)
+      dup(q, f, σ):        require q ∈ O; require f⁺ ∉ O and f⁻ ∉ O
+                           V.O[f^σ] := 0; if q̄ ∈ O: V.O[f^−σ] := 0
+      xfer(p, q):          require p ∈ O; require q ∈ O
+                           if q̄ ∉ O: remove p from O
+      close(e):            require e⁺ ∈ O, e⁻ ∈ O, V.O[e⁺] = 0, V.O[e⁻] = 0
+                           remove e⁺, e⁻ from O
+      term:                require O = ∅; require n = 0 and closed0
+                           V := ⊥
+  return V   (Λ', or ⊥ after term)
+```
+
+- `d = d0 + v` is multiset equality of the sum; `v ⊆ d` is the multiset order. Both are linear in
+  the payload sizes with the canonical form of §1.2.
+- The view's `O` is a map keyed by endpoint; a removed endpoint's payload is dropped (D2: values
+  outside `O` have no meaning).
+- A name in a step is a local name. Fresh-name premises refer to the view reached so far, so a
+  local name may be reused after its channel left the view (D5: it then denotes the new
+  allocation).
+- Error result: `(index i, premise)`, where premise is one of `endpoint_not_owned`,
+  `data_mismatch`, `payload_mismatch`, `not_contained`, `name_in_use`, `close_nonempty`,
+  `term_not_empty`, `term_not_first_commit`, `term_view_not_closed`, `step_after_term`.
+
+The SDK runs the same algorithm before sending ([`sdk.md`](sdk.md) §3); the Engine never trusts it.
+
+---
+
+## 5. Realization [F, D5; subtraction: `architecture.md` §3.1]
+
+Runs only after §4 succeeded, inside the commit transaction. Inputs: the actor `a = cre`, the
+right `(x, n)`, the generation `η`, the next record index `r = |J| + 1`, the steps, and the actual
+state read through the Store.
+
+### 5.1 Walk
+
+```
+ρ := identity on channel names                 # local name → actual name
+touched := {}
+defensive: Γ(a) = Λ.d                          # Rel clause 1
+for t at position i = 1..m:
+  case t of
+    comp(d'):        emit comp(a, d');                       Γ(a) := d'
+    write(p, d0, v): P := ρ(p)
+                     defensive: owner(P) = a; Γ(a) = d0 + v
+                     emit write(P, d0, v);                   Γ(a) := d0; h(P) += v
+                     touched += owner(P̄)
+    read(p, u, v):   P := ρ(p); Q := P̄                       # the payload read is h(P̄)
+                     defensive: owner(P) = a; v ⊆ h(Q)       # Rel clause 3: h(Q) = (u + v) + α(p)
+                     u' := h(Q) − v                          # = u + α(p), by cancellation (K2.1)
+                     emit read(Q, u', v);                    h(Q) := u'; Γ(a) := Γ(a) + v
+    spawn(v, e, σ):  e' := alloc(x, n, i); c := at(η, r, i)
+                     emit spawn(a, c, v, e', σ)
+                     create executor c with data v; create channel e' (identity at(η, r, i)),
+                       owner(e'^σ) := a, owner(e'^−σ) := c, h := 0 on both
+                     ρ(e) := e';  touched += c
+    dup(q, f, σ):    Q := ρ(q); defensive: owner(Q) = a
+                     f' := alloc(x, n, i); c := owner(Q̄)     # current owner, possibly a
+                     emit dup(a, c, Q, f', σ)
+                     create channel f' (identity at(η, r, i)), owner(f'^σ) := a,
+                       owner(f'^−σ) := c, h := 0 on both
+                     ρ(f) := f';  touched += c
+    xfer(p, q):      P := ρ(p); Q := ρ(q); defensive: owner(P) = a, owner(Q) = a
+                     c := owner(Q̄)
+                     emit xfer(P, Q, c);                     owner(P) := c;  touched += c
+    close(e):        E := ρ(e)
+                     defensive: owner(E⁺) = owner(E⁻) = a; h(E⁺) = h(E⁻) = 0   # Rel clause 4
+                     emit redc(E);                           delete channel E
+    term:            defensive: a owns no endpoint           # TermSide, from D-I
+                     emit rede(a);                           delete executor a
+```
+
+- **Read residual by subtraction.** D5 sets the realized residual to `u + α(p)`, with `α` the
+  recorded arrivals. In the free monoid of K2.1, `h(Q) = (u + v) + α(p)` (Rel clause 3) gives
+  `h(Q) − v = u + α(p)` exactly. So `Arr` and `α` are never computed, and the observation position
+  `j` is not read by any step (`architecture.md` §3.1). The oracle computes `u + α(p)` literally,
+  and the differential tests compare the two (§14).
+- **Targets.** `dup` and `xfer` go to the *current* owner of the dual, possibly `a` itself (Rules
+  5.5, 5.6 with option 3 of D12). The view update (§5.3) follows the view, not the target.
+- **Names.** The allocation at step `i` is `alloc(x, n, i)` whatever local name the Worker used
+  (K3.1); it is fresh because `x` is never reissued and `(x, n)` is applied at most once (D-3).
+  Under canonical names (K3.2) `ρ` is the identity on the allocated names.
+- **Defensive checks** restate what D-4, D-I and the premises guarantee for every reachable state.
+  A failure means an Engine or Store defect: the transaction is aborted, the error
+  `realization_failed` is returned and logged with the right, the step and the check. They cost
+  only lookups already needed by the walk.
+
+### 5.2 Touched executors
+
+`touched` collects every executor whose context the commit may change besides the actor: owners
+of endpoints written toward, targets of `dup` and `xfer`, and children. By E-E1/E-C (E12.3,
+"Others' executions") no other executor's context changes: a read changes only the actor's
+incoming payload; a transfer away from `a` does not change the context of the owner of the dual.
+§6.2 uses it.
+
+### 5.3 The updated view `Upd^ρ` [F, D5, D-V2]
+
+`Λ''` is the **local** result `Λ'` of §4 with every endpoint renamed by `ρ` (its channel name
+mapped, sign kept) and the same payloads. Nothing is read from the actual state: no arrival and no
+hidden endpoint enters it. `ρ` is injective on the channels of `O^{Λ'}` (D5), so the renaming is
+well defined. The stored view, and every view the Engine returns, is therefore in actual names.
+
+### 5.4 Replay
+
+`apply(state, realized step)` performs the state changes of the walk above for a recorded step,
+with names and targets taken from the record, and no check other than the defensive ones. Restore
+(§3.6), checkpoints (§9) and `verify` (§11) use it; the walk of §5.1 uses the same state changes,
+so realization and replay cannot diverge.
+
+---
+
+## 6. Executable [F, E12.3; maintenance: I]
+
+`Executable_EM(k) = { a live | decl(a) = ⊥ ∨ ctx(a) ≠ decl(a) }`, where `decl(a)` is the context
+in `a`'s last record since its allocation if that record is empty, and `⊥` otherwise.
+`Executable_DEM = Executable_EM ∖ {executors with a right}` (D12).
+
+### 6.1 Representation
+
+Each executor row keeps `decl` (encoded context or none) and `executable` (a boolean). Invariant,
+checked by tests after every transition: `executable(a) ⇔ decl(a) = none ∨ enc(ctx(a)) ≠ decl(a)`,
+and `decl(a)` equals its definition over the journal.
+
+`ctx(a)` is computed from `a`'s data and the channel rows where `a` owns an end, in the canonical
+form of §1.2. Contexts compare by encoded bytes (no digest, no hash equality), and the comparison is
+exact:
+
+`V₁ = V₂ (equal contexts, E12.3; D2's ~ on views)  ⇔  enc(V₁) = enc(V₂)`
+
+- *⇐*: the encoding is injective — definite-length CBOR arrays of fixed shape, each field
+  self-delimiting, so the bytes determine the structure and every field.
+- *⇒*: equal contexts have one canonical form — a payload is a multiset, normalized to distinct
+  messages in byte order with summed positive counts, whatever order or repetition it was built
+  with; the endpoint set is listed in endpoint order whatever order the store returns rows in; an
+  owned endpoint with an empty incoming payload is listed with `[]`, never omitted.
+
+Tests: property tests build equal contexts in random orders and with split counts and check equal
+bytes; build contexts that differ in one message, one count, one endpoint or one sign and check
+different bytes. Channel names are never reused in a CEM run (K3.1), so comparing by
+names is comparing the same channels.
+
+### 6.2 Maintenance per transition
+
+| Transition | Update | Formal |
+|---|---|---|
+| non-empty commit by `a` | `a` (if live): `decl := none`, `executable := true`; children: `decl := none`, `executable := true`; every other touched `b` with `decl(b) ≠ none`: `executable := ctx(b) ≠ decl(b)` | E-X1 |
+| empty commit by `a` | `decl(a) := Λ`; `executable(a) := ctx(a) ≠ Λ` | E-X1 |
+| acquire, release, revoke, lease expiry | none | E-X2 |
+| restore | recomputed for every live executor from the replayed journal | E12.3 |
+
+Only touched executors are recomputed: no other context changes (§5.2). An untouched executor's
+`executable` stays correct because neither its context nor its last record changed. A touched
+executor with `decl = none` stays executable with no computation.
+
+**Cost.** One context encoding per touched executor that has declared `[]`, proportional to its
+number of endpoints and their payload sizes; nothing for the others.
+
+**Executable is a premise of acquire only.** Commit never reads it (§3.2).
+
+---
+
+## 7. Offers and the Scheduler [I, [`scheduler.md`](scheduler.md)]
+
+The Engine owns the mechanism, a **Scheduler** owns the policy.
+
+- **Engine (fixed):** which executors are candidates (`Executable_DEM`), the acquire transition
+  and its premises, and keeping the Scheduler's metadata in the same transaction as the event that
+  caused it.
+- **Scheduler (replaceable, configured):** the order of candidates (a sort key), delays
+  (`not_before`), its own opaque state, and the choice among a short page of candidates.
+
+Events the Engine reports to the Scheduler, inside the transition's transaction:
+
+| Transition | Event |
+|---|---|
+| commit (§3.2) | children: `Offerable { Created }`; touched executors that became executable: `Offerable { BecameExecutable }`; every touched executor: `Touched` (and `touched := true`) |
+| empty commit (§3.3) | none (the executor holds a right) |
+| acquire (§3.1) | `Acquired` |
+| release, revoke, lease expiry (§3.4, §3.5) | `Offerable { Released { hint } \| Revoked \| LeaseExpired }` if executable |
+| restore (§3.6) | `Offerable { Restored }` for every executable executor |
+| `submit_input` (§13) | `InputPending` |
+
+An offered acquire lists at most `page_size` candidates with `Store::offer_candidates(now,
+page_size)` (executable, no right, `not_before` passed, ascending key) and acquires the one the
+Scheduler selects, with every premise of §3.1 checked again. Any Scheduler yields valid states;
+fairness is the policy's property (the default `fair`: [`scheduler.md`](scheduler.md) §5).
+Scheduler metadata is physical: no premise and no definition of the model reads it, and it is
+never journaled.
+
+---
+
+## 8. Journal, identities, receipts
+
+**Records [F, E3].** One record per commit, empty included, appended at index `|J| + 1`
+(1-based). Indices count empty records (E-SP 4). A record stores `(η, actor, realized steps,
+decl)`.
+
+**Identities [F, E4].** A spawn at step `s` of record `r` gives the child `at(η, r, s)` and the
+channel `alloc(x, n, s)` the identity `at(η, r, s)`; a `dup` gives its channel the identity
+`at(η, r, s)`. `M0`'s executors and channels are `gen(k)`. Steps are numbered from 1 (K3.1, Lean
+`CEM/Names.lean`).
+
+**Receipts [I, `architecture.md` §3.8].** Every commit, empty or not, writes `(x, n) → (r, η)` in
+its own transaction. Receipts are never deleted or changed, by restore or otherwise.
+
+`outcome(x, n)` in **one read transaction**:
+
+1. a receipt `(r, g)` exists:
+   - the journal has a record at `r` with generation `g` → `applied (r, g)`;
+   - otherwise → `rolled_back (r, g)`: a restore removed it.
+2. no receipt: `not_applied`, with `possible :=` a right with identity `x` is held with number `≤ n`.
+
+A record at index `r` with generation `g` exists after a restore only if `r ≤` the restore's prefix,
+and records keep their generation, so the test is exact. `not_applied` with `possible = false` is
+final: either `x` is not held, and it is never held again (D-2: never reissued), or it is held at a
+number above `n`, which it reached only by applying `(x, n)` — impossible without a receipt. The
+read sees every transaction acknowledged before it (Store guarantee 2), so no receipt can be missed.
+
+---
+
+## 9. Checkpoints [I]
+
+A checkpoint at index `c` holds `Replay(M0, J≤c)`: executors with data, channels with identities,
+owners and payloads, and each executor's `decl`. It is derived data, valid while records `1..c`
+are retained. Since a restore keeps the prefix it restores to, a checkpoint at `c ≤ i` survives
+`restore(i)`; checkpoints after `i` are dropped (§3.6).
+
+`checkpoint()` writes one in its own write transaction from the materialized state. The Engine
+calls it after a commit when `|J|` has grown by `checkpoint.interval_records` records since the last one.
+The interval is measured in Phase 5 (`architecture.md` §5). Milestone 1 Phase 4 has no
+checkpoints: restore replays from `M0`.
+
+---
+
+## 10. Concurrency [I]
+
+- **Unit of isolation.** Every transition is one serializable Store transaction (§3). The Engine
+  relies on nothing else: no in-process lock, no single-writer assumption, no in-memory state
+  shared between calls. Two concurrent acquires never obtain the same executor; a commit and a
+  revoke of the same right are ordered; a restore is ordered against every transition.
+- **Serialization retries** are the Store's: the transaction function may run several times
+  ([`store.md`](store.md) §3). The functions read the Clock once at the start of each run.
+- **Workers compute concurrently**; only their transitions are serialized, and a commit is never
+  rejected because of others' commits (D-T at the DEM). The DEM's concurrency lies between
+  commits, never inside one (D6).
+- **Notifications** are sent after commit, outside the transaction (§15).
+- **Several Engine instances** over one Store would be correct under the contract, because no
+  semantic state is in memory. Milestone 1 runs one Engine process and claims nothing more.
+
+---
+
+## 11. Restart, recovery and verification [F, D7; I]
+
+- **Open.** `Engine::open` checks the format and that `M0` is present. Nothing else is rebuilt:
+  the materialized state, `decl`/`executable`, rights and offer fields are durable.
+- **Rights survive a restart** (D7: a Worker that fails keeps its right until released or
+  revoked). [I] *Leased* rights keep their absolute expiry; those that expired while the Engine
+  was down are revoked by the first reaper pass; there is no grace period. *Unleased* rights are,
+  by default, revoked at start, one revoke transaction each, before the server accepts requests
+  (`lease.unleased_on_start = "revoke"`); with `"keep"` they stay held until released, ended or
+  revoked by an operator. Either way the change is a D6 revoke.
+- **Long-poll waits** are in the server's memory; a restart ends them, and Workers retry.
+- **Store outcomes** ([`store.md`](store.md) §3) are kept apart. *Committed*: the result is
+  returned. *Aborted* (a premise failed, or the store did not commit): nothing happened; the error
+  is returned (`store_unavailable` when the store failed), and the caller may retry. *Indeterminate*:
+  the Engine does **not** retry; it returns `outcome_unknown`. A Worker then settles a commit with
+  `outcome` (§8) before anything else, never by resubmitting blindly; an acquired right it never
+  learned of is found with `rights_of(worker)`, once its other acquires have returned, and released
+  (or, if leased, expires); an indeterminate release or heartbeat is simply repeated (both
+  are safe to repeat: a second release is `stale_right`).
+- **`verify()`** replays the journal from `M0` (or the latest checkpoint) and compares the result,
+  `decl` and `executable` with the materialized state. Used by tests and by the server command
+  `entelia-server verify`.
+
+---
+
+## 12. Initial configuration [F, K5, E3]
+
+`init(M0)` creates a store with `k0 = (M0, [], 0)`, no right, `next_right = 0`, and writes `M0`
+for replay. `M0` is validated:
+
+1. executors `gen(k)` with distinct `k`, each with a data payload;
+2. channels `init(k)` with distinct `k`, each end with an owner among the executors and a payload
+   (initial payloads are not restricted, K5);
+3. Foundation validity (`Valid4`): every end owned by exactly one live executor, both ends present.
+
+Types are not checked: whether executors are typed with initial states (K5 item 1) is a
+hypothesis of the guarantees that name them, not an Engine condition. Every `M0` executor starts
+executable (no record). [I] `init` reports `Offerable { Created }` for each `M0` executor in
+ascending `cre` order, so every executable executor has an offer key from the start.
+
+---
+
+## 13. External boundary bookkeeping [I, `architecture.md` §3.9; K4]
+
+Physical metadata, kept in the Store so that its changes are atomic with transitions. No
+transition premise reads it, and no definition of the model refers to it.
+
+| Operation | Effect |
+|---|---|
+| `set_exposure(alias, cre?)` | bind or unbind an alias; one alias per executor |
+| `submit_input(alias, bytes)` | new input id, `pending` for the exposed executor; notify (§15) |
+| `pending_inputs(cre, worker, x)` | the pending inputs, oldest first; requires the right `(worker, x)` held (read transaction) |
+| commit with `inputs` | marks pending ids as taken by the new record `(r, η)`; others in `inputs_ignored` (§3.2 step 10) |
+| `input_status(alias, id)` | `pending`; `committed (r, g)` if the journal holds `(r, g)`; `rolled_back (r, g)` otherwise — the receipt rule of §8 |
+| `post_output(cre, worker, x, key, bytes)` | one write transaction: checks the right `(worker, x)` held and records the output, keeping the first per `(cre, key)` |
+| `outputs(alias, after, limit)` | outputs of the exposed executor in posting order |
+
+`post_output` is an interface contract of the outbox only: it says which outputs the outbox
+keeps and that a Worker without the right cannot add one. It is not a guarantee about external
+effects in general: a Worker may call other systems directly, the Engine cannot control those
+calls, and neither revoke nor restore undoes any effect (K4, D7).
+
+An input whose commit a restore removed stays `rolled_back`; it is not pending again (policy,
+`architecture.md` §3.9). A terminated executor's alias stays bound and its inputs stay pending
+until an operator unbinds it.
+
+---
+
+## 14. Logical snapshot [I]
+
+The common representation in which the Engine, the oracle and the formal-run vectors are compared
+([`verification.md`](verification.md)). JSON, canonical orders of §1.2:
+
+```
+{ "generation": η,
+  "journal": [ {"index": r, "generation": g, "actor": cre, "steps": [realized…], "decl": context|null} … ],
+  "executors": { cre: {"data": payload} … },
+  "channels":  { name: {"ref": identity, "+": {"owner": cre, "h": payload},
+                                          "-": {"owner": cre, "h": payload}} … },
+  "rights":    { cre: {"worker": w, "right": x, "n": n, "view": view, "observed_at": j} … },
+  "issued":    next_right,
+  "executable": [cre, …] }
+```
+
+Physical metadata (leases, offer fields, receipts, inbox, outbox, checkpoints) is not in it.
+`issued` stands for `{0, …, issued − 1}`; the oracle keeps the set and is compared on that form.
+
+---
+
+## 15. Contracts the Engine defines besides the Store
+
+```rust
+pub trait Clock: Send + Sync {
+    /// Milliseconds since the Unix epoch. Used for leases, not_before and idle offers only.
+    fn now_ms(&self) -> u64;
+}
+
+pub enum Notice { Offerable, InputPending { executor: Cre } }
+
+pub trait Notifier: Send + Sync {
+    /// Called after a transaction committed, never inside one (a transaction function may run
+    /// more than once). Must not block and may drop notices.
+    fn notify(&self, notice: Notice);
+}
+```
+
+`Offerable` is sent after any transition that may have added to `Executable_DEM` (release,
+revoke, commit, restore, input submission for an exposed executor). **A lost notice never loses an
+execution opportunity:** opportunities are durable state (`executable`, rights, offer metadata),
+not notices; a waiting acquire re-runs the offer query every `acquire.recheck_ms` whether or not a
+notice arrived, so a lost notice costs at most that delay. The system clock and the
+server's waiters implement them in production; tests use a manual clock and a recording notifier.
+Time affects only physical decisions (leases, `not_before`, idle offers); no semantic result
+depends on it.
+
+---
+
+## 16. Rust interface (shape)
+
+```rust
+pub struct Engine<S: Store, C: Clock, N: Notifier, P: Scheduler> { /* store, clock, notifier, scheduler, config */ }
+
+impl<S: Store, C: Clock, N: Notifier, P: Scheduler> Engine<S, C, N, P> {
+    pub fn init(store: &S, m0: &InitialConfig) -> Result<(), EngineError>;
+    pub fn open(store: S, clock: C, notifier: N, scheduler: P, config: Config) -> Result<Self, EngineError>;
+
+    // DEM transitions (§3)
+    pub fn acquire(&self, r: AcquireRequest) -> Result<Option<Activation>, EngineError>;
+    pub fn commit(&self, r: CommitRequest) -> Result<CommitResult, EngineError>;
+    pub fn release(&self, r: ReleaseRequest) -> Result<(), EngineError>;
+    pub fn revoke(&self, executor: &Cre) -> Result<(), EngineError>;
+    pub fn restore(&self, prefix: u64) -> Result<RestoreResult, EngineError>;
+
+    // physical (§3.5, §8, §9, §13)
+    pub fn heartbeat(&self, r: HeartbeatRequest) -> Result<HeartbeatResult, EngineError>;
+    pub fn rights_of(&self, worker: &str) -> Result<Vec<RightSummary>, EngineError>; // read; recovery
+    pub fn expire_leases(&self) -> Result<Vec<Cre>, EngineError>;
+    pub fn outcome(&self, x: u64, n: u64) -> Result<Outcome, EngineError>;
+    pub fn checkpoint(&self) -> Result<(), EngineError>;
+    pub fn set_exposure(&self, alias: &str, executor: Option<&Cre>) -> Result<(), EngineError>;
+    pub fn submit_input(&self, alias: &str, input: &[u8]) -> Result<InputId, EngineError>;
+    pub fn pending_inputs(&self, r: RightRef) -> Result<Vec<Input>, EngineError>;
+    pub fn input_status(&self, alias: &str, id: InputId) -> Result<InputStatus, EngineError>;
+    pub fn post_output(&self, r: OutputRequest) -> Result<bool, EngineError>; // stored
+    pub fn outputs(&self, alias: &str, after: u64, limit: u32) -> Result<Vec<Output>, EngineError>;
+
+    // inspection (read transactions; never an observation for programs, D-O)
+    pub fn snapshot(&self) -> Result<LogicalSnapshot, EngineError>;
+    pub fn journal(&self, from: u64, limit: u32) -> Result<Vec<Record>, EngineError>;
+    pub fn executable(&self) -> Result<Vec<Cre>, EngineError>;
+    pub fn verify(&self) -> Result<(), EngineError>;
+}
+```
+
+All methods are synchronous; the server runs them on a blocking thread pool. The request and result
+types are plain data with the logical values of §1.1.
+
+---
+
+## 17. Errors
+
+| Error | Raised by | Meaning | Formal |
+|---|---|---|---|
+| `not_live` | named acquire, exposure | no live executor with that identity | D6 acquire |
+| `right_held` | named acquire | the executor holds a right | D6 acquire |
+| `not_executable` | named acquire | not in `Executable_EM` | D12 |
+| `stale_right` | commit, release, pending inputs, output | no right `(worker, x[, n])` for the executor (an expired lease was revoked first) | D6, D-2 |
+| `illegal_step {index, premise}` | commit | not an `LExec_n` on the right's view | D3 |
+| `bad_prefix` | restore | `i > |J|` | E6 |
+| `unknown_alias`, `unknown_input`, `alias_in_use` | External API, exposure | — | — |
+| `realization_failed` | commit | a defensive check failed: an Engine or Store defect | D-T at the DEM |
+| `rights_exhausted` | acquire | `next_right` reached its bound; nothing issued | D6 `x ∉ Issued` |
+| `store_unavailable` | any | the Store did not commit; nothing happened; the call may be retried | D7 |
+| `outcome_unknown` | any write | the Store's commit is indeterminate; settle with `outcome` (§8) before retrying | D7 |
+| `invalid_initial_config` | init | §12 | K5 |
+
+No error depends on other executors' commits since the observation.
+
+---
+
+## 18. Correspondence
+
+| Engine | Formal | Lean |
+|---|---|---|
+| §3.1 acquire | D6 acquire, D12 | `DStepL.acquire` |
+| §3.2 commit | D6 commit, D5, K3.1 | `DStepL.commit`, `CStepL`, `PNames` |
+| §3.3 empty commit | D6, D12, E12.3 | `DStepL.commitEmpty`, `CommitEmpty` |
+| §3.4–3.5 release, revoke | D6 | `DStepL.release`, `DStepL.revoke` |
+| §3.6 restore | D6, E6 | `DStepL.restore`, `restore` |
+| §4 legality | D3 | `LStep`, `lapply`, `LExec`, `LExecN`, `Closed` |
+| §5 realization, `Upd^ρ` | D5, D-V2, D-I | `Realize`, `UpdR` |
+| §5 read residual | D5 table, K2.1 | `Arr` (replaced by cancellation; equivalence tested) |
+| §6 Executable | E12.3, D12 | `ctx`, `lastDecl`, `Executable` |
+| §8 identities | E4 | `Cre`, `ids` |
+| §12 initial configuration | K5, E3 | `Valid4`, `InitNames` |
+| §2 `Issued` as a counter | D6 `x ∉ Issued` | `issued` |

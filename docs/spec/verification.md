@@ -1,0 +1,217 @@
+# Verification specification
+
+**Status:** approved (Phase 3, 2026-12-07). How Milestone 1 shows that the implementation
+realizes `entelia-formal` `v0.1.0` and that the Store, Server and SDK keep their contracts. It
+verifies the implementation by tests; it is not a refinement proof (`overview.md` §6).
+
+Labels: **[F]** what is checked comes from the formal specification; **[I]** how it is checked.
+
+## 1. Layers
+
+| Layer | Question | Where |
+|---|---|---|
+| formal correspondence | does every formal rule have its implementation and its test? | §2 |
+| formal runs | do the Lean concrete runs replay exactly? | §3 |
+| oracle and differential tests | does the Engine agree with an independent transcription on every reachable history we generate? | §4 |
+| property tests | do the formal invariants hold after every transition? | §5 |
+| store conformance | does each backend keep the Store contract? | [`store.md`](store.md) §4, [`store-sqlite.md`](store-sqlite.md) §6 |
+| concurrency | do concurrent Workers and transitions keep the DEM guarantees? | §6 |
+| failure and recovery | do crashes, lost responses and restores keep D7 and D-3? | §7 |
+| API and SDK | do responses conform to the API document, and do SDK-built executions match the Engine? | §8 |
+| system | do real Worker processes run reference programs end to end? | §9 |
+
+## 2. Formal correspondence
+
+The table below is the correspondence; it is kept by hand and reviewed at each gate. Each test
+names the formal item it checks in its name (for example `d6_acquire_requires_executable`,
+`test_k3_2_canonical_names`). The Phase 9 gate requires every row to have at least one passing test.
+
+| Formal | Engine | Checked by |
+|---|---|---|
+| D2 Observe, D-O | §3.1 | unit; property P-2 |
+| D3 each step's premise and effect, `LExec_n`, `Closed` | §4 | unit per premise (positive and negative); SDK/Engine agreement |
+| D5 realization, read residual, targets, `Upd^ρ` | §5 | oracle comparison; formal runs |
+| D6 each transition and premise | §3 | unit per premise; oracle |
+| D7 atomic, durable transitions | §3, store | store conformance; crash tests |
+| D-2, D-3, D-5 | §3, §8 | property P-3, P-4; concurrency tests |
+| D-4 `Rel` for held rights | §5 | property P-5 (via the oracle's `Rel`) |
+| D-I, D-T at the DEM | §3.2, §5 | property P-6: no legal commit is rejected |
+| D12, E12.3 Executable, E-X1, E-X2 | §6 | property P-7; unit |
+| E4 identities, E5 replay, E6 restore | §3.6, §8 | oracle; property P-1 |
+| K2.1 free multisets | §1, §5 | unit; oracle |
+| K3.1 allocation names, K3.2 canonical names | §5, SDK §3 | unit; formal runs; property P-8 |
+| K4 interfaces, ingress, acknowledgement | §13, API §6 | system tests |
+| K5 initial configuration | §12 | unit |
+| C9 translation | SDK §4 | SDK unit tests against the translation clauses |
+
+## 3. Formal runs as data
+
+`tests/vectors/runs/*.json`: the Lean concrete runs transcribed as data, replayed by the Engine
+(through its Rust API, and through HTTP by a Python Worker driver) and by the oracle.
+
+**Format** ([`tests/vectors/runs/README.md`](../../tests/vectors/runs/README.md)): `source` (repository, commit, file); `messages` (key →
+Lean term; a message's bytes are the UTF-8 of its key); `m0` (executors with data; channels with
+owners and payloads); `transitions` in run order, each with its Lean names, the request
+(`acquire`, `commit`, `release`, `revoke`, `restore`) and `expect`: the acquired view and
+`observed_at`, the appended record (index, generation, actor, realized steps), the view after a
+commit or `null` when it ends the executor, or a rejection code. Names, endpoints, views and steps
+have the shape of [`api.md`](api.md) §2 (realized steps §2.4), except payloads: a vector writes a
+payload as `[[key, count], …]`, where the message bytes are the UTF-8 of `key` (listed in
+`messages`). A driver converts them to the API form `{msg: base64, count}`.
+
+**Replay rule.** A driver applies the transitions in order. Rights are issued `0, 1, 2, …`
+([`engine.md`](engine.md) §2), so a vector's right numbers are the Engine's. Workers are the
+decimal strings of the Lean's worker numbers. Every `expect` must match exactly.
+
+| Vector | Source | Instance | Status |
+|---|---|---|---|
+| `cem-run.json` | `CEM/Run.lean` | CEM (free multisets, `ℓ` unrestricted, names `(x, n, i)`) | transcribed 2026-12-07: 38 transitions (12 acquire, 17 commit, 7 release, 1 revoke, 1 restore); replayed by an independent throwaway checker, all 17 records, views and observation positions agree |
+| Core runs A–E, `AdminRun` | `Core/*.lean` | CEM | Milestone 2 (Core programs) |
+
+`Execution/Run.lean`, `Distributed/Run.lean` and `Specialized/Run.lean` are runs of other
+instances (for example `(ℕ, max, 0)` payloads with `ℓ` = increment), which the Engine does not
+implement: it is the CEM instance only (K2). Their scenarios (arrivals kept by a read, a stale
+proposal refused, a spawn on a locally reused name, self-targets of `dup` and `xfer`, `term` only
+from a closed view at `n = 0`, an empty commit and executability, a restore ending rights) are
+re-expressed as CEM scenario tests in `tests/scenarios/`, each naming the Lean step it mirrors.
+They are tests written by us, not transcriptions, and are labelled so.
+
+## 4. Independent oracle and differential testing
+
+**Oracle** (`crates/entelia-test-oracle`) [I]: a literal transcription of the formal definitions
+over its own types, written from the formal text and Lean, not from the Engine:
+
+- state `(M, J, η)`, `Right`, `Issued` as a set; payloads as free multisets;
+- `LExec`, `LExec_n`, `Closed` (D3); `Observe` (D2);
+- `Arr` and the D5 walk with `ρ` and `α` (the read residual computed as `u + α(p)`, not by
+  subtraction), `TermSide`, `Upd^ρ`;
+- `Replay`, `Id_J`, `CId_J` (E4, E5); `restore` (E6);
+- `ctx`, `lastDecl`, `Executable_EM`, `Executable_DEM` from the journal, recomputed from scratch
+  after every transition (no incremental maintenance);
+- `Rel` (D4), used by property P-5.
+
+It shares no code with the Engine (it may share only the JSON form of the logical snapshot), and it
+is a dev-dependency. Speed is irrelevant; obviousness is the requirement.
+
+**Differential driver.** A generator produces random histories: `M0` with 1–6 executors and 0–6
+channels; then 200–2000 transitions drawn from acquire (offered and named), commit (legal, built by
+a random walk over the view; illegal, by mutating a legal one; stale, with a wrong `x` or `n`;
+empty), release, revoke, lease expiry and restore to a random prefix. The driver applies each
+transition to the Engine and to the oracle (with the Engine's chosen `x` and executor) and compares:
+
+- the result: accepted / rejected, and the error code (the oracle classifies rejections the same
+  way);
+- the full logical snapshot ([`engine.md`](engine.md) §14) after every transition.
+
+Runs per backend: SQLite in memory and on file. A failing history is shrunk (proptest) and saved
+under `tests/regressions/`.
+
+**Coverage requirement** (checked by the driver's counters): every local step kind in accepted
+commits, every rejection premise, reads with non-zero arrivals, `dup`/`xfer` with a hidden dual
+owned by the actor, non-canonical local names including names of hidden channels, `term` at
+`n = 0` from a closed view, empty commits that leave the executor executable and not, restores to
+`0`, to `|J|` and between; a local name reused within one execution (its channel closed or
+transferred away, then the name allocated again) with later writes and reads on it; reads on
+channels allocated earlier in the same execution; self-targeted `dup` and `xfer` with `q̄ ∈ O`;
+touched executors with a declared context — written toward, given an endpoint by `dup` or `xfer` —
+including the change-back case `V0 → V1 → V0` of E-X2.
+
+The differential suite also runs once through a Store wrapper that runs every transaction
+function twice and keeps only the second run (Store guarantee 4), since SQLite runs it exactly
+once and would never exercise the Engine's retry safety.
+
+## 5. Property tests
+
+Checked after every transition of the generated histories, on the Engine alone:
+
+| ID | Property | Formal |
+|---|---|---|
+| P-1 | the materialized state equals `Replay(M0, J)`; `decl` and `executable` equal their journal definitions (`verify`) | E5, E-D1, E12.3 |
+| P-2 | Foundation validity: every endpoint of a live channel owned by exactly one live executor | Valid, E-S |
+| P-3 | a right identity is held by at most one executor; once ended, never held again | D-2 |
+| P-4 | `(x, n)` is applied at most once, across restores (receipt uniqueness and journal) | D-3 |
+| P-5 | every held right satisfies `Rel(Λ, j, k, cre)` and `j ≤ |J|` (checked with the oracle's `Rel`) | D-4 |
+| P-6 | every proposal the generator built as `LExec_n` under a held right was applied | D-T at the DEM |
+| P-7 | `executable` changes only as E-X1/E-X2 allow | E-X1, E-X2 |
+| P-8 | allocation names are `(x, n, i)` and never repeat; identities never repeat | K3.1, G3 |
+| P-9 | message accounting: for each channel end, written = read + current payload over the retained journal | G5 |
+| P-10 | the offer policy offers only members of `Executable_DEM`; under `fair`, while acquires continue, among acquires made while an executor `X` is listed (`not_before` passed) and eligible (if exposed), no executor that became offerable after `X` is acquired before `X`; a restore keeps this order ([`engine.md`](engine.md) §3.6) | E12.5 selection; opportunity fairness as a property of the policy |
+
+## 6. Concurrency tests
+
+- **Concurrent Workers, one Engine.** `W` threads (Rust) and `W` processes (Python over HTTP), each
+  running acquire/commit/release loops over shared channels; afterwards `verify`, and the journal
+  replayed through the oracle transition by transition. No commit of a held right with a legal
+  execution is rejected (D-T at the DEM); every rejected commit is stale or illegal.
+- **Races on one executor.** Simultaneous named acquires: exactly one succeeds. Commit vs revoke,
+  commit vs lease expiry, commit vs restore: either the commit is applied and then the right ends,
+  or it is refused; never both, never partial.
+- **Store contention.** The store conformance tests SC-6 and SC-7 under the Engine's transaction
+  mix.
+
+## 6a. Policy independence and the default policies
+
+- **Scheduler:** the tests of [`scheduler.md`](scheduler.md) §6 — the differential and property
+  suites run with `fair` and with the test schedulers `random` and `adversarial`; legality, results
+  and every safety property hold with each; logical snapshots are equal for the same named
+  transitions whatever the policy; `fair` is tested separately for order, starvation, retry bound
+  and idle offering.
+- **Other policies are parameters** (leases, checkpoint interval, limits): the property suite runs
+  with extreme values (lease 1 s and 10 min; checkpoints every record and never) and nothing but
+  timing changes.
+- **Notifications:** every system test passes with a Notifier that drops all notices (slower, never
+  stuck).
+
+## 7. Failure and recovery tests
+
+| Test | Checks |
+|---|---|
+| Worker killed mid-activation | lease expiry revokes; another Worker continues from the committed state; executable kept (E-X2) |
+| Zombie commit | a Worker whose lease expired commits: refused (D-2), even after another Worker acquired |
+| Lost commit response | response dropped by a proxy after the Engine applied it; `outcome` says `applied`; a resubmission is refused; no double effect (D-3) |
+| Lost request | request dropped before the Engine; `outcome` says `not_applied, possible: true`; resubmission applied once |
+| Engine killed | `SIGKILL` at random points (SQ-1); every acknowledged transition present, none partial; rights and leases survive; `verify` passes |
+| Restore during activations | all rights end; later commits refused; `outcome` of commits after the prefix is `rolled_back`; inputs taken by them `rolled_back` |
+| Restart with held rights | rights present after restart; expired leases revoked by the first reaper pass |
+| Indeterminate commit | a Store wrapper reports `Indeterminate` after committing, or before: the Engine returns `outcome_unknown` and does not retry; `outcome` gives the truth either way |
+| Right-id exhaustion | a store whose `next_right` is at the bound: acquire fails with `rights_exhausted`, issues nothing, changes nothing |
+| Unleased rights at start | with `unleased_on_start = "revoke"` they are revoked (a D6 revoke each); with `"keep"` they stay held |
+
+## 7a. Required scenarios
+
+Each is a named test in at least one of the layers above; the Phase 8 gate requires all of them.
+
+| Scenario | Tests |
+|---|---|
+| two Workers acquire the same executor at once | §6 races (named and offered) |
+| messages or endpoints arrive while a Worker computes | differential coverage (non-zero arrivals, hidden endpoints); system test with a writer during a slow program |
+| commit and revoke race; commit and lease expiry race | §6 races |
+| the reply to a successful commit is lost | §7 lost commit response |
+| the Engine is killed during a commit | §7 Engine killed; SQ-1, SQ-2 |
+| restore and commit race | §6 races; §7 restore during activations |
+| a Worker of an earlier activation or generation commits late | §7 zombie commit; restore tests |
+| a Store transaction's result is indeterminate | §7 indeterminate commit |
+| notifications are lost | §6a notifications |
+
+## 8. API and SDK tests
+
+- Every server response in every test is validated against `api/openapi.yaml` (status, schema).
+- Each accepted HTTP transition is fed to the oracle as well (the HTTP layer adds no semantics).
+- Python: `check` and `Execution` agree with the Engine on generated executions (accepted vs
+  rejected and premise); the C9 translation produces the steps of C9.3 for sample programs;
+  encoding vectors (`tests/vectors/encoding/`); the formal runs replayed by Python Workers over HTTP.
+- An interoperability test drives the Engine with a minimal Worker written against the API document
+  only (raw HTTP and JSON, no SDK), running the counter and ping-pong programs.
+
+## 9. System tests
+
+`tests/system/`: one server, several Python Worker processes running the reference Workers
+(`architecture.md` §2.6); killed Workers, a killed and restarted server, a restore; external inputs
+and outputs through the External API. Each test ends with `verify` and an oracle replay of the
+journal.
+
+## 10. What is not claimed
+
+No liveness beyond the offer policy's properties, no exactly-once external effects (K4), no
+verification of the Rust code against the Lean beyond these tests, no performance claim before
+Phase 5 measurements.

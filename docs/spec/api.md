@@ -1,0 +1,267 @@
+# API specification
+
+**Status:** approved (Phase 3, 2026-12-07), finalized after the Engine and Worker contracts
+([`engine.md`](engine.md), [`worker.md`](worker.md)). The meaning, guarantees and errors of every
+operation of the Engine API, the External API and the admin plane. The representation is
+[`../../api/openapi.yaml`](../../api/openapi.yaml); this document and it must agree, and where they
+differ this document is right. A Worker or client implemented from these two documents alone
+interoperates with the Engine; nothing here depends on the Engine's language, the server's
+framework or the Store.
+
+Labels: **[F]** formal, **[I]** implementation decision. Formal baseline: `entelia-formal`
+`v0.1.0` (`9d3b2d1`); the interfaces are CEM K4's.
+
+## 1. Interfaces
+
+| Interface | Plane | Clients | Content |
+|---|---|---|---|
+| Engine API `/v1/engine/*` | control | Workers | acquire, commit (empty included), release; heartbeat; commit outcome; inputs and outputs of the held executor |
+| External API `/v1/external/{alias}/*` | logical boundary | the outside world | input to and output from an exposed executor (K4, SEM S6) |
+| Admin API `/v1/admin/*` | control | operators, tests | revoke, restore, exposure, inspection |
+
+Not in any API, by K4/K6: creating, registering, discovering, connecting, stopping executors, or
+sending messages. Those are local executions of programs. There is no view refresh and no
+long-lived special right (K4).
+
+## 2. Conventions
+
+### 2.1 HTTP
+
+- HTTP/1.1, JSON bodies (`application/json`, UTF-8). Unknown request fields are rejected
+  (`400 malformed`); clients ignore unknown response fields (additive evolution within `/v1`).
+- **Authentication [I]:** `Authorization: Bearer <token>`. Three credentials: the worker token for
+  `/v1/engine/*`, the admin token for `/v1/admin/*`, and one token per alias for
+  `/v1/external/{alias}/*`. Wrong or missing token: `401`. Tokens protect access to the API and are
+  not a program contract (`architecture.md` §3.11).
+- **Errors:** status code plus a body `{"error": <code>, "message": <text>, ...details}`. The codes
+  are those of [`engine.md`](engine.md) §17 plus `malformed`, `unauthorized`, `too_large`.
+- **Unavailability, two kinds.** `503 store_unavailable`: the request had no effect; it may be
+  retried. `503 outcome_unknown`: the request may or may not have taken effect; settle it as below
+  before anything else.
+
+| Operation | After `outcome_unknown` |
+|---|---|
+| acquire | once the Worker's other acquires have returned: `GET /v1/engine/rights?worker=` and release every right not known to the Worker (leased or not); a leased right also ends by expiry |
+| commit | `GET /v1/engine/commits/{right}/{n}` ([`worker.md`](worker.md) §4.2); resubmit only on `possible: true` |
+| release | repeat it: `204` or `409 stale_right` both mean the right is gone |
+| heartbeat | repeat it |
+| pending inputs, outcome, inspection | reads; repeat them |
+| post output | repeat it: the first output per key is kept |
+| submit input (external) | the input may exist without its id; resubmitting may add a second input, a logical duplicate the program handles (K4) |
+| admin revoke | repeat it (revoking without a right succeeds) |
+| admin restore | **never repeat blindly** — a second restore would add another generation. Before restoring, the operator reads the generation `g`; afterwards it was applied iff the generation is now `≥ g + 1`, provided no other restore was issued meanwhile |
+| admin exposure set / delete | repeat it (same result) |
+- **Limits [I]:** request body ≤ 16 MiB (`413 too_large`, configurable); `wait_ms ≤ 30000`;
+  `1000 ≤ lease_ms ≤ 600000`.
+
+### 2.2 Values
+
+| JSON | Meaning |
+|---|---|
+| bytes | base64 (RFC 4648 §4, padded) string |
+| **message** | bytes; equal iff the bytes are equal; never decoded by the Engine (K4) |
+| **payload** | `[{"msg": bytes, "count": n≥1}, …]`, a finite multiset (K2.1). Requests may list messages in any order and repeat them (counts are summed); responses are canonical: sorted by message bytes, distinct |
+| **channel name** | `{"init": k}` or `{"alloc": [x, n, i]}` (K3.1) |
+| **endpoint** | `{"chan": <channel name>, "sign": "+" \| "-"}`; its dual flips the sign |
+| **executor identity** | `"gen:<k>"` or `"at:<η>:<i>:<s>"` (E4.1); control plane only — never in a view, never for programs |
+| **right** | integer `x`; issued `0, 1, 2, …`, never reissued, restores included (D6 `Issued`) |
+| **worker** | string, 1–128 characters, chosen by the Worker |
+| **view** | `{"data": <payload>, "endpoints": [{"ep": <endpoint>, "incoming": <payload>}, …]}` — the executor's data, the endpoints it owns, and for each `p` the payload written by the owner of `p̄` and not yet read (D2). Endpoints in canonical order ([`engine.md`](engine.md) §1.2). Nothing else |
+
+Canonical orders (for responses): messages by bytes, a prefix first; channel names `init` before
+`alloc`, then numerically; endpoints by channel name, `+` before `-`.
+
+### 2.3 Local steps [F, D3]
+
+On the view `(d, O, incoming)`; each step must be legal on the view reached by the previous ones.
+
+| JSON | Premise | Effect on the view |
+|---|---|---|
+| `{"op":"comp","data":P}` | — (unrestricted, K2.2) | `d := P` |
+| `{"op":"write","ep":p,"rest":R,"value":V}` | `p ∈ O`; `d = R + V` | `d := R`; if `p̄ ∈ O`: `incoming(p̄) += V` |
+| `{"op":"read","ep":p,"rest":U,"value":V}` | `p ∈ O`; `incoming(p) = U + V` | `incoming(p) := U`; `d := d + V` |
+| `{"op":"spawn","init":V,"chan":e,"sign":σ}` | `V ⊆ d`; neither end of `e` in `O` | `O += e^σ` (incoming `[]`); `d` unchanged; a new executor gets data `V` and `e^−σ` |
+| `{"op":"dup","via":q,"chan":f,"sign":σ}` | `q ∈ O`; neither end of `f` in `O` | `O += f^σ`, and `f^−σ` too if `q̄ ∈ O`; otherwise `f^−σ` goes to the owner of `q̄` |
+| `{"op":"xfer","ep":p,"via":q}` | `p ∈ O`; `q ∈ O` | `O −= p` unless `q̄ ∈ O`; `p` goes to the owner of `q̄` |
+| `{"op":"close","chan":e}` | `e⁺, e⁻ ∈ O`, both incoming `[]` | `O −= {e⁺, e⁻}` |
+| `{"op":"term"}` | `O = ∅`; last step; the commit number is `0` and the activation's observed view is closed | the executor ends |
+
+A view is **closed** when every endpoint's dual is in it. Channel names in `spawn` and `dup` are
+local: any name not in `O` is allowed, and the Engine realizes the allocation at step `i` (1-based)
+of commit `n` under right `x` as `alloc(x, n, i)`. Using that name locally keeps it unchanged
+(canonical names, K3.2). The empty list `[]` is the **empty execution**: nothing to do on this view
+(E12.3).
+
+### 2.4 Realized steps (journal inspection)
+
+`{"op":"comp","actor","data"}`, `{"op":"write","ep","rest","value"}`,
+`{"op":"read","ep","rest","value"}` (`ep` is the endpoint whose payload is read: the dual of the
+reader's endpoint), `{"op":"spawn","actor","child","init","chan","sign"}`,
+`{"op":"dup","actor","target","via","chan","sign"}`, `{"op":"xfer","ep","via","target"}`,
+`{"op":"close","chan"}`, `{"op":"term","actor"}`. Actual names and identities ([`engine.md`](engine.md) §1.1).
+
+## 3. Engine API
+
+### 3.1 `POST /v1/engine/acquire` — DEM acquire [F, D6, D12; I offers]
+
+Request `{worker, executor?, lease_ms?, wait_ms?}`.
+
+- Without `executor`: the Engine offers an executor of `Executable_DEM` (executable, no right) by
+  its offer policy ([`engine.md`](engine.md) §7) and acquires it in the same transaction. If none
+  is available, the server waits up to `wait_ms` (default 0) and answers `204`.
+- With `executor`: premises in order — live (`404 not_live`), no right held (`409 right_held`),
+  executable (`409 not_executable`).
+
+`200 {executor, right, n: 0, view, observed_at, lease_expires_ms?}`. `observed_at` is the journal
+length at observation (D1 `j`). The right is fresh; identities are never reused, and when they are
+exhausted acquire fails with `503 rights_exhausted` and issues nothing. `lease_ms` absent: no lease —
+accepted only if the server allows unleased rights (otherwise `400 malformed`); such a right has no
+automatic failure recovery and ends only by release, a `term` commit, revoke, restore, or the
+server's start rule for unleased rights (`architecture.md` §3.4).
+
+### 3.2 `POST /v1/engine/commit` — DEM commit [F, D6, D5, K3.1]
+
+Request `{executor, worker, right, n, steps, inputs?}`.
+
+Premises: the executor holds the right `(worker, right, n)` exactly (`409 stale_right`); a right
+whose lease has expired is revoked first, by a separate revoke, so its commit fails this premise; `steps` is an `LExec_n` on the right's view (`422 illegal_step`, details
+`{index, premise}`). Premises: `endpoint_not_owned` (an endpoint of `write`, `read`, `dup`, `xfer`,
+`close` not in `O`), `data_mismatch` (`write`: `d ≠ rest + value`), `payload_mismatch` (`read`:
+`incoming ≠ rest + value`), `not_contained` (`spawn`: `init ⊄ d`), `name_in_use` (`spawn`, `dup`:
+an end of the name is in `O`), `close_nonempty`, `term_not_empty` (`O ≠ ∅`), `term_not_first_commit`
+(`n ≠ 0`), `term_view_not_closed`, `step_after_term`. There is no other premise:
+the commit is applied whatever other executors committed since the observation (D-T at the DEM),
+and `Executable` is not checked (E12.3).
+
+Effect: the execution is realized on the actual state and appended as one journal record, in one
+atomic, durable transaction: a read consumes exactly the value the Worker consumed and keeps
+everything that arrived since; `dup` and `xfer` go to the current owner of the dual; allocations
+get `alloc(x, n, i)`; a spawned executor gets identity `at(η, record, i)` ([`engine.md`](engine.md)
+§5).
+
+`200 {record, generation, n: n+1, view, inputs_ignored}`, or, when the steps end with `term`,
+`200 {record, generation, ended: true, inputs_ignored}`. The returned view is the Worker's local
+result in actual names: no arrival and no endpoint gained from others enters it (D-V2).
+
+- **Empty commit** (`steps: []`): records the right's view as the declared context; the view and
+  the resources are unchanged; the executor stays executable iff its actual context differs from
+  that view (D12, E12.3). `inputs` are not marked.
+- **`inputs`** (exposed executors): ids of pending inputs this execution took in; marked as taken
+  by this record in the same transaction. Ids that are not pending for this executor never reject
+  the commit; they are returned in `inputs_ignored` (`architecture.md` §3.9).
+- **`409 stale_right` does not tell whether an earlier attempt of the same `(right, n)` was
+  applied**; use §3.5.
+- `500 realization_failed`: an Engine defect, never a conflict.
+
+### 3.3 `POST /v1/engine/release` — DEM release [F, D6]
+
+Request `{executor, worker, right, retry_after_ms?}`. Premise: the executor holds a right `(worker,
+right)` (`409 stale_right`). `204`. No record. The executor stays executable unless its last record
+is an empty one matching its context (E-X2). `retry_after_ms` is an optional **scheduling hint**
+[I]: the scheduling policy may honour it (the default does, up to a configured bound), bound it or
+ignore it ([`scheduler.md`](scheduler.md) §4). It never changes `Executable`, the release, or the
+journal.
+
+### 3.4 `POST /v1/engine/heartbeat` — leases [I]
+
+Request `{worker, lease_ms, rights: [{executor, right}]}`. Renews each listed right held by
+`worker` and not expired. `200 {ended: [{executor, right}]}`: the listed rights that are no longer
+held (released, ended by `term`, revoked, expired, or ended by a restore). An expired lease is a
+revoke (D6); renewal changes no DEM state.
+
+### 3.4a `GET /v1/engine/rights?worker=` — the rights a Worker holds [I]
+
+`200 {rights: [{executor, right, n, lease_expires_ms?}]}`: every right currently held under that
+worker string. It returns no view and observes nothing (it is not a refresh, K4). Its use is
+recovery: after an acquire whose result is unknown, the Worker lists its rights and releases any it
+does not know of. This works with and without leases; it is the only way to recover an unleased
+right short of an admin revoke.
+
+### 3.5 `GET /v1/engine/commits/{right}/{n}` — commit outcome [I, `architecture.md` §3.8]
+
+`200` with one of, read in one consistent snapshot:
+
+- `{"status": "applied", "record", "generation"}` — in the retained journal;
+- `{"status": "rolled_back", "record", "generation"}` — applied, then removed by a restore;
+- `{"status": "not_applied", "possible": bool}` — `possible` is true iff the right is held at a
+  number `≤ n` now. `possible: false` is final: `(right, n)` can never be applied (the right is not
+  held and is never reissued, D-2, D-3).
+
+### 3.6 `GET /v1/engine/inputs?executor=&worker=&right=` — pending inputs [I, K4]
+
+Requires the right `(worker, right)` held (`409 stale_right`). `200 {inputs: [{id, input, submitted_ms}]}`
+oldest first. Reading changes nothing.
+
+### 3.7 `POST /v1/engine/outputs` — output of an exposed executor [I, K4]
+
+Request `{executor, worker, right, key, output}`. In one transaction: the right `(worker, right)` is
+checked (`409 stale_right`) and the output recorded. `200 {stored: bool}` — `false` when an output
+with that `(executor, key)` already exists (the first is kept). This is the outbox's interface
+contract only. It is not a guarantee about external effects: a Worker may act on other systems
+directly, the Engine cannot control that, and neither revoke nor restore undoes an effect (K4).
+Outputs are not state; a restore does not take them back.
+
+## 4. External API [K4, SEM S6; I]
+
+The outside world owns no endpoint (K4); it addresses an executor the deployment exposes under an
+alias (`/v1/admin/exposure`).
+
+- `POST /v1/external/{alias}/inputs` `{input}` → `202 {id}`. The input waits outside the model until
+  a commit takes it in; if no commit does (Worker failure, lost right), it is not in the system
+  (K4).
+- `GET /v1/external/{alias}/inputs/{id}` → `{"status": "pending"}` | `{"status": "committed",
+  "record", "generation"}` | `{"status": "rolled_back", "record", "generation"}`. `committed`
+  confirms that the commit was applied, not that it is irreversible (K4). A rolled-back input is not
+  offered again (policy, `architecture.md` §3.9); the client may resubmit.
+- `GET /v1/external/{alias}/outputs?after=<seq>&limit=` → `{outputs: [{seq, key, output,
+  posted_ms}]}` in posting order.
+- **No exactly-once.** Marking records that an input id was listed by at most one applied commit;
+  it does not prevent a program from repeating an input's effect, and an output may be produced
+  again after a failure (once per key). Programs that need more state it in their own contracts
+  (K4, C3.7).
+
+## 5. Admin API
+
+| Operation | Meaning | Formal |
+|---|---|---|
+| `POST /v1/admin/revoke` `{executor}` → `204` | ends the executor's right, if any | D6 revoke |
+| `POST /v1/admin/restore` `{prefix}` → `200 {generation, journal_length}` | `0 ≤ prefix ≤ |J|` (`422 bad_prefix`); replays `M0` with the first `prefix` records, generation + 1, ends every right, keeps issued rights | D6 restore, E6 |
+| `PUT /v1/admin/exposure/{alias}` `{executor}` / `DELETE` | bind / unbind an alias | K4 exposure (configuration) |
+| `GET /v1/admin/executable` | `Executable_DEM` and executors executable with a right held | E12.3, D12 |
+| `GET /v1/admin/journal?from=&limit=` | records: index, generation, actor, realized steps, declared context | E3 |
+| `GET /v1/admin/executors`, `/channels`, `/rights` | live executors (data, executable), channels (identity, owners, payloads), rights (all, or one worker's with `?worker=`), so an operator can find and revoke rights, unleased ones included | — |
+| `GET /v1/admin/snapshot` | the logical snapshot ([`engine.md`](engine.md) §14) | — |
+
+Inspection is for operators and tests; it is never an observation for programs (D-O). Who may
+restore is the deployment's access control (E6).
+
+## 6. Initial configuration
+
+Not an API operation: `entelia-server init --state <file> --initial <m0.json>` creates the store
+from any valid `M0` (K5): `{"executors": [{"id": k, "data": payload}], "channels": [{"id": k,
+"plus": {"owner": k, "payload": P}, "minus": {"owner": k, "payload": P}}], "exposure": {alias:
+k}}`, with executors `gen:k` and channels `init(k)` ([`engine.md`](engine.md) §12). The Core
+bootstrap `{u, Root}` is one such `M0`, built in Milestone 2.
+
+## 7. Correspondence
+
+| API | Formal | Lean |
+|---|---|---|
+| acquire | D6 acquire, D12 | `DStepL.acquire` |
+| commit (non-empty) | D6 commit, D5, K3.1 | `DStepL.commit`, `CStepL`, `PNames` |
+| commit `[]` | D6 empty commit, D12, E12.3 | `DStepL.commitEmpty` |
+| release | D6 release | `DStepL.release` |
+| revoke, lease expiry | D6 revoke | `DStepL.revoke` |
+| restore | D6 restore, E6 | `DStepL.restore` |
+| local steps | D3 | `LStep`, `LExec`, `LExecN` |
+| view | D2 | `LView` |
+| identities | E4.1 | `Cre` |
+| allocation and canonical names | K3.1, K3.2 | `PNames`, `Canonical` |
+| offers, executable listing | E12.3, E12.5, D12 | `Executable` |
+| outcome, heartbeat, inputs, outputs, exposure | outside the model (K4; `architecture.md` §3) | — |
+
+## 8. Deliberately absent
+
+Engine operations for management (K6); view refresh (K4); type routing or message interpretation
+(K4, C7); optimistic-concurrency rejection (D-T); exactly-once external effects (K4, C3.7);
+authentication as a program contract (C3.4).

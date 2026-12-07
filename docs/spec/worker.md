@@ -1,0 +1,179 @@
+# Worker specification
+
+**Status:** approved (Phase 3, 2026-12-07). What any Worker does, whatever its language:
+the CEM K3 execution contract, made concrete over the API ([`api.md`](api.md)). The Python SDK's
+runtime implements it ([`sdk.md`](sdk.md) §6); a Worker written from this document and the API
+alone interoperates with the Engine.
+
+Labels: **[F]** formal, **[I]** implementation decision (no product detail appears here).
+
+## 1. What a Worker is [F, E12.1, K3]
+
+A Worker is any process that acquires rights, observes views, computes local executions and
+proposes commits. It is not a model entity: the Engine keeps no record of Workers beyond the
+`worker` string on the rights they hold. A Worker may be wrong, slow, or fail at any point;
+structural safety never depends on it (E12.4). Conformance of its executions to a program is the
+Worker's obligation (SEM S3), which the Engine does not check.
+
+**Identity [I].** A Worker chooses a `worker` string (1–128 characters) unique among the Workers
+running at the same time, for example `host/pid/random`. Reusing a string after a restart is
+allowed: a right is identified by `x`, never by the worker string alone.
+
+## 2. The execution contract, step by step
+
+| K3 step | Worker action | API | Notes |
+|---|---|---|---|
+| 1 acquire | ask for work | `POST /v1/engine/acquire` `{worker, lease_ms, wait_ms}` | the Engine offers an executable executor, or `204` after `wait_ms` |
+| 2 observe | take the view | in the acquire response | the view is fixed for the activation (D2) |
+| 3 decode | read the type from the data | — | `{"type": τ, "state": s}` alone in the data ([`sdk.md`](sdk.md) §2); no type or unknown type → release (§4.6) |
+| 4 run | run the type's program on the view | — | pure computation over the view; external effects allowed under the program's S6 contract |
+| 5 produce | a local execution, or `[]` to rest | — | legal on the view (`LExec_n`), canonical names by default (K3.2) |
+| 6 propose | commit it | `POST /v1/engine/commit` `{executor, worker, right, n, steps, inputs?}` | |
+| 7 continue or stop | continue with further commits on the returned view, or stop | — | the returned view contains only the activation's own changes (D-V2) |
+| 8 release | end the activation | `POST /v1/engine/release` | not needed after a `term` commit |
+
+Between acquire and the last commit the Worker renews its lease (§3). A Worker runs any number of
+activations concurrently, up to its own capacity (§5).
+
+## 3. Leases [I, `architecture.md` §3.4]
+
+- `lease_ms` is given at acquire (recommended 30 000; the server bounds it).
+- The Worker sends `POST /v1/engine/heartbeat` `{worker, lease_ms, rights: [{executor, right}]}`
+  for all its activations every `lease_ms / 3`. Rights reported back as `ended` are abandoned at
+  once: their work is discarded and nothing more is sent under them.
+- A Worker that cannot reach the Engine for longer than its lease must assume its rights are
+  revoked. It may still try to commit; the Engine refuses a revoked or expired right
+  (`409 stale_right`, D-2).
+- A computation that may take longer than the lease is fine as long as heartbeats continue; the
+  lease is not a time limit on computation.
+
+## 4. Outcomes and failures
+
+### 4.1 Commit results
+
+| Response | Meaning | Worker action |
+|---|---|---|
+| `200` with `view` | applied; the right is now `n + 1` | continue with the returned view, or release |
+| `200` with `ended: true` | applied; the executor terminated, the right ended | the activation is over |
+| `409 stale_right` | the right is not `(worker, right, n)` now: revoked, expired, released, ended by a restore — **or** this same commit was applied and its reply was lost | do not resubmit blindly; if the reply to an earlier attempt of this `(right, n)` was lost, use §4.2; otherwise the activation is over |
+| `422 illegal_step` | the execution is not legal on the right's view | a Worker or program defect: release with `retry_after_ms` (§4.6) and report |
+| `503 store_unavailable` | not applied | retry the same commit (after backoff) |
+| `503 outcome_unknown`, other `5xx`, timeout, connection lost | unknown | §4.2 — never resubmit before settling |
+
+A Worker never changes a rejected execution to make it fit actual state: there is nothing to fit.
+A legal `LExec_n` under a held right is always applied (D-T at the DEM), so the only rejections are
+a lost right or an illegal proposal.
+
+### 4.2 Lost or uncertain commit response [I, `architecture.md` §3.8]
+
+The Worker asks `GET /v1/engine/commits/{right}/{n}`:
+
+| Outcome | Meaning | Worker action |
+|---|---|---|
+| `applied` | the commit is in the journal | the activation's view is the locally computed result (with canonical names it equals the Engine's `Λ''`); the Worker releases and, if it has more to do, acquires again |
+| `rolled_back` | it was applied, then a restore removed it | the activation is over (the restore ended the right) |
+| `not_applied`, `possible: true` | not applied, and the right is still held (at `n`) | resubmit the **same** commit; `(right, n)` is applied at most once (D-3) |
+| `not_applied`, `possible: false` | not applied and never will be | the activation is over |
+
+If the outcome query itself fails, the Worker retries it with backoff; the answer `not_applied,
+possible: false` is final, the others are facts about one consistent snapshot.
+
+After `applied`, releasing and re-acquiring (rather than continuing) is the default because it
+needs no knowledge of the renaming `ρ`. A Worker that used canonical names may instead continue at
+`n + 1` with its locally computed view.
+
+### 4.2a Unknown acquire result
+
+An acquire that times out or returns `503 outcome_unknown` may have issued a right the Worker never
+saw. Once its other outstanding acquires have returned (their rights would otherwise look
+unknown), the Worker calls `GET /v1/engine/rights?worker=<its id>` and releases every right it does
+not know of. This needs no lease, so it is also the recovery for unleased rights; with leases, an
+unseen right would also end by expiry. A Worker that crashed cannot do this: its leased rights
+expire; its unleased rights wait for an operator (`GET /v1/admin/rights`, admin revoke) or for the
+Engine's start rule.
+
+### 4.3 Worker crash
+
+Nothing to do in the crashed Worker. Its rights stay held until their leases expire; the reaper
+revokes them (D6 revoke); the executor stays executable (E-X2) and is offered to another Worker,
+which observes the committed state. Uncommitted work is lost; committed work is never lost (D7,
+C9 P-7).
+
+### 4.4 Revoke and late commits
+
+An operator revoke, a lease expiry or a restore ends a right while its Worker may still be
+computing. The Worker learns it from a heartbeat (`ended`) or from `409 stale_right` on commit.
+A late commit from a Worker that lost its right is always refused (D-2), even if another Worker
+has acquired the same executor in the meantime: the new right has a different `x`.
+
+### 4.5 Engine restart and unavailability
+
+Requests fail with connection errors, `503 store_unavailable` or `503 outcome_unknown`. The Worker retries with
+exponential backoff (initial 100 ms, cap 10 s, jitter). Rights survive the restart (D7); leases
+keep running, so the Worker keeps heartbeating once the Engine is back. A commit in flight at the
+moment of the failure is settled by §4.2. A long-poll acquire ends; the Worker asks again.
+
+### 4.6 Programs that cannot run
+
+| Situation | Worker action |
+|---|---|
+| no program for the decoded type, or no decodable type | release with `retry_after_ms` (default 60 000): another Worker may host it; the executor stays executable |
+| the program raises, or exceeds the Worker's own time limit | release with `retry_after_ms` (default 5 000, doubling per consecutive failure of the same executor in this Worker, cap 300 000) |
+| `422 illegal_step` | as above, and log the step index and premise |
+
+`retry_after_ms` is a hint to the Engine's scheduling policy, which may honour, bound or ignore it
+([`scheduler.md`](scheduler.md) §4); it never removes the executor from `Executable` (E-X2). The
+values above are SDK defaults, configurable per Worker. In Milestone 1 every Worker of a deployment hosts the same programs
+(`architecture.md` §5).
+
+### 4.7 Restore
+
+A restore ends every right. Workers see `ended` or `409` and acquire again; new views come from
+the restored state. Work committed after the restore prefix is gone from the model; external
+effects performed for it are not undone (K4).
+
+## 5. Capacity and long-poll [I]
+
+- A Worker runs at most `max_activations` activations at once and asks for work only below that
+  number (`architecture.md` §3.3, backpressure).
+- One outstanding acquire per free slot, with `wait_ms` up to 30 000. A `204` means no offer in
+  that time; the Worker asks again at once. There is no polling loop with sleeps.
+- Seeing new messages requires a new activation (K4, D-V2): a Worker never waits inside an
+  activation for messages to arrive.
+
+## 6. Exposed executors and external input [K4, SEM S6; I]
+
+For an executor exposed under an alias ([`api.md`](api.md) §4, §5):
+
+1. acquire as usual (the Engine offers an exposed executor when it has pending inputs, was
+   touched by another commit, or its idle interval passed);
+2. `GET /v1/engine/inputs?executor=&worker=&right=` → pending inputs, oldest first;
+3. the program takes inputs in by `comp` (SEM S6) inside its local execution, and the commit lists
+   their ids in `inputs`; ids that are no longer pending come back in `inputs_ignored`;
+4. outputs and acknowledgements are external effects: `POST /v1/engine/outputs`
+   `{executor, worker, right, key, output}` with a key the program derives from its state, so a
+   repeated post after a failure is kept once per `(executor, key)`. Post only after the commit
+   that produced the output was applied (K4 acknowledgement rule);
+5. never commit `[]`: a program that waits for external input does not rest (K4, E12.3). With
+   nothing to do, release.
+
+Logical duplicates (the same input taken in again by a new activation after a failure before its
+commit) are possible and are the program's concern (K4, C3.7); the inbox marking only records which
+applied commit listed an input id.
+
+## 7. Ending an executor [F, D3, K7]
+
+`term` is legal only as the last step of the **first** commit of an activation whose observed view
+is closed (every endpoint's dual is in it) and empty after the preceding steps. So ending takes two
+activations when the executor holds endpoints to others: first hand back or close them and
+release; then acquire again and commit `[..., term]` at `n = 0`. The SDK checks this locally
+([`sdk.md`](sdk.md) §3).
+
+## 8. What a Worker never does
+
+- Read or write another executor's data, or use an identity (`gen:…`, `at:…`) in a program: the
+  view contains none (D2, K1).
+- Refresh a view inside an activation (K4).
+- Treat inspection endpoints as observations (D-O).
+- Assume a message arrived because it is absent from its view, or that a message is processed
+  once because its commit was applied once (K4, D-3 vs logical duplicates).

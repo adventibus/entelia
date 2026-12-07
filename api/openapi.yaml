@@ -1,0 +1,843 @@
+openapi: 3.1.0
+info:
+  title: Entelia API (Engine, External, Admin)
+  version: 1.0.0-draft
+  description: |
+    Phase 3 draft for review (2026-12-07). Representation of the API; meaning, guarantees and errors
+    are in docs/spec/api.md, which is authoritative where the two differ. Formal baseline:
+    entelia-formal v0.1.0 (9d3b2d1). Every Engine operation is a DEM transition (distributed.md D6)
+    or physical metadata outside the model (docs/architecture.md §3); the Engine never interprets
+    messages or types. Any request may be answered 401 `unauthorized`, 413 `too_large` (body over the
+    configured limit) or 503 `store_unavailable`; they are listed per operation where typical.
+tags:
+  - name: engine
+    description: Worker plane (worker token).
+  - name: external
+    description: The outside world and exposed executors (cem.md K4, SEM S6); one token per alias.
+  - name: admin
+    description: Revoke, restore, exposure, inspection (admin token). Not an observation for programs.
+
+security:
+  - bearer: []
+
+paths:
+  /v1/engine/acquire:
+    post:
+      tags: [engine]
+      operationId: acquire
+      summary: DEM acquire; without `executor` the Engine offers one
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/AcquireRequest'}
+      responses:
+        '200':
+          description: A fresh right and the observed view.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Activation'}
+        '204': {description: 'Nothing offered within `wait_ms` (only without `executor`).'}
+        '400': {$ref: '#/components/responses/Malformed'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '404': {$ref: '#/components/responses/Error'}
+        '409': {$ref: '#/components/responses/Error'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+
+  /v1/engine/commit:
+    post:
+      tags: [engine]
+      operationId: commit
+      summary: DEM commit; `steps = []` is the empty commit
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/CommitRequest'}
+      responses:
+        '200':
+          description: Applied; one journal record appended.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/CommitResult'}
+        '400': {$ref: '#/components/responses/Malformed'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '409':
+          description: '`stale_right`. Does not tell whether an earlier attempt of the same (right, n) was applied; see commitOutcome.'
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Error'}
+        '413': {$ref: '#/components/responses/Error'}
+        '422':
+          description: '`illegal_step`: not an LExec_n on the right''s view.'
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/IllegalStep'}
+        '500':
+          description: '`realization_failed`: an Engine defect (D-T at the DEM), never a conflict.'
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Error'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+
+  /v1/engine/release:
+    post:
+      tags: [engine]
+      operationId: release
+      summary: DEM release; ends the activation without a record
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/ReleaseRequest'}
+      responses:
+        '204': {description: Released.}
+        '400': {$ref: '#/components/responses/Malformed'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '409': {$ref: '#/components/responses/Error'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+
+  /v1/engine/heartbeat:
+    post:
+      tags: [engine]
+      operationId: heartbeat
+      summary: Renew leases; reports listed rights that are no longer held
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/HeartbeatRequest'}
+      responses:
+        '200':
+          description: Renewed; `ended` lists rights no longer held.
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required: [ended]
+                properties:
+                  ended:
+                    type: array
+                    items: {$ref: '#/components/schemas/RightRef'}
+        '400': {$ref: '#/components/responses/Malformed'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+
+  /v1/engine/rights:
+    get:
+      tags: [engine]
+      operationId: workerRights
+      summary: Rights currently held under a worker string (recovery; not an observation)
+      parameters:
+        - {name: worker, in: query, required: true, schema: {$ref: '#/components/schemas/WorkerId'}}
+      responses:
+        '200':
+          description: Every right held under `worker`; no views.
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required: [rights]
+                properties:
+                  rights:
+                    type: array
+                    items: {$ref: '#/components/schemas/RightSummary'}
+        '400': {$ref: '#/components/responses/Malformed'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+
+  /v1/engine/commits/{right}/{n}:
+    get:
+      tags: [engine]
+      operationId: commitOutcome
+      summary: Outcome of commit (right, n), read in one consistent snapshot
+      parameters:
+        - {name: right, in: path, required: true, schema: {$ref: '#/components/schemas/RightId'}}
+        - {name: n, in: path, required: true, schema: {type: integer, minimum: 0}}
+      responses:
+        '200':
+          description: '`not_applied` with `possible: false` is final.'
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/CommitOutcome'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+
+  /v1/engine/inputs:
+    get:
+      tags: [engine]
+      operationId: pendingInputs
+      summary: Pending external inputs of the held executor, oldest first
+      parameters:
+        - {name: executor, in: query, required: true, schema: {$ref: '#/components/schemas/ExecutorId'}}
+        - {name: worker, in: query, required: true, schema: {$ref: '#/components/schemas/WorkerId'}}
+        - {name: right, in: query, required: true, schema: {$ref: '#/components/schemas/RightId'}}
+      responses:
+        '200':
+          description: Pending inputs.
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required: [inputs]
+                properties:
+                  inputs:
+                    type: array
+                    items: {$ref: '#/components/schemas/PendingInput'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '409': {$ref: '#/components/responses/Error'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+
+  /v1/engine/outputs:
+    post:
+      tags: [engine]
+      operationId: postOutput
+      summary: Output of the held executor; the first per (executor, key) is kept
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/OutputRequest'}
+      responses:
+        '200':
+          description: '`stored: false` when an output with this key exists.'
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required: [stored]
+                properties:
+                  stored: {type: boolean}
+        '400': {$ref: '#/components/responses/Malformed'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '409': {$ref: '#/components/responses/Error'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+
+  /v1/external/{alias}/inputs:
+    post:
+      tags: [external]
+      operationId: submitInput
+      summary: External input to the exposed executor; outside the model until a commit takes it in
+      parameters:
+        - $ref: '#/components/parameters/Alias'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [input]
+              properties:
+                input: {$ref: '#/components/schemas/Bytes'}
+      responses:
+        '202':
+          description: Accepted, pending.
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required: [id]
+                properties:
+                  id: {$ref: '#/components/schemas/InputId'}
+        '400': {$ref: '#/components/responses/Malformed'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '404': {$ref: '#/components/responses/Error'}
+        '413': {$ref: '#/components/responses/Error'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+
+  /v1/external/{alias}/inputs/{id}:
+    get:
+      tags: [external]
+      operationId: inputStatus
+      summary: Acknowledgement of an input
+      parameters:
+        - $ref: '#/components/parameters/Alias'
+        - {name: id, in: path, required: true, schema: {$ref: '#/components/schemas/InputId'}}
+      responses:
+        '200':
+          description: '`committed` confirms application, not irreversibility (K4).'
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/InputStatus'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '404': {$ref: '#/components/responses/Error'}
+
+  /v1/external/{alias}/outputs:
+    get:
+      tags: [external]
+      operationId: readOutputs
+      summary: Outputs of the exposed executor in posting order
+      parameters:
+        - $ref: '#/components/parameters/Alias'
+        - {name: after, in: query, required: false, schema: {type: integer, minimum: 0, default: 0}}
+        - {name: limit, in: query, required: false, schema: {type: integer, minimum: 1, maximum: 1000, default: 100}}
+      responses:
+        '200':
+          description: Outputs with `seq > after`.
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required: [outputs]
+                properties:
+                  outputs:
+                    type: array
+                    items: {$ref: '#/components/schemas/Output'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '404': {$ref: '#/components/responses/Error'}
+
+  /v1/admin/revoke:
+    post:
+      tags: [admin]
+      operationId: revoke
+      summary: DEM revoke; ends the executor's right if any
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [executor]
+              properties:
+                executor: {$ref: '#/components/schemas/ExecutorId'}
+      responses:
+        '204': {description: Revoked (or there was no right).}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+
+  /v1/admin/restore:
+    post:
+      tags: [admin]
+      operationId: restore
+      summary: DEM restore (E6); generation + 1, every right ends, issued rights kept
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [prefix]
+              properties:
+                prefix: {type: integer, minimum: 0}
+      responses:
+        '200':
+          description: Restored.
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required: [generation, journal_length]
+                properties:
+                  generation: {type: integer, minimum: 1}
+                  journal_length: {type: integer, minimum: 0}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '422': {$ref: '#/components/responses/Error'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+
+  /v1/admin/exposure/{alias}:
+    put:
+      tags: [admin]
+      operationId: setExposure
+      summary: Expose an executor under an alias (configuration, K4)
+      parameters:
+        - $ref: '#/components/parameters/Alias'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [executor]
+              properties:
+                executor: {$ref: '#/components/schemas/ExecutorId'}
+      responses:
+        '204': {description: Bound.}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '404': {$ref: '#/components/responses/Error'}
+        '409': {$ref: '#/components/responses/Error'}
+    delete:
+      tags: [admin]
+      operationId: deleteExposure
+      summary: Unbind an alias
+      parameters:
+        - $ref: '#/components/parameters/Alias'
+      responses:
+        '204': {description: Unbound.}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '404': {$ref: '#/components/responses/Error'}
+
+  /v1/admin/executable:
+    get:
+      tags: [admin]
+      operationId: listExecutable
+      summary: Executable executors, with whether each holds a right
+      responses:
+        '200':
+          description: Executable_EM; those without a right are Executable_DEM.
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required: [executable]
+                properties:
+                  executable:
+                    type: array
+                    items:
+                      type: object
+                      additionalProperties: false
+                      required: [executor, right_held]
+                      properties:
+                        executor: {$ref: '#/components/schemas/ExecutorId'}
+                        right_held: {type: boolean}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+
+  /v1/admin/journal:
+    get:
+      tags: [admin]
+      operationId: readJournal
+      summary: Journal records (inspection only)
+      parameters:
+        - {name: from, in: query, required: false, schema: {type: integer, minimum: 1, default: 1}}
+        - {name: limit, in: query, required: false, schema: {type: integer, minimum: 1, maximum: 1000, default: 100}}
+      responses:
+        '200':
+          description: Records ascending.
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required: [generation, journal_length, records]
+                properties:
+                  generation: {type: integer, minimum: 0}
+                  journal_length: {type: integer, minimum: 0}
+                  records:
+                    type: array
+                    items: {$ref: '#/components/schemas/Record'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+
+  /v1/admin/executors:
+    get:
+      tags: [admin]
+      operationId: listExecutors
+      summary: Live executors (inspection only)
+      responses:
+        '200':
+          description: Live executors.
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required: [executors]
+                properties:
+                  executors:
+                    type: array
+                    items:
+                      type: object
+                      additionalProperties: false
+                      required: [executor, data, executable]
+                      properties:
+                        executor: {$ref: '#/components/schemas/ExecutorId'}
+                        data: {$ref: '#/components/schemas/Payload'}
+                        executable: {type: boolean}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+
+  /v1/admin/channels:
+    get:
+      tags: [admin]
+      operationId: listChannels
+      summary: Live channels (inspection only)
+      responses:
+        '200':
+          description: Live channels; `h` of an end is the payload written through it and not yet read.
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required: [channels]
+                properties:
+                  channels:
+                    type: array
+                    items: {$ref: '#/components/schemas/Channel'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+
+  /v1/admin/rights:
+    get:
+      tags: [admin]
+      operationId: listRights
+      summary: Held rights (inspection only), optionally of one worker
+      parameters:
+        - {name: worker, in: query, required: false, schema: {$ref: '#/components/schemas/WorkerId'}}
+      responses:
+        '200':
+          description: Held rights.
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required: [rights]
+                properties:
+                  rights:
+                    type: array
+                    items:
+                      type: object
+                      additionalProperties: false
+                      required: [executor, worker, right, n, view, observed_at]
+                      properties:
+                        executor: {$ref: '#/components/schemas/ExecutorId'}
+                        worker: {$ref: '#/components/schemas/WorkerId'}
+                        right: {$ref: '#/components/schemas/RightId'}
+                        n: {type: integer, minimum: 0}
+                        view: {$ref: '#/components/schemas/View'}
+                        observed_at: {type: integer, minimum: 0}
+                        lease_expires_ms: {type: integer, minimum: 0}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+
+  /v1/admin/snapshot:
+    get:
+      tags: [admin]
+      operationId: snapshot
+      summary: Logical snapshot (docs/spec/engine.md §14), for tests and operators
+      responses:
+        '200':
+          description: The logical snapshot.
+          content:
+            application/json:
+              schema: {type: object}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+
+components:
+  securitySchemes:
+    bearer:
+      type: http
+      scheme: bearer
+      description: Worker token for /v1/engine, admin token for /v1/admin, the alias token for /v1/external/{alias}.
+
+  parameters:
+    Alias:
+      name: alias
+      in: path
+      required: true
+      schema: {type: string, pattern: '^[a-z0-9][a-z0-9._-]{0,63}$'}
+
+  responses:
+    Error:
+      description: An error; `error` is the code (docs/spec/api.md §2.1).
+      content:
+        application/json:
+          schema: {$ref: '#/components/schemas/Error'}
+    Malformed:
+      description: '`malformed`: the request does not match the schema.'
+      content:
+        application/json:
+          schema: {$ref: '#/components/schemas/Error'}
+    Unauthorized:
+      description: '`unauthorized`.'
+      content:
+        application/json:
+          schema: {$ref: '#/components/schemas/Error'}
+    Unavailable:
+      description: '`store_unavailable` (no effect; may be retried), `outcome_unknown` (may or may not have taken effect; settle commits with commitOutcome before retrying) or `rights_exhausted`.'
+      content:
+        application/json:
+          schema: {$ref: '#/components/schemas/Error'}
+
+  schemas:
+    Bytes:
+      type: string
+      contentEncoding: base64
+      description: RFC 4648 §4 base64, padded.
+    WorkerId: {type: string, minLength: 1, maxLength: 128}
+    RightId: {type: integer, minimum: 0, description: 'Issued 0, 1, 2, ...; never reissued.'}
+    InputId: {type: integer, minimum: 1}
+    ExecutorId:
+      type: string
+      pattern: '^(gen:(0|[1-9][0-9]*)|at:(0|[1-9][0-9]*):[1-9][0-9]*:[1-9][0-9]*)$'
+      description: 'Identity (E4.1): gen:<k> or at:<generation>:<record>:<step>. Control plane only.'
+    Payload:
+      type: array
+      description: Finite multiset of messages (K2.1). Responses are canonical (sorted by bytes, distinct).
+      items:
+        type: object
+        additionalProperties: false
+        required: [msg, count]
+        properties:
+          msg: {$ref: '#/components/schemas/Bytes'}
+          count: {type: integer, minimum: 1}
+    ChannelName:
+      oneOf:
+        - type: object
+          additionalProperties: false
+          required: [init]
+          properties:
+            init: {type: integer, minimum: 0}
+        - type: object
+          additionalProperties: false
+          required: [alloc]
+          properties:
+            alloc:
+              type: array
+              description: '[x, n, i]: step i (1-based) of commit n (0-based) under right x (K3.1).'
+              prefixItems:
+                - {type: integer, minimum: 0}
+                - {type: integer, minimum: 0}
+                - {type: integer, minimum: 1}
+              minItems: 3
+              maxItems: 3
+    Sign: {type: string, enum: ['+', '-']}
+    Endpoint:
+      type: object
+      additionalProperties: false
+      required: [chan, sign]
+      properties:
+        chan: {$ref: '#/components/schemas/ChannelName'}
+        sign: {$ref: '#/components/schemas/Sign'}
+    View:
+      type: object
+      additionalProperties: false
+      required: [data, endpoints]
+      properties:
+        data: {$ref: '#/components/schemas/Payload'}
+        endpoints:
+          type: array
+          items:
+            type: object
+            additionalProperties: false
+            required: [ep, incoming]
+            properties:
+              ep: {$ref: '#/components/schemas/Endpoint'}
+              incoming: {$ref: '#/components/schemas/Payload'}
+    LocalStep:
+      oneOf:
+        - {type: object, additionalProperties: false, required: [op, data], properties: {op: {const: comp}, data: {$ref: '#/components/schemas/Payload'}}}
+        - {type: object, additionalProperties: false, required: [op, ep, rest, value], properties: {op: {const: write}, ep: {$ref: '#/components/schemas/Endpoint'}, rest: {$ref: '#/components/schemas/Payload'}, value: {$ref: '#/components/schemas/Payload'}}}
+        - {type: object, additionalProperties: false, required: [op, ep, rest, value], properties: {op: {const: read}, ep: {$ref: '#/components/schemas/Endpoint'}, rest: {$ref: '#/components/schemas/Payload'}, value: {$ref: '#/components/schemas/Payload'}}}
+        - {type: object, additionalProperties: false, required: [op, init, chan, sign], properties: {op: {const: spawn}, init: {$ref: '#/components/schemas/Payload'}, chan: {$ref: '#/components/schemas/ChannelName'}, sign: {$ref: '#/components/schemas/Sign'}}}
+        - {type: object, additionalProperties: false, required: [op, via, chan, sign], properties: {op: {const: dup}, via: {$ref: '#/components/schemas/Endpoint'}, chan: {$ref: '#/components/schemas/ChannelName'}, sign: {$ref: '#/components/schemas/Sign'}}}
+        - {type: object, additionalProperties: false, required: [op, ep, via], properties: {op: {const: xfer}, ep: {$ref: '#/components/schemas/Endpoint'}, via: {$ref: '#/components/schemas/Endpoint'}}}
+        - {type: object, additionalProperties: false, required: [op, chan], properties: {op: {const: close}, chan: {$ref: '#/components/schemas/ChannelName'}}}
+        - {type: object, additionalProperties: false, required: [op], properties: {op: {const: term}}}
+    RealizedStep:
+      description: A journal step with actual names (docs/spec/api.md §2.4). For read, `ep` is the endpoint whose payload is read.
+      oneOf:
+        - {type: object, additionalProperties: false, required: [op, actor, data], properties: {op: {const: comp}, actor: {$ref: '#/components/schemas/ExecutorId'}, data: {$ref: '#/components/schemas/Payload'}}}
+        - {type: object, additionalProperties: false, required: [op, ep, rest, value], properties: {op: {const: write}, ep: {$ref: '#/components/schemas/Endpoint'}, rest: {$ref: '#/components/schemas/Payload'}, value: {$ref: '#/components/schemas/Payload'}}}
+        - {type: object, additionalProperties: false, required: [op, ep, rest, value], properties: {op: {const: read}, ep: {$ref: '#/components/schemas/Endpoint'}, rest: {$ref: '#/components/schemas/Payload'}, value: {$ref: '#/components/schemas/Payload'}}}
+        - {type: object, additionalProperties: false, required: [op, actor, child, init, chan, sign], properties: {op: {const: spawn}, actor: {$ref: '#/components/schemas/ExecutorId'}, child: {$ref: '#/components/schemas/ExecutorId'}, init: {$ref: '#/components/schemas/Payload'}, chan: {$ref: '#/components/schemas/ChannelName'}, sign: {$ref: '#/components/schemas/Sign'}}}
+        - {type: object, additionalProperties: false, required: [op, actor, target, via, chan, sign], properties: {op: {const: dup}, actor: {$ref: '#/components/schemas/ExecutorId'}, target: {$ref: '#/components/schemas/ExecutorId'}, via: {$ref: '#/components/schemas/Endpoint'}, chan: {$ref: '#/components/schemas/ChannelName'}, sign: {$ref: '#/components/schemas/Sign'}}}
+        - {type: object, additionalProperties: false, required: [op, ep, via, target], properties: {op: {const: xfer}, ep: {$ref: '#/components/schemas/Endpoint'}, via: {$ref: '#/components/schemas/Endpoint'}, target: {$ref: '#/components/schemas/ExecutorId'}}}
+        - {type: object, additionalProperties: false, required: [op, chan], properties: {op: {const: close}, chan: {$ref: '#/components/schemas/ChannelName'}}}
+        - {type: object, additionalProperties: false, required: [op, actor], properties: {op: {const: term}, actor: {$ref: '#/components/schemas/ExecutorId'}}}
+    AcquireRequest:
+      type: object
+      additionalProperties: false
+      required: [worker]
+      properties:
+        worker: {$ref: '#/components/schemas/WorkerId'}
+        executor: {$ref: '#/components/schemas/ExecutorId'}
+        lease_ms: {type: integer, minimum: 1000, maximum: 600000}
+        wait_ms: {type: integer, minimum: 0, maximum: 30000, default: 0}
+    Activation:
+      type: object
+      additionalProperties: false
+      required: [executor, right, n, view, observed_at]
+      properties:
+        executor: {$ref: '#/components/schemas/ExecutorId'}
+        right: {$ref: '#/components/schemas/RightId'}
+        n: {const: 0}
+        view: {$ref: '#/components/schemas/View'}
+        observed_at: {type: integer, minimum: 0, description: 'Journal length at observation (D1 j).'}
+        lease_expires_ms: {type: integer, minimum: 0}
+    RightSummary:
+      type: object
+      additionalProperties: false
+      required: [executor, right, n]
+      properties:
+        executor: {$ref: '#/components/schemas/ExecutorId'}
+        right: {$ref: '#/components/schemas/RightId'}
+        n: {type: integer, minimum: 0}
+        lease_expires_ms: {type: integer, minimum: 0}
+
+    RightRef:
+      type: object
+      additionalProperties: false
+      required: [executor, right]
+      properties:
+        executor: {$ref: '#/components/schemas/ExecutorId'}
+        right: {$ref: '#/components/schemas/RightId'}
+    CommitRequest:
+      type: object
+      additionalProperties: false
+      required: [executor, worker, right, n, steps]
+      properties:
+        executor: {$ref: '#/components/schemas/ExecutorId'}
+        worker: {$ref: '#/components/schemas/WorkerId'}
+        right: {$ref: '#/components/schemas/RightId'}
+        n: {type: integer, minimum: 0}
+        steps:
+          type: array
+          items: {$ref: '#/components/schemas/LocalStep'}
+        inputs:
+          type: array
+          items: {$ref: '#/components/schemas/InputId'}
+    CommitResult:
+      oneOf:
+        - type: object
+          additionalProperties: false
+          required: [record, generation, n, view, inputs_ignored]
+          properties:
+            record: {type: integer, minimum: 1}
+            generation: {type: integer, minimum: 0}
+            n: {type: integer, minimum: 1}
+            view: {$ref: '#/components/schemas/View'}
+            inputs_ignored: {type: array, items: {$ref: '#/components/schemas/InputId'}}
+        - type: object
+          additionalProperties: false
+          required: [record, generation, ended, inputs_ignored]
+          properties:
+            record: {type: integer, minimum: 1}
+            generation: {type: integer, minimum: 0}
+            ended: {const: true}
+            inputs_ignored: {type: array, items: {$ref: '#/components/schemas/InputId'}}
+    ReleaseRequest:
+      type: object
+      additionalProperties: false
+      required: [executor, worker, right]
+      properties:
+        executor: {$ref: '#/components/schemas/ExecutorId'}
+        worker: {$ref: '#/components/schemas/WorkerId'}
+        right: {$ref: '#/components/schemas/RightId'}
+        retry_after_ms: {type: integer, minimum: 0, maximum: 86400000, description: 'Scheduling hint; the policy may honour, bound or ignore it.'}
+    HeartbeatRequest:
+      type: object
+      additionalProperties: false
+      required: [worker, lease_ms, rights]
+      properties:
+        worker: {$ref: '#/components/schemas/WorkerId'}
+        lease_ms: {type: integer, minimum: 1000, maximum: 600000}
+        rights:
+          type: array
+          items: {$ref: '#/components/schemas/RightRef'}
+    CommitOutcome:
+      oneOf:
+        - type: object
+          additionalProperties: false
+          required: [status, record, generation]
+          properties:
+            status: {enum: [applied, rolled_back]}
+            record: {type: integer, minimum: 1}
+            generation: {type: integer, minimum: 0}
+        - type: object
+          additionalProperties: false
+          required: [status, possible]
+          properties:
+            status: {const: not_applied}
+            possible: {type: boolean}
+    PendingInput:
+      type: object
+      additionalProperties: false
+      required: [id, input, submitted_ms]
+      properties:
+        id: {$ref: '#/components/schemas/InputId'}
+        input: {$ref: '#/components/schemas/Bytes'}
+        submitted_ms: {type: integer, minimum: 0}
+    InputStatus:
+      oneOf:
+        - type: object
+          additionalProperties: false
+          required: [status]
+          properties:
+            status: {const: pending}
+        - type: object
+          additionalProperties: false
+          required: [status, record, generation]
+          properties:
+            status: {enum: [committed, rolled_back]}
+            record: {type: integer, minimum: 1}
+            generation: {type: integer, minimum: 0}
+    OutputRequest:
+      type: object
+      additionalProperties: false
+      required: [executor, worker, right, key, output]
+      properties:
+        executor: {$ref: '#/components/schemas/ExecutorId'}
+        worker: {$ref: '#/components/schemas/WorkerId'}
+        right: {$ref: '#/components/schemas/RightId'}
+        key: {type: string, minLength: 1, maxLength: 256}
+        output: {$ref: '#/components/schemas/Bytes'}
+    Output:
+      type: object
+      additionalProperties: false
+      required: [seq, key, output, posted_ms]
+      properties:
+        seq: {type: integer, minimum: 1}
+        key: {type: string}
+        output: {$ref: '#/components/schemas/Bytes'}
+        posted_ms: {type: integer, minimum: 0}
+    Record:
+      type: object
+      additionalProperties: false
+      required: [index, generation, actor, steps]
+      properties:
+        index: {type: integer, minimum: 1}
+        generation: {type: integer, minimum: 0}
+        actor: {$ref: '#/components/schemas/ExecutorId'}
+        steps:
+          type: array
+          items: {$ref: '#/components/schemas/RealizedStep'}
+        decl:
+          description: The declared context of an empty record (E12.3); absent on non-empty records.
+          $ref: '#/components/schemas/View'
+    Channel:
+      type: object
+      additionalProperties: false
+      required: [name, ref, plus, minus]
+      properties:
+        name: {$ref: '#/components/schemas/ChannelName'}
+        ref: {type: string, description: 'Channel identity: gen:<k> or at:<generation>:<record>:<step>.'}
+        plus: {$ref: '#/components/schemas/ChannelEnd'}
+        minus: {$ref: '#/components/schemas/ChannelEnd'}
+    ChannelEnd:
+      type: object
+      additionalProperties: false
+      required: [owner, h]
+      properties:
+        owner: {$ref: '#/components/schemas/ExecutorId'}
+        h: {$ref: '#/components/schemas/Payload'}
+    Error:
+      type: object
+      required: [error, message]
+      properties:
+        error:
+          type: string
+          enum: [malformed, unauthorized, too_large, not_live, right_held, not_executable, stale_right,
+                 illegal_step, bad_prefix, unknown_alias, unknown_input, alias_in_use,
+                 rights_exhausted, realization_failed, store_unavailable, outcome_unknown]
+        message: {type: string}
+    IllegalStep:
+      allOf:
+        - $ref: '#/components/schemas/Error'
+        - type: object
+          required: [index, premise]
+          properties:
+            index: {type: integer, minimum: 1}
+            premise:
+              type: string
+              enum: [endpoint_not_owned, data_mismatch, payload_mismatch, not_contained, name_in_use,
+                     close_nonempty, term_not_empty, term_not_first_commit, term_view_not_closed,
+                     step_after_term]

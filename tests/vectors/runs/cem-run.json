@@ -1,0 +1,3632 @@
+{
+  "source": {
+    "repository": "adventibus/entelia-formal",
+    "commit": "9d3b2d1961050fed9f38212e7747b9137a05636b",
+    "file": "lean/Entelia/CEM/Run.lean"
+  },
+  "description": "A concrete typed CEM run (stage K-L4, spec/cem.md K10): the actual CEM instance (K2) with four types, user, root (the registry program of K9), prov (the provider program of K9) and dev (a developer program); data and payloads are finite multisets of messages, and a state of a type is the singleton of its message. M0 = {u, r}: u = gen:0 with {user}, Root r = gen:1 with {root []}, one channel e0 with e0+ owned by u and e0- by r. The run: u asks Root to create a provider; Root creates and registers the provider P in one commit and answers; u releases, acquires a new right, reads the answer and asks for a lookup; Root connects u to P (discovery); u asks P for two executors; P provisions a and b, each with an end for u and an access channel to Root; a asks Root to register it, Root records it and unregisters P; P hands its endpoints back over its registry connection and ends in a new activation from a closed view; a writes to u while b violates its program by overwriting its data with a message no type decodes; Root creates a provider for create(8), Root's Worker fails (revoke), and a restore to the journal prefix of length 9, after both provisioning commits. Every allocation at step i of commit n under right x is the channel (x, n, i).",
+  "messages": {
+    "create 7": "Msg.create 7",
+    "create 8": "Msg.create 8",
+    "data 0": "Msg.data 0",
+    "data 1": "Msg.data 1",
+    "dev 1": "Msg.dev 1",
+    "dev 2": "Msg.dev 2",
+    "lookup 7": "Msg.lookup 7",
+    "make 1": "Msg.make 1",
+    "make 2": "Msg.make 2",
+    "ok": "Msg.ok",
+    "prov alloc 1 0 3 -": "Msg.prov ⟨.alloc 1 0 3, .neg⟩",
+    "prov alloc 8 2 3 -": "Msg.prov ⟨.alloc 8 2 3, .neg⟩",
+    "register 9": "Msg.register 9",
+    "root [(7, alloc 1 0 3 +)]": "Msg.root [(7, ⟨.alloc 1 0 3, .pos⟩)]",
+    "root [(8, alloc 8 2 3 +), (9, alloc 5 0 3 -)]": "Msg.root [(8, ⟨.alloc 8 2 3, .pos⟩), (9, ⟨.alloc 5 0 3, .neg⟩)]",
+    "root [(9, alloc 5 0 3 -), (7, alloc 1 0 3 +)]": "Msg.root [(9, ⟨.alloc 5 0 3, .neg⟩), (7, ⟨.alloc 1 0 3, .pos⟩)]",
+    "root [(9, alloc 5 0 3 -)]": "Msg.root [(9, ⟨.alloc 5 0 3, .neg⟩)]",
+    "root []": "Msg.root []",
+    "user": "Msg.user"
+  },
+  "m0": {
+    "executors": [
+      {
+        "cre": "gen:0",
+        "data": [
+          [
+            "user",
+            1
+          ]
+        ]
+      },
+      {
+        "cre": "gen:1",
+        "data": [
+          [
+            "root []",
+            1
+          ]
+        ]
+      }
+    ],
+    "channels": [
+      {
+        "name": {
+          "init": 0
+        },
+        "plus": {
+          "owner": "gen:0",
+          "payload": []
+        },
+        "minus": {
+          "owner": "gen:1",
+          "payload": []
+        }
+      }
+    ]
+  },
+  "transitions": [
+    {
+      "op": "acquire",
+      "executor": "gen:0",
+      "worker": "0",
+      "right": 0,
+      "expect": {
+        "view": {
+          "data": [
+            [
+              "user",
+              1
+            ]
+          ],
+          "endpoints": [
+            {
+              "ep": {
+                "chan": {
+                  "init": 0
+                },
+                "sign": "+"
+              },
+              "incoming": []
+            }
+          ]
+        },
+        "observed_at": 0
+      },
+      "lean": "step1 / ΛU0"
+    },
+    {
+      "op": "commit",
+      "executor": "gen:0",
+      "worker": "0",
+      "right": 0,
+      "n": 0,
+      "steps": [
+        {
+          "op": "comp",
+          "data": [
+            [
+              "create 7",
+              1
+            ],
+            [
+              "data 0",
+              1
+            ],
+            [
+              "user",
+              1
+            ]
+          ]
+        },
+        {
+          "op": "write",
+          "ep": {
+            "chan": {
+              "init": 0
+            },
+            "sign": "+"
+          },
+          "rest": [
+            [
+              "user",
+              1
+            ]
+          ],
+          "value": [
+            [
+              "create 7",
+              1
+            ],
+            [
+              "data 0",
+              1
+            ]
+          ]
+        }
+      ],
+      "expect": {
+        "record": {
+          "index": 1,
+          "generation": 0,
+          "actor": "gen:0",
+          "steps": [
+            {
+              "op": "comp",
+              "actor": "gen:0",
+              "data": [
+                [
+                  "create 7",
+                  1
+                ],
+                [
+                  "data 0",
+                  1
+                ],
+                [
+                  "user",
+                  1
+                ]
+              ]
+            },
+            {
+              "op": "write",
+              "ep": {
+                "chan": {
+                  "init": 0
+                },
+                "sign": "+"
+              },
+              "rest": [
+                [
+                  "user",
+                  1
+                ]
+              ],
+              "value": [
+                [
+                  "create 7",
+                  1
+                ],
+                [
+                  "data 0",
+                  1
+                ]
+              ]
+            }
+          ]
+        },
+        "view": {
+          "data": [
+            [
+              "user",
+              1
+            ]
+          ],
+          "endpoints": [
+            {
+              "ep": {
+                "chan": {
+                  "init": 0
+                },
+                "sign": "+"
+              },
+              "incoming": []
+            }
+          ]
+        }
+      },
+      "lean": "step2 / lwU1 / tU1 / ΛU1"
+    },
+    {
+      "op": "acquire",
+      "executor": "gen:1",
+      "worker": "1",
+      "right": 1,
+      "expect": {
+        "view": {
+          "data": [
+            [
+              "root []",
+              1
+            ]
+          ],
+          "endpoints": [
+            {
+              "ep": {
+                "chan": {
+                  "init": 0
+                },
+                "sign": "-"
+              },
+              "incoming": [
+                [
+                  "create 7",
+                  1
+                ],
+                [
+                  "data 0",
+                  1
+                ]
+              ]
+            }
+          ]
+        },
+        "observed_at": 1
+      },
+      "lean": "step3 / ΛR0",
+      "checks": [
+        "interaction_req: ΛR0.inc e0n = mU1 (= mk [.create 7, .data 0])"
+      ]
+    },
+    {
+      "op": "commit",
+      "executor": "gen:1",
+      "worker": "1",
+      "right": 1,
+      "n": 0,
+      "steps": [
+        {
+          "op": "read",
+          "ep": {
+            "chan": {
+              "init": 0
+            },
+            "sign": "-"
+          },
+          "rest": [
+            [
+              "data 0",
+              1
+            ]
+          ],
+          "value": [
+            [
+              "create 7",
+              1
+            ]
+          ]
+        },
+        {
+          "op": "comp",
+          "data": [
+            [
+              "prov alloc 1 0 3 -",
+              1
+            ],
+            [
+              "root []",
+              1
+            ]
+          ]
+        },
+        {
+          "op": "spawn",
+          "init": [
+            [
+              "prov alloc 1 0 3 -",
+              1
+            ]
+          ],
+          "chan": {
+            "alloc": [
+              1,
+              0,
+              3
+            ]
+          },
+          "sign": "+"
+        },
+        {
+          "op": "comp",
+          "data": [
+            [
+              "root [(7, alloc 1 0 3 +)]",
+              1
+            ]
+          ]
+        }
+      ],
+      "expect": {
+        "record": {
+          "index": 2,
+          "generation": 0,
+          "actor": "gen:1",
+          "steps": [
+            {
+              "op": "read",
+              "ep": {
+                "chan": {
+                  "init": 0
+                },
+                "sign": "+"
+              },
+              "rest": [
+                [
+                  "data 0",
+                  1
+                ]
+              ],
+              "value": [
+                [
+                  "create 7",
+                  1
+                ]
+              ]
+            },
+            {
+              "op": "comp",
+              "actor": "gen:1",
+              "data": [
+                [
+                  "prov alloc 1 0 3 -",
+                  1
+                ],
+                [
+                  "root []",
+                  1
+                ]
+              ]
+            },
+            {
+              "op": "spawn",
+              "actor": "gen:1",
+              "child": "at:0:2:3",
+              "init": [
+                [
+                  "prov alloc 1 0 3 -",
+                  1
+                ]
+              ],
+              "chan": {
+                "alloc": [
+                  1,
+                  0,
+                  3
+                ]
+              },
+              "sign": "+"
+            },
+            {
+              "op": "comp",
+              "actor": "gen:1",
+              "data": [
+                [
+                  "root [(7, alloc 1 0 3 +)]",
+                  1
+                ]
+              ]
+            }
+          ]
+        },
+        "view": {
+          "data": [
+            [
+              "root [(7, alloc 1 0 3 +)]",
+              1
+            ]
+          ],
+          "endpoints": [
+            {
+              "ep": {
+                "chan": {
+                  "init": 0
+                },
+                "sign": "-"
+              },
+              "incoming": [
+                [
+                  "data 0",
+                  1
+                ]
+              ]
+            },
+            {
+              "ep": {
+                "chan": {
+                  "alloc": [
+                    1,
+                    0,
+                    3
+                  ]
+                },
+                "sign": "+"
+              },
+              "incoming": []
+            }
+          ]
+        }
+      },
+      "lean": "step4 / lwR1 / tR1 / ΛR1 / regR1 (RegStep.create)",
+      "checks": [
+        "created_P: (ids M0 k2.J).exec 2 = some creP (= .alloc 0 2 3), k2.M.2.lookup 2 = some (mk [.prov e1n]), ownerOf k2.M e1p = some 1, ownerOf k2.M e1n = some 2, k2.M.2.lookup 1 = some (encR [(7, e1p)])"
+      ]
+    },
+    {
+      "op": "commit",
+      "executor": "gen:1",
+      "worker": "1",
+      "right": 1,
+      "n": 1,
+      "steps": [
+        {
+          "op": "read",
+          "ep": {
+            "chan": {
+              "init": 0
+            },
+            "sign": "-"
+          },
+          "rest": [],
+          "value": [
+            [
+              "data 0",
+              1
+            ]
+          ]
+        },
+        {
+          "op": "comp",
+          "data": [
+            [
+              "ok",
+              1
+            ],
+            [
+              "root [(7, alloc 1 0 3 +)]",
+              1
+            ]
+          ]
+        },
+        {
+          "op": "write",
+          "ep": {
+            "chan": {
+              "init": 0
+            },
+            "sign": "-"
+          },
+          "rest": [
+            [
+              "root [(7, alloc 1 0 3 +)]",
+              1
+            ]
+          ],
+          "value": [
+            [
+              "ok",
+              1
+            ]
+          ]
+        }
+      ],
+      "expect": {
+        "record": {
+          "index": 3,
+          "generation": 0,
+          "actor": "gen:1",
+          "steps": [
+            {
+              "op": "read",
+              "ep": {
+                "chan": {
+                  "init": 0
+                },
+                "sign": "+"
+              },
+              "rest": [],
+              "value": [
+                [
+                  "data 0",
+                  1
+                ]
+              ]
+            },
+            {
+              "op": "comp",
+              "actor": "gen:1",
+              "data": [
+                [
+                  "ok",
+                  1
+                ],
+                [
+                  "root [(7, alloc 1 0 3 +)]",
+                  1
+                ]
+              ]
+            },
+            {
+              "op": "write",
+              "ep": {
+                "chan": {
+                  "init": 0
+                },
+                "sign": "-"
+              },
+              "rest": [
+                [
+                  "root [(7, alloc 1 0 3 +)]",
+                  1
+                ]
+              ],
+              "value": [
+                [
+                  "ok",
+                  1
+                ]
+              ]
+            }
+          ]
+        },
+        "view": {
+          "data": [
+            [
+              "root [(7, alloc 1 0 3 +)]",
+              1
+            ]
+          ],
+          "endpoints": [
+            {
+              "ep": {
+                "chan": {
+                  "init": 0
+                },
+                "sign": "-"
+              },
+              "incoming": []
+            },
+            {
+              "ep": {
+                "chan": {
+                  "alloc": [
+                    1,
+                    0,
+                    3
+                  ]
+                },
+                "sign": "+"
+              },
+              "incoming": []
+            }
+          ]
+        }
+      },
+      "lean": "step5 / lwR2 / tR2 / ΛR2 / regR2 (RegStep.reply)",
+      "checks": [
+        "reply_hidden: payloadOf k3.M e0n = some (mk [.ok]) ∧ ΛU1.inc e0p = 0"
+      ]
+    },
+    {
+      "op": "release",
+      "executor": "gen:0",
+      "worker": "0",
+      "right": 0,
+      "lean": "step6"
+    },
+    {
+      "op": "acquire",
+      "executor": "gen:0",
+      "worker": "0",
+      "right": 2,
+      "expect": {
+        "view": {
+          "data": [
+            [
+              "user",
+              1
+            ]
+          ],
+          "endpoints": [
+            {
+              "ep": {
+                "chan": {
+                  "init": 0
+                },
+                "sign": "+"
+              },
+              "incoming": [
+                [
+                  "ok",
+                  1
+                ]
+              ]
+            }
+          ]
+        },
+        "observed_at": 3
+      },
+      "lean": "step7 / ΛU2",
+      "checks": [
+        "interaction_resp: ΛU2.inc e0p = mk [.ok]"
+      ]
+    },
+    {
+      "op": "commit",
+      "executor": "gen:0",
+      "worker": "0",
+      "right": 2,
+      "n": 0,
+      "steps": [
+        {
+          "op": "read",
+          "ep": {
+            "chan": {
+              "init": 0
+            },
+            "sign": "+"
+          },
+          "rest": [],
+          "value": [
+            [
+              "ok",
+              1
+            ]
+          ]
+        },
+        {
+          "op": "comp",
+          "data": [
+            [
+              "user",
+              1
+            ]
+          ]
+        }
+      ],
+      "expect": {
+        "record": {
+          "index": 4,
+          "generation": 0,
+          "actor": "gen:0",
+          "steps": [
+            {
+              "op": "read",
+              "ep": {
+                "chan": {
+                  "init": 0
+                },
+                "sign": "-"
+              },
+              "rest": [],
+              "value": [
+                [
+                  "ok",
+                  1
+                ]
+              ]
+            },
+            {
+              "op": "comp",
+              "actor": "gen:0",
+              "data": [
+                [
+                  "user",
+                  1
+                ]
+              ]
+            }
+          ]
+        },
+        "view": {
+          "data": [
+            [
+              "user",
+              1
+            ]
+          ],
+          "endpoints": [
+            {
+              "ep": {
+                "chan": {
+                  "init": 0
+                },
+                "sign": "+"
+              },
+              "incoming": []
+            }
+          ]
+        }
+      },
+      "lean": "step8 / lwU2 / tU2 / ΛU3 / userU2 (UserStep.recv)"
+    },
+    {
+      "op": "commit",
+      "executor": "gen:0",
+      "worker": "0",
+      "right": 2,
+      "n": 1,
+      "steps": [
+        {
+          "op": "comp",
+          "data": [
+            [
+              "create 8",
+              1
+            ],
+            [
+              "lookup 7",
+              1
+            ],
+            [
+              "user",
+              1
+            ]
+          ]
+        },
+        {
+          "op": "write",
+          "ep": {
+            "chan": {
+              "init": 0
+            },
+            "sign": "+"
+          },
+          "rest": [
+            [
+              "user",
+              1
+            ]
+          ],
+          "value": [
+            [
+              "create 8",
+              1
+            ],
+            [
+              "lookup 7",
+              1
+            ]
+          ]
+        }
+      ],
+      "expect": {
+        "record": {
+          "index": 5,
+          "generation": 0,
+          "actor": "gen:0",
+          "steps": [
+            {
+              "op": "comp",
+              "actor": "gen:0",
+              "data": [
+                [
+                  "create 8",
+                  1
+                ],
+                [
+                  "lookup 7",
+                  1
+                ],
+                [
+                  "user",
+                  1
+                ]
+              ]
+            },
+            {
+              "op": "write",
+              "ep": {
+                "chan": {
+                  "init": 0
+                },
+                "sign": "+"
+              },
+              "rest": [
+                [
+                  "user",
+                  1
+                ]
+              ],
+              "value": [
+                [
+                  "create 8",
+                  1
+                ],
+                [
+                  "lookup 7",
+                  1
+                ]
+              ]
+            }
+          ]
+        },
+        "view": {
+          "data": [
+            [
+              "user",
+              1
+            ]
+          ],
+          "endpoints": [
+            {
+              "ep": {
+                "chan": {
+                  "init": 0
+                },
+                "sign": "+"
+              },
+              "incoming": []
+            }
+          ]
+        }
+      },
+      "lean": "step9 / lwU3 / tU3 / ΛU4 / userU3 (UserStep.send)"
+    },
+    {
+      "op": "release",
+      "executor": "gen:1",
+      "worker": "1",
+      "right": 1,
+      "lean": "step10"
+    },
+    {
+      "op": "acquire",
+      "executor": "gen:1",
+      "worker": "1",
+      "right": 3,
+      "expect": {
+        "view": {
+          "data": [
+            [
+              "root [(7, alloc 1 0 3 +)]",
+              1
+            ]
+          ],
+          "endpoints": [
+            {
+              "ep": {
+                "chan": {
+                  "init": 0
+                },
+                "sign": "-"
+              },
+              "incoming": [
+                [
+                  "create 8",
+                  1
+                ],
+                [
+                  "lookup 7",
+                  1
+                ]
+              ]
+            },
+            {
+              "ep": {
+                "chan": {
+                  "alloc": [
+                    1,
+                    0,
+                    3
+                  ]
+                },
+                "sign": "+"
+              },
+              "incoming": []
+            }
+          ]
+        },
+        "observed_at": 5
+      },
+      "lean": "step11 / ΛR3"
+    },
+    {
+      "op": "commit",
+      "executor": "gen:1",
+      "worker": "1",
+      "right": 3,
+      "n": 0,
+      "steps": [
+        {
+          "op": "read",
+          "ep": {
+            "chan": {
+              "init": 0
+            },
+            "sign": "-"
+          },
+          "rest": [
+            [
+              "create 8",
+              1
+            ]
+          ],
+          "value": [
+            [
+              "lookup 7",
+              1
+            ]
+          ]
+        },
+        {
+          "op": "dup",
+          "via": {
+            "chan": {
+              "alloc": [
+                1,
+                0,
+                3
+              ]
+            },
+            "sign": "+"
+          },
+          "chan": {
+            "alloc": [
+              3,
+              0,
+              2
+            ]
+          },
+          "sign": "+"
+        },
+        {
+          "op": "xfer",
+          "ep": {
+            "chan": {
+              "alloc": [
+                3,
+                0,
+                2
+              ]
+            },
+            "sign": "+"
+          },
+          "via": {
+            "chan": {
+              "init": 0
+            },
+            "sign": "-"
+          }
+        },
+        {
+          "op": "comp",
+          "data": [
+            [
+              "root [(7, alloc 1 0 3 +)]",
+              1
+            ]
+          ]
+        }
+      ],
+      "expect": {
+        "record": {
+          "index": 6,
+          "generation": 0,
+          "actor": "gen:1",
+          "steps": [
+            {
+              "op": "read",
+              "ep": {
+                "chan": {
+                  "init": 0
+                },
+                "sign": "+"
+              },
+              "rest": [
+                [
+                  "create 8",
+                  1
+                ]
+              ],
+              "value": [
+                [
+                  "lookup 7",
+                  1
+                ]
+              ]
+            },
+            {
+              "op": "dup",
+              "actor": "gen:1",
+              "target": "at:0:2:3",
+              "via": {
+                "chan": {
+                  "alloc": [
+                    1,
+                    0,
+                    3
+                  ]
+                },
+                "sign": "+"
+              },
+              "chan": {
+                "alloc": [
+                  3,
+                  0,
+                  2
+                ]
+              },
+              "sign": "+"
+            },
+            {
+              "op": "xfer",
+              "ep": {
+                "chan": {
+                  "alloc": [
+                    3,
+                    0,
+                    2
+                  ]
+                },
+                "sign": "+"
+              },
+              "via": {
+                "chan": {
+                  "init": 0
+                },
+                "sign": "-"
+              },
+              "target": "gen:0"
+            },
+            {
+              "op": "comp",
+              "actor": "gen:1",
+              "data": [
+                [
+                  "root [(7, alloc 1 0 3 +)]",
+                  1
+                ]
+              ]
+            }
+          ]
+        },
+        "view": {
+          "data": [
+            [
+              "root [(7, alloc 1 0 3 +)]",
+              1
+            ]
+          ],
+          "endpoints": [
+            {
+              "ep": {
+                "chan": {
+                  "init": 0
+                },
+                "sign": "-"
+              },
+              "incoming": [
+                [
+                  "create 8",
+                  1
+                ]
+              ]
+            },
+            {
+              "ep": {
+                "chan": {
+                  "alloc": [
+                    1,
+                    0,
+                    3
+                  ]
+                },
+                "sign": "+"
+              },
+              "incoming": []
+            }
+          ]
+        }
+      },
+      "lean": "step12 / lwR3 (connectSteps) / tR3 / ΛR4 / regR3 (RegStep.connect)",
+      "checks": [
+        "discovered_u_P: ownerOf k6.M fp = some 0 ∧ ownerOf k6.M fn = some 2"
+      ]
+    },
+    {
+      "op": "release",
+      "executor": "gen:0",
+      "worker": "0",
+      "right": 2,
+      "lean": "step13"
+    },
+    {
+      "op": "acquire",
+      "executor": "gen:0",
+      "worker": "0",
+      "right": 4,
+      "expect": {
+        "view": {
+          "data": [
+            [
+              "user",
+              1
+            ]
+          ],
+          "endpoints": [
+            {
+              "ep": {
+                "chan": {
+                  "init": 0
+                },
+                "sign": "+"
+              },
+              "incoming": []
+            },
+            {
+              "ep": {
+                "chan": {
+                  "alloc": [
+                    3,
+                    0,
+                    2
+                  ]
+                },
+                "sign": "+"
+              },
+              "incoming": []
+            }
+          ]
+        },
+        "observed_at": 6
+      },
+      "lean": "step14 / ΛU5"
+    },
+    {
+      "op": "commit",
+      "executor": "gen:0",
+      "worker": "0",
+      "right": 4,
+      "n": 0,
+      "steps": [
+        {
+          "op": "comp",
+          "data": [
+            [
+              "make 1",
+              1
+            ],
+            [
+              "make 2",
+              1
+            ],
+            [
+              "user",
+              1
+            ]
+          ]
+        },
+        {
+          "op": "write",
+          "ep": {
+            "chan": {
+              "alloc": [
+                3,
+                0,
+                2
+              ]
+            },
+            "sign": "+"
+          },
+          "rest": [
+            [
+              "user",
+              1
+            ]
+          ],
+          "value": [
+            [
+              "make 1",
+              1
+            ],
+            [
+              "make 2",
+              1
+            ]
+          ]
+        }
+      ],
+      "expect": {
+        "record": {
+          "index": 7,
+          "generation": 0,
+          "actor": "gen:0",
+          "steps": [
+            {
+              "op": "comp",
+              "actor": "gen:0",
+              "data": [
+                [
+                  "make 1",
+                  1
+                ],
+                [
+                  "make 2",
+                  1
+                ],
+                [
+                  "user",
+                  1
+                ]
+              ]
+            },
+            {
+              "op": "write",
+              "ep": {
+                "chan": {
+                  "alloc": [
+                    3,
+                    0,
+                    2
+                  ]
+                },
+                "sign": "+"
+              },
+              "rest": [
+                [
+                  "user",
+                  1
+                ]
+              ],
+              "value": [
+                [
+                  "make 1",
+                  1
+                ],
+                [
+                  "make 2",
+                  1
+                ]
+              ]
+            }
+          ]
+        },
+        "view": {
+          "data": [
+            [
+              "user",
+              1
+            ]
+          ],
+          "endpoints": [
+            {
+              "ep": {
+                "chan": {
+                  "init": 0
+                },
+                "sign": "+"
+              },
+              "incoming": []
+            },
+            {
+              "ep": {
+                "chan": {
+                  "alloc": [
+                    3,
+                    0,
+                    2
+                  ]
+                },
+                "sign": "+"
+              },
+              "incoming": []
+            }
+          ]
+        }
+      },
+      "lean": "step15 / lwU4 / tU4 / ΛU6 / userU4 (UserStep.send)"
+    },
+    {
+      "op": "acquire",
+      "executor": "at:0:2:3",
+      "worker": "2",
+      "right": 5,
+      "expect": {
+        "view": {
+          "data": [
+            [
+              "prov alloc 1 0 3 -",
+              1
+            ]
+          ],
+          "endpoints": [
+            {
+              "ep": {
+                "chan": {
+                  "alloc": [
+                    1,
+                    0,
+                    3
+                  ]
+                },
+                "sign": "-"
+              },
+              "incoming": []
+            },
+            {
+              "ep": {
+                "chan": {
+                  "alloc": [
+                    3,
+                    0,
+                    2
+                  ]
+                },
+                "sign": "-"
+              },
+              "incoming": [
+                [
+                  "make 1",
+                  1
+                ],
+                [
+                  "make 2",
+                  1
+                ]
+              ]
+            }
+          ]
+        },
+        "observed_at": 7
+      },
+      "lean": "step16 / ΛP0",
+      "checks": [
+        "requester_u: ownerOf k7.M fn.dual = some 0 ∧ ownerOf k7.M e1n.dual = some 1"
+      ]
+    },
+    {
+      "op": "commit",
+      "executor": "at:0:2:3",
+      "worker": "2",
+      "right": 5,
+      "n": 0,
+      "steps": [
+        {
+          "op": "read",
+          "ep": {
+            "chan": {
+              "alloc": [
+                3,
+                0,
+                2
+              ]
+            },
+            "sign": "-"
+          },
+          "rest": [
+            [
+              "make 2",
+              1
+            ]
+          ],
+          "value": [
+            [
+              "make 1",
+              1
+            ]
+          ]
+        },
+        {
+          "op": "comp",
+          "data": [
+            [
+              "dev 1",
+              1
+            ],
+            [
+              "prov alloc 1 0 3 -",
+              1
+            ]
+          ]
+        },
+        {
+          "op": "dup",
+          "via": {
+            "chan": {
+              "alloc": [
+                1,
+                0,
+                3
+              ]
+            },
+            "sign": "-"
+          },
+          "chan": {
+            "alloc": [
+              5,
+              0,
+              3
+            ]
+          },
+          "sign": "+"
+        },
+        {
+          "op": "spawn",
+          "init": [
+            [
+              "dev 1",
+              1
+            ]
+          ],
+          "chan": {
+            "alloc": [
+              5,
+              0,
+              4
+            ]
+          },
+          "sign": "+"
+        },
+        {
+          "op": "xfer",
+          "ep": {
+            "chan": {
+              "alloc": [
+                5,
+                0,
+                3
+              ]
+            },
+            "sign": "+"
+          },
+          "via": {
+            "chan": {
+              "alloc": [
+                5,
+                0,
+                4
+              ]
+            },
+            "sign": "+"
+          }
+        },
+        {
+          "op": "dup",
+          "via": {
+            "chan": {
+              "alloc": [
+                5,
+                0,
+                4
+              ]
+            },
+            "sign": "+"
+          },
+          "chan": {
+            "alloc": [
+              5,
+              0,
+              6
+            ]
+          },
+          "sign": "+"
+        },
+        {
+          "op": "xfer",
+          "ep": {
+            "chan": {
+              "alloc": [
+                5,
+                0,
+                6
+              ]
+            },
+            "sign": "+"
+          },
+          "via": {
+            "chan": {
+              "alloc": [
+                3,
+                0,
+                2
+              ]
+            },
+            "sign": "-"
+          }
+        },
+        {
+          "op": "comp",
+          "data": [
+            [
+              "prov alloc 1 0 3 -",
+              1
+            ]
+          ]
+        }
+      ],
+      "expect": {
+        "record": {
+          "index": 8,
+          "generation": 0,
+          "actor": "at:0:2:3",
+          "steps": [
+            {
+              "op": "read",
+              "ep": {
+                "chan": {
+                  "alloc": [
+                    3,
+                    0,
+                    2
+                  ]
+                },
+                "sign": "+"
+              },
+              "rest": [
+                [
+                  "make 2",
+                  1
+                ]
+              ],
+              "value": [
+                [
+                  "make 1",
+                  1
+                ]
+              ]
+            },
+            {
+              "op": "comp",
+              "actor": "at:0:2:3",
+              "data": [
+                [
+                  "dev 1",
+                  1
+                ],
+                [
+                  "prov alloc 1 0 3 -",
+                  1
+                ]
+              ]
+            },
+            {
+              "op": "dup",
+              "actor": "at:0:2:3",
+              "target": "gen:1",
+              "via": {
+                "chan": {
+                  "alloc": [
+                    1,
+                    0,
+                    3
+                  ]
+                },
+                "sign": "-"
+              },
+              "chan": {
+                "alloc": [
+                  5,
+                  0,
+                  3
+                ]
+              },
+              "sign": "+"
+            },
+            {
+              "op": "spawn",
+              "actor": "at:0:2:3",
+              "child": "at:0:8:4",
+              "init": [
+                [
+                  "dev 1",
+                  1
+                ]
+              ],
+              "chan": {
+                "alloc": [
+                  5,
+                  0,
+                  4
+                ]
+              },
+              "sign": "+"
+            },
+            {
+              "op": "xfer",
+              "ep": {
+                "chan": {
+                  "alloc": [
+                    5,
+                    0,
+                    3
+                  ]
+                },
+                "sign": "+"
+              },
+              "via": {
+                "chan": {
+                  "alloc": [
+                    5,
+                    0,
+                    4
+                  ]
+                },
+                "sign": "+"
+              },
+              "target": "at:0:8:4"
+            },
+            {
+              "op": "dup",
+              "actor": "at:0:2:3",
+              "target": "at:0:8:4",
+              "via": {
+                "chan": {
+                  "alloc": [
+                    5,
+                    0,
+                    4
+                  ]
+                },
+                "sign": "+"
+              },
+              "chan": {
+                "alloc": [
+                  5,
+                  0,
+                  6
+                ]
+              },
+              "sign": "+"
+            },
+            {
+              "op": "xfer",
+              "ep": {
+                "chan": {
+                  "alloc": [
+                    5,
+                    0,
+                    6
+                  ]
+                },
+                "sign": "+"
+              },
+              "via": {
+                "chan": {
+                  "alloc": [
+                    3,
+                    0,
+                    2
+                  ]
+                },
+                "sign": "-"
+              },
+              "target": "gen:0"
+            },
+            {
+              "op": "comp",
+              "actor": "at:0:2:3",
+              "data": [
+                [
+                  "prov alloc 1 0 3 -",
+                  1
+                ]
+              ]
+            }
+          ]
+        },
+        "view": {
+          "data": [
+            [
+              "prov alloc 1 0 3 -",
+              1
+            ]
+          ],
+          "endpoints": [
+            {
+              "ep": {
+                "chan": {
+                  "alloc": [
+                    1,
+                    0,
+                    3
+                  ]
+                },
+                "sign": "-"
+              },
+              "incoming": []
+            },
+            {
+              "ep": {
+                "chan": {
+                  "alloc": [
+                    3,
+                    0,
+                    2
+                  ]
+                },
+                "sign": "-"
+              },
+              "incoming": [
+                [
+                  "make 2",
+                  1
+                ]
+              ]
+            },
+            {
+              "ep": {
+                "chan": {
+                  "alloc": [
+                    5,
+                    0,
+                    4
+                  ]
+                },
+                "sign": "+"
+              },
+              "incoming": []
+            }
+          ]
+        }
+      },
+      "lean": "step17 / lwPa (provisionSteps) / tPa / Λa8 / provPa (ProvStep.provision)",
+      "checks": [
+        "provisioned_a: (ids M0 k8.J).exec 3 = some creA (= .alloc 0 8 4), k8.M.2.lookup 3 = some va, owner gA⁺ = 0, gA⁻ = 3, fA⁺ = 3, fA⁻ = 1, eA⁺ = 2, eA⁻ = 3"
+      ]
+    },
+    {
+      "op": "release",
+      "executor": "at:0:2:3",
+      "worker": "2",
+      "right": 5,
+      "lean": "step18"
+    },
+    {
+      "op": "acquire",
+      "executor": "at:0:2:3",
+      "worker": "2",
+      "right": 6,
+      "expect": {
+        "view": {
+          "data": [
+            [
+              "prov alloc 1 0 3 -",
+              1
+            ]
+          ],
+          "endpoints": [
+            {
+              "ep": {
+                "chan": {
+                  "alloc": [
+                    1,
+                    0,
+                    3
+                  ]
+                },
+                "sign": "-"
+              },
+              "incoming": []
+            },
+            {
+              "ep": {
+                "chan": {
+                  "alloc": [
+                    3,
+                    0,
+                    2
+                  ]
+                },
+                "sign": "-"
+              },
+              "incoming": [
+                [
+                  "make 2",
+                  1
+                ]
+              ]
+            },
+            {
+              "ep": {
+                "chan": {
+                  "alloc": [
+                    5,
+                    0,
+                    4
+                  ]
+                },
+                "sign": "+"
+              },
+              "incoming": []
+            }
+          ]
+        },
+        "observed_at": 8
+      },
+      "lean": "step19 / ΛP1"
+    },
+    {
+      "op": "commit",
+      "executor": "at:0:2:3",
+      "worker": "2",
+      "right": 6,
+      "n": 0,
+      "steps": [
+        {
+          "op": "read",
+          "ep": {
+            "chan": {
+              "alloc": [
+                3,
+                0,
+                2
+              ]
+            },
+            "sign": "-"
+          },
+          "rest": [],
+          "value": [
+            [
+              "make 2",
+              1
+            ]
+          ]
+        },
+        {
+          "op": "comp",
+          "data": [
+            [
+              "dev 2",
+              1
+            ],
+            [
+              "prov alloc 1 0 3 -",
+              1
+            ]
+          ]
+        },
+        {
+          "op": "dup",
+          "via": {
+            "chan": {
+              "alloc": [
+                1,
+                0,
+                3
+              ]
+            },
+            "sign": "-"
+          },
+          "chan": {
+            "alloc": [
+              6,
+              0,
+              3
+            ]
+          },
+          "sign": "+"
+        },
+        {
+          "op": "spawn",
+          "init": [
+            [
+              "dev 2",
+              1
+            ]
+          ],
+          "chan": {
+            "alloc": [
+              6,
+              0,
+              4
+            ]
+          },
+          "sign": "+"
+        },
+        {
+          "op": "xfer",
+          "ep": {
+            "chan": {
+              "alloc": [
+                6,
+                0,
+                3
+              ]
+            },
+            "sign": "+"
+          },
+          "via": {
+            "chan": {
+              "alloc": [
+                6,
+                0,
+                4
+              ]
+            },
+            "sign": "+"
+          }
+        },
+        {
+          "op": "dup",
+          "via": {
+            "chan": {
+              "alloc": [
+                6,
+                0,
+                4
+              ]
+            },
+            "sign": "+"
+          },
+          "chan": {
+            "alloc": [
+              6,
+              0,
+              6
+            ]
+          },
+          "sign": "+"
+        },
+        {
+          "op": "xfer",
+          "ep": {
+            "chan": {
+              "alloc": [
+                6,
+                0,
+                6
+              ]
+            },
+            "sign": "+"
+          },
+          "via": {
+            "chan": {
+              "alloc": [
+                3,
+                0,
+                2
+              ]
+            },
+            "sign": "-"
+          }
+        },
+        {
+          "op": "comp",
+          "data": [
+            [
+              "prov alloc 1 0 3 -",
+              1
+            ]
+          ]
+        }
+      ],
+      "expect": {
+        "record": {
+          "index": 9,
+          "generation": 0,
+          "actor": "at:0:2:3",
+          "steps": [
+            {
+              "op": "read",
+              "ep": {
+                "chan": {
+                  "alloc": [
+                    3,
+                    0,
+                    2
+                  ]
+                },
+                "sign": "+"
+              },
+              "rest": [],
+              "value": [
+                [
+                  "make 2",
+                  1
+                ]
+              ]
+            },
+            {
+              "op": "comp",
+              "actor": "at:0:2:3",
+              "data": [
+                [
+                  "dev 2",
+                  1
+                ],
+                [
+                  "prov alloc 1 0 3 -",
+                  1
+                ]
+              ]
+            },
+            {
+              "op": "dup",
+              "actor": "at:0:2:3",
+              "target": "gen:1",
+              "via": {
+                "chan": {
+                  "alloc": [
+                    1,
+                    0,
+                    3
+                  ]
+                },
+                "sign": "-"
+              },
+              "chan": {
+                "alloc": [
+                  6,
+                  0,
+                  3
+                ]
+              },
+              "sign": "+"
+            },
+            {
+              "op": "spawn",
+              "actor": "at:0:2:3",
+              "child": "at:0:9:4",
+              "init": [
+                [
+                  "dev 2",
+                  1
+                ]
+              ],
+              "chan": {
+                "alloc": [
+                  6,
+                  0,
+                  4
+                ]
+              },
+              "sign": "+"
+            },
+            {
+              "op": "xfer",
+              "ep": {
+                "chan": {
+                  "alloc": [
+                    6,
+                    0,
+                    3
+                  ]
+                },
+                "sign": "+"
+              },
+              "via": {
+                "chan": {
+                  "alloc": [
+                    6,
+                    0,
+                    4
+                  ]
+                },
+                "sign": "+"
+              },
+              "target": "at:0:9:4"
+            },
+            {
+              "op": "dup",
+              "actor": "at:0:2:3",
+              "target": "at:0:9:4",
+              "via": {
+                "chan": {
+                  "alloc": [
+                    6,
+                    0,
+                    4
+                  ]
+                },
+                "sign": "+"
+              },
+              "chan": {
+                "alloc": [
+                  6,
+                  0,
+                  6
+                ]
+              },
+              "sign": "+"
+            },
+            {
+              "op": "xfer",
+              "ep": {
+                "chan": {
+                  "alloc": [
+                    6,
+                    0,
+                    6
+                  ]
+                },
+                "sign": "+"
+              },
+              "via": {
+                "chan": {
+                  "alloc": [
+                    3,
+                    0,
+                    2
+                  ]
+                },
+                "sign": "-"
+              },
+              "target": "gen:0"
+            },
+            {
+              "op": "comp",
+              "actor": "at:0:2:3",
+              "data": [
+                [
+                  "prov alloc 1 0 3 -",
+                  1
+                ]
+              ]
+            }
+          ]
+        },
+        "view": {
+          "data": [
+            [
+              "prov alloc 1 0 3 -",
+              1
+            ]
+          ],
+          "endpoints": [
+            {
+              "ep": {
+                "chan": {
+                  "alloc": [
+                    1,
+                    0,
+                    3
+                  ]
+                },
+                "sign": "-"
+              },
+              "incoming": []
+            },
+            {
+              "ep": {
+                "chan": {
+                  "alloc": [
+                    3,
+                    0,
+                    2
+                  ]
+                },
+                "sign": "-"
+              },
+              "incoming": []
+            },
+            {
+              "ep": {
+                "chan": {
+                  "alloc": [
+                    5,
+                    0,
+                    4
+                  ]
+                },
+                "sign": "+"
+              },
+              "incoming": []
+            },
+            {
+              "ep": {
+                "chan": {
+                  "alloc": [
+                    6,
+                    0,
+                    4
+                  ]
+                },
+                "sign": "+"
+              },
+              "incoming": []
+            }
+          ]
+        }
+      },
+      "lean": "step20 / lwPb (provisionSteps) / tPb / Λb8 / provPb (ProvStep.provision)",
+      "checks": [
+        "provisioned_b: (ids M0 k9.J).exec 4 = some creB (= .alloc 0 9 4), k9.M.2.lookup 4 = some vb, owner gB⁺ = 0, gB⁻ = 4, fB⁺ = 4, fB⁻ = 1"
+      ]
+    },
+    {
+      "op": "acquire",
+      "executor": "at:0:8:4",
+      "worker": "3",
+      "right": 7,
+      "expect": {
+        "view": {
+          "data": [
+            [
+              "dev 1",
+              1
+            ]
+          ],
+          "endpoints": [
+            {
+              "ep": {
+                "chan": {
+                  "alloc": [
+                    5,
+                    0,
+                    3
+                  ]
+                },
+                "sign": "+"
+              },
+              "incoming": []
+            },
+            {
+              "ep": {
+                "chan": {
+                  "alloc": [
+                    5,
+                    0,
+                    4
+                  ]
+                },
+                "sign": "-"
+              },
+              "incoming": []
+            },
+            {
+              "ep": {
+                "chan": {
+                  "alloc": [
+                    5,
+                    0,
+                    6
+                  ]
+                },
+                "sign": "-"
+              },
+              "incoming": []
+            }
+          ]
+        },
+        "observed_at": 9
+      },
+      "lean": "step21 / ΛA0"
+    },
+    {
+      "op": "commit",
+      "executor": "at:0:8:4",
+      "worker": "3",
+      "right": 7,
+      "n": 0,
+      "steps": [
+        {
+          "op": "comp",
+          "data": [
+            [
+              "dev 1",
+              1
+            ],
+            [
+              "register 9",
+              1
+            ]
+          ]
+        },
+        {
+          "op": "write",
+          "ep": {
+            "chan": {
+              "alloc": [
+                5,
+                0,
+                3
+              ]
+            },
+            "sign": "+"
+          },
+          "rest": [
+            [
+              "dev 1",
+              1
+            ]
+          ],
+          "value": [
+            [
+              "register 9",
+              1
+            ]
+          ]
+        }
+      ],
+      "expect": {
+        "record": {
+          "index": 10,
+          "generation": 0,
+          "actor": "at:0:8:4",
+          "steps": [
+            {
+              "op": "comp",
+              "actor": "at:0:8:4",
+              "data": [
+                [
+                  "dev 1",
+                  1
+                ],
+                [
+                  "register 9",
+                  1
+                ]
+              ]
+            },
+            {
+              "op": "write",
+              "ep": {
+                "chan": {
+                  "alloc": [
+                    5,
+                    0,
+                    3
+                  ]
+                },
+                "sign": "+"
+              },
+              "rest": [
+                [
+                  "dev 1",
+                  1
+                ]
+              ],
+              "value": [
+                [
+                  "register 9",
+                  1
+                ]
+              ]
+            }
+          ]
+        },
+        "view": {
+          "data": [
+            [
+              "dev 1",
+              1
+            ]
+          ],
+          "endpoints": [
+            {
+              "ep": {
+                "chan": {
+                  "alloc": [
+                    5,
+                    0,
+                    3
+                  ]
+                },
+                "sign": "+"
+              },
+              "incoming": []
+            },
+            {
+              "ep": {
+                "chan": {
+                  "alloc": [
+                    5,
+                    0,
+                    4
+                  ]
+                },
+                "sign": "-"
+              },
+              "incoming": []
+            },
+            {
+              "ep": {
+                "chan": {
+                  "alloc": [
+                    5,
+                    0,
+                    6
+                  ]
+                },
+                "sign": "-"
+              },
+              "incoming": []
+            }
+          ]
+        }
+      },
+      "lean": "step22 / lwA1 / tA1 / ΛA1 / devA1 (DevStep.send)"
+    },
+    {
+      "op": "release",
+      "executor": "gen:1",
+      "worker": "1",
+      "right": 3,
+      "lean": "step23"
+    },
+    {
+      "op": "acquire",
+      "executor": "gen:1",
+      "worker": "1",
+      "right": 8,
+      "expect": {
+        "view": {
+          "data": [
+            [
+              "root [(7, alloc 1 0 3 +)]",
+              1
+            ]
+          ],
+          "endpoints": [
+            {
+              "ep": {
+                "chan": {
+                  "init": 0
+                },
+                "sign": "-"
+              },
+              "incoming": [
+                [
+                  "create 8",
+                  1
+                ]
+              ]
+            },
+            {
+              "ep": {
+                "chan": {
+                  "alloc": [
+                    1,
+                    0,
+                    3
+                  ]
+                },
+                "sign": "+"
+              },
+              "incoming": []
+            },
+            {
+              "ep": {
+                "chan": {
+                  "alloc": [
+                    5,
+                    0,
+                    3
+                  ]
+                },
+                "sign": "-"
+              },
+              "incoming": [
+                [
+                  "register 9",
+                  1
+                ]
+              ]
+            },
+            {
+              "ep": {
+                "chan": {
+                  "alloc": [
+                    6,
+                    0,
+                    3
+                  ]
+                },
+                "sign": "-"
+              },
+              "incoming": []
+            }
+          ]
+        },
+        "observed_at": 10
+      },
+      "lean": "step24 / ΛR5"
+    },
+    {
+      "op": "commit",
+      "executor": "gen:1",
+      "worker": "1",
+      "right": 8,
+      "n": 0,
+      "steps": [
+        {
+          "op": "read",
+          "ep": {
+            "chan": {
+              "alloc": [
+                5,
+                0,
+                3
+              ]
+            },
+            "sign": "-"
+          },
+          "rest": [],
+          "value": [
+            [
+              "register 9",
+              1
+            ]
+          ]
+        },
+        {
+          "op": "comp",
+          "data": [
+            [
+              "root [(9, alloc 5 0 3 -), (7, alloc 1 0 3 +)]",
+              1
+            ]
+          ]
+        }
+      ],
+      "expect": {
+        "record": {
+          "index": 11,
+          "generation": 0,
+          "actor": "gen:1",
+          "steps": [
+            {
+              "op": "read",
+              "ep": {
+                "chan": {
+                  "alloc": [
+                    5,
+                    0,
+                    3
+                  ]
+                },
+                "sign": "+"
+              },
+              "rest": [],
+              "value": [
+                [
+                  "register 9",
+                  1
+                ]
+              ]
+            },
+            {
+              "op": "comp",
+              "actor": "gen:1",
+              "data": [
+                [
+                  "root [(9, alloc 5 0 3 -), (7, alloc 1 0 3 +)]",
+                  1
+                ]
+              ]
+            }
+          ]
+        },
+        "view": {
+          "data": [
+            [
+              "root [(9, alloc 5 0 3 -), (7, alloc 1 0 3 +)]",
+              1
+            ]
+          ],
+          "endpoints": [
+            {
+              "ep": {
+                "chan": {
+                  "init": 0
+                },
+                "sign": "-"
+              },
+              "incoming": [
+                [
+                  "create 8",
+                  1
+                ]
+              ]
+            },
+            {
+              "ep": {
+                "chan": {
+                  "alloc": [
+                    1,
+                    0,
+                    3
+                  ]
+                },
+                "sign": "+"
+              },
+              "incoming": []
+            },
+            {
+              "ep": {
+                "chan": {
+                  "alloc": [
+                    5,
+                    0,
+                    3
+                  ]
+                },
+                "sign": "-"
+              },
+              "incoming": []
+            },
+            {
+              "ep": {
+                "chan": {
+                  "alloc": [
+                    6,
+                    0,
+                    3
+                  ]
+                },
+                "sign": "-"
+              },
+              "incoming": []
+            }
+          ]
+        }
+      },
+      "lean": "step25 / lwR4 / tR4 / ΛR6 / regR4 (RegStep.register)"
+    },
+    {
+      "op": "commit",
+      "executor": "gen:1",
+      "worker": "1",
+      "right": 8,
+      "n": 1,
+      "steps": [
+        {
+          "op": "comp",
+          "data": [
+            [
+              "root [(9, alloc 5 0 3 -)]",
+              1
+            ]
+          ]
+        }
+      ],
+      "expect": {
+        "record": {
+          "index": 12,
+          "generation": 0,
+          "actor": "gen:1",
+          "steps": [
+            {
+              "op": "comp",
+              "actor": "gen:1",
+              "data": [
+                [
+                  "root [(9, alloc 5 0 3 -)]",
+                  1
+                ]
+              ]
+            }
+          ]
+        },
+        "view": {
+          "data": [
+            [
+              "root [(9, alloc 5 0 3 -)]",
+              1
+            ]
+          ],
+          "endpoints": [
+            {
+              "ep": {
+                "chan": {
+                  "init": 0
+                },
+                "sign": "-"
+              },
+              "incoming": [
+                [
+                  "create 8",
+                  1
+                ]
+              ]
+            },
+            {
+              "ep": {
+                "chan": {
+                  "alloc": [
+                    1,
+                    0,
+                    3
+                  ]
+                },
+                "sign": "+"
+              },
+              "incoming": []
+            },
+            {
+              "ep": {
+                "chan": {
+                  "alloc": [
+                    5,
+                    0,
+                    3
+                  ]
+                },
+                "sign": "-"
+              },
+              "incoming": []
+            },
+            {
+              "ep": {
+                "chan": {
+                  "alloc": [
+                    6,
+                    0,
+                    3
+                  ]
+                },
+                "sign": "-"
+              },
+              "incoming": []
+            }
+          ]
+        }
+      },
+      "lean": "step26 / lwR5 / tR5 / ΛR7 / regR5 (RegStep.unregister)",
+      "checks": [
+        "registered: k12.M.2.lookup 1 = some (encR [(9, fAn)]) ∧ ownerOf k12.M fAn = some 1 ∧ ownerOf k12.M e1p = some 1 ∧ ownerOf k12.M e1n = some 2"
+      ]
+    },
+    {
+      "op": "release",
+      "executor": "at:0:2:3",
+      "worker": "2",
+      "right": 6,
+      "lean": "step27"
+    },
+    {
+      "op": "acquire",
+      "executor": "at:0:2:3",
+      "worker": "2",
+      "right": 9,
+      "expect": {
+        "view": {
+          "data": [
+            [
+              "prov alloc 1 0 3 -",
+              1
+            ]
+          ],
+          "endpoints": [
+            {
+              "ep": {
+                "chan": {
+                  "alloc": [
+                    1,
+                    0,
+                    3
+                  ]
+                },
+                "sign": "-"
+              },
+              "incoming": []
+            },
+            {
+              "ep": {
+                "chan": {
+                  "alloc": [
+                    3,
+                    0,
+                    2
+                  ]
+                },
+                "sign": "-"
+              },
+              "incoming": []
+            },
+            {
+              "ep": {
+                "chan": {
+                  "alloc": [
+                    5,
+                    0,
+                    4
+                  ]
+                },
+                "sign": "+"
+              },
+              "incoming": []
+            },
+            {
+              "ep": {
+                "chan": {
+                  "alloc": [
+                    6,
+                    0,
+                    4
+                  ]
+                },
+                "sign": "+"
+              },
+              "incoming": []
+            }
+          ]
+        },
+        "observed_at": 12
+      },
+      "lean": "step28 / ΛP2"
+    },
+    {
+      "op": "commit",
+      "executor": "at:0:2:3",
+      "worker": "2",
+      "right": 9,
+      "n": 0,
+      "steps": [
+        {
+          "op": "xfer",
+          "ep": {
+            "chan": {
+              "alloc": [
+                3,
+                0,
+                2
+              ]
+            },
+            "sign": "-"
+          },
+          "via": {
+            "chan": {
+              "alloc": [
+                1,
+                0,
+                3
+              ]
+            },
+            "sign": "-"
+          }
+        },
+        {
+          "op": "xfer",
+          "ep": {
+            "chan": {
+              "alloc": [
+                5,
+                0,
+                4
+              ]
+            },
+            "sign": "+"
+          },
+          "via": {
+            "chan": {
+              "alloc": [
+                1,
+                0,
+                3
+              ]
+            },
+            "sign": "-"
+          }
+        },
+        {
+          "op": "xfer",
+          "ep": {
+            "chan": {
+              "alloc": [
+                6,
+                0,
+                4
+              ]
+            },
+            "sign": "+"
+          },
+          "via": {
+            "chan": {
+              "alloc": [
+                1,
+                0,
+                3
+              ]
+            },
+            "sign": "-"
+          }
+        },
+        {
+          "op": "xfer",
+          "ep": {
+            "chan": {
+              "alloc": [
+                1,
+                0,
+                3
+              ]
+            },
+            "sign": "-"
+          },
+          "via": {
+            "chan": {
+              "alloc": [
+                1,
+                0,
+                3
+              ]
+            },
+            "sign": "-"
+          }
+        }
+      ],
+      "expect": {
+        "record": {
+          "index": 13,
+          "generation": 0,
+          "actor": "at:0:2:3",
+          "steps": [
+            {
+              "op": "xfer",
+              "ep": {
+                "chan": {
+                  "alloc": [
+                    3,
+                    0,
+                    2
+                  ]
+                },
+                "sign": "-"
+              },
+              "via": {
+                "chan": {
+                  "alloc": [
+                    1,
+                    0,
+                    3
+                  ]
+                },
+                "sign": "-"
+              },
+              "target": "gen:1"
+            },
+            {
+              "op": "xfer",
+              "ep": {
+                "chan": {
+                  "alloc": [
+                    5,
+                    0,
+                    4
+                  ]
+                },
+                "sign": "+"
+              },
+              "via": {
+                "chan": {
+                  "alloc": [
+                    1,
+                    0,
+                    3
+                  ]
+                },
+                "sign": "-"
+              },
+              "target": "gen:1"
+            },
+            {
+              "op": "xfer",
+              "ep": {
+                "chan": {
+                  "alloc": [
+                    6,
+                    0,
+                    4
+                  ]
+                },
+                "sign": "+"
+              },
+              "via": {
+                "chan": {
+                  "alloc": [
+                    1,
+                    0,
+                    3
+                  ]
+                },
+                "sign": "-"
+              },
+              "target": "gen:1"
+            },
+            {
+              "op": "xfer",
+              "ep": {
+                "chan": {
+                  "alloc": [
+                    1,
+                    0,
+                    3
+                  ]
+                },
+                "sign": "-"
+              },
+              "via": {
+                "chan": {
+                  "alloc": [
+                    1,
+                    0,
+                    3
+                  ]
+                },
+                "sign": "-"
+              },
+              "target": "gen:1"
+            }
+          ]
+        },
+        "view": {
+          "data": [
+            [
+              "prov alloc 1 0 3 -",
+              1
+            ]
+          ],
+          "endpoints": []
+        }
+      },
+      "lean": "step29 / lwP3 / tP3 / Λh4 / provP3 (ProvStep.handback)",
+      "checks": [
+        "handed_back: owner e1n = 1, fn = 1, eA⁺ = 1, eB⁺ = 1, eA⁻ = 3, eB⁻ = 4 in k13",
+        "none_P: ∀ r, ownerOf k13.M r ≠ some 2"
+      ]
+    },
+    {
+      "op": "release",
+      "executor": "at:0:2:3",
+      "worker": "2",
+      "right": 9,
+      "lean": "step30"
+    },
+    {
+      "op": "acquire",
+      "executor": "at:0:2:3",
+      "worker": "2",
+      "right": 10,
+      "expect": {
+        "view": {
+          "data": [
+            [
+              "prov alloc 1 0 3 -",
+              1
+            ]
+          ],
+          "endpoints": []
+        },
+        "observed_at": 13
+      },
+      "lean": "step31 / ΛP3",
+      "checks": [
+        "closedP3: Closed ΛP3"
+      ]
+    },
+    {
+      "op": "commit",
+      "executor": "at:0:2:3",
+      "worker": "2",
+      "right": 10,
+      "n": 0,
+      "steps": [
+        {
+          "op": "term"
+        }
+      ],
+      "expect": {
+        "record": {
+          "index": 14,
+          "generation": 0,
+          "actor": "at:0:2:3",
+          "steps": [
+            {
+              "op": "term",
+              "actor": "at:0:2:3"
+            }
+          ]
+        },
+        "view": null
+      },
+      "lean": "step32 / lwP4 / tP4 / provP4 (ProvStep.stop)",
+      "checks": [
+        "P_ended: k14.M.2.lookup 2 = none ∧ s32.right creP = none ∧ k14.M.2.lookup 3 = some va ∧ k14.M.2.lookup 4 = some vb",
+        "stale_P_refused: ∀ w x n lw s', ¬ CStepL ℓ M0 s32 (.commit creP w x n lw) s' (no right of P is held)",
+        "access_kept: ownerOf k14.M fAp = some 3 ∧ ownerOf k14.M fAn = some 1"
+      ]
+    },
+    {
+      "op": "commit",
+      "executor": "at:0:8:4",
+      "worker": "3",
+      "right": 7,
+      "n": 1,
+      "steps": [
+        {
+          "op": "comp",
+          "data": [
+            [
+              "data 1",
+              1
+            ],
+            [
+              "dev 1",
+              1
+            ]
+          ]
+        },
+        {
+          "op": "write",
+          "ep": {
+            "chan": {
+              "alloc": [
+                5,
+                0,
+                6
+              ]
+            },
+            "sign": "-"
+          },
+          "rest": [
+            [
+              "dev 1",
+              1
+            ]
+          ],
+          "value": [
+            [
+              "data 1",
+              1
+            ]
+          ]
+        }
+      ],
+      "expect": {
+        "record": {
+          "index": 15,
+          "generation": 0,
+          "actor": "at:0:8:4",
+          "steps": [
+            {
+              "op": "comp",
+              "actor": "at:0:8:4",
+              "data": [
+                [
+                  "data 1",
+                  1
+                ],
+                [
+                  "dev 1",
+                  1
+                ]
+              ]
+            },
+            {
+              "op": "write",
+              "ep": {
+                "chan": {
+                  "alloc": [
+                    5,
+                    0,
+                    6
+                  ]
+                },
+                "sign": "-"
+              },
+              "rest": [
+                [
+                  "dev 1",
+                  1
+                ]
+              ],
+              "value": [
+                [
+                  "data 1",
+                  1
+                ]
+              ]
+            }
+          ]
+        },
+        "view": {
+          "data": [
+            [
+              "dev 1",
+              1
+            ]
+          ],
+          "endpoints": [
+            {
+              "ep": {
+                "chan": {
+                  "alloc": [
+                    5,
+                    0,
+                    3
+                  ]
+                },
+                "sign": "+"
+              },
+              "incoming": []
+            },
+            {
+              "ep": {
+                "chan": {
+                  "alloc": [
+                    5,
+                    0,
+                    4
+                  ]
+                },
+                "sign": "-"
+              },
+              "incoming": []
+            },
+            {
+              "ep": {
+                "chan": {
+                  "alloc": [
+                    5,
+                    0,
+                    6
+                  ]
+                },
+                "sign": "-"
+              },
+              "incoming": []
+            }
+          ]
+        }
+      },
+      "lean": "step33 / lwA2 / tA2 / ΛA2 / devA2 (DevStep.send)",
+      "checks": [
+        "a_continues: payloadOf k15.M ⟨gA, .neg⟩ = some (mk [.data 1]) ∧ ownerOf k15.M ⟨gA, .pos⟩ = some 0"
+      ]
+    },
+    {
+      "op": "acquire",
+      "executor": "at:0:9:4",
+      "worker": "4",
+      "right": 11,
+      "expect": {
+        "view": {
+          "data": [
+            [
+              "dev 2",
+              1
+            ]
+          ],
+          "endpoints": [
+            {
+              "ep": {
+                "chan": {
+                  "alloc": [
+                    6,
+                    0,
+                    3
+                  ]
+                },
+                "sign": "+"
+              },
+              "incoming": []
+            },
+            {
+              "ep": {
+                "chan": {
+                  "alloc": [
+                    6,
+                    0,
+                    4
+                  ]
+                },
+                "sign": "-"
+              },
+              "incoming": []
+            },
+            {
+              "ep": {
+                "chan": {
+                  "alloc": [
+                    6,
+                    0,
+                    6
+                  ]
+                },
+                "sign": "-"
+              },
+              "incoming": []
+            }
+          ]
+        },
+        "observed_at": 15
+      },
+      "lean": "step34 / ΛB0"
+    },
+    {
+      "op": "commit",
+      "executor": "at:0:9:4",
+      "worker": "4",
+      "right": 11,
+      "n": 0,
+      "steps": [
+        {
+          "op": "comp",
+          "data": [
+            [
+              "ok",
+              1
+            ]
+          ]
+        }
+      ],
+      "expect": {
+        "record": {
+          "index": 16,
+          "generation": 0,
+          "actor": "at:0:9:4",
+          "steps": [
+            {
+              "op": "comp",
+              "actor": "at:0:9:4",
+              "data": [
+                [
+                  "ok",
+                  1
+                ]
+              ]
+            }
+          ]
+        },
+        "view": {
+          "data": [
+            [
+              "ok",
+              1
+            ]
+          ],
+          "endpoints": [
+            {
+              "ep": {
+                "chan": {
+                  "alloc": [
+                    6,
+                    0,
+                    3
+                  ]
+                },
+                "sign": "+"
+              },
+              "incoming": []
+            },
+            {
+              "ep": {
+                "chan": {
+                  "alloc": [
+                    6,
+                    0,
+                    4
+                  ]
+                },
+                "sign": "-"
+              },
+              "incoming": []
+            },
+            {
+              "ep": {
+                "chan": {
+                  "alloc": [
+                    6,
+                    0,
+                    6
+                  ]
+                },
+                "sign": "-"
+              },
+              "incoming": []
+            }
+          ]
+        }
+      },
+      "lean": "step35 / lwB / tB / ΛB1 (b violates its program: b_violates)",
+      "checks": [
+        "b_violates: typeOf I ΛB0.priv = some .dev ∧ ¬ ConfCommit I s34 creB lwB",
+        "typed_despite_b: k16.M.2.lookup 4 = some (mk [.ok]) ∧ typeOf I (mk [.ok]) = none"
+      ]
+    },
+    {
+      "op": "commit",
+      "executor": "gen:1",
+      "worker": "1",
+      "right": 8,
+      "n": 2,
+      "steps": [
+        {
+          "op": "read",
+          "ep": {
+            "chan": {
+              "init": 0
+            },
+            "sign": "-"
+          },
+          "rest": [],
+          "value": [
+            [
+              "create 8",
+              1
+            ]
+          ]
+        },
+        {
+          "op": "comp",
+          "data": [
+            [
+              "prov alloc 8 2 3 -",
+              1
+            ],
+            [
+              "root [(9, alloc 5 0 3 -)]",
+              1
+            ]
+          ]
+        },
+        {
+          "op": "spawn",
+          "init": [
+            [
+              "prov alloc 8 2 3 -",
+              1
+            ]
+          ],
+          "chan": {
+            "alloc": [
+              8,
+              2,
+              3
+            ]
+          },
+          "sign": "+"
+        },
+        {
+          "op": "comp",
+          "data": [
+            [
+              "root [(8, alloc 8 2 3 +), (9, alloc 5 0 3 -)]",
+              1
+            ]
+          ]
+        }
+      ],
+      "expect": {
+        "record": {
+          "index": 17,
+          "generation": 0,
+          "actor": "gen:1",
+          "steps": [
+            {
+              "op": "read",
+              "ep": {
+                "chan": {
+                  "init": 0
+                },
+                "sign": "+"
+              },
+              "rest": [],
+              "value": [
+                [
+                  "create 8",
+                  1
+                ]
+              ]
+            },
+            {
+              "op": "comp",
+              "actor": "gen:1",
+              "data": [
+                [
+                  "prov alloc 8 2 3 -",
+                  1
+                ],
+                [
+                  "root [(9, alloc 5 0 3 -)]",
+                  1
+                ]
+              ]
+            },
+            {
+              "op": "spawn",
+              "actor": "gen:1",
+              "child": "at:0:17:3",
+              "init": [
+                [
+                  "prov alloc 8 2 3 -",
+                  1
+                ]
+              ],
+              "chan": {
+                "alloc": [
+                  8,
+                  2,
+                  3
+                ]
+              },
+              "sign": "+"
+            },
+            {
+              "op": "comp",
+              "actor": "gen:1",
+              "data": [
+                [
+                  "root [(8, alloc 8 2 3 +), (9, alloc 5 0 3 -)]",
+                  1
+                ]
+              ]
+            }
+          ]
+        },
+        "view": {
+          "data": [
+            [
+              "root [(8, alloc 8 2 3 +), (9, alloc 5 0 3 -)]",
+              1
+            ]
+          ],
+          "endpoints": [
+            {
+              "ep": {
+                "chan": {
+                  "init": 0
+                },
+                "sign": "-"
+              },
+              "incoming": []
+            },
+            {
+              "ep": {
+                "chan": {
+                  "alloc": [
+                    1,
+                    0,
+                    3
+                  ]
+                },
+                "sign": "+"
+              },
+              "incoming": []
+            },
+            {
+              "ep": {
+                "chan": {
+                  "alloc": [
+                    5,
+                    0,
+                    3
+                  ]
+                },
+                "sign": "-"
+              },
+              "incoming": []
+            },
+            {
+              "ep": {
+                "chan": {
+                  "alloc": [
+                    6,
+                    0,
+                    3
+                  ]
+                },
+                "sign": "-"
+              },
+              "incoming": []
+            },
+            {
+              "ep": {
+                "chan": {
+                  "alloc": [
+                    8,
+                    2,
+                    3
+                  ]
+                },
+                "sign": "+"
+              },
+              "incoming": []
+            }
+          ]
+        }
+      },
+      "lean": "step36 / lwR6 / tR6 / ΛR8 / regR6 (RegStep.create)",
+      "checks": [
+        "created_P2: (ids M0 k17.J).exec 5 = some creP2 (= .alloc 0 17 3), k17.M.2.lookup 5 = some (mk [.prov e2n]), ownerOf k17.M e2p = some 1, k17.M.2.lookup 1 = some (encR [(8, e2p), (9, fAn)])"
+      ]
+    },
+    {
+      "op": "revoke",
+      "executor": "gen:1",
+      "lean": "step37"
+    },
+    {
+      "op": "restore",
+      "prefix": 9,
+      "expect": {
+        "generation": 1
+      },
+      "lean": "step38 / k18",
+      "checks": [
+        "restored: k18.M.2.lookup 1 = some (encR [(7, e1p)]), ownerOf e1p = 1, ownerOf e1n = 2, lookup 2 = some (encP e1n), lookup 3 = some va, lookup 4 = some vb, lookup 5 = none, every right none",
+        "restore_replays: every name live after the restore is initial or replays a recorded allocation"
+      ]
+    }
+  ]
+}

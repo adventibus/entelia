@@ -1,0 +1,194 @@
+# SQLite store
+
+**Status:** approved (Phase 3, 2026-12-07). The Milestone 1 backend of the Store contract
+([`store.md`](store.md)), crate `entelia-store-sqlite`. Everything here is a **product-specific
+detail [P]**: nothing in it is visible to `entelia-engine`, and none of it may be assumed by the
+Engine or by the contract. Choice and alternatives: `architecture.md` §2.2.
+
+## 1. Library and files
+
+- `rusqlite` with the bundled SQLite (a fixed, tested SQLite version in the binary; no system
+  library).
+- One database file given by `--state`, with SQLite's `-wal` and `-shm` files beside it.
+- `:memory:` databases for unit tests (same schema and code paths, durability tests excluded).
+
+## 2. Connection settings
+
+Applied on every connection:
+
+| Pragma | Value | Why |
+|---|---|---|
+| `journal_mode` | `WAL` | readers never block the writer and see a committed snapshot |
+| `synchronous` | `FULL` | a commit returns after the WAL is synced: durability of §3.3 across power loss |
+| `foreign_keys` | `ON` | the schema's references are checked |
+| `busy_timeout` | `5000` ms | read connections wait for checkpoints of the WAL instead of failing |
+| `wal_autocheckpoint` | default (1000 pages) | bounds the WAL file |
+| `trusted_schema` | `OFF` | no functions from the schema |
+
+`PRAGMA user_version` holds the schema version (`1`); the store refuses to open another value.
+Migrations, when there are any, run in one transaction at `init` or by an explicit command, never
+implicitly at `open`.
+
+## 3. Transactions and concurrency
+
+- **One writer connection**, behind a mutex. `write(f)`: lock, `BEGIN IMMEDIATE`, run `f`,
+  `COMMIT`; on `Err` from `f`, `ROLLBACK`. Write transactions are therefore serial, in real-time order, which gives
+  strict serializability (§3.2 of the contract) directly. SQLite needs no retry, so `f` runs exactly once.
+- **Read connections**, a small pool (default 4). `read(f)`: `BEGIN` (deferred), run `f`, `COMMIT`.
+  In WAL mode a read transaction sees the snapshot of the last commit before its first read, which
+  includes every write that returned before the read started (one process, one database file).
+- **Errors.** `SQLITE_BUSY` after the timeout and I/O errors before `COMMIT` → `Unavailable`
+  (rolled back). An I/O error *during* `COMMIT` → `Indeterminate`; the backend never re-runs `f`
+  after it, and closes and reopens the writer connection before the next write transaction, so
+  that the open (WAL recovery) decides the outcome before anything else is ordered (contract §3,
+  guarantee 2). `SQLITE_CORRUPT`,
+  `SQLITE_NOTADB`, or a value that does not decode as stored → `Corrupt`.
+- The single writer is this backend's way to satisfy the contract. The Engine does not know it and
+  must not depend on it ([`engine.md`](engine.md) §10).
+
+## 4. Schema (version 1)
+
+Keys are stored as text: identities `gen:<k>` / `at:<η>:<i>:<s>`, channel names `init:<k>` /
+`alloc:<x>:<n>:<i>`. Engine-encoded values are `BLOB`.
+
+```sql
+CREATE TABLE meta (
+  id             INTEGER PRIMARY KEY CHECK (id = 1),
+  format         INTEGER NOT NULL,
+  generation     INTEGER NOT NULL,
+  journal_length INTEGER NOT NULL,
+  next_right     INTEGER NOT NULL,
+  next_seq       INTEGER NOT NULL,
+  m0             BLOB    NOT NULL
+) STRICT;
+
+CREATE TABLE executor (
+  cre          TEXT    PRIMARY KEY,
+  data         BLOB    NOT NULL,
+  decl         BLOB,
+  executable   INTEGER NOT NULL CHECK (executable IN (0, 1)),
+  offer_key     INTEGER,
+  not_before    INTEGER,
+  sched_state   BLOB    NOT NULL DEFAULT x'',
+  touched       INTEGER NOT NULL DEFAULT 0 CHECK (touched IN (0, 1)),
+  last_acquired INTEGER,
+  has_right    INTEGER NOT NULL DEFAULT 0 CHECK (has_right IN (0, 1))  -- mirrors "right", kept in the same transaction
+) STRICT;
+CREATE INDEX executor_offer ON executor (offer_key, cre) WHERE executable = 1 AND has_right = 0 AND not_before IS NULL;
+CREATE INDEX executor_delay ON executor (not_before) WHERE not_before IS NOT NULL;
+
+CREATE TABLE channel (
+  name        TEXT PRIMARY KEY,
+  ref         BLOB NOT NULL,
+  plus_owner  TEXT NOT NULL REFERENCES executor (cre) DEFERRABLE INITIALLY DEFERRED,
+  plus_h      BLOB NOT NULL,
+  minus_owner TEXT NOT NULL REFERENCES executor (cre) DEFERRABLE INITIALLY DEFERRED,
+  minus_h     BLOB NOT NULL
+) STRICT;
+CREATE INDEX channel_plus  ON channel (plus_owner);
+CREATE INDEX channel_minus ON channel (minus_owner);
+
+CREATE TABLE "right" (
+  cre           TEXT    PRIMARY KEY REFERENCES executor (cre) DEFERRABLE INITIALLY DEFERRED,
+  worker        TEXT    NOT NULL,
+  x             INTEGER NOT NULL UNIQUE,
+  n             INTEGER NOT NULL,
+  view          BLOB    NOT NULL,
+  observed_at   INTEGER NOT NULL,
+  lease_expires INTEGER
+) STRICT;
+CREATE INDEX right_lease ON "right" (lease_expires) WHERE lease_expires IS NOT NULL;
+CREATE INDEX right_worker ON "right" (worker);
+
+CREATE TABLE record (
+  idx        INTEGER PRIMARY KEY,           -- 1-based; equals rowid
+  generation INTEGER NOT NULL,
+  actor      TEXT    NOT NULL,
+  steps      BLOB    NOT NULL,
+  decl       BLOB
+) STRICT;
+
+CREATE TABLE receipt (
+  x          INTEGER NOT NULL,
+  n          INTEGER NOT NULL,
+  idx        INTEGER NOT NULL,
+  generation INTEGER NOT NULL,
+  PRIMARY KEY (x, n)
+) STRICT, WITHOUT ROWID;
+
+CREATE TABLE checkpoint (
+  idx   INTEGER PRIMARY KEY,
+  state BLOB    NOT NULL
+) STRICT;
+
+CREATE TABLE exposure (
+  alias TEXT PRIMARY KEY,
+  cre   TEXT NOT NULL UNIQUE
+) STRICT;
+
+CREATE TABLE input (
+  id               INTEGER PRIMARY KEY AUTOINCREMENT,   -- never reused
+  alias            TEXT    NOT NULL,
+  cre              TEXT    NOT NULL,
+  body             BLOB    NOT NULL,
+  submitted        INTEGER NOT NULL,
+  taken_idx        INTEGER,
+  taken_generation INTEGER
+) STRICT;
+CREATE INDEX input_pending ON input (cre, id) WHERE taken_idx IS NULL;
+
+CREATE TABLE output (
+  seq    INTEGER PRIMARY KEY AUTOINCREMENT,
+  cre    TEXT    NOT NULL,
+  key    TEXT    NOT NULL,
+  body   BLOB    NOT NULL,
+  posted INTEGER NOT NULL,
+  UNIQUE (cre, key)
+) STRICT;
+CREATE INDEX output_by_executor ON output (cre, seq);
+```
+
+The foreign keys from channel and right to executor are deferred because a transition may delete
+an executor (`term`) and its right in either order; the executor's channels are gone by then
+(`TermSide`). Inputs and outputs keep the identity as text without a foreign key: they outlive
+their executor.
+
+**Access paths** (contract §2.3): `channels_of(cre)` is the union of the two owner indexes;
+`offer_candidates` merges, by `(offer_key, cre)` and up to `limit`, the scan of `executor_offer` and
+the due delayed executors found through `executor_delay` (`not_before ≤ now`, filtered by
+`executable = 1 AND has_right = 0`); `clear_due_delays` is an `UPDATE` through `executor_delay`.
+`has_right` is written only by `put_right`, `delete_right`, `delete_all_rights` and
+`replace_resources` (from the `right` table), so the index holds exactly the executors without a
+right; `put_executor` is `INSERT … ON CONFLICT (cre) DO UPDATE` of every column except
+`has_right`, never `REPLACE`. `outputs` uses `output_by_executor`; `expired_rights` uses `right_lease`;
+`checkpoint_at_or_before(i)` is `ORDER BY idx DESC LIMIT 1` on the primary key.
+
+## 5. Durability and recovery
+
+- A write transaction's `COMMIT` returns after SQLite has written and synced the WAL
+  (`synchronous=FULL`). That is the durability point of contract §3.3; the Engine replies to a
+  request only after it.
+- Crash recovery is SQLite's: on the next open, the WAL is replayed up to its last committed
+  transaction. The Engine then opens normally ([`engine.md`](engine.md) §11).
+- **Backup** while serving: SQLite's online backup API or `VACUUM INTO`, exposed as
+  `entelia-server backup <file>`; the copy is a consistent snapshot.
+- WAL checkpoints (SQLite's merge of the WAL into the database file) are automatic and unrelated to
+  Engine checkpoints ([`engine.md`](engine.md) §9).
+
+## 6. Backend-specific tests
+
+Besides the conformance suite (contract §4):
+
+| ID | Test |
+|---|---|
+| SQ-1 | Kill the process (`SIGKILL`) at random points of a stream of transitions, reopen, run `verify`: every transition acknowledged before the kill is present, and nothing partial is |
+| SQ-2 | Fault injection with a SQLite VFS wrapper that fails a chosen `write`, `sync` or `truncate` call: the transaction is rolled back or `Indeterminate`, and after reopen the store is a committed state |
+| SQ-3 | Opening a database with another `user_version` or `format` fails without changing it |
+| SQ-4 | Concurrent readers during writes see only committed snapshots (WAL) |
+| SQ-5 | Backup taken under load restores to a store that passes `verify` |
+
+## 7. Limits
+
+SQLite's own limits apply (a `BLOB` up to 1 GB by default; one writer). Payload and view size
+limits are decided after measurement (`architecture.md` §5); the server enforces a request-size
+limit before the Engine is called.

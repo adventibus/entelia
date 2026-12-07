@@ -1,0 +1,357 @@
+{
+ "description": "Engine-values encoding (docs/spec/engine.md \u00a71.2\u20131.3): canonical structures and their exact bytes. Produced by a hand-written encoder and checked against the cbor2 library. Values: JSON numbers, arrays, null; {\"bytes\": hex}. The two context cases build the same context in different orders and must have equal bytes.",
+ "vectors": [
+  {
+   "name": "payload: empty",
+   "value": [],
+   "bytes": "80"
+  },
+  {
+   "name": "payload: built in any order with repeats",
+   "value": [
+    [
+     {
+      "bytes": ""
+     },
+     1
+    ],
+    [
+     {
+      "bytes": "61"
+     },
+     1
+    ],
+    [
+     {
+      "bytes": "6162"
+     },
+     1
+    ],
+    [
+     {
+      "bytes": "62"
+     },
+     2
+    ]
+   ],
+   "bytes": "8482400182416101824261620182416202"
+  },
+  {
+   "name": "payload: prefix sorts first",
+   "value": [
+    [
+     {
+      "bytes": "01"
+     },
+     1
+    ],
+    [
+     {
+      "bytes": "0100"
+     },
+     1
+    ]
+   ],
+   "bytes": "82824101018242010001"
+  },
+  {
+   "name": "channel name init(0)",
+   "value": [
+    0,
+    0
+   ],
+   "bytes": "820000"
+  },
+  {
+   "name": "channel name alloc(1,0,3)",
+   "value": [
+    1,
+    1,
+    0,
+    3
+   ],
+   "bytes": "8401010003"
+  },
+  {
+   "name": "endpoint alloc(1,0,3)-",
+   "value": [
+    [
+     1,
+     1,
+     0,
+     3
+    ],
+    1
+   ],
+   "bytes": "82840101000301"
+  },
+  {
+   "name": "identity gen(0)",
+   "value": [
+    0,
+    0
+   ],
+   "bytes": "820000"
+  },
+  {
+   "name": "identity at(0,2,3)",
+   "value": [
+    1,
+    0,
+    2,
+    3
+   ],
+   "bytes": "8401000203"
+  },
+  {
+   "name": "context: endpoints given out of order, an empty incoming kept",
+   "value": [
+    [
+     [
+      {
+       "bytes": "73"
+      },
+      1
+     ]
+    ],
+    [
+     [
+      [
+       [
+        0,
+        0
+       ],
+       0
+      ],
+      [
+       [
+        {
+         "bytes": "78"
+        },
+        1
+       ]
+      ]
+     ],
+     [
+      [
+       [
+        0,
+        0
+       ],
+       1
+      ],
+      [
+       [
+        {
+         "bytes": "6d"
+        },
+        2
+       ]
+      ]
+     ],
+     [
+      [
+       [
+        1,
+        1,
+        0,
+        3
+       ],
+       0
+      ],
+      []
+     ]
+    ]
+   ],
+   "bytes": "8281824173018382828200000081824178018282820000018182416d02828284010100030080"
+  },
+  {
+   "name": "context: same context, other construction order",
+   "value": [
+    [
+     [
+      {
+       "bytes": "73"
+      },
+      1
+     ]
+    ],
+    [
+     [
+      [
+       [
+        0,
+        0
+       ],
+       0
+      ],
+      [
+       [
+        {
+         "bytes": "78"
+        },
+        1
+       ]
+      ]
+     ],
+     [
+      [
+       [
+        0,
+        0
+       ],
+       1
+      ],
+      [
+       [
+        {
+         "bytes": "6d"
+        },
+        2
+       ]
+      ]
+     ],
+     [
+      [
+       [
+        1,
+        1,
+        0,
+        3
+       ],
+       0
+      ],
+      []
+     ]
+    ]
+   ],
+   "bytes": "8281824173018382828200000081824178018282820000018182416d02828284010100030080"
+  },
+  {
+   "name": "realized step: read",
+   "value": [
+    2,
+    [
+     [
+      0,
+      0
+     ],
+     0
+    ],
+    [
+     [
+      {
+       "bytes": "64"
+      },
+      1
+     ]
+    ],
+    [
+     [
+      {
+       "bytes": "63"
+      },
+      1
+     ]
+    ]
+   ],
+   "bytes": "8402828200000081824164018182416301"
+  },
+  {
+   "name": "realized step: spawn",
+   "value": [
+    3,
+    [
+     0,
+     1
+    ],
+    [
+     1,
+     0,
+     2,
+     3
+    ],
+    [
+     [
+      {
+       "bytes": "70"
+      },
+      1
+     ]
+    ],
+    [
+     1,
+     1,
+     0,
+     3
+    ],
+    0
+   ],
+   "bytes": "860382000184010002038182417001840101000300"
+  },
+  {
+   "name": "record: empty with decl",
+   "value": [
+    1,
+    [
+     0,
+     3
+    ],
+    [],
+    [
+     [
+      [
+       {
+        "bytes": "73"
+       },
+       1
+      ]
+     ],
+     []
+    ]
+   ],
+   "bytes": "84018200038082818241730180"
+  },
+  {
+   "name": "record: non-empty",
+   "value": [
+    0,
+    [
+     0,
+     0
+    ],
+    [
+     [
+      0,
+      [
+       0,
+       0
+      ],
+      [
+       [
+        {
+         "bytes": "75"
+        },
+        1
+       ]
+      ]
+     ]
+    ],
+    null
+   ],
+   "bytes": "84008200008183008200008182417501f6"
+  },
+  {
+   "name": "large count and long message",
+   "value": [
+    [
+     {
+      "bytes": "7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a"
+     },
+     70000
+    ]
+   ],
+   "bytes": "818259012c7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a1a00011170"
+  }
+ ]
+}
