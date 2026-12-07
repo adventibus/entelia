@@ -117,7 +117,17 @@ owned by the actor, non-canonical local names including names of hidden channels
 transferred away, then the name allocated again) with later writes and reads on it; reads on
 channels allocated earlier in the same execution; self-targeted `dup` and `xfer` with `q̄ ∈ O`;
 touched executors with a declared context — written toward, given an endpoint by `dup` or `xfer` —
-including the change-back case `V0 → V1 → V0` of E-X2.
+including the change-back case `V0 → V1 → V0` of E-X2 (in the CEM others only add to a context, so
+the way back to `V0` is a restore that keeps the empty record and drops the touch; the counter
+requires the rise to come from another executor's commit in the same generation).
+
+The driver also releases with a wrong worker and a wrong right (`stale_right`), commits at exactly
+a lease's end (refused, the right expired without a reaper pass), sends again every applied
+`(x, n)` across restores (refused; its outcome `applied` while its record is retained, `rolled_back`
+after: P-4), checks P-7 directly (an executor leaves `Executable` only by its own empty commit,
+its end or a restore, and enters it only with a record or a restore), and checks that a transition
+sends at most one notice (one per expired right), on every backend including the one that runs
+transaction functions twice. [Review of increment 7.]
 
 Runs are reproducible: 12 histories per backend from a fixed seed by default, so the coverage
 counters are stable in CI; `ENTELIA_DIFF_CASES`, `ENTELIA_DIFF_LEN` and `ENTELIA_DIFF_SEED` widen or

@@ -104,9 +104,17 @@ enum Act {
     /// The last applied `(x, n)` sent again (receipt uniqueness, P-4).
     Replay(usize),
     Release(usize, Option<u64>),
+    /// An endpoint returned to an actor that does not see it: B, owning `q̄` hidden from A's
+    /// view, transfers it across itself to A; then A, on its older view, duplicates via `q` and
+    /// transfers `q` across itself — both target A itself (D5, hidden dual owned by the actor).
+    Return(usize, usize),
+    /// A release by another worker (true) or of another right (false): `stale_right` (D6).
+    BadRelease(usize, bool),
     Revoke(usize),
     /// The clock moves on and expired leases are revoked.
     Wait(u64),
+    /// The clock moves exactly to the end of a held lease, which then expires (`lease_end ≤ now`).
+    WaitToLeaseEnd(usize),
     Restore(u64),
 }
 
@@ -130,8 +138,11 @@ fn act() -> impl Strategy<Value = Act> {
         1 => (any::<usize>(), any::<bool>()).prop_map(|(k, x)| Act::Stale(k, x)),
         1 => any::<usize>().prop_map(Act::Replay),
         4 => (any::<usize>(), prop::option::of(0u64..100)).prop_map(|(k, h)| Act::Release(k, h)),
+        1 => (any::<usize>(), any::<bool>()).prop_map(|(k, w)| Act::BadRelease(k, w)),
+        2 => (any::<usize>(), any::<usize>()).prop_map(|(k, j)| Act::Return(k, j)),
         1 => any::<usize>().prop_map(Act::Revoke),
         1 => (0u64..400).prop_map(Act::Wait),
+        1 => any::<usize>().prop_map(Act::WaitToLeaseEnd),
         1 => any::<u64>().prop_map(Act::Restore),
     ]
 }
@@ -215,6 +226,10 @@ const REQUIRED: &[&str] = &[
     "lease_expired",
     "offered",
     "replay_refused",
+    "replay_after_restore",
+    "reject:release_wrong_worker",
+    "reject:release_wrong_x",
+    "lease_expired_at_end",
 ];
 
 // ---- the driver ---------------------------------------------------------------------------------
@@ -272,8 +287,13 @@ struct Run<'a, S: Store> {
     clock: &'a ManualClock,
     m0: InitialConfig,
     held: BTreeMap<Cre, Held>,
-    /// The last applied `(executor, x, n)` per executor, for replays.
-    applied: BTreeMap<Cre, (String, u64, u64)>,
+    /// Every applied commit `(x, n)`, across restores: executor, worker, record, generation
+    /// (P-4: never applied again; its outcome is `applied` while its record is retained and
+    /// `rolled_back` after).
+    applied: BTreeMap<(u64, u64), (Cre, String, u64, u64)>,
+    notifier: &'a RecordingNotifier,
+    /// Rights expired by the current transition (each sends one notice).
+    expired_now: usize,
     /// P-3: rights that ended; and the executor each right was held by.
     ended: BTreeSet<u64>,
     holder: BTreeMap<u64, Cre>,
@@ -319,6 +339,8 @@ impl<'a, S: Store> Run<'a, S> {
             m0,
             held: BTreeMap::new(),
             applied: BTreeMap::new(),
+            notifier,
+            expired_now: 0,
             ended: BTreeSet::new(),
             holder: BTreeMap::new(),
             allocated: BTreeSet::new(),
@@ -346,6 +368,22 @@ impl<'a, S: Store> Run<'a, S> {
     /// One transition on both sides, then the comparisons and properties.
     fn step(&mut self, act: &Act) -> Result<(), TestCaseError> {
         let before = self.snapshot.clone();
+        self.notifier.take();
+        self.expired_now = 0;
+        self.transition(act)?;
+        // Notifications are sent after commit, outside the transaction (store.md §3, engine.md
+        // §15): at most one per transition, one per expired right; a Store that runs a
+        // transaction function twice must not double them.
+        let notices = self.notifier.take();
+        ensure!(
+            notices.len() <= self.expired_now.max(1),
+            "{} notices for one transition: {notices:?}",
+            notices.len()
+        );
+        self.compare(&before)
+    }
+
+    fn transition(&mut self, act: &Act) -> Result<(), TestCaseError> {
         match act {
             Act::Named(k, w) => {
                 let live = self.live();
@@ -396,8 +434,20 @@ impl<'a, S: Store> Run<'a, S> {
                 if self.applied.is_empty() {
                     return Ok(());
                 }
-                let (cre, (worker, x, n)) =
-                    self.applied.iter().nth(k % self.applied.len()).map(|(c, a)| (*c, a.clone())).unwrap();
+                let ((x, n), (cre, worker, record, generation)) =
+                    self.applied.iter().nth(k % self.applied.len()).map(|(xn, a)| (*xn, a.clone())).unwrap();
+                // P-4: the outcome names the record while it is retained, `rolled_back` after.
+                let journal = self.engine.snapshot().unwrap().journal;
+                let retained = journal.get(record as usize - 1).is_some_and(|r| r.generation == generation);
+                let expected = if retained {
+                    entelia_engine::engine::Outcome::Applied { record, generation }
+                } else {
+                    entelia_engine::engine::Outcome::RolledBack { record, generation }
+                };
+                check_eq!(self.engine.outcome(x, n).unwrap(), expected, "outcome of ({x}, {n})");
+                if !retained || generation < self.snapshot["generation"].as_u64().unwrap() {
+                    count("replay_after_restore");
+                }
                 let steps = vec![LocalStep::Comp { data: Payload::default() }];
                 let request = CommitRequest {
                     executor: cre,
@@ -425,6 +475,100 @@ impl<'a, S: Store> Run<'a, S> {
                 check_eq!(e, o, "release {cre:?}");
                 self.end(cre);
             }
+            Act::Return(k, j) => {
+                let Some((a, ha)) = self.pick_held(*k) else { return Ok(()) };
+                let hidden: Vec<Endpoint> = ha
+                    .view
+                    .endpoints
+                    .keys()
+                    .filter(|q| !ha.view.endpoints.contains_key(&q.dual()))
+                    .copied()
+                    .collect();
+                let Some(&q) = hidden.get(j % hidden.len().max(1)) else { return Ok(()) };
+                let snapshot = self.engine.snapshot().unwrap();
+                let Some(channel) = snapshot.channels.iter().find(|c| c.name == q.chan) else {
+                    return Ok(());
+                };
+                let b = if q.sign == Sign::Plus { channel.minus.0 } else { channel.plus.0 };
+                if b == a {
+                    return Ok(());
+                }
+                if !self.held.contains_key(&b) {
+                    self.acquire(Some(b), 0)?;
+                }
+                let Some(hb) = self.held.get(&b).cloned() else { return Ok(()) };
+                if !hb.view.endpoints.contains_key(&q.dual()) {
+                    return Ok(());
+                }
+                let back = vec![LocalStep::Xfer { p: q.dual(), q: q.dual() }];
+                self.commit(b, &hb, hb.x, hb.n, back)?;
+                // Two commits in this step: the first one's notice is checked here.
+                let notices = self.notifier.take();
+                ensure!(notices.len() <= 1, "{} notices for one commit", notices.len());
+                let Some(ha) = self.held.get(&a).cloned() else { return Ok(()) };
+                let fresh = (0u64..)
+                    .map(ChannelName::Init)
+                    .find(|c| !ha.view.endpoints.keys().any(|e| e.chan == *c))
+                    .unwrap();
+                let steps =
+                    vec![LocalStep::Dup { q, f: fresh, sigma: Sign::Plus }, LocalStep::Xfer { p: q, q }];
+                self.commit(a, &ha, ha.x, ha.n, steps)?;
+            }
+            Act::BadRelease(k, wrong_worker) => {
+                let Some((cre, h)) = self.pick_held(*k) else { return Ok(()) };
+                let (worker, x) = if *wrong_worker {
+                    ("intruder".to_string(), h.x)
+                } else {
+                    (h.worker.clone(), h.x + 1_000_000)
+                };
+                let request =
+                    ReleaseRequest { executor: cre, worker: worker.clone(), x, retry_after_ms: None };
+                let e = self.engine.release(&request).map_err(|e| code(&e));
+                let o = self.oracle.release(&json::identity(&cre), &worker, x);
+                check_eq!(e, o, "release {cre:?} by {worker} of {x}");
+                check_eq!(e, Err::<(), _>(Rejection::StaleRight), "release by the wrong worker or right");
+                count(if *wrong_worker { "reject:release_wrong_worker" } else { "reject:release_wrong_x" });
+            }
+            Act::WaitToLeaseEnd(k) => {
+                let now = self.clock_now();
+                let ends: Vec<(Cre, Held)> = self
+                    .held
+                    .iter()
+                    .filter(|(_, h)| h.lease_end.is_some_and(|t| t >= now))
+                    .map(|(c, h)| (*c, h.clone()))
+                    .collect();
+                let Some((cre, h)) = ends.get(k % ends.len().max(1)).cloned() else { return Ok(()) };
+                self.clock.advance(h.lease_end.unwrap() - now);
+                // At `now = lease_end` the lease has expired (engine.md §3.5): a commit is refused
+                // and the right is expired by it, without a reaper pass.
+                let steps = vec![LocalStep::Comp { data: h.view.data.clone() }];
+                let request = CommitRequest {
+                    executor: cre,
+                    worker: h.worker.clone(),
+                    x: h.x,
+                    n: h.n,
+                    steps: steps.clone(),
+                    inputs: vec![],
+                };
+                let e = self.engine.commit(&request).map(|_| ()).map_err(|e| code(&e));
+                check_eq!(e, Err::<(), _>(Rejection::StaleRight), "commit at the lease's end");
+                self.oracle.revoke(&json::identity(&cre));
+                let o = self.oracle.commit(
+                    &json::identity(&cre),
+                    &h.worker,
+                    h.x,
+                    h.n,
+                    &json::local_steps(&steps),
+                );
+                check_eq!(o.map(|_| ()), Err::<(), _>(Rejection::StaleRight), "oracle after the expiry");
+                self.end(cre);
+                self.expired_now = 1;
+                count("lease_expired_at_end");
+                // Others that end now are reaped.
+                let reaped = self.expired_now;
+                self.wait(0)?;
+                self.expired_now += reaped;
+            }
             Act::Revoke(k) => {
                 let live = self.live();
                 let Some(&cre) = live.get(k % live.len().max(1)) else { return Ok(()) };
@@ -433,23 +577,7 @@ impl<'a, S: Store> Run<'a, S> {
                 check_eq!(e, self.held.contains_key(&cre), "revoke reports whether a right ended");
                 self.end(cre);
             }
-            Act::Wait(ms) => {
-                self.clock.advance(*ms);
-                let now = self.clock_now();
-                let expired = self.engine.expire_leases().unwrap();
-                let expected: BTreeSet<Cre> = self
-                    .held
-                    .iter()
-                    .filter(|(_, h)| h.lease_end.is_some_and(|t| t <= now))
-                    .map(|(c, _)| *c)
-                    .collect();
-                check_eq!(expired.iter().copied().collect::<BTreeSet<_>>(), expected, "expired leases");
-                for cre in expired {
-                    self.oracle.revoke(&json::identity(&cre));
-                    self.end(cre);
-                    count("lease_expired");
-                }
-            }
+            Act::Wait(ms) => self.wait(*ms)?,
             Act::Restore(seed) => {
                 let length = self.engine.snapshot().unwrap().journal.len() as u64;
                 let prefix = seed % (length + 2);
@@ -465,13 +593,33 @@ impl<'a, S: Store> Run<'a, S> {
                     for cre in std::mem::take(&mut self.held).into_keys() {
                         self.end_right(cre);
                     }
-                    self.applied.clear();
                 } else {
                     count("reject:bad_prefix");
                 }
             }
         }
-        self.compare(&before)
+        Ok(())
+    }
+
+    /// The clock moves on by `ms`; expired leases are revoked on both sides.
+    fn wait(&mut self, ms: u64) -> Result<(), TestCaseError> {
+        self.clock.advance(ms);
+        let now = self.clock_now();
+        let expired = self.engine.expire_leases().unwrap();
+        let expected: BTreeSet<Cre> = self
+            .held
+            .iter()
+            .filter(|(_, h)| h.lease_end.is_some_and(|t| t <= now))
+            .map(|(c, _)| *c)
+            .collect();
+        check_eq!(expired.iter().copied().collect::<BTreeSet<_>>(), expected, "expired leases");
+        self.expired_now = expired.len();
+        for cre in expired {
+            self.oracle.revoke(&json::identity(&cre));
+            self.end(cre);
+            count("lease_expired");
+        }
+        Ok(())
     }
 
     fn clock_now(&self) -> u64 {
@@ -555,7 +703,7 @@ impl<'a, S: Store> Run<'a, S> {
                     let record = self.engine.journal(r.record, 1).unwrap().remove(0).1;
                     self.coverage(cre, h, n, &steps, &record.steps, &pre);
                 }
-                self.applied.insert(cre, (h.worker.clone(), x, n));
+                self.applied.insert((x, n), (cre, h.worker.clone(), r.record, r.generation));
                 match r.next {
                     Some((next_n, view)) => {
                         let held = self.held.get_mut(&cre).unwrap();
@@ -664,7 +812,8 @@ impl<'a, S: Store> Run<'a, S> {
                     if let LocalStep::Dup { q, .. } = s {
                         if reached.endpoints.contains_key(&q.dual()) {
                             count("self_dup");
-                        } else if h.view.endpoints.contains_key(q) && owner(&q.dual()) == Some(actor) {
+                        } else if matches!(realized.get(i), Some(RealizedStep::Dup { target, .. }) if *target == actor)
+                        {
                             count("dup_hidden_dual_own");
                         }
                     }
@@ -673,7 +822,8 @@ impl<'a, S: Store> Run<'a, S> {
                     name("step:xfer");
                     if reached.endpoints.contains_key(&q.dual()) {
                         count("self_xfer");
-                    } else if h.view.endpoints.contains_key(q) && owner(&q.dual()) == Some(actor) {
+                    } else if matches!(realized.get(i), Some(RealizedStep::Xfer { target, .. }) if *target == actor)
+                    {
                         count("xfer_hidden_dual_own");
                     }
                 }
@@ -778,38 +928,57 @@ impl<'a, S: Store> Run<'a, S> {
         }
         // P-9: per channel end, initial + written − read over the retained journal = current.
         self.accounting(&engine_snapshot)?;
-        // change_back: executable false → true → false for an executor without a record since.
-        let was: BTreeSet<&str> =
-            before["executable"].as_array().unwrap().iter().map(|v| v.as_str().unwrap()).collect();
-        let now: BTreeSet<&str> =
-            snapshot["executable"].as_array().unwrap().iter().map(|v| v.as_str().unwrap()).collect();
-        let journal_grew =
-            snapshot["journal"].as_array().unwrap().len() > before["journal"].as_array().unwrap().len();
-        let last_actor =
-            snapshot["journal"].as_array().unwrap().last().map(|r| r["actor"].as_str().unwrap().to_string());
-        if journal_grew {
-            if let Some(a) = &last_actor {
-                self.raised.remove(a);
-            }
+        // P-7 (E-X1, E-X2): `Executable` changes only by a record or a restore. An executor
+        // leaves it by its own empty commit (its context becomes its declared one), by ending, or
+        // by a restore; it enters it as a new executor, by a commit of its own or of another
+        // executor (a touch), or by a restore.
+        let set = |s: &Value| -> BTreeSet<String> {
+            s["executable"].as_array().unwrap().iter().map(|v| v.as_str().unwrap().to_string()).collect()
+        };
+        let (was, now) = (set(before), set(&snapshot));
+        let journal = snapshot["journal"].as_array().unwrap();
+        let journal_grew = journal.len() > before["journal"].as_array().unwrap().len();
+        let restored = snapshot["generation"] != before["generation"];
+        let last = journal.last().filter(|_| journal_grew);
+        let last_actor = last.map(|r| r["actor"].as_str().unwrap().to_string());
+        let last_empty = last.is_some_and(|r| !r["decl"].is_null());
+        for c in was.difference(&now) {
+            let own_empty = last_actor.as_deref() == Some(c.as_str()) && last_empty;
+            let ended = !snapshot["executors"].as_object().unwrap().contains_key(c.as_str());
+            ensure!(
+                own_empty || ended || restored,
+                "P-7: {c} left Executable without its empty commit, its end or a restore"
+            );
         }
-        // E-X2 change-back V0 → V1 → V0: an executor whose last record is an empty one (its
-        // declared context V0) becomes executable by another executor's commit (V1), and becomes
-        // not executable again with that same record still its last.
+        for c in now.difference(&was) {
+            ensure!(journal_grew || restored, "P-7: {c} entered Executable without a record or a restore");
+        }
+        // E-X2 change-back V0 → V1 → V0: an executor whose last record is an empty one (declared
+        // context V0) becomes executable by another executor's commit in the same generation (V1),
+        // then not executable again with that same record still its last (V0). In the CEM others
+        // only add to a context (free monoid), so the way back is a restore to a prefix that keeps
+        // the empty record and drops the touch.
         let last_decl_record = |snapshot: &Value, c: &str| -> Option<u64> {
             let last = snapshot["journal"].as_array().unwrap().iter().rev().find(|r| r["actor"] == c)?;
             (!last["decl"].is_null()).then(|| last["index"].as_u64().unwrap())
         };
+        if let Some(a) = &last_actor {
+            self.raised.remove(a);
+        }
         for c in was.difference(&now) {
-            if let Some(index) = self.raised.remove(*c) {
+            if let Some(index) = self.raised.remove(c) {
                 if last_decl_record(&snapshot, c) == Some(index) {
                     count("change_back");
                 }
             }
         }
+        if restored {
+            self.raised.clear();
+        }
         for c in now.difference(&was) {
-            let own_record = journal_grew && last_actor.as_deref() == Some(*c);
-            if let (false, Some(index)) = (own_record, last_decl_record(&snapshot, c)) {
-                self.raised.insert(c.to_string(), index);
+            let by_another = journal_grew && !restored && last_actor.as_deref() != Some(c.as_str());
+            if let (true, Some(index)) = (by_another, last_decl_record(&snapshot, c)) {
+                self.raised.insert(c.clone(), index);
             }
         }
         self.snapshot = snapshot;
