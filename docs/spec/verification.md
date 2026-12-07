@@ -201,7 +201,9 @@ Each is a named test in at least one of the layers above; the Phase 8 gate requi
   rejected and premise); the C9 translation produces the steps of C9.3 for sample programs;
   encoding vectors (`tests/vectors/encoding/`); the formal runs replayed by Python Workers over HTTP.
 - An interoperability test drives the Engine with a minimal Worker written against the API document
-  only (raw HTTP and JSON, no SDK), running the counter and ping-pong programs.
+  only (raw HTTP and JSON, no SDK), running the counter and ping-pong programs, and the leaf
+  service witness of [`core-realization.md`](core-realization.md) alternately with SDK Workers on
+  the same executors (scenario 11).
 
 ## 9. System tests
 
