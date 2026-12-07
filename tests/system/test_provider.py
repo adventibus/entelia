@@ -66,7 +66,7 @@ def test_4_provisioning(system):
     s.submit(["send", ["create", "req", "requester"]])
     s.await_answers(["create", "req", "requester"])
     D = dict(s.states()[ROOT][1]["D"])
-    h0 = s.history()
+    h0 = s.history(at_quiet=False)
     ids = {n: h0.creation_of_entry(D[n]) for n in D}
     P, EXT, REG_A, REQ, SVC = ids["prov"], ids["ext"], ids["reg-A"], ids["req"], ids["svc"]
     until(lambda: s.plan_done(REQ) and s.plan_done(P), 90, "the requester's and the provider's plans")
@@ -75,6 +75,7 @@ def test_4_provisioning(system):
     ext = s.server.external("ext")
     i2 = ext.submit("ext", codec.encode(["prov", "leafE2"]))
     i3 = ext.submit("ext", codec.encode(["prov", "leafE3"]))  # never E3: dropped
+    ext_inputs = {i2: codec.encode(["prov", "leafE2"]), i3: codec.encode(["prov", "leafE3"])}
     until(lambda: ext.status("ext", i2)["status"] == "committed" and ext.status("ext", i3)["status"] == "committed",
           60, "the external requests taken")
     until(lambda: all(s.plan_done(x) for x in s.of_type(w.LEAF)) and s.quiet((EXT,)), 60, "quiet")
@@ -98,7 +99,12 @@ def test_4_provisioning(system):
         before = h.of(x)[0].state_before[1]
         env = w.ep(before["env"][1]) if before["env"] and before["env"][0] == "endpoint" else None
         for c, child, i, rho, request in provisionings(h, x):
-            k = request[1] if request else "leafE2"  # the only external request provisioned
+            if request:
+                k = request[1]
+            else:  # an external request: its kind is the input taken in by this commit
+                (commit,) = [e["commit"] for e in s.server.transcript.events()
+                             if "commit" in e and e["commit"]["record"] == c.index]
+                k = codec.decode(ext_inputs[commit["inputs"][0]])[1]
             spec = policy[k]
             grants = [env if g == "env" else w.ep(g) for g in spec.get("grants", [])]
             ends = provisioning(h, c, child, i, rho, grants)
@@ -116,8 +122,10 @@ def test_4_provisioning(system):
     assert refusals_inert(h, P) == 2
     retention(h, P)
     retention(h, EXT)
-    answers_grounded(h, P)
-    answers_grounded(h, REG_A)
+    # Acceptance: P accepts a prov(k) unless k is blocked at the read; reg-A accepts every lookup
+    # and prov (Allow with no administrative endpoints).
+    assert answers_grounded(h, P, lambda m, via, c: m[0] == "prov" and m[1] not in c.state_before[1]["blocked"]) == 6
+    assert answers_grounded(h, REG_A, lambda m, via, c: m[0] in ("lookup", "prov")) == 1
 
     # A granted capability is usable: leaf1's request through f_k read by o(k̄) = Root, answered,
     # and the service it found answered it (Run A, arrived4, child_connected).
@@ -126,8 +134,9 @@ def test_4_provisioning(system):
     for x in granted:
         assert [v[:2] for v in state[x]["log"]] == [["ok", ["lookup", "svc"]], ["re", "granted"]]
         f = w.ep(state[x]["env"][1])
-        c = next(c for c in h.of(ROOT) if (f.dual, ["lookup", "svc"]) in c.reads())
-        assert c.before[f.dual] == ROOT, "read by o(k̄)"
+        creating = h.creation(x)
+        assert creating.after[f.dual] == ROOT, "the grant's far end is o(k̄) = Root"
+        assert any((f.dual, ["lookup", "svc"]) in c.reads() for c in h.of(ROOT)), "read by o(k̄)"
 
     # The self-request (V-2′ self-target): P keeps the handover end g; its child's h is with P's g.
     mine = w.ep(state[P]["slots"]["mine"])

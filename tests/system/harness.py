@@ -48,6 +48,7 @@ class System:
     dir: Path
     workers: dict[str, subprocess.Popen] = field(default_factory=dict)
     count: int = 0
+    logs: list = field(default_factory=list)
 
     def __post_init__(self) -> None:
         self.dir.mkdir(parents=True, exist_ok=True)
@@ -60,7 +61,8 @@ class System:
     def start_worker(self, lease_ms: int = 2000) -> str:
         name = f"worker-{self.count}"
         self.count += 1
-        log = open(self.dir / f"{name}.log", "ab")  # noqa: SIM115 — kept open by the child
+        log = open(self.dir / f"{name}.log", "ab")  # noqa: SIM115 — closed at shutdown
+        self.logs.append(log)
         self.workers[name] = subprocess.Popen(
             [sys.executable, str(self.dir / "worker.py"), self.server.url, self.server.token("worker.token"),
              str(self.server.transcript.path), name, str(lease_ms)], stdout=log, stderr=log)
@@ -84,6 +86,8 @@ class System:
                 p.wait()
                 problems.append(f"{name} did not stop")
         self.workers.clear()
+        for f in self.logs:
+            f.close()
         for log in sorted(self.dir.glob("worker-*.log")):
             for line in log.read_text(errors="replace").splitlines():
                 if " WARNING " in line or " ERROR " in line:
@@ -146,16 +150,25 @@ class System:
         return [step_from_json(s) for s in record["steps"]]
 
     def quiet(self, exposed: tuple[str, ...] = ()) -> bool:
+        """``_quiet`` twice in a row (its reads are not one snapshot)."""
+        return self._quiet(exposed) and self._quiet(exposed)
+
+    def _quiet(self, exposed: tuple[str, ...] = ()) -> bool:
         """Nothing executable but ``u`` (and the ``exposed`` executors, which an exposure keeps
         executable), no right held on the others, and ``u`` has no item left."""
         users = {**self.of_type(w.USER), **{x: None for x in exposed}}
-        return (all(not s["items"] for s in self.of_type(w.USER).values())
-                and {e["executor"] for e in self.admin.executable()} <= set(users)
-                and not [r for r in self.admin.rights() if r["executor"] not in users])
+        held = [r for r in self.admin.rights() if r["executor"] not in users]  # rights before executable
+        return (not held and all(not s["items"] for s in self.of_type(w.USER).values())
+                and {e["executor"] for e in self.admin.executable()} <= set(users))
 
-    def history(self):
+    def history(self, *, at_quiet: bool = True):
+        """The retained history with its ownership replay; at a quiet point, the replay's owners
+        must be exactly the Engine's (inspection), which anchors every check made on it."""
         from core_checks import History
-        return History(self.server.m0, self.records())
+        h = History(self.server.m0, self.records())
+        if at_quiet:
+            assert h.owners == self.owners(), "the ownership replay disagrees with the Engine"
+        return h
 
     def plan_done(self, x: str) -> bool:
         s = self.states().get(x)

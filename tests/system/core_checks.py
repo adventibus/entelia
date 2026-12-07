@@ -129,9 +129,10 @@ class History:
 # ---- C3.4 X1: answers grounded ---------------------------------------------------------------------
 
 
-def answers_grounded(h: History, x: str, accepted=lambda request, via: True) -> int:
+def answers_grounded(h: History, x: str, accepted) -> int:
     """Every ok-answer ``x`` writes through ``c̄`` has a read of its request through the same
-    ``c̄`` in the same or an earlier commit, accepted by the policy (``accepted``), and its
+    ``c̄`` in the same or an earlier commit, accepted by the policy (``accepted(request, via,
+    commit of the read)``, on the state before that commit), and its
     effects in a commit between the two (here: the answering commit). Returns the number of
     ok-answers checked."""
     mine = h.of(x)
@@ -141,9 +142,9 @@ def answers_grounded(h: History, x: str, accepted=lambda request, via: True) -> 
             if not (isinstance(v, list) and v and v[0] == "ok"):
                 continue
             m, refs = v[1], v[2]
-            reads = [k for k, d in enumerate(mine[: j + 1]) if (via, m) in d.reads()]
+            reads = [d for d in mine[: j + 1] if (via, m) in d.reads()]
             assert reads, f"{x}: ok-answer {v} at {c.index} without a read of its request through {via}"
-            assert any(accepted(m, via) for _ in reads), f"{x}: {m} answered but not accepted through {via}"
+            assert any(accepted(m, via, d) for d in reads), f"{x}: {m} answered but not accepted through {via}"
             effects(h, c, m, refs, via)
             checked += 1
     return checked
@@ -184,8 +185,16 @@ def effects(h: History, c: Commit, m: list, refs: list, via: Endpoint) -> None:
 
 
 def registry_invariants(h: History, x: str) -> None:
-    """R-1 (entries owned), R-3 (distinct names, no reserved entry) after every commit of ``x``,
-    and in the current state."""
+    """R-1 (entries owned), R-3 (distinct names, no reserved entry) from the creating commit
+    (RInit established by it) and after every commit of ``x``; other executors' commits cannot
+    take its endpoints (Theorem 5.10), which the ownership replay confirms at the end."""
+    if x in h.created:
+        c0 = h.creation(x)
+        s0 = codec.decode_typed(c0.steps[h.created[x][1] - 1].init)[1]
+        assert all(c0.after.get(w.ep(q)) == x for _, q in s0["D"]), "RInit: entries given by the creating commit"
+        assert len({n for n, _ in s0["D"]}) == len(s0["D"]) and all(q not in s0["res"] for _, q in s0["D"])
+    for _, q in (h.states[x][1]["D"] if h.states.get(x) else []):
+        assert h.owners.get(w.ep(q)) == x, "R-1 now"
     for c in h.of(x):
         if c.state_after is None:
             continue
@@ -270,8 +279,9 @@ def provisioning(h: History, c: Commit, child: str, spawn_at: int, rho: Endpoint
     # hypotheses (NoOtherMove for q, the access ends, k̄, ρ̄; NoMoveAfter for g): in this commit, only
     # the steps of S move them
     moved = [st.ep for st in c.steps if isinstance(st, Xfer)]
-    if q in moved or any(moved.count(f) != 1 for f in fs):
-        raise HypothesisFailed("V-2′: q or an access end moved in the commit")
+    if q in moved or any(moved.count(f) != 1 for f in fs) or any(k.dual in moved for k in grants) \
+            or (rho is not None and rho.dual in moved):
+        raise HypothesisFailed("V-2′: NoOtherMove for q, the access ends, k̄ or ρ̄")
     expected = {q.dual, *fs}
     out = {"q": q, "f": fs}
     if rho is not None:

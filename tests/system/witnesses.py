@@ -171,7 +171,7 @@ class Witness(StandardProgram[dict]):
     def accept_env(self, view, x, h: Endpoint, d: Any) -> dict:
         """C6.1 acceptance: from ``Pending(h)``, an ``env(d)`` read through ``h`` with ``d`` owned
         and not an entry gives ``Endpoint(d)``; from any other RegistryRef nothing changes."""
-        if x["env"] != ["pending", ref(h)] or not owned(view, d) or d in self.entries(x):
+        if x["env"] != ["pending", ref(h)] or not owned(view, d) or d in [q for _, q in self.entries(x)]:
             return {**x, "log": [*x["log"], ["env-ignored", d]]}
         return self.accepted(x, d)
 
@@ -360,8 +360,12 @@ class Provisioner(Witness):
 
     def allowed(self, view, x, spec: dict | None, external: bool) -> bool:
         """``Prov``'s condition at the transition: a known kind, under its limit, its grants owned;
-        an external request never yields E3 (C6.1)."""
+        the environment clause (C6.1): E0 only for a registry type, E1 only by a registry's Create,
+        E2 with a grant, never E3 for an external request."""
         if spec is None:
+            return False
+        mode = spec.get("env")
+        if (mode == "E0" and spec["type"] != REGISTRY) or (mode == "E2" and not spec.get("grants")):
             return False
         k = spec.get("_kind")
         if spec.get("limit") is not None and x["made"].get(k, 0) >= spec["limit"]:
@@ -429,8 +433,7 @@ class Registry(Provisioner):
             return self.refuse(x, after, m, rho)
         if m[0] == "create":
             n, spec = m[1], self.spec(x, m[2])
-            if n in D or not self.allowed(view, x, spec, False) or spec.get("env") not in ("E0", "E1", "E2", None) \
-                    or (spec.get("env") == "E0" and spec["type"] != REGISTRY):
+            if n in D or not self.allowed(view, x, spec, False) or spec.get("env") not in ("E0", "E1", None):
                 return self.refuse(x, after, m, rho)
             return self.provision(view, x, spec, m, rho, {**after, "made": self.counted(x, m[2])}, keep_as=n)
         if m[0] == "register":
@@ -497,7 +500,7 @@ class Provider(Provisioner):
         (m, rho_ref, accepted), after = x["Q"][0], {**x, "Q": x["Q"][1:]}
         spec = self.spec(x, m[1])
         if rho_ref is None:  # external provisioning: no handover, no answer; or dropped
-            if not accepted or not self.allowed(view, x, spec, True):
+            if not accepted or not self.allowed(view, x, spec, True) or spec.get("env") == "E1":
                 return Transition(after)
             return self.provision(view, x, spec, m, None, {**after, "made": self.counted(x, m[1])})
         rho = ep(rho_ref)

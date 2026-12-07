@@ -6,12 +6,14 @@ from __future__ import annotations
 import witnesses as w
 from core_checks import (additions_accepted, answers_grounded, lookup_connects, refusals_inert,
                          registry_invariants, retention)
+from entelia.wire import Xfer
+
 from harness import ROOT, bootstrap, kind, until
 
 E0M = w.ref(w.E0_MINUS)
 
 
-def through_e0(request, via) -> bool:
+def through_e0(request, via, commit=None) -> bool:
     """Root's ``Allow_r``: lookups through any endpoint; create, register, unregister through ``e₀⁻``."""
     return request[0] == "lookup" or via == w.E0_MINUS
 
@@ -44,12 +46,12 @@ def test_1_dynamic_bootstrap(system):
     h = s.history()
 
     # Every executor beyond u and r was spawned by a commit of an ordinary executor (here Root's
-    # Create), and the history holds nothing but commits.
+    # Create). The test used, besides the External API of u, only admin inspection; the journal
+    # holds commits of executors only (no restore), and its replay gives the Engine's ownership.
     beyond = set(s.states()) - {"gen:0", ROOT}
     assert beyond == set(h.created) and len(beyond) == 3
     assert {h.creation(x).actor for x in beyond} == {ROOT}
-    events = s.server.transcript.events()
-    assert {next(iter(e)) for e in events} <= {"acquire", "commit"}, "only the execution contract"
+    assert {c.generation for c in h.commits} == {0} and all(c.actor in s.states() for c in h.commits)
 
     # Root: R-1, R-3 after every commit; R-4 additions through e₀⁻; X1 answers grounded; R-2.
     registry_invariants(h, ROOT)
@@ -133,12 +135,21 @@ def test_2_registry_operations(system):
         lookup_connects(h, ROOT, c, w.ref(e), D["svc"])
         assert s.owner(e) == client and s.owner(e.dual) == svc
     assert [v for v in log if v[0] == "re"] == [["re", "one", 1], ["re", "two", 2]]
-    # The register path: the entry is the end u transferred, its counterpart svc's (R-6's
-    # hypothesis: svc never transfers it while the entry stays).
+    # The register path (C11.1): u dups across its endpoint p to svc, transfers the new end to Root
+    # over e₀⁺, and writes register(alias, ⟨g, σ⟩) in one commit; u keeps e₀⁺ throughout.
     f = w.ep(register[2])
+    (via_commit,) = [c for c in h.of("gen:0") if any(v == register for _, v in c.writes())]
+    assert [type(x).__name__ for x in via_commit.steps if type(x).__name__ in ("Dup", "Xfer")] == ["Dup", "Xfer"]
+    (dup,) = [x for x in via_commit.steps if type(x).__name__ == "Dup"]
+    assert dup.via == w.ep(g) and w.Endpoint(dup.chan, dup.sign) == f
+    assert Xfer(f, w.E0_PLUS) in via_commit.steps
+    assert all(c.after[w.E0_PLUS] == "gen:0" for c in h.commits), "u never transfers e₀⁺ (C11.1 retention)"
     reg_commit = next(c for c in h.of(ROOT) for _, v in c.writes() if v == ["ok", register, []])
     unreg_commit = next(c for c in h.of(ROOT) for _, v in c.writes() if v == ["ok", ["unregister", "alias"], []])
     assert reg_commit.after[f] == ROOT and reg_commit.after[f.dual] == svc
+    # R-6: its hypothesis first (svc owns f̄ when the entry is recorded and never transfers it),
+    # then its conclusion (svc keeps f̄ while the entry stays).
+    assert not any(isinstance(x, Xfer) and x.ep == f.dual for c in h.of(svc) for x in c.steps)
     for c in h.commits:
         if reg_commit.index <= c.index <= unreg_commit.index:
             assert c.after[f.dual] == svc, "R-6: svc keeps f̄ while the entry stays"
