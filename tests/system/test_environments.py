@@ -5,7 +5,7 @@ resting while pending, a raced second ``env``, and the composition unit (C6.4) a
 from __future__ import annotations
 
 import witnesses as w
-from core_checks import (acceptance_clause, answers_grounded, child_typed, deliveries, delivered_to,
+from core_checks import (allowed_at_read, acceptance_clause, answers_grounded, child_typed, deliveries, delivered_to,
                          persistent_access, provisioning, registry_invariants, retention)
 from harness import ROOT, bootstrap, kind, until
 
@@ -63,13 +63,13 @@ def test_5_and_6_environments_delivery_acceptance(system):
     s.submit(*[["send", r] for r in first])
     s.await_answers(*first)
     D = dict(s.states()[ROOT][1]["D"])
-    h0 = s.history()
+    h0 = s.history(at_quiet=False)
     P, ENV0, SVC = (h0.creation_of_entry(D[n]) for n in ("prov", "env-0", "svc"))
     until(lambda: s.plan_done(P), 60, "the provider's lookup of itself")  # its grant for reg0
     s.submit(["send", ["create", "req", "requester"]], ["send", ["create", "framer", "framer"]])
     s.await_answers(["create", "req", "requester"], ["create", "framer", "framer"])
     D = dict(s.states()[ROOT][1]["D"])
-    h0 = s.history()
+    h0 = s.history(at_quiet=False)
     A, FR = h0.creation_of_entry(D["req"]), h0.creation_of_entry(D["framer"])
 
     def settled():
@@ -190,6 +190,6 @@ def test_5_and_6_environments_delivery_acceptance(system):
 
     # The roles' contracts on the same history.
     retention(h, P)
-    answers_grounded(h, P)
-    answers_grounded(h, ROOT)
+    answers_grounded(h, P, allowed_at_read)
+    answers_grounded(h, ROOT, allowed_at_read)
     registry_invariants(h, ROOT)

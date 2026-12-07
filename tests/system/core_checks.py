@@ -391,3 +391,15 @@ def acceptance_clause(h: History, child: str) -> None:
                 assert d in s["res"], "a registry child reserves d"
         if before and before[0] == "endpoint" and envs_read:
             assert after == before, f"from Endpoint(d), reading env keeps Endpoint(d) ({c.index})"
+
+
+def allowed_at_read(request: list, via: Endpoint, c: Commit) -> bool:
+    """The witnesses' acceptance policies on the state before the reading commit: a registry's
+    ``Allow`` (lookup and prov through any endpoint; create, register, unregister through its
+    administrative endpoints, if it names any), a provider's (prov of a kind not blocked)."""
+    s = c.state_before[1]
+    if request[0] in ("create", "register", "unregister"):
+        return "admin" in s and (s["admin"] is None or w.ref(via) in s["admin"])
+    if request[0] == "prov":
+        return request[1] not in s.get("blocked", [])
+    return request[0] == "lookup" and "D" in s

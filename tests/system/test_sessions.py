@@ -9,7 +9,7 @@ from entelia import codec, errors
 from entelia.wire import Comp, Write
 
 import witnesses as w
-from core_checks import (answers_grounded, deliveries, delivered_to, lookup_connects, persistent_access,
+from core_checks import (allowed_at_read, answers_grounded, deliveries, delivered_to, lookup_connects, persistent_access,
                          registry_invariants, retention)
 from harness import ROOT, bootstrap, kind, until
 
@@ -97,7 +97,7 @@ def test_7_8_9_environments_shared_provider_isolation(system):
     persistent_access(h, EB, FR, dl.commit.index)
     for x in (ROOT, EA, EB):
         registry_invariants(h, x)
-        answers_grounded(h, x)
+        answers_grounded(h, x, allowed_at_read)
         retention(h, x)
     assert set(dict(st[EA]["D"])) >= {"service", "shared", "reqA", "reqA2"}
     assert set(dict(st[EB]["D"])) >= {"service", "shared", "reqB", "reqB2"}

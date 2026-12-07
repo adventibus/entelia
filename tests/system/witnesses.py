@@ -145,8 +145,9 @@ class Witness(StandardProgram[dict]):
             return self.answered(x, v)
         if v[0] == "env" and len(v) == 2:
             return self.accept_env(view, x, event.ep, v[1])
-        if v == ["stop"]:  # X2: delivered; this witness's policy only records it
-            return {**x, "log": [*x["log"], ["stop", via]]}
+        if v == ["stop"]:  # X2: delivered; the receiver's policy decides (``on_stop``: its ending plan)
+            y = {**x, "log": [*x["log"], ["stop", via]]}
+            return {**y, "plan": x["on_stop"], "wait": None} if x.get("on_stop") else y
         if v[0] == "re" and len(v) == 3 and x["wait"] == [["echo", v[1]], via]:
             return {**x, "wait": None, "plan": x["plan"][1:], "log": [*x["log"], v]}
         if v[0] == "echo" and len(v) == 2 and self.serves:
@@ -186,7 +187,15 @@ class Witness(StandardProgram[dict]):
     # -- transitions: work of the role first, then replies, then the plan --
 
     def transition(self, view, x):
-        return self.work(view, x) or self.reply(view, x) or self.step_plan(view, x)
+        return self.work(view, x) or self.reply(view, x) or self.observe(view, x) or self.step_plan(view, x)
+
+    def observe(self, view, x):
+        """X4.3: a view holding ``d̄`` for ``Endpoint(d)`` shows that persistent access has failed;
+        this witness's policy reports it once (X4.4: it is not ended, the rest is its policy)."""
+        env = x["env"]
+        if env_kind(env) != "endpoint" or x.get("observed") or not owned(view, ep(env[1]).dual.to_json()):
+            return None
+        return Transition({**x, "observed": True, "log": [*x["log"], ["observed-return", env[1]]]})
 
     def work(self, view, x) -> Transition | None:
         return None
@@ -246,7 +255,7 @@ class Witness(StandardProgram[dict]):
             r = self.endpoint_of(x, rs) if row in ("inherit", "subst") else None
             if g is None or not owned(view, g) or (row in ("inherit", "subst") and (r is None or not owned(view, r))):
                 return None
-            return self.deliver(x, rest, ep(g), row, ep(r) if r else None)
+            return self.deliver(x, rest, ep(g), row, ep(r) if r else None, gs)
         if kind == "xfer":  # ["xfer", slot, over slot]: explicit sharing (C3.3)
             e, over = self.endpoint_of(x, a[1]), self.endpoint_of(x, a[2])
             if e is None or over is None or not owned(view, e) or not owned(view, over):
@@ -275,6 +284,34 @@ class Witness(StandardProgram[dict]):
                 ex.send(ep(to), msg(["slot", a[3], ref(e)]))
 
             return Transition({**x, "plan": rest}, introduce)
+        if kind == "await":  # ["await", slot]: until a peer names the slot
+            r = self.endpoint_of(x, a[1])
+            return Transition({**x, "plan": rest}) if r is not None and owned(view, r) else None
+        # -- extensions outside Core's Generic programs: return, close, ending (C3.6, K7) --
+        if kind == "return":  # ["return", slot]: xfer e e, e to the owner of ē
+            e = self.endpoint_of(x, a[1])
+            if e is None or not owned(view, e):
+                return None
+            slots = {k: v for k, v in x["slots"].items() if k != a[1]}
+            return Transition({**x, "plan": rest, "slots": slots}, lambda ex: ex.xfer(ep(e), ep(e)))
+        if kind == "return_all":  # every endpoint whose dual it does not hold, in one commit
+            mine = [e for e in view.endpoints if e.dual not in view.endpoints]
+
+            def give_back(ex):
+                for e in mine:
+                    ex.xfer(e, e)
+
+            return Transition({**x, "plan": rest, "slots": {}}, give_back)
+        if kind == "close":  # ["close", slot]: both ends held and drained
+            e = ep(self.endpoint_of(x, a[1]) or {})
+            if e is None or e not in view.endpoints or e.dual not in view.endpoints \
+                    or view.endpoints[e] or view.endpoints[e.dual]:
+                return None
+            return Transition({**x, "plan": rest}, lambda ex: ex.close(e.chan))
+        if kind == "drop":  # ["drop"]: a registry drops its entries and Res (before giving them away)
+            return Transition({**x, "plan": rest, "D": [], "res": []})
+        if kind == "term":  # from a closed view owning nothing, at an activation's first commit (K7, D-I)
+            return Transition(x, lambda ex: ex.term()) if not view.endpoints else None
         raise ProgramError(f"{self.type}: unknown plan action {a!r}")
 
     def regvia(self, x, rest, r: Endpoint, n: str, s: Endpoint) -> Transition:
@@ -290,7 +327,7 @@ class Witness(StandardProgram[dict]):
 
         return Transition(lambda ex: {**x, "wait": [made["req"], ref(r)]}, fragment)
 
-    def deliver(self, x, rest, g: Endpoint, row: str, r: Endpoint | None) -> Transition:
+    def deliver(self, x, rest, g: Endpoint, row: str, r: Endpoint | None, gs: str = "") -> Transition:
         """One delivery commit (C6.1): inheritance and substitution ``dup`` across ``r``, ``xfer``
         the new end ``d`` over ``g``, write ``env(d)`` on ``g``; Self and framing ``dup`` across
         ``g`` (the child gets ``d`` directly) and write ``env(d)``."""
@@ -307,8 +344,13 @@ class Witness(StandardProgram[dict]):
             made["d"] = ref(d)
             ex.send(g, msg(["env", made["d"]]))
 
-        return Transition(lambda ex: {**x, "plan": rest, "log": [*x["log"], ["delivered", row, ref(g), made["d"]]]},
-                          fragment)
+        def state(ex):
+            slots = dict(x["slots"])
+            if row in ("self", "frame"):  # the requester keeps d̄: named for a later return
+                slots[f"d:{gs}"] = ref(ep(made["d"]).dual)
+            return {**x, "plan": rest, "slots": slots, "log": [*x["log"], ["delivered", row, ref(g), made["d"]]]}
+
+        return Transition(state, fragment)
 
 
 # ---- provisioning (C4.1), shared by the Registry and the Provider -----------------------------------
@@ -441,6 +483,15 @@ class Registry(Provisioner):
 
     def request(self, view, x, p, v):
         kind = v[0]
+        if kind == "ok" and len(v) == 3 and x.get("delegate") and isinstance(v[1], list) and v[1][:1] == ["lookup"] \
+                and env_kind(x["env"]) == "endpoint" and ref(p) == x["env"][1] and v[2]:
+            # the delegating policy: an answer from its environment registry for a forwarded lookup
+            fwd = list(x.get("fwd", []))
+            k = next((i for i, (n, _) in enumerate(fwd) if n == v[1][1]), None)
+            if k is None:
+                return x
+            n, requester = fwd.pop(k)
+            return {**x, "fwd": fwd, "fwd_out": [*x.get("fwd_out", []), [n, v[2][0], requester]]}
         if kind in ("create", "register", "unregister", "lookup", "prov"):
             admin_op = kind in ("create", "register", "unregister")
             accepted = not admin_op or x["admin"] is None or ref(p) in x["admin"]  # Allow, at intake
@@ -448,6 +499,16 @@ class Registry(Provisioner):
         return x
 
     def work(self, view, x):
+        if x.get("fwd_out"):  # forward a received end to its requester: xfer it and name it (C3.3)
+            (n, g, requester), rest = x["fwd_out"][0], x["fwd_out"][1:]
+            if not owned(view, g) or not owned(view, requester):
+                return Transition({**x, "fwd_out": rest})
+
+            def forward(ex):
+                ex.xfer(ep(g), ep(requester))
+                ex.send(ep(requester), msg(["forward", n, g]))
+
+            return Transition({**x, "fwd_out": rest}, forward)
         if not x["Q"]:
             return None
         (m, rho_ref, accepted), after = x["Q"][0], {**x, "Q": x["Q"][1:]}
@@ -455,6 +516,12 @@ class Registry(Provisioner):
         if rho not in view.endpoints:
             return Transition(after)  # the request's endpoint is gone: dropped, no answer
         D = dict(x["D"])
+        if x.get("delegate") and accepted and m[0] == "lookup" and len(m) == 2 and m[1] not in D \
+                and env_kind(x["env"]) == "endpoint" and owned(view, x["env"][1]):
+            # a local miss: no answer to this lookup (C5.2(3)); the policy asks its own registry
+            up = ["lookup", m[1]]
+            return Transition({**after, "fwd": [*x.get("fwd", []), [m[1], rho_ref]]},
+                              lambda ex: ex.send(ep(x["env"][1]), msg(up)))
         ok_shape = {"create": 3, "register": 3, "unregister": 2, "lookup": 2, "prov": 2}
         if not accepted or len(m) != ok_shape.get(m[0]) or not isinstance(m[1], str):
             return self.refuse(x, after, m, rho)
