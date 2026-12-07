@@ -193,7 +193,7 @@ fn section3(dir: &tempfile::TempDir, _quick: bool, scale: u64) {
             cycle(&engine, "w", round).expect("offered");
         }
         let rate = records as f64 / start.elapsed().as_secs_f64();
-        let checkpoints = if interval == 0 { 0 } else { records / interval };
+        let checkpoints = records.checked_div(interval).unwrap_or(0);
         let t = Instant::now();
         engine.verify().unwrap();
         let verify = t.elapsed();
