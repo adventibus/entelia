@@ -1,0 +1,224 @@
+"""Level 0: one method per API operation (sdk.md §5, api.md §3–§5).
+
+Errors become the exceptions of ``entelia.errors``, named after the API codes. A request that may
+have taken effect without an answer (timeout, lost connection, ``503 outcome_unknown``, another
+5xx) raises ``OutcomeUnknown``; one that certainly had no effect (no connection made,
+``503 store_unavailable``) raises ``Unavailable``. Settling them is the caller's (worker.md §4).
+"""
+
+from __future__ import annotations
+
+from collections.abc import Callable, Sequence
+from typing import Any
+
+import httpx
+
+from . import errors
+from .wire import (
+    JSON,
+    CommitResult,
+    Input,
+    Outcome,
+    Right,
+    RightSummary,
+    Step,
+    View,
+    b64,
+    unb64,
+)
+
+Hook = Callable[[httpx.Response], None]
+
+
+class _Http:
+    def __init__(self, url: str, token: str | None, timeout: float, hooks: Sequence[Hook] = (),
+                 transport: httpx.BaseTransport | None = None) -> None:
+        headers = {"Authorization": f"Bearer {token}"} if token else {}
+
+        def check(response: httpx.Response) -> None:
+            response.read()
+            for hook in hooks:
+                hook(response)
+
+        self._client = httpx.Client(
+            base_url=url.rstrip("/"), headers=headers, timeout=timeout, event_hooks={"response": [check]},
+            transport=transport,
+        )
+        self.timeout = timeout
+
+    def close(self) -> None:
+        self._client.close()
+
+    def request(self, method: str, path: str, *, body: JSON = None, params: dict[str, Any] | None = None,
+                timeout: float | None = None) -> httpx.Response:
+        try:
+            response = self._client.request(
+                method, path, json=body, params=params, timeout=self.timeout if timeout is None else timeout
+            )
+        except httpx.ConnectError as e:
+            raise errors.Unavailable(f"no connection: {e}") from None
+        except httpx.TransportError as e:
+            raise errors.OutcomeUnknown(f"no answer: {e}") from None
+        if response.is_success:
+            return response
+        code, message, details = None, response.text, {}
+        try:
+            content = response.json()
+        except ValueError:
+            content = None
+        if isinstance(content, dict):
+            code, message = content.get("error"), content.get("message", "")
+            details = {k: v for k, v in content.items() if k not in ("error", "message")}
+        if not isinstance(code, str):
+            code = None
+        cls = errors.BY_CODE.get(code or "")
+        if cls is None:
+            cls = errors.OutcomeUnknown if response.status_code >= 500 else errors.EnteliaError
+        raise cls(message or f"{response.status_code}", status=response.status_code, details=details)
+
+
+class EngineClient:
+    """The Engine API, used by Workers (api.md §3)."""
+
+    def __init__(self, url: str, token: str | None = None, timeout: float = 60.0, *,
+                 hooks: Sequence[Hook] = (), transport: httpx.BaseTransport | None = None) -> None:
+        self.http = _Http(url, token, timeout, hooks, transport)
+
+    def close(self) -> None:
+        self.http.close()
+
+    def acquire(self, worker: str, *, executor: str | None = None, lease_ms: int | None = None,
+                wait_ms: int = 0) -> Right | None:
+        body: dict[str, Any] = {"worker": worker}
+        if executor is not None:
+            body["executor"] = executor
+        if lease_ms is not None:
+            body["lease_ms"] = lease_ms
+        if wait_ms:
+            body["wait_ms"] = wait_ms
+        timeout = max(self.http.timeout, wait_ms / 1000 + 10)
+        response = self.http.request("POST", "/v1/engine/acquire", body=body, timeout=timeout)
+        if response.status_code == 204:
+            return None
+        a = response.json()
+        return Right(a["executor"], worker, a["right"], a["n"], View.from_json(a["view"]), a["observed_at"])
+
+    def commit(self, right: Right, steps: Sequence[Step], inputs: Sequence[int] = ()) -> CommitResult:
+        """Applies the steps under ``right`` (``[]``: the empty commit). The result carries the right
+        after the commit, at ``n + 1`` with the Engine's view, or ``None`` after ``term``."""
+        body: dict[str, Any] = {
+            "executor": right.executor, "worker": right.worker, "right": right.x, "n": right.n,
+            "steps": [s.to_json() for s in steps],
+        }
+        if inputs:
+            body["inputs"] = list(inputs)
+        c = self.http.request("POST", "/v1/engine/commit", body=body).json()
+        after = None
+        if not c.get("ended"):
+            after = Right(right.executor, right.worker, right.x, c["n"], View.from_json(c["view"]), right.observed_at)
+        return CommitResult(c["record"], c["generation"], after, tuple(c["inputs_ignored"]))
+
+    def release(self, right: Right, retry_after_ms: int | None = None) -> None:
+        body: dict[str, Any] = {"executor": right.executor, "worker": right.worker, "right": right.x}
+        if retry_after_ms is not None:
+            body["retry_after_ms"] = retry_after_ms
+        self.http.request("POST", "/v1/engine/release", body=body)
+
+    def heartbeat(self, worker: str, rights: Sequence[Right], lease_ms: int) -> list[Right]:
+        """Renews the leases of ``rights``; returns those that have ended."""
+        body = {"worker": worker, "lease_ms": lease_ms, "rights": [r.ref() for r in rights]}
+        ended = self.http.request("POST", "/v1/engine/heartbeat", body=body).json()["ended"]
+        gone = {(e["executor"], e["right"]) for e in ended}
+        return [r for r in rights if (r.executor, r.x) in gone]
+
+    def outcome(self, x: int, n: int) -> Outcome:
+        return Outcome.from_json(self.http.request("GET", f"/v1/engine/commits/{x}/{n}").json())
+
+    def rights(self, worker: str) -> list[RightSummary]:
+        rights = self.http.request("GET", "/v1/engine/rights", params={"worker": worker}).json()["rights"]
+        return [RightSummary.from_json(r) for r in rights]
+
+    def pending_inputs(self, right: Right) -> list[Input]:
+        params = {"executor": right.executor, "worker": right.worker, "right": right.x}
+        inputs = self.http.request("GET", "/v1/engine/inputs", params=params).json()["inputs"]
+        return [Input.from_json(i) for i in inputs]
+
+    def post_output(self, right: Right, key: str, output: bytes) -> bool:
+        """Posts an output of an exposed executor; ``False`` if one with this key was kept already."""
+        body = {"executor": right.executor, "worker": right.worker, "right": right.x, "key": key,
+                "output": b64(output)}
+        return self.http.request("POST", "/v1/engine/outputs", body=body).json()["stored"]
+
+
+class ExternalClient:
+    """The External API of one alias (api.md §4)."""
+
+    def __init__(self, url: str, token: str | None = None, timeout: float = 60.0, *,
+                 hooks: Sequence[Hook] = (), transport: httpx.BaseTransport | None = None) -> None:
+        self.http = _Http(url, token, timeout, hooks, transport)
+
+    def close(self) -> None:
+        self.http.close()
+
+    def submit(self, alias: str, body: bytes) -> int:
+        return self.http.request("POST", f"/v1/external/{alias}/inputs", body={"input": b64(body)}).json()["id"]
+
+    def status(self, alias: str, id: int) -> dict[str, Any]:
+        """``{"status": "pending"}`` or ``{"status": "committed" | "rolled_back", "record", "generation"}``."""
+        return self.http.request("GET", f"/v1/external/{alias}/inputs/{id}").json()
+
+    def outputs(self, alias: str, after: int = 0, limit: int | None = None) -> list[dict[str, Any]]:
+        """Outputs after sequence number ``after``: ``{"seq", "key", "output": bytes, "posted_ms"}``."""
+        params: dict[str, Any] = {"after": after}
+        if limit is not None:
+            params["limit"] = limit
+        outputs = self.http.request("GET", f"/v1/external/{alias}/outputs", params=params).json()["outputs"]
+        return [{**o, "output": unb64(o["output"])} for o in outputs]
+
+
+class AdminClient:
+    """The admin plane (api.md §5)."""
+
+    def __init__(self, url: str, token: str | None = None, timeout: float = 60.0, *,
+                 hooks: Sequence[Hook] = (), transport: httpx.BaseTransport | None = None) -> None:
+        self.http = _Http(url, token, timeout, hooks, transport)
+
+    def close(self) -> None:
+        self.http.close()
+
+    def revoke(self, executor: str) -> None:
+        self.http.request("POST", "/v1/admin/revoke", body={"executor": executor})
+
+    def restore(self, prefix: int) -> tuple[int, int]:
+        """Restores to the first ``prefix`` records; returns ``(generation, journal_length)``.
+        Never repeat a restore blindly (api.md §2.1)."""
+        r = self.http.request("POST", "/v1/admin/restore", body={"prefix": prefix}).json()
+        return r["generation"], r["journal_length"]
+
+    def set_exposure(self, alias: str, executor: str) -> None:
+        self.http.request("PUT", f"/v1/admin/exposure/{alias}", body={"executor": executor})
+
+    def delete_exposure(self, alias: str) -> None:
+        self.http.request("DELETE", f"/v1/admin/exposure/{alias}")
+
+    def journal(self, from_: int = 1, limit: int | None = None) -> JSON:
+        params: dict[str, Any] = {"from": from_}
+        if limit is not None:
+            params["limit"] = limit
+        return self.http.request("GET", "/v1/admin/journal", params=params).json()
+
+    def executors(self) -> JSON:
+        return self.http.request("GET", "/v1/admin/executors").json()["executors"]
+
+    def channels(self) -> JSON:
+        return self.http.request("GET", "/v1/admin/channels").json()["channels"]
+
+    def rights(self, worker: str | None = None) -> JSON:
+        params = {"worker": worker} if worker is not None else None
+        return self.http.request("GET", "/v1/admin/rights", params=params).json()["rights"]
+
+    def executable(self) -> JSON:
+        return self.http.request("GET", "/v1/admin/executable").json()["executable"]
+
+    def snapshot(self) -> JSON:
+        return self.http.request("GET", "/v1/admin/snapshot").json()

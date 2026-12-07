@@ -315,7 +315,8 @@ message is CBOR or any other format: no encoding rule is a condition of commit l
 Programs that share messages need byte-identical encodings of equal values in every language.
 Choice for the SDK and the Core protocol: **deterministic CBOR** (RFC 8949 §4.2.1) over a
 restricted data model — integers in −2^64 … 2^64 − 1, byte strings, UTF-8 text (not normalized), arrays, maps with
-**text keys only**, `true`, `false`, `null`; no floats, tags or indefinite lengths. Typed state
+**text keys only**, `true`, `false`, `null`, nested at most 100 arrays and maps deep; no floats,
+tags or indefinite lengths. Typed state
 `⟨τ, s⟩` is `{"type": τ, "state": s}`.
 
 *Library (evaluated 2026-12-07):* Python `cbor2` with `canonical=True`. With text-only keys its

@@ -77,7 +77,10 @@ def decode_typed(data: Payload) -> tuple[str, Value] | None
 
 - **Data model:** integers from −2^64 to 2^64 − 1 (CBOR major types 0 and 1; larger ones would need tags), byte strings, UTF-8 text (not normalized), arrays, maps with
   text keys only, `true`, `false`, `null`. No floats, tags, undefined, indefinite lengths, non-text
-  keys. `encode` raises `EncodingError` on anything else before calling the library.
+  keys. Arrays and maps nest at most **100** deep (the outermost counts 1; a typed state's own map
+  is one of them), so every SDK decodes what any SDK encodes (`cbor2` alone stops at 400). Text
+  is valid UTF-8 (no lone surrogates). `encode` raises `EncodingError` on anything else before
+  calling the library.
 - **Determinism:** `cbor2.dumps(v, canonical=True)` [P]. With text keys only, its key order is
   RFC 8949 §4.2.1's bytewise order of encoded keys, and integers and lengths are shortest.
 - **Strict decoding:** `decode` parses, checks the data model, re-encodes, and requires the same
