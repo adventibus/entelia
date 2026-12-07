@@ -201,9 +201,34 @@ Each is a named test in at least one of the layers above; the Phase 8 gate requi
   rejected and premise); the C9 translation produces the steps of C9.3 for sample programs;
   encoding vectors (`tests/vectors/encoding/`); the formal runs replayed by Python Workers over HTTP.
 - An interoperability test drives the Engine with a minimal Worker written against the API document
-  only (raw HTTP and JSON, no SDK), running the counter and ping-pong programs, and the leaf
-  service witness of [`core-realization.md`](core-realization.md) alternately with SDK Workers on
-  the same executors (scenario 11).
+  only (raw HTTP and JSON, no SDK), running the counter and ping-pong programs, a Standard Program
+  translated by hand as C9.3 (the counter as a C9 program, `sdk.md` §4.6), and the leaf service
+  witness of [`core-realization.md`](core-realization.md), alternately with SDK Workers on the
+  same executors (scenario 11). Each Worker continues from the state the other committed.
+
+### 8a. The Standard Program Model (Core C9)
+
+Run against a real server, with the SDK's checks on, and each case also through the oracle. For
+each item, what is checked and what it corresponds to (`sdk.md` §4.5):
+
+| C9 | Test |
+|---|---|
+| translation (C9.3) | for sample programs, the steps of each commit equal C9.3's: intake fragments `[read, comp]` / `[comp]`, then `ô`, then the final `comp`, none after `term`; `admit` and `handle` receive the same pre-event view (a program that records the views it was given); the final state is `t.state` even when it is falsy (`0`, `""`, `[]`, `None`), and `x_k` when no transition is taken |
+| P-1 | the data after every commit is exactly one typed state of `τ`; `decode(encode(x)) == x` on every written state; commits are legal (`check` agrees with the Engine); a program whose `encode` is not injective is refused locally |
+| several handlers | one commit takes in several events (channel and external, mixed); each handler sees the view after the previous reads; a batch event (a payload of several occurrences in one read) by a custom schedule |
+| handler-only commit | intake only, no transition: one record with reads and `comp`s, `x' = x_k` |
+| transition-only commit | no event admitted, a transition taken (also one that keeps the state): a step, not a rest |
+| neither | no event admitted, no transition: rest if `Rest(Λ0, x0)`, else nothing is committed and the right is released; `prefer_rest` makes the rest win over a possible step |
+| P-2 graph | a program with `Rh` and `Rt`; every committed expansion follows them (checked by decoding the journal's comps); a program whose handler or transition leaves the graph is refused locally and nothing is committed; with a projection, the π-image of the expansion is a base run up to stuttering |
+| P-3 deferred admission | an event `admit` declines stays in `h(p)` and is taken by a later commit; it is never lost across Worker kill and restore to a prefix before it was read |
+| P-3 deferred work | an admitted event kept in `D` by its handler and acted on by a later transition, across a Worker kill between the two commits |
+| P-4 | a state-preserving handler leaves `control` unchanged; a handler that changes `control` outside `Rh` is refused |
+| P-5 atomic intake | a Worker killed after a read's handler ran and before commit: the occurrence is still in `h(p)` and the state unchanged; after commit, the read and the handler's state change are one record; an external input is marked taken by exactly that record, and rolled back with it by a restore |
+| P-6 invariants | an invariant checked on every state of the expansion; a violating edge is refused locally; across restores every committed state satisfies it |
+| typed spawn | `spawn_typed` copies a typed initial state; a raw spawn of a non-typed payload, of a non-initial state of a hosted type, or of an undecodable one is refused locally; the child's first activation decodes an initial state of its type |
+| P-7 Worker replacement | a program's executors moved between Workers at random (kill, restart) continue from the committed state; no program state is kept in a Worker |
+| P-7 restore | after a restore, each executor's decoded state is the state its last kept record wrote (or its initial state), and the program continues from it |
+| schedule | a custom schedule (reverse order, external first, batches) changes the order of intake, never the meaning: each run's expansion still satisfies P-2, P-6 |
 
 ## 9. System tests
 
