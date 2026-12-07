@@ -292,7 +292,8 @@ fn crash(dir: &Path, kill: &str, sigkill_after: Option<Duration>) -> Run {
     let lines: Vec<Vec<&str>> = text.lines().map(|l| l.split(' ').collect()).collect();
     let n = |s: &str| -> u64 { s.parse().unwrap() };
     let snapshot = engine.snapshot().unwrap();
-    let acked_generation = lines.iter().filter(|l| l[0] == "restore").map(|l| n(l[2])).next_back().unwrap_or(0);
+    let acked_generation =
+        lines.iter().filter(|l| l[0] == "restore").map(|l| n(l[2])).next_back().unwrap_or(0);
     // At most the last transition, unacknowledged, may have committed: a restore among them.
     assert!(
         snapshot.generation == acked_generation || snapshot.generation == acked_generation + 1,
