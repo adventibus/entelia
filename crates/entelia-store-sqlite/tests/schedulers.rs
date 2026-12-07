@@ -275,7 +275,44 @@ fn fair_follows_retry_hints_up_to_the_bound() {
     clock.advance(99);
     assert_eq!(take(&engine), None);
     clock.advance(1);
-    assert!(take(&engine).is_some(), "bounded by max_retry_delay_ms");
+    let (_, x) = take(&engine).expect("bounded by max_retry_delay_ms");
+    // A release without a hint clears an earlier delay: hinted, named again before the delay
+    // ends, then released without a hint.
+    engine.release(&release(a, x, Some(50))).unwrap();
+    let again = engine.acquire(&acquire(Some(a))).unwrap().unwrap();
+    engine.release(&release(a, again.x, None)).unwrap();
+    assert!(take(&engine).is_some(), "no delay after a release without a hint");
+}
+
+/// A revoked, expired or restored executor also goes to the back (`key := seq`, §3).
+#[test]
+fn fair_puts_revoked_expired_and_restored_executors_at_the_back() {
+    let (clock, notifier) = (ManualClock::new(0), RecordingNotifier::default());
+    let engine = start(&plain(3), &clock, &notifier, Fair::default());
+    let order = |engine: &TestEngine<'_, Fair>| -> Vec<Cre> {
+        let taken: Vec<(Cre, u64)> = (0..3).map(|_| take(engine).unwrap()).collect();
+        for &(cre, x) in &taken {
+            engine.release(&release(cre, x, None)).unwrap();
+        }
+        taken.into_iter().map(|t| t.0).collect()
+    };
+    assert_eq!(order(&engine), [g(0), g(1), g(2)]);
+    // Revoked: g(0) goes behind g(1) and g(2).
+    engine.acquire(&acquire(Some(g(0)))).unwrap().unwrap();
+    assert!(engine.revoke(&g(0)).unwrap());
+    assert_eq!(order(&engine), [g(1), g(2), g(0)]);
+    // Lease expired: g(1) goes to the back.
+    let leased = AcquireRequest { worker: "w".into(), executor: Some(g(1)), lease_ms: Some(10) };
+    engine.acquire(&leased).unwrap().unwrap();
+    clock.advance(10);
+    assert_eq!(engine.expire_leases().unwrap(), vec![g(1)]);
+    assert_eq!(order(&engine), [g(2), g(0), g(1)]);
+    // Restored with g(0) held: the restore keeps the previous order of the offerable ones and
+    // puts no one ahead of them out of turn.
+    engine.acquire(&acquire(Some(g(2)))).unwrap().unwrap();
+    engine.restore(0).unwrap();
+    let after = order(&engine);
+    assert_eq!(after.iter().filter(|c| **c != g(2)).copied().collect::<Vec<_>>(), [g(0), g(1)]);
 }
 
 /// An idle exposed executor is offered at most once per interval, and at once when it has a
@@ -398,8 +435,8 @@ fn test_policies_reorder() {
     assert_ne!(random, fair);
 }
 
-/// A policy's out-of-range values are clamped (`scheduler.md` §2, rule 2): no policy can make a
-/// transition fail.
+/// A policy's out-of-range values are clamped (`scheduler.md` §2, rule 2): no value of `key` or
+/// `not_before` can make a transition fail; a selection outside the list offers nothing.
 #[test]
 fn a_policy_cannot_stop_the_engine() {
     use entelia_engine::scheduler::{Candidate, OfferEvent, OfferMeta};
@@ -424,5 +461,31 @@ fn a_policy_cannot_stop_the_engine() {
     let a = engine.acquire(&acquire(Some(g(1)))).unwrap().unwrap();
     engine.release(&release(a.executor, a.x, Some(u64::MAX))).unwrap();
     engine.restore(0).unwrap();
+    engine.verify().unwrap();
+}
+
+/// A selection outside the listed candidates offers nothing and changes nothing.
+#[test]
+fn a_selection_outside_the_list_offers_nothing() {
+    use entelia_engine::scheduler::{Candidate, OfferEvent, OfferMeta};
+    #[derive(Clone)]
+    struct OutOfRange;
+    impl Scheduler for OutOfRange {
+        fn on_event(&self, event: &OfferEvent, meta: &mut OfferMeta, now: u64, seq: u64) {
+            Fifo.on_event(event, meta, now, seq);
+        }
+        fn select(&self, c: &[Candidate<'_>], _: u64) -> Option<usize> {
+            Some(c.len())
+        }
+        fn page_size(&self, e: u32) -> u32 {
+            Fifo.page_size(e)
+        }
+    }
+    let (clock, notifier) = (ManualClock::new(0), RecordingNotifier::default());
+    let engine = start(&plain(3), &clock, &notifier, OutOfRange);
+    let before = engine.snapshot().unwrap();
+    assert_eq!(take(&engine), None);
+    assert_eq!(engine.snapshot().unwrap(), before);
+    assert!(engine.rights().unwrap().is_empty());
     engine.verify().unwrap();
 }

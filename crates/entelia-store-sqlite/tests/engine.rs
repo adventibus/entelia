@@ -12,7 +12,9 @@ use entelia_engine::engine::{
 };
 use entelia_engine::legality::Premise;
 use entelia_engine::notify::{Notice, RecordingNotifier};
-use entelia_engine::scheduler::{Candidate, Fifo, OfferCause, OfferEvent, OfferMeta, Scheduler};
+use entelia_engine::scheduler::{
+    Adversarial, Candidate, Fair, Fifo, OfferCause, OfferEvent, OfferMeta, Random, Scheduler,
+};
 use entelia_engine::{ChannelName, Cre, Endpoint, Identity, LocalStep, Payload, Sign, View};
 use entelia_store_sqlite::SqliteStore;
 use proptest::prelude::*;
@@ -22,12 +24,83 @@ use serde_json::Value;
 mod common;
 use common::vector::{self, CEM_RUN};
 
-type TestEngine<'a> = Engine<SqliteStore, &'a ManualClock, &'a RecordingNotifier, Fifo>;
+type TestEngine<'a> = Engine<SqliteStore, &'a ManualClock, &'a RecordingNotifier, Policy>;
+
+/// Every policy of scheduler.md, so the property suites run under each (scheduler.md §6,
+/// verification.md §6a). The adversary's delay is short, so its delayed executors come back.
+#[derive(Clone, Copy, Debug)]
+enum Policy {
+    Fifo,
+    Fair,
+    Random(u64),
+    Adversarial,
+}
+
+impl Policy {
+    fn each(&self) -> &dyn Scheduler {
+        const FAIR: Fair = Fair { idle_offer_interval_ms: 60_000, max_retry_delay_ms: 300_000 };
+        const ADVERSARIAL: Adversarial = Adversarial { delay_ms: 500 };
+        match self {
+            Policy::Fifo => &Fifo,
+            Policy::Fair => &FAIR,
+            Policy::Random(_) => &Random { seed: 0 },
+            Policy::Adversarial => &ADVERSARIAL,
+        }
+    }
+}
+
+impl Scheduler for Policy {
+    fn on_event(&self, event: &OfferEvent, meta: &mut OfferMeta, now: u64, seq: u64) {
+        match self {
+            Policy::Random(seed) => Random { seed: *seed }.on_event(event, meta, now, seq),
+            other => other.each().on_event(event, meta, now, seq),
+        }
+    }
+    fn select(&self, candidates: &[Candidate<'_>], now: u64) -> Option<usize> {
+        match self {
+            Policy::Random(seed) => Random { seed: *seed }.select(candidates, now),
+            other => other.each().select(candidates, now),
+        }
+    }
+    fn page_size(&self, exposed_count: u32) -> u32 {
+        self.each().page_size(exposed_count)
+    }
+}
+
+fn policy() -> impl Strategy<Value = Policy> {
+    prop_oneof![
+        Just(Policy::Fifo),
+        Just(Policy::Fair),
+        any::<u64>().prop_map(Policy::Random),
+        Just(Policy::Adversarial),
+    ]
+}
 
 fn start<'a>(m0: &InitialConfig, clock: &'a ManualClock, notifier: &'a RecordingNotifier) -> TestEngine<'a> {
+    start_with(Policy::Fifo, m0, clock, notifier)
+}
+
+fn start_with<'a>(
+    policy: Policy,
+    m0: &InitialConfig,
+    clock: &'a ManualClock,
+    notifier: &'a RecordingNotifier,
+) -> TestEngine<'a> {
     let store = SqliteStore::memory().unwrap();
-    TestEngine::init(&store, &Fifo, &clock, m0).unwrap();
-    Engine::open(store, clock, notifier, Fifo).unwrap()
+    TestEngine::init(&store, &policy, &clock, m0).unwrap();
+    Engine::open(store, clock, notifier, policy).unwrap()
+}
+
+/// An offered acquire that waits out delays and declines (a policy may decline or delay; the
+/// clock moves on, as it would for a waiting worker).
+fn offered(engine: &TestEngine<'_>, clock: &ManualClock) -> Option<engine::Activation> {
+    for _ in 0..32 {
+        if let Some(a) = engine.acquire(&acquire("w", None)).unwrap() {
+            return Some(a);
+        }
+        clock.advance(100);
+    }
+    None
 }
 
 fn g(k: u64) -> Cre {
@@ -439,12 +512,15 @@ proptest! {
     /// `Executable` equal the replay of the journal (`verify`), and a refused commit changes
     /// nothing.
     #[test]
-    fn random_histories_keep_the_materialized_state_exact(actions in prop::collection::vec(action(), 1..40)) {
+    fn random_histories_keep_the_materialized_state_exact(
+        policy in policy(),
+        actions in prop::collection::vec(action(), 1..40),
+    ) {
         let (clock, notifier) = (ManualClock::new(0), RecordingNotifier::default());
-        let engine = start(&many(), &clock, &notifier);
+        let engine = start_with(policy, &many(), &clock, &notifier);
         let (mut commits, mut refused) = (0, 0);
         for action in actions {
-            let Some(a) = engine.acquire(&acquire("w", None)).unwrap() else { break };
+            let Some(a) = offered(&engine, &clock) else { break };
             let (x, mut n, mut view) = (a.x, a.n, a.view.clone());
             let release = |engine: &TestEngine<'_>| {
                 engine.release(&ReleaseRequest { executor: a.executor, worker: "w".into(), x, retry_after_ms: None })
@@ -562,6 +638,10 @@ enum Multi {
     Release(usize),
     Revoke(usize),
     Restore(u64),
+    /// The clock moves on: leases (50 ms) may end.
+    Wait(u64),
+    /// An offered acquire under the policy.
+    Offered,
 }
 
 fn multi() -> impl Strategy<Value = Multi> {
@@ -572,6 +652,8 @@ fn multi() -> impl Strategy<Value = Multi> {
         2 => (0usize..4).prop_map(Multi::Release),
         1 => (0usize..4).prop_map(Multi::Revoke),
         1 => any::<u64>().prop_map(Multi::Restore),
+        1 => (0u64..3).prop_map(|k| Multi::Wait(k * 40)),
+        1 => Just(Multi::Offered),
     ]
 }
 
@@ -582,9 +664,13 @@ proptest! {
     /// they hold a right (§6.2), commits apply on views older than the state (D-T at the DEM), and
     /// `verify` passes after every transition.
     #[test]
-    fn concurrent_rights_keep_the_materialized_state_exact(actions in prop::collection::vec(multi(), 1..60)) {
+    fn concurrent_rights_keep_the_materialized_state_exact(
+        policy in policy(),
+        actions in prop::collection::vec(multi(), 1..60),
+    ) {
         let (clock, notifier) = (ManualClock::new(0), RecordingNotifier::default());
-        let engine = start(&many(), &clock, &notifier);
+        let engine = start_with(policy, &many(), &clock, &notifier);
+        let leased = |executor| AcquireRequest { worker: "w".into(), executor, lease_ms: Some(50) };
         let mut held: BTreeMap<Cre, (u64, u64, View)> = BTreeMap::new();
         let live = |engine: &TestEngine<'_>| -> Vec<Cre> {
             engine.snapshot().unwrap().executors.into_iter().map(|(c, _)| c).collect()
@@ -594,8 +680,22 @@ proptest! {
             match action {
                 Multi::Acquire(k) => {
                     let Some(cre) = pick(k) else { break };
-                    if let Ok(Some(a)) = engine.acquire(&acquire("w", Some(cre))) {
+                    if let Ok(Some(a)) = engine.acquire(&leased(Some(cre))) {
                         held.insert(cre, (a.x, a.n, a.view));
+                    }
+                }
+                Multi::Offered => {
+                    if let Some(a) = engine.acquire(&leased(None)).unwrap() {
+                        prop_assert!(!held.contains_key(&a.executor));
+                        held.insert(a.executor, (a.x, a.n, a.view));
+                    }
+                }
+                Multi::Wait(ms) => {
+                    clock.advance(ms);
+                    if ms % 80 == 0 {
+                        for cre in engine.expire_leases().unwrap() {
+                            prop_assert!(held.remove(&cre).is_some());
+                        }
                     }
                 }
                 Multi::Commit(k, raw) => {
@@ -608,20 +708,28 @@ proptest! {
                             None => { held.remove(&cre); }
                         },
                         Err(EngineError::IllegalStep(_)) => prop_assert_eq!(engine.snapshot().unwrap(), before),
+                        Err(EngineError::StaleRight) => { held.remove(&cre); }
                         Err(other) => prop_assert!(false, "{:?}", other),
                     }
                 }
                 Multi::Empty(k) => {
                     let Some(cre) = pick(k) else { break };
                     if let Some((x, n, view)) = held.get(&cre).cloned() {
-                        engine.commit(&commit(cre, "w", x, n, vec![])).unwrap();
-                        held.insert(cre, (x, n + 1, view));
+                        match engine.commit(&commit(cre, "w", x, n, vec![])) {
+                            Ok(_) => { held.insert(cre, (x, n + 1, view)); }
+                            Err(EngineError::StaleRight) => { held.remove(&cre); }
+                            Err(other) => prop_assert!(false, "{:?}", other),
+                        }
                     }
                 }
                 Multi::Release(k) => {
                     let Some(cre) = pick(k) else { break };
                     if let Some((x, _, _)) = held.remove(&cre) {
-                        engine.release(&ReleaseRequest { executor: cre, worker: "w".into(), x, retry_after_ms: None }).unwrap();
+                        let hint = if k % 2 == 0 { None } else { Some(200) };
+                        match engine.release(&ReleaseRequest { executor: cre, worker: "w".into(), x, retry_after_ms: hint }) {
+                            Ok(()) | Err(EngineError::StaleRight) => {}
+                            Err(other) => prop_assert!(false, "{:?}", other),
+                        }
                     }
                 }
                 Multi::Revoke(k) => {
@@ -790,7 +898,10 @@ fn invalid_initial_configurations_are_refused() {
     let clock = ManualClock::new(0);
     let refused = |m0: InitialConfig| {
         let store = SqliteStore::memory().unwrap();
-        matches!(TestEngine::init(&store, &Fifo, &&clock, &m0), Err(EngineError::InvalidInitialConfig(_)))
+        matches!(
+            TestEngine::init(&store, &Policy::Fifo, &&clock, &m0),
+            Err(EngineError::InvalidInitialConfig(_))
+        )
     };
     let mut twice = bootstrap();
     twice.executors.push((0, p(&["again"])));
@@ -812,9 +923,9 @@ fn invalid_initial_configurations_are_refused() {
     two_aliases.exposure.push(("again".into(), 0));
     assert!(refused(two_aliases));
     let store = SqliteStore::memory().unwrap();
-    TestEngine::init(&store, &Fifo, &&clock, &bootstrap()).unwrap();
+    TestEngine::init(&store, &Policy::Fifo, &&clock, &bootstrap()).unwrap();
     assert!(matches!(
-        TestEngine::init(&store, &Fifo, &&clock, &bootstrap()),
+        TestEngine::init(&store, &Policy::Fifo, &&clock, &bootstrap()),
         Err(EngineError::InvalidInitialConfig(_))
     ));
 }
