@@ -589,3 +589,24 @@ def test_ender_on_the_server(start_server):
     assert list(states(server.admin())) == ["gen:1"]
     [c] = commits(server, "gen:0")
     assert c["steps"] == [{"op": "term"}] and c["view"] is None
+
+
+def test_an_input_is_rolled_back_with_its_record(start_server):
+    """P-5: the input is marked taken by exactly the record that took it in; a restore before
+    that record rolls the marking back with it (architecture.md §3.9: it is not offered again;
+    the client resubmits)."""
+    server = start_server(m0([("sp.inbox", {"total": 0, "words": []})], exposure={"in": 0}), oracle=True)
+    ext, admin = server.external("in"), server.admin()
+    five = ext.submit("in", b"n:5")
+    run(server, [Inbox], lambda a: states(a)["gen:0"][1]["total"] == 5)
+    [c] = [c for c in commits(server, "gen:0") if c["steps"]]
+    status = ext.status("in", five)
+    assert (status["status"], status["record"]) == ("committed", c["record"])
+    admin.restore(c["record"] - 1)
+    status = ext.status("in", five)
+    assert (status["status"], status["record"]) == ("rolled_back", c["record"])
+    assert states(admin)["gen:0"][1]["total"] == 0
+    again = ext.submit("in", b"n:5")
+    run(server, [Inbox], lambda a: states(a)["gen:0"][1]["total"] == 5)
+    assert ext.status("in", again)["status"] == "committed"
+    assert ext.status("in", five)["status"] == "rolled_back"
