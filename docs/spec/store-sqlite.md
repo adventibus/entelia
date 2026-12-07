@@ -27,8 +27,9 @@ Applied on every connection:
 
 `PRAGMA user_version` holds the schema version (`1`); the store refuses to open another value.
 `PRAGMA application_id` counts decided indeterminate commits (§3) and has no other meaning.
-`create` writes the schema to a temporary file beside the store and links it into place, so a
-failed or concurrent create leaves no partial store.
+`create` writes the schema to a temporary file beside the store (with a rollback journal, so the
+closed file is complete), links it into place and syncs the directory, so a failed or concurrent
+create leaves no partial store.
 Migrations, when there are any, run in one transaction at `init` or by an explicit command, never
 implicitly at `open`.
 
@@ -53,7 +54,16 @@ implicitly at `open`.
   `application_id`, a count of these decisions. Its frames are written where the undecided
   commit's frames began and differ from them, so the WAL's checksum chain, and with it any later
   recovery, ends at the deciding transaction: the indeterminate commit is durably absent. Until the
-  deciding transaction commits, transactions return `Unavailable`.
+  deciding transaction commits, transactions return `Unavailable`. (If `COMMIT` failed after the
+  WAL index already counted the frames, the commit is visible and the deciding transaction makes it
+  durably present; either outcome is allowed.) One `SqliteStore` per file and process is assumed;
+  after a restart SQLite's recovery decides at open. Checked by an independent review with a
+  fault-injecting VFS against the bundled SQLite: without the deciding transaction the
+  indeterminate commit reappeared after a simulated crash; with it, never. The in-memory store
+  cannot reopen its connection: after an indeterminate commit or a failed `ROLLBACK` it refuses
+  every transaction (`Unavailable`).
+- A read transaction writes nothing: a failed `COMMIT` of one is `Unavailable`, never
+  `Indeterminate`.
 - A connection that a `ROLLBACK` leaves inside a transaction is replaced (the writer reopened, a
   reader reconnected); a reader is returned to the pool even when `f` panics.
 - The single writer is this backend's way to satisfy the contract. The Engine does not know it and

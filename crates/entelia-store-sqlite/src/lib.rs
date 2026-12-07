@@ -57,8 +57,14 @@ struct Writer {
 }
 
 struct Pool {
-    idle: Mutex<Vec<Connection>>,
+    slots: Mutex<Slots>,
     available: Condvar,
+}
+
+struct Slots {
+    idle: Vec<Connection>,
+    /// Connections lost (a reconnect failed); the next read that finds none idle opens one.
+    missing: usize,
 }
 
 impl SqliteStore {
@@ -69,20 +75,33 @@ impl SqliteStore {
         if path.exists() {
             return Err(OpenError(format!("{} exists", path.display())));
         }
+        static CREATES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let mut temporary = path.as_os_str().to_owned();
-        temporary.push(format!(".creating-{}", std::process::id()));
+        let unique = CREATES.fetch_add(1, Ordering::Relaxed);
+        temporary.push(format!(".creating-{}-{unique}", std::process::id()));
         let temporary = PathBuf::from(temporary);
         let created = (|| {
-            let conn = schema::connect(
+            // The schema is written with a rollback journal, so the closed file is complete
+            // without a WAL; `open` switches the file to WAL.
+            let conn = Connection::open_with_flags(
                 &temporary,
-                OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_CREATE,
+                OpenFlags::SQLITE_OPEN_READ_WRITE
+                    | OpenFlags::SQLITE_OPEN_CREATE
+                    | OpenFlags::SQLITE_OPEN_NO_MUTEX,
             )?;
+            schema::configure(&conn)?;
             schema::create(&conn)?;
-            // Closing the last connection checkpoints the WAL into the file and removes it.
             conn.close().map_err(|(_, error)| OpenError::from(error))?;
             // A hard link fails if `path` exists: no store is ever replaced.
             std::fs::hard_link(&temporary, path)
-                .map_err(|error| OpenError(format!("{}: {error}", path.display())))
+                .map_err(|error| OpenError(format!("{}: {error}", path.display())))?;
+            // The new name survives power loss.
+            if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
+                std::fs::File::open(dir)
+                    .and_then(|d| d.sync_all())
+                    .map_err(|error| OpenError(format!("{}: {error}", dir.display())))?;
+            }
+            Ok::<_, OpenError>(())
         })();
         for leftover in ["", "-wal", "-shm"] {
             let mut name = temporary.as_os_str().to_owned();
@@ -102,7 +121,10 @@ impl SqliteStore {
             .collect::<Result<Vec<_>, _>>()?;
         Ok(Self {
             writer: Mutex::new(Writer { conn, reopen: false }),
-            readers: Some(Pool { idle: Mutex::new(readers), available: Condvar::new() }),
+            readers: Some(Pool {
+                slots: Mutex::new(Slots { idle: readers, missing: 0 }),
+                available: Condvar::new(),
+            }),
             path: Some(path.to_path_buf()),
             undecided: AtomicBool::new(false),
         })
@@ -146,12 +168,16 @@ impl SqliteStore {
         Ok(writer)
     }
 
-    /// Decides an indeterminate commit as absent, durably: a committed write transaction that
+    /// Decides an indeterminate commit, durably: a committed write transaction that
     /// changes nothing logical, only the header's `application_id`, which counts these decisions.
     /// Its WAL frames are written where the undecided commit's frames began (the WAL index never
     /// counted them) and differ from them (page 1 carries the new count), so recovery after a
-    /// crash ends at this transaction and never reaches the undecided one. Until it commits, every
-    /// transaction is refused `Unavailable`.
+    /// crash ends at this transaction and never reaches the undecided one: the commit is durably
+    /// absent. (If `COMMIT` failed after the WAL index already counted the frames, the commit is
+    /// visible, and the fence makes it durably present; the contract allows either.) Until the
+    /// fence commits, every transaction is refused `Unavailable`. The flag belongs to this
+    /// instance: one `SqliteStore` per file is assumed; after a restart, opening runs SQLite's
+    /// recovery, which decides before the first transaction.
     fn decide(&self, writer: &mut Writer) -> Result<(), String> {
         let fence = |conn: &Connection| -> rusqlite::Result<()> {
             conn.execute_batch("BEGIN IMMEDIATE")?;
@@ -246,14 +272,23 @@ impl Drop for Borrowed<'_> {
             match schema::connect(self.path, OpenFlags::SQLITE_OPEN_READ_ONLY) {
                 Ok(fresh) => conn = fresh,
                 Err(_) => {
-                    // The pool shrinks by one; readers still have the others or the writer's order.
+                    // The slot stays empty; the next read that needs it reconnects.
+                    self.pool.slots.lock().unwrap_or_else(|p| p.into_inner()).missing += 1;
                     self.pool.available.notify_one();
                     return;
                 }
             }
         }
-        self.pool.idle.lock().unwrap_or_else(|p| p.into_inner()).push(conn);
+        self.pool.slots.lock().unwrap_or_else(|p| p.into_inner()).idle.push(conn);
         self.pool.available.notify_one();
+    }
+}
+
+/// A read transaction wrote nothing, so a failed `COMMIT` of it is not indeterminate.
+fn read_outcome<T, E>(result: Result<T, TxError<E>>) -> Result<T, TxError<E>> {
+    match result {
+        Err(TxError::Indeterminate(message)) => Err(TxError::Unavailable(message)),
+        other => other,
     }
 }
 
@@ -276,24 +311,35 @@ impl Store for SqliteStore {
             let mut writer = self.ready_writer().map_err(TxError::Unavailable)?;
             let (result, reopen) = Self::run(&writer.conn, "BEGIN", |tx| f(tx));
             writer.reopen |= reopen;
-            return result;
+            return read_outcome(result);
         };
         // A read never starts while a commit is undecided: deciding takes the writer.
         if self.undecided.load(Ordering::SeqCst) {
             drop(self.ready_writer().map_err(TxError::Unavailable)?);
         }
         let conn = {
-            let mut idle = pool.idle.lock().unwrap_or_else(|p| p.into_inner());
+            let mut slots = pool.slots.lock().unwrap_or_else(|p| p.into_inner());
             loop {
-                if let Some(conn) = idle.pop() {
+                if let Some(conn) = slots.idle.pop() {
                     break conn;
                 }
-                idle = pool.available.wait(idle).unwrap_or_else(|p| p.into_inner());
+                if slots.missing > 0 {
+                    slots.missing -= 1;
+                    drop(slots);
+                    match schema::connect(path, OpenFlags::SQLITE_OPEN_READ_ONLY) {
+                        Ok(conn) => break conn,
+                        Err(error) => {
+                            pool.slots.lock().unwrap_or_else(|p| p.into_inner()).missing += 1;
+                            return Err(TxError::Unavailable(error.0));
+                        }
+                    }
+                }
+                slots = pool.available.wait(slots).unwrap_or_else(|p| p.into_inner());
             }
         };
         let borrowed = Borrowed { pool, conn: Some(conn), path };
         let conn = borrowed.conn.as_ref().expect("borrowed connection");
-        Self::run(conn, "BEGIN", |tx| f(tx)).0
+        read_outcome(Self::run(conn, "BEGIN", |tx| f(tx)).0)
     }
 
     fn write<T, E: From<StoreFault>>(
