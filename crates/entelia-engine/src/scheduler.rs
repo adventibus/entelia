@@ -75,8 +75,7 @@ impl<S: Scheduler + ?Sized> Scheduler for &S {
 }
 
 /// The simplest policy, for tests of the mechanism: arrival order (`key := seq` on every
-/// `Offerable`), no delays, the first listed candidate. The default policy `fair` and the test
-/// policies `random` and `adversarial` are increment 6.
+/// `Offerable`), no delays, the first listed candidate.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Fifo;
 
@@ -94,5 +93,120 @@ impl Scheduler for Fifo {
 
     fn page_size(&self, _exposed_count: u32) -> u32 {
         1
+    }
+}
+
+/// The default policy `fair` (`scheduler.md` §3): arrival order into `Executable_DEM`; a release
+/// hint delays up to `max_retry_delay_ms`; exposed executors are offered only when eligible
+/// (pending input, touched, or idle for `idle_offer_interval_ms`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Fair {
+    pub idle_offer_interval_ms: u64,
+    pub max_retry_delay_ms: u64,
+}
+
+impl Default for Fair {
+    fn default() -> Self {
+        Self { idle_offer_interval_ms: 60_000, max_retry_delay_ms: 300_000 }
+    }
+}
+
+impl Fair {
+    fn eligible(&self, c: &Candidate<'_>, now: u64) -> bool {
+        !c.exposed
+            || c.pending_inputs > 0
+            || c.touched
+            || c.last_acquired.is_none_or(|t| now >= t.saturating_add(self.idle_offer_interval_ms))
+    }
+}
+
+impl Scheduler for Fair {
+    fn on_event(&self, event: &OfferEvent, meta: &mut OfferMeta, now: u64, seq: u64) {
+        let OfferEvent::Offerable { cause } = event else { return };
+        meta.key = seq;
+        meta.not_before = match cause {
+            OfferCause::Released { retry_after_ms: Some(h) } => {
+                Some(now.saturating_add((*h).min(self.max_retry_delay_ms)))
+            }
+            _ => None,
+        };
+    }
+
+    fn select(&self, candidates: &[Candidate<'_>], now: u64) -> Option<usize> {
+        candidates.iter().position(|c| self.eligible(c, now))
+    }
+
+    fn page_size(&self, exposed_count: u32) -> u32 {
+        exposed_count.saturating_add(1)
+    }
+}
+
+/// Test policy `random` (`scheduler.md` §6): keys from a hash of the event's `seq`, so the order is
+/// a pseudo-random permutation; selection uniform-looking among the listed candidates, and
+/// sometimes none. Pure: every choice is a function of the arguments and the seed.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Random {
+    pub seed: u64,
+}
+
+/// SplitMix64's finalizer: a fixed bijection that scatters consecutive inputs.
+fn mix(mut z: u64) -> u64 {
+    z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    z ^ (z >> 31)
+}
+
+impl Scheduler for Random {
+    fn on_event(&self, event: &OfferEvent, meta: &mut OfferMeta, _now: u64, seq: u64) {
+        if let OfferEvent::Offerable { .. } = event {
+            // Below 2^63, like every stored integer.
+            meta.key = mix(seq ^ mix(self.seed)) >> 1;
+            meta.not_before = None;
+        }
+    }
+
+    fn select(&self, candidates: &[Candidate<'_>], now: u64) -> Option<usize> {
+        let h = candidates.iter().fold(mix(self.seed ^ now), |h, c| mix(h ^ c.meta.key));
+        // About one in eight selections returns none.
+        if candidates.is_empty() || h % 8 == 0 {
+            return None;
+        }
+        Some(((h >> 3) % candidates.len() as u64) as usize)
+    }
+
+    fn page_size(&self, exposed_count: u32) -> u32 {
+        exposed_count.saturating_add(8)
+    }
+}
+
+/// Test policy `adversarial` (`scheduler.md` §6): always the last listed candidate of a wide page
+/// (the newest offer among them), release hints ignored and replaced by a delay of `delay_ms`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Adversarial {
+    pub delay_ms: u64,
+}
+
+impl Default for Adversarial {
+    fn default() -> Self {
+        Self { delay_ms: 1 << 40 }
+    }
+}
+
+impl Scheduler for Adversarial {
+    fn on_event(&self, event: &OfferEvent, meta: &mut OfferMeta, now: u64, seq: u64) {
+        let OfferEvent::Offerable { cause } = event else { return };
+        meta.key = seq;
+        meta.not_before = match cause {
+            OfferCause::Released { .. } => Some(now.saturating_add(self.delay_ms)),
+            _ => None,
+        };
+    }
+
+    fn select(&self, candidates: &[Candidate<'_>], _now: u64) -> Option<usize> {
+        candidates.len().checked_sub(1)
+    }
+
+    fn page_size(&self, exposed_count: u32) -> u32 {
+        exposed_count.saturating_add(16)
     }
 }

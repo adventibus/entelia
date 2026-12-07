@@ -71,6 +71,9 @@ pub trait Scheduler: Send + Sync {
 1. `on_event` and `select` are pure functions of their arguments. They run inside the Engine's
    transaction functions, which a Store may run more than once ([`store.md`](store.md) §3).
 2. They change only `OfferMeta`. The Engine writes it with the transition that caused the event.
+   `key` and `not_before` are stored like every integer of the Store, below `2^63`
+   ([`store.md`](store.md) §2.1): the Engine clamps larger values to `2^63 − 1`, so no policy can
+   make a transition fail. (Clarified in implementation, increment 6.)
 3. `seq` is a counter the Engine provides, increasing across all events (Store meta `next_seq`), so
    a policy can order by arrival without a clock.
 4. The Engine lists candidates with `Store::offer_candidates(now, page_size)`: executable, no right,
