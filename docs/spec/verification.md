@@ -74,7 +74,10 @@ implement: it is the CEM instance only (K2). Their scenarios (arrivals kept by a
 proposal refused, a spawn on a locally reused name, self-targets of `dup` and `xfer`, `term` only
 from a closed view at `n = 0`, an empty commit and executability, a restore ending rights) are
 re-expressed as CEM scenario tests in `tests/scenarios/`, each naming the Lean step it mirrors.
-They are tests written by us, not transcriptions, and are labelled so.
+They are tests written by us, not transcriptions, and are labelled so. Both scenarios
+(`execution-run.json`, `distributed-run.json`; the Engine-level part of `Specialized/Run.lean` is
+the DEM run) and `cem-run.json` are replayed on the Engine and the oracle in lockstep, with the
+logical snapshots compared after every transition.
 
 ## 4. Independent oracle and differential testing
 
@@ -114,7 +117,24 @@ owned by the actor, non-canonical local names including names of hidden channels
 transferred away, then the name allocated again) with later writes and reads on it; reads on
 channels allocated earlier in the same execution; self-targeted `dup` and `xfer` with `q̄ ∈ O`;
 touched executors with a declared context — written toward, given an endpoint by `dup` or `xfer` —
-including the change-back case `V0 → V1 → V0` of E-X2.
+including the change-back case `V0 → V1 → V0` of E-X2 (in the CEM others only add to a context, so
+the way back to `V0` is a restore that keeps the empty record and drops the touch; the counter
+requires the rise to come from another executor's commit in the same generation).
+
+The driver also releases with a wrong worker and a wrong right (`stale_right`), commits at exactly
+a lease's end (refused, the right expired without a reaper pass), sends again every applied
+`(x, n)` across restores (refused; its outcome `applied` while its record is retained, `rolled_back`
+after: P-4), checks P-7 directly (an executor leaves `Executable` only by its own empty commit,
+its end or a restore, and enters it only with a record or a restore), and checks that a transition
+sends at most one notice (one per expired right), on every backend including the one that runs
+transaction functions twice. [Review of increment 7.]
+
+Runs are reproducible: 12 histories per backend from a fixed seed by default, so the coverage
+counters are stable in CI; `ENTELIA_DIFF_CASES`, `ENTELIA_DIFF_LEN` and `ENTELIA_DIFF_SEED` widen or
+vary the run. The properties of §5 are checked inside the same histories. P-10's ordering part for
+`fair` is checked by the scheduler tests (§6a), since the differential runs use `fifo`, where an
+offered acquire answers none only when `Executable_DEM` is empty. [Clarified in implementation,
+increment 7.]
 
 The differential suite also runs once through a Store wrapper that runs every transaction
 function twice and keeps only the second run (Store guarantee 4), since SQLite runs it exactly

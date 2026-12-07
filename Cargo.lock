@@ -58,10 +58,18 @@ name = "entelia-store-sqlite"
 version = "0.1.0"
 dependencies = [
  "entelia-engine",
+ "entelia-test-oracle",
  "proptest",
  "rusqlite",
  "serde_json",
  "tempfile",
+]
+
+[[package]]
+name = "entelia-test-oracle"
+version = "0.1.0"
+dependencies = [
+ "serde_json",
 ]
 
 [[package]]

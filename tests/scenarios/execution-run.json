@@ -1,0 +1,1386 @@
+{
+ "source": {
+  "repository": "adventibus/entelia-formal",
+  "commit": "9d3b2d1",
+  "file": "lean/Entelia/Execution/Run.lean"
+ },
+ "description": "A CEM scenario re-expressing the EM run E10 under the DEM, written by us (verification.md §3), not a transcription: the Lean instance has ℕ payloads and ℓ = increment; here payloads are free multisets and ℓ is unrestricted. Every execution runs under its own right; the Lean step 6 (transfer and rede in one execution) becomes two activations, since term needs a closed view at n = 0 (D3).",
+ "messages": {
+  "d10": "data 10",
+  "d11": "data 11",
+  "k": "the child's initial data (4)",
+  "m5": "the message 5",
+  "m2": "the message 2"
+ },
+ "m0": {
+  "executors": [
+   {
+    "cre": "gen:0",
+    "data": [
+     [
+      "d10",
+      1
+     ]
+    ]
+   }
+  ],
+  "channels": []
+ },
+ "transitions": [
+  {
+   "op": "acquire",
+   "executor": "gen:0",
+   "worker": "0",
+   "right": 0,
+   "expect": {
+    "view": {
+     "data": [
+      [
+       "d10",
+       1
+      ]
+     ],
+     "endpoints": []
+    },
+    "observed_at": 0
+   },
+   "lean": "k1: executor 0 alone"
+  },
+  {
+   "op": "commit",
+   "executor": "gen:0",
+   "worker": "0",
+   "right": 0,
+   "n": 0,
+   "steps": [
+    {
+     "op": "comp",
+     "data": [
+      [
+       "d10",
+       1
+      ],
+      [
+       "k",
+       1
+      ]
+     ]
+    },
+    {
+     "op": "spawn",
+     "init": [
+      [
+       "k",
+       1
+      ]
+     ],
+     "chan": {
+      "init": 0
+     },
+     "sign": "+"
+    },
+    {
+     "op": "dup",
+     "via": {
+      "chan": {
+       "init": 0
+      },
+      "sign": "+"
+     },
+     "chan": {
+      "init": 1
+     },
+     "sign": "+"
+    },
+    {
+     "op": "comp",
+     "data": [
+      [
+       "d11",
+       1
+      ],
+      [
+       "m5",
+       1
+      ]
+     ]
+    },
+    {
+     "op": "write",
+     "ep": {
+      "chan": {
+       "init": 0
+      },
+      "sign": "+"
+     },
+     "rest": [
+      [
+       "d11",
+       1
+      ]
+     ],
+     "value": [
+      [
+       "m5",
+       1
+      ]
+     ]
+    }
+   ],
+   "expect": {
+    "record": {
+     "index": 1,
+     "generation": 0,
+     "actor": "gen:0",
+     "steps": [
+      {
+       "op": "comp",
+       "actor": "gen:0",
+       "data": [
+        [
+         "d10",
+         1
+        ],
+        [
+         "k",
+         1
+        ]
+       ]
+      },
+      {
+       "op": "spawn",
+       "actor": "gen:0",
+       "child": "at:0:1:2",
+       "init": [
+        [
+         "k",
+         1
+        ]
+       ],
+       "chan": {
+        "alloc": [
+         0,
+         0,
+         2
+        ]
+       },
+       "sign": "+"
+      },
+      {
+       "op": "dup",
+       "actor": "gen:0",
+       "target": "at:0:1:2",
+       "via": {
+        "chan": {
+         "alloc": [
+          0,
+          0,
+          2
+         ]
+        },
+        "sign": "+"
+       },
+       "chan": {
+        "alloc": [
+         0,
+         0,
+         3
+        ]
+       },
+       "sign": "+"
+      },
+      {
+       "op": "comp",
+       "actor": "gen:0",
+       "data": [
+        [
+         "d11",
+         1
+        ],
+        [
+         "m5",
+         1
+        ]
+       ]
+      },
+      {
+       "op": "write",
+       "ep": {
+        "chan": {
+         "alloc": [
+          0,
+          0,
+          2
+         ]
+        },
+        "sign": "+"
+       },
+       "rest": [
+        [
+         "d11",
+         1
+        ]
+       ],
+       "value": [
+        [
+         "m5",
+         1
+        ]
+       ]
+      }
+     ]
+    },
+    "view": {
+     "data": [
+      [
+       "d11",
+       1
+      ]
+     ],
+     "endpoints": [
+      {
+       "ep": {
+        "chan": {
+         "alloc": [
+          0,
+          0,
+          2
+         ]
+        },
+        "sign": "+"
+       },
+       "incoming": []
+      },
+      {
+       "ep": {
+        "chan": {
+         "alloc": [
+          0,
+          0,
+          3
+         ]
+        },
+        "sign": "+"
+       },
+       "incoming": []
+      }
+     ]
+    }
+   },
+   "lean": "w1 / commit1: spawn, dup to the child (q̄ hidden), compute, write; local names init 0 and init 1 are realized as alloc(0,0,2) and alloc(0,0,3)"
+  },
+  {
+   "op": "release",
+   "executor": "gen:0",
+   "worker": "0",
+   "right": 0,
+   "lean": "after commit1"
+  },
+  {
+   "op": "acquire",
+   "executor": "at:0:1:2",
+   "worker": "1",
+   "right": 1,
+   "expect": {
+    "view": {
+     "data": [
+      [
+       "k",
+       1
+      ]
+     ],
+     "endpoints": [
+      {
+       "ep": {
+        "chan": {
+         "alloc": [
+          0,
+          0,
+          2
+         ]
+        },
+        "sign": "-"
+       },
+       "incoming": [
+        [
+         "m5",
+         1
+        ]
+       ]
+      },
+      {
+       "ep": {
+        "chan": {
+         "alloc": [
+          0,
+          0,
+          3
+         ]
+        },
+        "sign": "-"
+       },
+       "incoming": []
+      }
+     ]
+    },
+    "observed_at": 1
+   },
+   "lean": "k1: the child 1"
+  },
+  {
+   "op": "commit",
+   "executor": "at:0:1:2",
+   "worker": "1",
+   "right": 1,
+   "n": 0,
+   "steps": [
+    {
+     "op": "read",
+     "ep": {
+      "chan": {
+       "alloc": [
+        0,
+        0,
+        2
+       ]
+      },
+      "sign": "-"
+     },
+     "rest": [],
+     "value": [
+      [
+       "m5",
+       1
+      ]
+     ]
+    },
+    {
+     "op": "xfer",
+     "ep": {
+      "chan": {
+       "alloc": [
+        0,
+        0,
+        3
+       ]
+      },
+      "sign": "-"
+     },
+     "via": {
+      "chan": {
+       "alloc": [
+        0,
+        0,
+        2
+       ]
+      },
+      "sign": "-"
+     }
+    }
+   ],
+   "expect": {
+    "record": {
+     "index": 2,
+     "generation": 0,
+     "actor": "at:0:1:2",
+     "steps": [
+      {
+       "op": "read",
+       "ep": {
+        "chan": {
+         "alloc": [
+          0,
+          0,
+          2
+         ]
+        },
+        "sign": "+"
+       },
+       "rest": [],
+       "value": [
+        [
+         "m5",
+         1
+        ]
+       ]
+      },
+      {
+       "op": "xfer",
+       "ep": {
+        "chan": {
+         "alloc": [
+          0,
+          0,
+          3
+         ]
+        },
+        "sign": "-"
+       },
+       "via": {
+        "chan": {
+         "alloc": [
+          0,
+          0,
+          2
+         ]
+        },
+        "sign": "-"
+       },
+       "target": "gen:0"
+      }
+     ]
+    },
+    "view": {
+     "data": [
+      [
+       "k",
+       1
+      ],
+      [
+       "m5",
+       1
+      ]
+     ],
+     "endpoints": [
+      {
+       "ep": {
+        "chan": {
+         "alloc": [
+          0,
+          0,
+          2
+         ]
+        },
+        "sign": "-"
+       },
+       "incoming": []
+      }
+     ]
+    }
+   },
+   "lean": "w2 / commit2: read, transfer 1⁻ back to 0"
+  },
+  {
+   "op": "release",
+   "executor": "at:0:1:2",
+   "worker": "1",
+   "right": 1,
+   "lean": "after commit2"
+  },
+  {
+   "op": "acquire",
+   "executor": "gen:0",
+   "worker": "0",
+   "right": 2,
+   "expect": {
+    "view": {
+     "data": [
+      [
+       "d11",
+       1
+      ]
+     ],
+     "endpoints": [
+      {
+       "ep": {
+        "chan": {
+         "alloc": [
+          0,
+          0,
+          2
+         ]
+        },
+        "sign": "+"
+       },
+       "incoming": []
+      },
+      {
+       "ep": {
+        "chan": {
+         "alloc": [
+          0,
+          0,
+          3
+         ]
+        },
+        "sign": "+"
+       },
+       "incoming": []
+      },
+      {
+       "ep": {
+        "chan": {
+         "alloc": [
+          0,
+          0,
+          3
+         ]
+        },
+        "sign": "-"
+       },
+       "incoming": []
+      }
+     ]
+    },
+    "observed_at": 2
+   },
+   "lean": "k2: executor 0 owns both ends of channel 1"
+  },
+  {
+   "op": "commit",
+   "executor": "gen:0",
+   "worker": "0",
+   "right": 2,
+   "n": 0,
+   "steps": [
+    {
+     "op": "close",
+     "chan": {
+      "alloc": [
+       0,
+       0,
+       3
+      ]
+     }
+    },
+    {
+     "op": "spawn",
+     "init": [],
+     "chan": {
+      "alloc": [
+       0,
+       0,
+       3
+      ]
+     },
+     "sign": "-"
+    }
+   ],
+   "expect": {
+    "record": {
+     "index": 3,
+     "generation": 0,
+     "actor": "gen:0",
+     "steps": [
+      {
+       "op": "close",
+       "chan": {
+        "alloc": [
+         0,
+         0,
+         3
+        ]
+       }
+      },
+      {
+       "op": "spawn",
+       "actor": "gen:0",
+       "child": "at:0:3:2",
+       "init": [],
+       "chan": {
+        "alloc": [
+         2,
+         0,
+         2
+        ]
+       },
+       "sign": "-"
+      }
+     ]
+    },
+    "view": {
+     "data": [
+      [
+       "d11",
+       1
+      ]
+     ],
+     "endpoints": [
+      {
+       "ep": {
+        "chan": {
+         "alloc": [
+          0,
+          0,
+          2
+         ]
+        },
+        "sign": "+"
+       },
+       "incoming": []
+      },
+      {
+       "ep": {
+        "chan": {
+         "alloc": [
+          2,
+          0,
+          2
+         ]
+        },
+        "sign": "-"
+       },
+       "incoming": []
+      }
+     ]
+    }
+   },
+   "lean": "w3 / commit3: close channel 1, spawn 2 on the reused local name"
+  },
+  {
+   "op": "release",
+   "executor": "gen:0",
+   "worker": "0",
+   "right": 2,
+   "lean": "after commit3"
+  },
+  {
+   "op": "restore",
+   "prefix": 2,
+   "expect": {
+    "generation": 1
+   },
+   "lean": "k4: restore to the first two records"
+  },
+  {
+   "op": "acquire",
+   "executor": "gen:0",
+   "worker": "0",
+   "right": 3,
+   "expect": {
+    "view": {
+     "data": [
+      [
+       "d11",
+       1
+      ]
+     ],
+     "endpoints": [
+      {
+       "ep": {
+        "chan": {
+         "alloc": [
+          0,
+          0,
+          2
+         ]
+        },
+        "sign": "+"
+       },
+       "incoming": []
+      },
+      {
+       "ep": {
+        "chan": {
+         "alloc": [
+          0,
+          0,
+          3
+         ]
+        },
+        "sign": "+"
+       },
+       "incoming": []
+      },
+      {
+       "ep": {
+        "chan": {
+         "alloc": [
+          0,
+          0,
+          3
+         ]
+        },
+        "sign": "-"
+       },
+       "incoming": []
+      }
+     ]
+    },
+    "observed_at": 2
+   },
+   "lean": "k4: the state of k2 again"
+  },
+  {
+   "op": "commit",
+   "executor": "gen:0",
+   "worker": "0",
+   "right": 3,
+   "n": 0,
+   "steps": [
+    {
+     "op": "close",
+     "chan": {
+      "alloc": [
+       0,
+       0,
+       3
+      ]
+     }
+    },
+    {
+     "op": "spawn",
+     "init": [],
+     "chan": {
+      "alloc": [
+       0,
+       0,
+       3
+      ]
+     },
+     "sign": "-"
+    }
+   ],
+   "expect": {
+    "record": {
+     "index": 3,
+     "generation": 1,
+     "actor": "gen:0",
+     "steps": [
+      {
+       "op": "close",
+       "chan": {
+        "alloc": [
+         0,
+         0,
+         3
+        ]
+       }
+      },
+      {
+       "op": "spawn",
+       "actor": "gen:0",
+       "child": "at:1:3:2",
+       "init": [],
+       "chan": {
+        "alloc": [
+         3,
+         0,
+         2
+        ]
+       },
+       "sign": "-"
+      }
+     ]
+    },
+    "view": {
+     "data": [
+      [
+       "d11",
+       1
+      ]
+     ],
+     "endpoints": [
+      {
+       "ep": {
+        "chan": {
+         "alloc": [
+          0,
+          0,
+          2
+         ]
+        },
+        "sign": "+"
+       },
+       "incoming": []
+      },
+      {
+       "ep": {
+        "chan": {
+         "alloc": [
+          3,
+          0,
+          2
+         ]
+        },
+        "sign": "-"
+       },
+       "incoming": []
+      }
+     ]
+    }
+   },
+   "lean": "w5 / k5: close channel 1, spawn 3 on the same local name; a new allocation and identity"
+  },
+  {
+   "op": "release",
+   "executor": "gen:0",
+   "worker": "0",
+   "right": 3,
+   "lean": "after k5"
+  },
+  {
+   "op": "acquire",
+   "executor": "at:0:1:2",
+   "worker": "1",
+   "right": 4,
+   "expect": {
+    "view": {
+     "data": [
+      [
+       "k",
+       1
+      ],
+      [
+       "m5",
+       1
+      ]
+     ],
+     "endpoints": [
+      {
+       "ep": {
+        "chan": {
+         "alloc": [
+          0,
+          0,
+          2
+         ]
+        },
+        "sign": "-"
+       },
+       "incoming": []
+      }
+     ]
+    },
+    "observed_at": 3
+   },
+   "lean": "k5: the child 1, its view {0⁻} not closed"
+  },
+  {
+   "op": "commit",
+   "executor": "at:0:1:2",
+   "worker": "1",
+   "right": 4,
+   "n": 0,
+   "steps": [
+    {
+     "op": "xfer",
+     "ep": {
+      "chan": {
+       "alloc": [
+        0,
+        0,
+        2
+       ]
+      },
+      "sign": "-"
+     },
+     "via": {
+      "chan": {
+       "alloc": [
+        0,
+        0,
+        2
+       ]
+      },
+      "sign": "-"
+     }
+    },
+    {
+     "op": "term"
+    }
+   ],
+   "expect": {
+    "error": "illegal_step",
+    "index": 2,
+    "premise": "term_view_not_closed"
+   },
+   "lean": "w6 under a right: term needs the right's view closed (D3 LExec_n)"
+  },
+  {
+   "op": "commit",
+   "executor": "at:0:1:2",
+   "worker": "1",
+   "right": 4,
+   "n": 0,
+   "steps": [
+    {
+     "op": "xfer",
+     "ep": {
+      "chan": {
+       "alloc": [
+        0,
+        0,
+        2
+       ]
+      },
+      "sign": "-"
+     },
+     "via": {
+      "chan": {
+       "alloc": [
+        0,
+        0,
+        2
+       ]
+      },
+      "sign": "-"
+     }
+    }
+   ],
+   "expect": {
+    "record": {
+     "index": 4,
+     "generation": 1,
+     "actor": "at:0:1:2",
+     "steps": [
+      {
+       "op": "xfer",
+       "ep": {
+        "chan": {
+         "alloc": [
+          0,
+          0,
+          2
+         ]
+        },
+        "sign": "-"
+       },
+       "via": {
+        "chan": {
+         "alloc": [
+          0,
+          0,
+          2
+         ]
+        },
+        "sign": "-"
+       },
+       "target": "gen:0"
+      }
+     ]
+    },
+    "view": {
+     "data": [
+      [
+       "k",
+       1
+      ],
+      [
+       "m5",
+       1
+      ]
+     ],
+     "endpoints": []
+    }
+   },
+   "lean": "w6, first part: transfer 0⁻ across itself to 0 (self-via, q̄ hidden)"
+  },
+  {
+   "op": "commit",
+   "executor": "at:0:1:2",
+   "worker": "1",
+   "right": 4,
+   "n": 1,
+   "steps": [
+    {
+     "op": "term"
+    }
+   ],
+   "expect": {
+    "error": "illegal_step",
+    "index": 1,
+    "premise": "term_not_first_commit"
+   },
+   "lean": "no term under a continued right"
+  },
+  {
+   "op": "release",
+   "executor": "at:0:1:2",
+   "worker": "1",
+   "right": 4,
+   "lean": "the right ends"
+  },
+  {
+   "op": "acquire",
+   "executor": "at:0:1:2",
+   "worker": "1",
+   "right": 5,
+   "expect": {
+    "view": {
+     "data": [
+      [
+       "k",
+       1
+      ],
+      [
+       "m5",
+       1
+      ]
+     ],
+     "endpoints": []
+    },
+    "observed_at": 4
+   },
+   "lean": "a fresh right observes the closed (empty) view"
+  },
+  {
+   "op": "commit",
+   "executor": "at:0:1:2",
+   "worker": "1",
+   "right": 5,
+   "n": 0,
+   "steps": [
+    {
+     "op": "term"
+    }
+   ],
+   "expect": {
+    "record": {
+     "index": 5,
+     "generation": 1,
+     "actor": "at:0:1:2",
+     "steps": [
+      {
+       "op": "term",
+       "actor": "at:0:1:2"
+      }
+     ]
+    },
+    "view": null
+   },
+   "lean": "w6, second part: rede 1 / k6"
+  },
+  {
+   "op": "acquire",
+   "executor": "at:1:3:2",
+   "worker": "3",
+   "right": 6,
+   "expect": {
+    "view": {
+     "data": [],
+     "endpoints": [
+      {
+       "ep": {
+        "chan": {
+         "alloc": [
+          3,
+          0,
+          2
+         ]
+        },
+        "sign": "+"
+       },
+       "incoming": []
+      }
+     ]
+    },
+    "observed_at": 5
+   },
+   "lean": "k6: executor 3"
+  },
+  {
+   "op": "commit",
+   "executor": "at:1:3:2",
+   "worker": "3",
+   "right": 6,
+   "n": 0,
+   "steps": [],
+   "expect": {
+    "record": {
+     "index": 6,
+     "generation": 1,
+     "actor": "at:1:3:2",
+     "steps": [],
+     "decl": {
+      "data": [],
+      "endpoints": [
+       {
+        "ep": {
+         "chan": {
+          "alloc": [
+           3,
+           0,
+           2
+          ]
+         },
+         "sign": "+"
+        },
+        "incoming": []
+       }
+      ]
+     }
+    },
+    "view": {
+     "data": [],
+     "endpoints": [
+      {
+       "ep": {
+        "chan": {
+         "alloc": [
+          3,
+          0,
+          2
+         ]
+        },
+        "sign": "+"
+       },
+       "incoming": []
+      }
+     ]
+    }
+   },
+   "lean": "k7 / empty7: the empty execution on its context (E12.3)"
+  },
+  {
+   "op": "release",
+   "executor": "at:1:3:2",
+   "worker": "3",
+   "right": 6,
+   "lean": "after k7"
+  },
+  {
+   "op": "acquire",
+   "executor": "at:1:3:2",
+   "worker": "3",
+   "expect": {
+    "error": "not_executable"
+   },
+   "lean": "E-X2: its context is its last declared one"
+  },
+  {
+   "op": "acquire",
+   "executor": "gen:0",
+   "worker": "0",
+   "right": 7,
+   "expect": {
+    "view": {
+     "data": [
+      [
+       "d11",
+       1
+      ]
+     ],
+     "endpoints": [
+      {
+       "ep": {
+        "chan": {
+         "alloc": [
+          0,
+          0,
+          2
+         ]
+        },
+        "sign": "+"
+       },
+       "incoming": []
+      },
+      {
+       "ep": {
+        "chan": {
+         "alloc": [
+          0,
+          0,
+          2
+         ]
+        },
+        "sign": "-"
+       },
+       "incoming": []
+      },
+      {
+       "ep": {
+        "chan": {
+         "alloc": [
+          3,
+          0,
+          2
+         ]
+        },
+        "sign": "-"
+       },
+       "incoming": []
+      }
+     ]
+    },
+    "observed_at": 6
+   },
+   "lean": "k7: executor 0 owns both ends of channel 0"
+  },
+  {
+   "op": "commit",
+   "executor": "gen:0",
+   "worker": "0",
+   "right": 7,
+   "n": 0,
+   "steps": [
+    {
+     "op": "comp",
+     "data": [
+      [
+       "d11",
+       1
+      ],
+      [
+       "m2",
+       1
+      ]
+     ]
+    },
+    {
+     "op": "write",
+     "ep": {
+      "chan": {
+       "alloc": [
+        3,
+        0,
+        2
+       ]
+      },
+      "sign": "-"
+     },
+     "rest": [
+      [
+       "d11",
+       1
+      ]
+     ],
+     "value": [
+      [
+       "m2",
+       1
+      ]
+     ]
+    }
+   ],
+   "expect": {
+    "record": {
+     "index": 7,
+     "generation": 1,
+     "actor": "gen:0",
+     "steps": [
+      {
+       "op": "comp",
+       "actor": "gen:0",
+       "data": [
+        [
+         "d11",
+         1
+        ],
+        [
+         "m2",
+         1
+        ]
+       ]
+      },
+      {
+       "op": "write",
+       "ep": {
+        "chan": {
+         "alloc": [
+          3,
+          0,
+          2
+         ]
+        },
+        "sign": "-"
+       },
+       "rest": [
+        [
+         "d11",
+         1
+        ]
+       ],
+       "value": [
+        [
+         "m2",
+         1
+        ]
+       ]
+      }
+     ]
+    },
+    "view": {
+     "data": [
+      [
+       "d11",
+       1
+      ]
+     ],
+     "endpoints": [
+      {
+       "ep": {
+        "chan": {
+         "alloc": [
+          0,
+          0,
+          2
+         ]
+        },
+        "sign": "+"
+       },
+       "incoming": []
+      },
+      {
+       "ep": {
+        "chan": {
+         "alloc": [
+          0,
+          0,
+          2
+         ]
+        },
+        "sign": "-"
+       },
+       "incoming": []
+      },
+      {
+       "ep": {
+        "chan": {
+         "alloc": [
+          3,
+          0,
+          2
+         ]
+        },
+        "sign": "-"
+       },
+       "incoming": []
+      }
+     ]
+    }
+   },
+   "lean": "w8 / k8: 0 writes 2 toward 3"
+  },
+  {
+   "op": "release",
+   "executor": "gen:0",
+   "worker": "0",
+   "right": 7,
+   "lean": "after k8"
+  },
+  {
+   "op": "acquire",
+   "executor": "at:1:3:2",
+   "worker": "3",
+   "right": 8,
+   "expect": {
+    "view": {
+     "data": [],
+     "endpoints": [
+      {
+       "ep": {
+        "chan": {
+         "alloc": [
+          3,
+          0,
+          2
+         ]
+        },
+        "sign": "+"
+       },
+       "incoming": [
+        [
+         "m2",
+         1
+        ]
+       ]
+      }
+     ]
+    },
+    "observed_at": 7
+   },
+   "lean": "E-X1: 3 was touched; executable again"
+  }
+ ]
+}
