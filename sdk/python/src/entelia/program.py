@@ -51,9 +51,15 @@ Event = ChannelEvent | ExternalEvent
 
 @dataclass(frozen=True)
 class Transition(Generic[X]):
-    """One ``(ô, x') ∈ T``: the successor state and the fragment that builds ``ô``."""
+    """One ``(ô, x') ∈ T``: the successor state and the fragment that builds ``ô``.
 
-    state: X
+    ``state`` may also be a function of the ``Execution``, called once after the fragment: for a
+    state that names channels the fragment allocates, whose canonical names ``alloc(x, n, i)`` are
+    known only there (K3.2). It must depend only on the fragment's steps and add none. Every check
+    applies to the state it returns. A fragment may be dropped and run again later (sdk.md §4.3
+    step 3), so it must have no effect outside the execution it builds."""
+
+    state: X | Callable[[Execution], X]
     fragment: Callable[[Execution], None] = lambda ex: None
 
 
@@ -320,14 +326,25 @@ def translate(
 
     # 3. Transition, on the view Λ_k reached by intake.
     t = None
+    term_dropped = False
     if schedule.take_transition(ex.view, copy.deepcopy(xi), len(events)):
         t = program.transition(ex.view, copy.deepcopy(xi))
     if t is not None:
-        start = len(ex.steps)
+        start, before_fragment = len(ex.steps), ex.view
         try:
             t.fragment(ex)
         except IllegalStep as e:
-            raise ProgramError(f"transition fragment: {e}") from None
+            if e.premise != "term_not_first_commit":
+                raise ProgramError(f"transition fragment: {e}") from None
+            # A fragment ending in term is taken only by an activation's first commit (K: term
+            # needs n = 0): here it is dropped, and the activation's next first commit takes it.
+            ex.view, ex.steps[start:] = before_fragment, []
+            t, term_dropped = None, True
+    if t is not None:
+        try:  # x', once the fragment's names are known
+            x_t = t.state(ex) if callable(t.state) else t.state
+        except IllegalStep as e:
+            raise ProgramError(f"transition state: {e}") from None
         fragment = ex.steps[start:]
         for step in fragment:
             if isinstance(step, Read):  # Lean Valid.noRead: reads are intake only
@@ -335,22 +352,23 @@ def translate(
             if isinstance(step, Spawn):
                 check_spawn(step.init, hosted)
         if checks:
-            _edge(program, program.transition_graph, "transition", xi, t.state)
-            if not program.invariant(t.state):
-                raise ProgramError(f"{program.type}: a state violates the invariant: {t.state!r}")
+            _edge(program, program.transition_graph, "transition", xi, x_t)
+            if not program.invariant(x_t):
+                raise ProgramError(f"{program.type}: a state violates the invariant: {x_t!r}")
             if ex.view is not None:  # written by the final comp: it must round-trip (P-1)
-                program._round_trip(t.state)
-        states.append(t.state)
+                program._round_trip(x_t)
+        states.append(x_t)
 
-    # 4. The final state: t.state when a transition is taken (even a falsy one), else x_k.
-    final = t.state if t is not None else xi
+    # 4. The final state: x' when a transition is taken (even a falsy one), else x_k.
+    final = x_t if t is not None else xi
     if ex.view is not None:  # unless the fragment ended with term (Lean Fin)
         ex.comp(program.typed_state(final))
 
     # 5. A step needs a handler step or a transition; otherwise the rest, or nothing.
     if events or t is not None:
         return Commit("step", ex.steps, taken, states, events)
-    if program.rest(view, copy.deepcopy(x0)):
+    # Never a rest instead of a dropped ``term``: a rest could leave the executor dormant for good.
+    if not term_dropped and program.rest(view, copy.deepcopy(x0)):
         return Commit("rest", states=[x0])
     return Commit("none", states=[x0])
 
