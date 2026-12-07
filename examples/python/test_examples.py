@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import logging
 import signal
 import subprocess
 import sys
 import textwrap
+import json
 import time
 from pathlib import Path
 
@@ -20,6 +22,7 @@ import recoverable
 import router
 import spawner
 from entelia import codec
+from entelia.client import EngineClient
 from entelia.wire import Payload
 from entelia.worker import Backoff, Worker
 
@@ -46,16 +49,33 @@ def quiet(admin) -> bool:
     return not admin.executable() and not admin.rights()
 
 
-def run(server, programs, done=quiet, *, timeout: float = 30.0, **kw) -> None:
+class Failures(logging.Handler):
+    """The Worker's warnings: a program that failed (a refused commit, an exception) and was
+    released, even if a later activation recovered."""
+
+    def __init__(self) -> None:
+        super().__init__(logging.WARNING)
+        self.messages: list[str] = []
+
+    def emit(self, record: logging.LogRecord) -> None:
+        self.messages.append(record.getMessage())
+
+
+def run(server, programs, done=quiet, *, timeout: float = 30.0, client=None, **kw) -> None:
+    """Runs a Worker until ``done``; every program must have run without a failure."""
     admin = server.admin()
-    w = Worker(server.url, programs, client=server.engine(), **{**FAST, **kw})
+    failures = Failures()
+    logging.getLogger("entelia.worker").addHandler(failures)
+    w = Worker(server.url, programs, client=client or server.engine(), **{**FAST, **kw})
     t = w.start()
     try:
         until(lambda: done(admin), timeout, "the programs finish")
     finally:
         w.stop()
         t.join(15)
+        logging.getLogger("entelia.worker").removeHandler(failures)
     assert not t.is_alive()
+    assert not failures.messages, failures.messages
 
 
 def records(admin) -> list[dict]:
@@ -152,7 +172,22 @@ def test_echo_through_the_external_api(start_server):
     server = start_server(echo.initial(), oracle=True)
     admin, ext = server.admin(), server.external("echo")
     ids = [ext.submit("echo", body) for body in (b"one", b"two", b"three")]
-    run(server, echo.PROGRAMS, lambda a: len(ext.outputs("echo")) == 3)
+    seen: list[tuple[str, object]] = []  # the Worker's commits and outputs, in the order answered
+
+    def record(response) -> None:
+        path, body = response.request.url.path, response.request.content
+        if path == "/v1/engine/commit" and response.status_code == 200:
+            seen.append(("commit", json.loads(body).get("inputs", [])))
+        elif path == "/v1/engine/outputs":
+            seen.append(("output", json.loads(body)["key"]))
+
+    client = EngineClient(server.url, server.token("worker.token"), hooks=[*server.hooks, record])
+    run(server, echo.PROGRAMS, lambda a: len(ext.outputs("echo")) == 3, client=client)
+    client.close()
+    for k, (what, key) in enumerate(seen):  # K4: an output only after the commit that took its input
+        if what == "output":
+            taken = int(key.removeprefix("echo-"))
+            assert any(w == "commit" and taken in inputs for w, inputs in seen[:k]), seen
     assert of_type(admin, echo.ECHO) == [{"echoed": 3}]
     assert sorted(o["key"] for o in ext.outputs("echo")) == sorted(f"echo-{i}" for i in ids)
     assert {ext.status("echo", i)["status"] for i in ids} == {"committed"}
@@ -177,7 +212,7 @@ def worker_process(server, tmp_path: Path, name: str, body: str) -> subprocess.P
 
 
 def test_recoverable_across_a_worker_kill_and_a_restore(start_server, tmp_path: Path):
-    # The default schedule takes occurrences in canonical order: by bytes, "1" < "10" < "2".
+    # The SDK's Standard Program event order takes occurrences in canonical order: by bytes, "1" < "10" < "2".
     order = [int(m) for m in sorted(str(k) for k in range(1, 21))]
     server = start_server(recoverable.initial(range(1, 21)), oracle=True)
     admin = server.admin()
@@ -188,7 +223,7 @@ def test_recoverable_across_a_worker_kill_and_a_restore(start_server, tmp_path: 
         class Slow(recoverable.Tally):
             def handle(self, view, x, event):
                 Path({str(mark)!r}).write_text(str(len(x["items"])))
-                time.sleep(0.3)  # killed here: no request in flight
+                time.sleep(60 if len(x["items"]) >= 6 else 0.05)  # killed here: no request in flight
                 return super().handle(view, x, event)
         Worker(sys.argv[1], [Slow, recoverable.Feeder], client=client, lease_ms=1000, wait_ms=500).run()
         """)
@@ -219,7 +254,7 @@ def test_nonconforming_commits_are_refused_and_nothing_is_applied(start_server):
     results = nonconforming.misbehave(server.engine())
     assert results["not owned"] == ("illegal_step", 1, "endpoint_not_owned")
     assert results["not arrived"] == ("illegal_step", 1, "payload_mismatch")
-    assert results["term while owning"][:2] == ("illegal_step", 1)
+    assert results["term while owning"] == ("illegal_step", 1, "term_not_empty")
     assert results["legal"][0] == "applied"
     assert results["old n"] == ("stale_right",)
     assert results["released"] == ("stale_right",)
@@ -236,7 +271,12 @@ def test_a_worker_crashing_mid_activation_loses_nothing_committed(start_server, 
         crasher.Crashy.marker = Path({str(marker)!r})
         Worker(sys.argv[1], crasher.PROGRAMS, client=client, lease_ms=1000, wait_ms=500).run()
         """)
-    assert child.wait(30) == 17 and marker.exists()
+    try:
+        assert child.wait(30) == 17 and marker.exists()
+    finally:
+        if child.poll() is None:
+            child.kill()
+            child.wait()
     assert of_type(admin, crasher.TYPE)[0]["steps"] == 3, "the crashed activation committed nothing"
     assert admin.rights(), "its right is still held, until the lease expires"
     run(server, crasher.PROGRAMS)

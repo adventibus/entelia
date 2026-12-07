@@ -1,6 +1,6 @@
 """Ping-pong over one channel (Level 1).
 
-Two players own the two ends of ``init(0)``. The server writes the first ball; each player reads
+Two players own the two ends of ``init(0)``. The serving player (``serve``) sends the first ball; each player reads
 the balls that arrived, counts them and sends one back, until it has received ``rally``. With
 nothing to read, a player rests: a ball written toward it changes its context and makes it
 executable again (E12.3).

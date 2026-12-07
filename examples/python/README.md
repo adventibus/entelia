@@ -19,10 +19,11 @@ not product programs: their message formats belong to no protocol.
 
 ## Running one
 
-With the server built (`cargo build -p entelia-server`) and the SDK installed (`pip install -e sdk/python`):
+With the server built (`cargo build -p entelia-server`; the binary is `target/debug/entelia-server`, put it on `PATH`) and the SDK installed (`pip install -e sdk/python`):
 
 ```sh
 cd examples/python
+mkdir -p /tmp/ex
 python counter.py --write-m0 /tmp/ex/m0.json            # the example's initial configuration
 cd /tmp/ex && entelia-server init --initial m0.json      # a new store from it
 entelia-server serve &                                   # writes worker.token and admin.token
