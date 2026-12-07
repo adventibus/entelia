@@ -37,7 +37,8 @@ Tool, Workspace, Sandbox). Session-like environments (§5, scenario 7) are compo
 registries and providers, not SEL Sessions. Delegated lookup through a parent registry (scenario
 3) is a policy of one witness: Core does not include an upstream registry relation (C6.0, C12.5).
 No scenario uses a program-specific Engine endpoint, a privileged executor or cross-executor state
-access; the Engine sees only acquire, commit, release, heartbeat, outcome, revoke and restore.
+access; the Engine sees only acquire, commit, release, heartbeat, outcome, revoke and restore,
+and the External API's generic bookkeeping (exposure, input submission, outputs, `engine.md` §13).
 
 ## 2. Set-up
 
@@ -182,8 +183,9 @@ assertion on decoded state or ownership; `F(x)` a failure injected.
     ending the old provider (return of ends, `term`) ends none of its children (K7 creation
     independence); graceful dismantling of a registry whose clients returned their ends, in the
     order contract R(1) and K7/D-I require: entries and `Res` dropped before their endpoints are
-    given away, the environment and spawn-channel ends returned, then drain, `close`, `term` from a
-    closed view. R-2 and V-0 are asserted only up to the first ending commit. Stop: a `["stop"]`
+    given away, the entry endpoints returned (`xfer q q`) or their channels closed after the
+    services returned their ends, the environment and spawn-channel ends returned, then drain,
+    `close`, and `term` once the registry owns nothing (K7, D-I). R-2 and V-0 are asserted only up to the first ending commit. Stop: a `["stop"]`
     message is delivered and the receiver's policy decides; nothing else ends; no witness treats
     `["stop"]` as a request or an answer (X2, `StopReserved`).
 11. **Worker independence.** The system of scenario 7 runs while Workers are killed, restarted and
@@ -215,8 +217,9 @@ assertion on decoded state or ownership; `F(x)` a failure injected.
     non-observation proves nothing (the converse of X4.3 is not claimed). (b) *Return by the
     leaf.* `B` returns `d` (`xfer d d`, giving `d` to `R`). P, on the registry's side: `R`'s later
     view holds both ends of that channel; after every client has returned its ends and `R` has
-    dropped its entries and `Res` and returned its own environment and spawn-channel ends, `R`
-    closes the drained channels and terms from a closed view (C6.5 dismantling, K7, D-I).
+    dropped its entries and `Res`, returned or closed the entry endpoints, and returned its own
+    environment and spawn-channel ends, `R` closes the drained channels and terms once it owns
+    nothing, from a closed view (C6.5 dismantling, K7, D-I).
 
 **Core runs realized.** Each Lean run is replayed as a scenario with real Workers, its assertions
 restated structurally: `Run.lean` (C9 handlers in one commit: scenario family 0, below),
@@ -239,7 +242,7 @@ under `lean/Entelia/`).
 | C3.2 no order | d | `Msgs` (`CEM/Instance.lean`) | all | 7, 8: interleaved requests; witnesses use no order |
 | C3.3 handover only by `xfer` | d | — | A–E | 9: naming grants nothing; `endpoint_not_owned` |
 | C3.4 X1 answers grounded | D, O, T | `Contract/Request.lean` `AnswersGrounded`, `answer_accepted` | A–D (contracts R/P); C (`system_composition`) | 2, 3, 4: every ok-answer has an accepted read of its request in the same or an earlier commit and its effects in between, inclusive (checked on the journal); the delegating registry gives no ok-answer to a forwarded lookup |
-| C3.5 X2 Stop | D | `Protocol.stop`, `StopDistinct`, `StopReserved` | none (`stop := False`) | 10: Stop delivered, receiver decides, nothing else ends; no witness treats `["stop"]` as a request or answer |
+| C3.5 X2 Stop | D | `Protocol.stop`, `StopDistinct`, `StopReserved` | every run as a hypothesis (`stop := False`); never exercised | 10: Stop delivered, receiver decides, nothing else ends; no witness treats `["stop"]` as a request or answer |
 | C3.6 X3 return, close | d + T | `release_step` | E (computed) | 10, 13: `xfer e e` returns; `close` of drained channels |
 | C3.7 external contracts | form | — | none | not checked: a form, no theorem; `u`'s external input only (scenario 1) |
 | C4.1 provisioning commit | D | `Witness/Provider.lean` | A, B, C, E; D (registry's provider part) | 4 |
@@ -263,7 +266,7 @@ under `lean/Entelia/`).
 | registry ⇒ provider role | T | `provider_of_registry` | D | 4 |
 | C6.0 RegistryRef | D | `RegistryRef` | B, C, E | 5, 6: decoded references |
 | C6.1 E0 | D | `ProvisioningEnvironment`, `CreationEnvironment` | B (provisioning) | 5: by provisioning and by Create (gap in Lean runs) |
-| C6.1 `Pending` as committed state; Rest | D | `RegistryRef` | none | 6: decoded `Pending`; a pending child rests and is woken |
+| C6.1 `Pending` as committed state; Rest | D | `RegistryRef` | C, D (`Pending`); none (Rest) | 6: decoded `Pending`; a pending child rests and is woken |
 | C6.1 four facts under restore | d | — | none | 12 |
 | C6.1 E1 | D | same | C | 5 |
 | C6.1 E2 | D | same | E | 5 |
@@ -297,4 +300,5 @@ rows; E0 by registry Create; acceptance by a registry child (`d ∈ Res`) and a 
 provider across environments; provider refusal at intake (Run A's provider refuses only at
 execution); Stop; graceful dismantling and `close`; observed return; revoke or expiry without
 restore, and Worker kill (Run B only restores and re-acquires); a server crash; the API-only
-Worker; restore with an environment pending, delivered or accepted; self-requests.
+Worker; restore with an environment pending, delivered or accepted; self-requests; refusal by the
+revised Registry witness (only AdminRun's legacy `rootP` refuses).
