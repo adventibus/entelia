@@ -402,7 +402,10 @@ fn inspection_agrees_with_the_snapshot() {
     let leased = AcquireRequest { worker: "w".into(), executor: Some(g(0)), lease_ms: Some(500) };
     let a = engine.acquire(&leased).unwrap().unwrap();
     engine.commit(&commit(g(0), "w", a.x, 0, send(&a.view, e0(Sign::Plus), &["m"]))).unwrap();
-    engine.acquire(&AcquireRequest { worker: "u".into(), executor: Some(g(1)), lease_ms: None }).unwrap().unwrap();
+    engine
+        .acquire(&AcquireRequest { worker: "u".into(), executor: Some(g(1)), lease_ms: None })
+        .unwrap()
+        .unwrap();
     let snapshot = engine.snapshot().unwrap();
     let inspection = engine.inspect().unwrap();
     assert_eq!(inspection.generation, snapshot.generation);

@@ -257,7 +257,7 @@ async fn admin_auth(State(app): State<Arc<App>>, request: Request, next: Next) -
 /// alias is checked against the API's pattern first, so it never names another path.
 async fn alias_auth(
     State(app): State<Arc<App>>,
-    Path(params): Path<std::collections::HashMap<String, String>>,
+    P(params): P<std::collections::HashMap<String, String>>,
     request: Request,
     next: Next,
 ) -> Response {

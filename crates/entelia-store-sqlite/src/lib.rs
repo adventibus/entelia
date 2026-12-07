@@ -142,10 +142,13 @@ impl SqliteStore {
         schema::check_version(&conn)?;
         let dest = dest.to_str().ok_or_else(|| OpenError(format!("{} is not UTF-8", dest.display())))?;
         conn.execute("VACUUM INTO ?1", [dest])?;
-        // On disk before the copy is reported done.
-        std::fs::File::open(dest)
-            .and_then(|f| f.sync_all())
-            .map_err(|e| OpenError(format!("cannot sync {dest}: {e}")))?;
+        // On disk, with its directory entry, before the copy is reported done.
+        let sync = |path: &Path| std::fs::File::open(path).and_then(|f| f.sync_all());
+        let dest = Path::new(dest);
+        let dir = dest.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or(Path::new("."));
+        sync(dest)
+            .and_then(|()| if cfg!(unix) { sync(dir) } else { Ok(()) })
+            .map_err(|e| OpenError(format!("cannot sync {}: {e}", dest.display())))?;
         Ok(())
     }
 

@@ -734,7 +734,10 @@ impl<S: Store, C: Clock, N: Notifier, P: Scheduler> Engine<S, C, N, P> {
 
     // inspection (read transactions; never an observation for programs, D-O)
     pub fn snapshot(&self) -> Result<LogicalSnapshot, EngineError>;
+    pub fn inspect(&self) -> Result<Inspection, EngineError>;        // the state without the journal, leases
+    pub fn position(&self) -> Result<(u64, u64), EngineError>;       // (generation, journal length)
     pub fn journal(&self, from: u64, limit: u32) -> Result<Vec<(u64, Record)>, EngineError>;
+    pub fn journal_page(&self, from: u64, limit: u32) -> Result<JournalPage, EngineError>; // with position
     pub fn executable(&self) -> Result<Vec<Cre>, EngineError>;
     pub fn verify(&self) -> Result<(), EngineError>;
 }
@@ -742,7 +745,9 @@ impl<S: Store, C: Clock, N: Notifier, P: Scheduler> Engine<S, C, N, P> {
 
 (Shape updated in implementation, increment 5: `init` takes the Scheduler and the Clock; the
 policy's parameters live in the Scheduler value. Increment 8: `open_with` takes the Engine's own
-parameters, `EngineConfig`; `open` uses its defaults.) All methods are synchronous;
+parameters, `EngineConfig`; `open` uses its defaults. Increment 10: `inspect`, `position` and
+`journal_page` for the admin listings, each one read transaction whose cost does not grow with the
+journal except for the requested records.) All methods are synchronous;
 the server runs them on a blocking thread pool. The request and result
 types are plain data with the logical values of §1.1.
 

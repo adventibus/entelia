@@ -435,3 +435,12 @@ async fn every_bound_is_enforced() {
         StatusCode::NO_CONTENT
     );
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_undecodable_alias_is_a_json_error() {
+    let s = Server::start(&ring(1, 0), |_| {});
+    let t = "/v1/external/{alias}/inputs";
+    let (status, e) =
+        s.call(Method::POST, t, "/v1/external/%FF/inputs", Some("x"), Some(&json!({"input": "AA=="}))).await;
+    assert_eq!((status, e["error"].as_str()), (StatusCode::BAD_REQUEST, Some("malformed")));
+}
