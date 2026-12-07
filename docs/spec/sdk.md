@@ -141,6 +141,7 @@ definition `SProg` (`lean/Entelia/Core/Program.lean`): `X`, `ctl`, `In`, `get`/`
 
 ```python
 X = TypeVar("X")                  # program states, X = S × D (C9.2)
+In = TypeVar("In")                # external input values (C9.2 typed input)
 Ctl = Hashable                    # control states S
 
 class StandardProgram(Generic[X]):
