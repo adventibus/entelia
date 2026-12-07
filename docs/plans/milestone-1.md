@@ -33,6 +33,24 @@ semantics of `entelia-formal` `v0.1.0` (`9d3b2d1`). Scope and exclusions:
 12. **Configuration:** every operational policy and parameter is set in the server's configuration
     with validated defaults; none is hard-coded into the execution semantics; the defaults alone
     give a complete system.
+13. **Core composition realizability:** programs written with the SDK — test-only semantic
+    witnesses of the User and Root bootstrap, the Generic Registry, the Generic Provider and leaf
+    executors — construct and reconfigure execution environments dynamically, through ordinary
+    local executions only: discovery, provisioning, handover, environment delivery, acceptance
+    and execution (C6.4), all four initial environments E0–E3 (C6.1), several independent
+    session-like environments exposing different providers and capabilities. No Engine
+    specialization: no privileged executor, program-specific endpoint or cross-executor state
+    access.
+14. **System and Worker independence:** the logical state of environments and executors does not
+    depend on which Worker runs them, on Worker replacement or restart, or on how a Worker is
+    implemented (an SDK Worker and one written against the API alone interoperate).
+15. **Core semantic correspondence:** the realization scenarios of the provisioning, discovery,
+    environment delivery, composition, reconfiguration and recovery contracts of Core C3–C7 and
+    C9 run on the real Engine, SQLite Store, HTTP API and SDK, are checked by the oracle on logical
+    state and separately on program-level and composition properties, and are traced to those
+    contracts and the Core runs in a traceability matrix (`spec/core-realization.md`). These are
+    conformance and realization tests under the formal hypotheses, not a proof about the
+    implementation.
 
 ## Phases
 
@@ -134,18 +152,63 @@ commit. Compatibility of legacy dependents with the archived Engine is not part 
 
 ### Phase 7 — Python SDK
 
+- **Gate before implementation:** a review of `spec/sdk.md` against Core C9.2–C9.4 (the
+  StandardProgram Lean definitions as review material, `v0.1.0` normative), and of
+  `spec/verification.md` §8 against C9's guarantees P-1–P-7. The Standard Program Model is a
+  first-class programming model, not only a translation: program state and its codec, control
+  and its projection, typed input, initial state and its validity, `Admit`, handlers, normal
+  transitions, `Rest`, the graphs `Rh` and `Rt`, optional invariants and refinement projections,
+  and a replaceable program-level schedule (event order, batching, transition choice), distinct
+  from Engine scheduling. Runtime checks are told apart from guarantees and author obligations;
+  the Level 1 SDK stays. Known items: the final state is `t.state` when a transition is taken
+  (`t.state or x_k` replaces falsy states); `Admit` and `Handle` see the same pre-event view;
+  single-message channel events against C9's text and the Lean definition; typed spawn's initial
+  state and type preservation; `Rest` alternatives exactly as in C9.3. The review confirms that
+  an independent Worker can do the same with the standard API alone. No Engine or API change is
+  expected; one found is a stop condition.
 - **Tasks:** `wire`, `codec` (`cbor2` with the data-model checks and the vectors), `client`,
   `execution` (Level 1), `program` (Level 2, Core C9 translation), `worker` (K3 loop, leases,
   capacity, outcome queries).
-- **Tests:** SDK-built executions checked locally and by the Engine; encoding vectors; C9 clauses
-  checked structurally on sample programs; formal runs reproduced by Python Workers over HTTP.
+- **Tests:** SDK-built executions checked locally and by the Engine; encoding vectors; C9's
+  P-1–P-7 as SDK and system tests (several handlers in one commit, handler-only and
+  transition-only commits, deferred admission, deferred work, graph conformance and violations,
+  invariants, typed spawn, atomic intake, Worker replacement, restore); formal runs reproduced by
+  Python Workers over HTTP.
 - **Acceptance:** criterion 1.
 
-### Phase 8 — Reference Workers and system tests
+### Phase 8 — Reference programs, Core semantic realization, system tests
 
-- **Tasks:** the reference Workers (`architecture.md` §2.6); system tests with several Worker
-  processes, killed Workers, a killed server, restores.
-- **Acceptance:** criteria 1–8 end to end; every scenario of `spec/verification.md` §7a.
+- **Specification first:** `spec/core-realization.md` — the semantic witnesses, their test-only
+  message contracts, the scenarios below with their assertions, and the traceability matrix from
+  Core C3–C7 and C9 (definitions, obligations, theorems, Lean runs at `v0.1.0`) to scenarios and
+  assertions. The Core Lean runs (Runs A–E, `AdminRun`) are reviewed and their realization
+  scenarios brought into this phase.
+- **Tasks:** the reference programs (`architecture.md` §2.6); the semantic witnesses (User and
+  Root-like bootstrap, Generic Registry, Generic Provider, leaf executors, shared and
+  environment-specific services, session-like environments), written with the SDK, using the
+  Standard Program Model where it fits; system tests with several Worker processes, killed
+  Workers, a killed server, restores.
+- **Scenarios:** (1) dynamic bootstrap: from User and Root only, the system is built by ordinary
+  executions; (2) registry creation, registration, unregistration, lookup, refusal, independent
+  connection establishment; (3) delegated lookup through an accessible parent registry after a
+  local miss — a composition policy, not a Core rule; (4) provider-based creation: typed initial
+  state, exact initial capabilities, refusal without creation, handover to the requester, a child
+  using a registry other than the provider's; (5) E0–E3; (6) environment delivery, acceptance,
+  inheritance, framing, self-referencing registries; (7) independent session-like environments
+  with different provider configurations for the same name; (8) a shared provider serving
+  requesters of different environments without imposing its own environment; (9) isolation by
+  owned endpoints — knowing a name grants nothing — and explicit cross-environment sharing by
+  passing an endpoint; (10) reconfiguration: existing connections kept, new lookups follow, names
+  change no identity or lifecycle, ending a provider ends no child; (11) Workers replaced and
+  re-placed freely, an API-only Worker alongside SDK Workers, no executor bound to a Worker;
+  (12) system-wide recovery: a failure during registration, spawn or before environment delivery
+  leaves nothing partial and resumes from committed state; restore before a reconfiguration or a
+  creation; a late commit after restore is refused; (13) graceful dismantling and observed return
+  where Core defines them.
+- **Boundary:** witnesses and their message contracts are test-only and non-normative; they fix no
+  production protocol, SDK library or SEL contract.
+- **Acceptance:** criteria 1–8 and 13–15 end to end; every scenario of `spec/verification.md` §7a
+  and §9a.
 
 ### Phase 9 — Verification and release gate
 
@@ -154,9 +217,25 @@ commit. Compatibility of legacy dependents with the archived Engine is not part 
 - Report to the maintainer. Version number, creation of `main` and tags only on an explicit request
   (workspace rules).
 
-## Milestone 2 (outline)
+## After Milestone 1: the integration gate
 
-Entelia-Core programs on the SDK: Core protocol, the bootstrap `{u, Root}` as an `M0`, User
-(C11.1), Generic Registry with Root as its initial instance (C5.1), Generic Provider (C4.1),
-environments E0–E3 (C6.1); `Core/AdminRun.lean` and Runs A–E reproduced end to end. Planned in
-detail after Milestone 1.
+Formal work on Entelia-SEL proceeds in parallel with Milestone 1, from the same `v0.1.0` Core;
+neither assumes the other's open decisions. Milestone 1 ends at its own completion gate (Phase 9)
+and does not continue into program implementation.
+
+Milestone 1 realizes the Core composition semantics with test-only witnesses (Phase 8). The
+production program-level work — the Core program libraries (User, Generic Registry with Root,
+Generic Provider, environments, bootstrap `{u, Root}`), the Core protocol and its encodings,
+system-level SDK libraries, and the SEL programs (Session, Authorization, Agent, Tool, Workspace,
+Sandbox, model and external integrations) — is planned only after the gate, which requires:
+
+1. Milestone 1 complete against its acceptance criteria;
+2. the applicable SEL formal contracts complete and approved;
+3. a unified review of the Core and SEL program-level contracts;
+4. protocol, SDK-library and standard-program implementation specifications based on them.
+
+Milestone 2's scope and order are decided then. The Core mathematical contracts stay
+authoritative; deferring their implementation reopens nothing. Until the review, Core protocol
+drafts ([`core-protocol.md`](../spec/core-protocol.md)) stay non-normative, and no message
+format, system API, program architecture or external technology is chosen for them. Workspace,
+Sandbox and the like never become Engine primitives.

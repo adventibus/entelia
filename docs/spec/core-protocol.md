@@ -1,7 +1,9 @@
-# Core protocol — Milestone 2 input
+# Core protocol — input for the integration review
 
-**Status: non-normative.** Unreviewed Milestone 2 input, carried over from the API draft of
-2026-12-07; not part of Milestone 1, and no implementation may rely on it. Milestone 2 decides it. The Engine never reads these messages.
+**Status: non-normative.** Unreviewed input to the Core and SEL program-level review after
+Milestone 1 ([`milestone-1.md`](../plans/milestone-1.md#after-milestone-1-the-integration-gate)),
+carried over from the API draft of 2026-12-07; not part of Milestone 1, and no implementation may
+rely on it. That review decides it. The Engine never reads these messages.
 
 
 Programs that claim a Core contract use these encodings. They are fixed once, here (C3.5: the

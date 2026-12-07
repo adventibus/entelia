@@ -66,7 +66,7 @@ decimal strings of the Lean's worker numbers. Every `expect` must match exactly.
 | Vector | Source | Instance | Status |
 |---|---|---|---|
 | `cem-run.json` | `CEM/Run.lean` | CEM (free multisets, `ℓ` unrestricted, names `(x, n, i)`) | transcribed 2026-12-07: 38 transitions (12 acquire, 17 commit, 7 release, 1 revoke, 1 restore); replayed by an independent throwaway checker, all 17 records, views and observation positions agree |
-| Core runs A–E, `AdminRun` | `Core/*.lean` | CEM | Milestone 2 (Core programs) |
+| Core runs A–E, `AdminRun` | `Core/*.lean` | CEM | after the integration gate (Core programs) |
 
 `Execution/Run.lean`, `Distributed/Run.lean` and `Specialized/Run.lean` are runs of other
 instances (for example `(ℕ, max, 0)` payloads with `ℓ` = increment), which the Engine does not
@@ -209,6 +209,14 @@ Each is a named test in at least one of the layers above; the Phase 8 gate requi
 (`architecture.md` §2.6); killed Workers, a killed and restarted server, a restore; external inputs
 and outputs through the External API. Each test ends with `verify` and an oracle replay of the
 journal.
+
+## 9a. Core semantic realization
+
+The scenarios of `milestone-1.md` Phase 8, run with the semantic witnesses on the real Engine,
+SQLite Store, HTTP API and SDK. Two checks per scenario, both required: the oracle on logical state
+and history (the Engine's correctness), and assertions on program-level and composition properties
+(the witnesses' conformance to Core) — the first does not imply the second. Scenarios, assertions
+and the traceability matrix to Core C3–C7 and C9 are in [`core-realization.md`](core-realization.md).
 
 ## 10. What is not claimed
 

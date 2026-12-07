@@ -48,8 +48,8 @@ liveness nor exactly-once external effects is claimed (DEM D7, CEM K4).
 | Area | What it is | Formal source | In this repository |
 |---|---|---|---|
 | **Execution infrastructure** | The physical system that realizes the execution contract: Engine, Store, Engine API, External API, Worker SDK | EM, DEM, SEM, CEM | **Milestone 1** |
-| **Entelia-Core** | Ordinary programs and shared protocols that make executors interoperable: Standard Program Model, User, Generic Registry (Root), Generic Provider, environments, bootstrap | Core (`core.md`) | Standard Program Model in Milestone 1 (it is SDK); the Core programs in Milestone 2 |
-| **Entelia-SEL** | Standard executors: Session, Agent, Tool, Workspace, Model, Sandbox | `sel.md` (draft, not in `v0.1.0`) | Not planned until its formal contracts are approved |
+| **Entelia-Core** | Ordinary programs and shared protocols that make executors interoperable: Standard Program Model, User, Generic Registry (Root), Generic Provider, environments, bootstrap | Core (`core.md`) | Standard Program Model in Milestone 1 (it is SDK); composition realized by test-only witnesses in Milestone 1; production Core programs after the integration gate |
+| **Entelia-SEL** | Standard executors: Session, Agent, Tool, Workspace, Model, Sandbox | `sel.md` (draft, not in `v0.1.0`) | Formalized in parallel; implemented after the integration gate |
 
 The areas are separated the same way the formal models separate the CEM from Core: the Engine
 knows no program. Core programs and SEL executors are Workers' programs like any developer's, with
@@ -111,11 +111,17 @@ Implementation-only terms (offer, lease, inbox, receipt) are defined in
 - **Verification** — formal-run conformance, an independent test oracle compared on logical
   state, store conformance, property, concurrency, durability and recovery tests.
 - **Reference Workers** — small programs that exercise the contract end to end (not Core programs).
+- **Core semantic witnesses** — test-only programs (User and Root bootstrap, Generic Registry,
+  Generic Provider, leaf executors, session-like environments) that realize Core's composition
+  semantics end to end; not the production Core programs.
 - **Developer documentation** — install, run a server, write and run a Worker.
 
-**Excluded from Milestone 1:** the Core system programs (User, Generic Registry, Generic Provider,
-environments, Core bootstrap — Milestone 2); all of SEL (Session, Agent, Tool, Model, Workspace,
-Sandbox, MCP, LLM integration, user authentication); PostgreSQL; in-process Python (PyO3); a Rust
+**Excluded from Milestone 1:** the production Core system programs (User, Generic Registry,
+Generic Provider, environments, Core bootstrap) — Milestone 1 has test-only semantic witnesses of
+them, to show the composition semantics are realizable; all of SEL (Session, Authorization, Agent, Tool, Model, Workspace,
+Sandbox, MCP, LLM integration, user authentication); program-level SDK libraries and system APIs
+for them (no session SDK, agent framework, tool registry, workspace manager or sandbox runtime) —
+all planned after the integration gate ([`plans/milestone-1.md`](plans/milestone-1.md#after-milestone-1-the-integration-gate)); PostgreSQL; in-process Python (PyO3); a Rust
 or TypeScript Worker SDK; Engine clustering or replication; container images, Compose, Helm;
 formal verification of the Rust implementation (a long-term research goal, not planned).
 

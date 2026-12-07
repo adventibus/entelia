@@ -87,7 +87,7 @@ def decode_typed(data: Payload) -> tuple[str, Value] | None
 - **Vectors:** `tests/vectors/encoding/cbor.json` lists values with their exact bytes, and
   `invalid.json` byte strings `decode` must reject. They bind every SDK, not this library.
 - **Messages** programs exchange may use any encoding the programs agree on; `encode` is the
-  default and the Core protocol's (Milestone 2).
+  default; the Core protocol's encoding is decided after the integration gate.
 
 ## 3. Level 1 — `entelia.execution` [F, D3, K3.2]
 
