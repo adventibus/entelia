@@ -13,6 +13,8 @@ rusqlite = { version = "0.43", features = ["bundled"] }
 
 [dev-dependencies]
 entelia-engine = { path = "../entelia-engine", features = ["store-conformance"] }
+proptest = "1"
+serde_json = "1"
 tempfile = "3"
 
 [lints]

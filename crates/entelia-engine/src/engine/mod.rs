@@ -1,0 +1,922 @@
+//! The Engine (engine.md): the DEM transitions over a Store, each one write transaction, with no
+//! semantic state in memory between calls (D7). Legality (§4) and realization (§5) are the
+//! modules of the same names; this module adds the right, the journal, `Executable` (§6), offers
+//! (§7), receipts (§8), restore (§3.6) and the external bookkeeping (§13).
+
+mod stored;
+mod types;
+
+use std::collections::{BTreeMap, BTreeSet};
+
+pub use types::*;
+
+use crate::clock::Clock;
+use crate::encoding::EngineValue;
+use crate::legality::{IllegalStep, Premise, check};
+use crate::notify::{Notice, Notifier};
+use crate::realization::{Position, RealizationError, realize, replay_record, updated_view};
+use crate::resources::{Channel, End, MemoryResources, context, infallible};
+use crate::scheduler::{Candidate, OfferCause, OfferEvent, OfferMeta, Scheduler};
+use crate::store::{
+    ExecutorRow, Exposure, FORMAT, Meta, NewInput, NewOutput, ReadTx, Receipt, RecordRow, RightRow, Store,
+    StoreFault, WriteTx,
+};
+use crate::value::{ChannelName, Context, Cre, Identity, Record, View};
+use stored::{
+    StoreResources, channel, channel_row, decode, decode_state, decode_steps, encode_state, encode_steps,
+    new_executor, observe,
+};
+
+/// The largest value of `next_right` and `next_seq` (engine.md §2): `2^63 − 1`, which every API
+/// binding represents.
+pub const COUNTER_BOUND: u64 = (1 << 63) - 1;
+
+pub struct Engine<S, C, N, P> {
+    store: S,
+    clock: C,
+    notifier: N,
+    scheduler: P,
+}
+
+/// What a commit's transaction decided.
+enum Committed {
+    Done(CommitResult),
+    /// The right's lease had expired: nothing was written; the right is expired afterwards.
+    Expired,
+}
+
+impl<S: Store, C: Clock, N: Notifier, P: Scheduler> Engine<S, C, N, P> {
+    /// Creates the initial state `k0 = (M0, [], 0)` in an empty store (engine.md §12).
+    pub fn init(store: &S, scheduler: &P, clock: &C, m0: &InitialConfig) -> Result<(), EngineError> {
+        let state = validate(m0)?;
+        store
+            .write(|tx| {
+                if tx.meta()?.is_some() {
+                    return Err(EngineError::InvalidInitialConfig("the store is already initialized".into()));
+                }
+                let now = clock.now_ms();
+                let mut meta = Meta {
+                    format: FORMAT,
+                    generation: 0,
+                    journal_length: 0,
+                    next_right: 0,
+                    next_seq: 0,
+                    m0: encode_state(&state),
+                };
+                for (cre, data) in &state.executors {
+                    tx.put_executor(&new_executor(*cre, data))?;
+                }
+                for c in state.channels.values() {
+                    tx.put_channel(&channel_row(c))?;
+                }
+                for (alias, k) in &m0.exposure {
+                    tx.put_exposure(&Exposure { alias: alias.clone(), cre: Identity::Gen(*k) })?;
+                }
+                // Every M0 executor is executable (no record) and is offered, in ascending order.
+                for cre in state.executors.keys() {
+                    emit(
+                        scheduler,
+                        tx,
+                        &mut meta,
+                        cre,
+                        &OfferEvent::Offerable { cause: OfferCause::Created },
+                        now,
+                    )?;
+                }
+                tx.put_meta(&meta)?;
+                Ok(())
+            })
+            .map_err(EngineError::from)
+    }
+
+    /// Opens an initialized store of this format (engine.md §11). Nothing is rebuilt.
+    pub fn open(store: S, clock: C, notifier: N, scheduler: P) -> Result<Self, EngineError> {
+        let meta = store.read(|tx| Ok::<_, EngineError>(tx.meta()?))?;
+        match meta {
+            None => Err(EngineError::Corrupt("the store is not initialized".into())),
+            Some(meta) if meta.format != FORMAT => {
+                Err(EngineError::Corrupt(format!("store format {}; this Engine reads {FORMAT}", meta.format)))
+            }
+            Some(_) => Ok(Self { store, clock, notifier, scheduler }),
+        }
+    }
+
+    pub fn store(&self) -> &S {
+        &self.store
+    }
+
+    fn write<T>(&self, f: impl FnMut(&mut S::Write<'_>) -> Result<T, EngineError>) -> Result<T, EngineError> {
+        self.store.write(f).map_err(EngineError::from)
+    }
+
+    fn read<T>(&self, f: impl FnMut(&S::Read<'_>) -> Result<T, EngineError>) -> Result<T, EngineError> {
+        self.store.read(f).map_err(EngineError::from)
+    }
+
+    // ---- DEM transitions (§3) -----------------------------------------------------------------
+
+    /// D6 acquire (§3.1): named, or offered through the Scheduler (`Ok(None)`: no candidate).
+    pub fn acquire(&self, r: &AcquireRequest) -> Result<Option<Activation>, EngineError> {
+        self.write(|tx| {
+            let now = self.clock.now_ms();
+            let mut meta = meta(tx)?;
+            let cre = match r.executor {
+                Some(cre) => cre,
+                None => {
+                    tx.clear_due_delays(now)?;
+                    match self.select(tx, now)? {
+                        Some(cre) => cre,
+                        None => return Ok(None),
+                    }
+                }
+            };
+            // Premises 1–3, in order; an offered candidate meets them by construction.
+            let row = tx.executor(&cre)?.ok_or(EngineError::NotLive)?;
+            if tx.right(&cre)?.is_some() {
+                return Err(EngineError::RightHeld);
+            }
+            if !row.executable {
+                return Err(EngineError::NotExecutable);
+            }
+            let x = next(&mut meta.next_right)?;
+            let view = observe(tx, &cre)?.ok_or(EngineError::NotLive)?;
+            let observed_at = meta.journal_length;
+            let lease_expires = r.lease_ms.map(|ms| lease_end(now, ms));
+            tx.put_right(&RightRow {
+                cre,
+                worker: r.worker.clone(),
+                x,
+                n: 0,
+                view: view.encode(),
+                observed_at,
+                lease_expires,
+            })?;
+            emit(&self.scheduler, tx, &mut meta, &cre, &OfferEvent::Acquired, now)?;
+            tx.put_meta(&meta)?;
+            Ok(Some(Activation { executor: cre, x, n: 0, view, observed_at, lease_expires }))
+        })
+    }
+
+    /// The Scheduler's choice among the first `page_size` candidates.
+    fn select<W: WriteTx + ?Sized>(&self, tx: &W, now: u64) -> Result<Option<Cre>, EngineError> {
+        let page = self.scheduler.page_size(tx.exposed_count()?);
+        let rows = tx.offer_candidates(now, page)?;
+        let mut listed = Vec::with_capacity(rows.len());
+        for row in &rows {
+            let pending = u32::try_from(tx.pending_inputs(&row.cre)?.len()).unwrap_or(u32::MAX);
+            listed.push((offer_meta(row)?, tx.exposure_of(&row.cre)?.is_some(), pending));
+        }
+        let candidates: Vec<Candidate<'_>> = rows
+            .iter()
+            .zip(&listed)
+            .map(|(row, (meta, exposed, pending_inputs))| Candidate {
+                executor: &row.cre,
+                meta,
+                exposed: *exposed,
+                pending_inputs: *pending_inputs,
+                touched: row.touched,
+                last_acquired: row.last_acquired,
+            })
+            .collect();
+        Ok(self.scheduler.select(&candidates, now).and_then(|i| rows.get(i)).map(|row| row.cre))
+    }
+
+    /// D6 commit (§3.2), or the empty commit (§3.3) for `steps = []`.
+    pub fn commit(&self, r: &CommitRequest) -> Result<CommitResult, EngineError> {
+        let committed = self.write(|tx| {
+            let now = self.clock.now_ms();
+            let right = held(tx, &r.executor, &r.worker, r.x)?;
+            if right.n != r.n {
+                return Err(EngineError::StaleRight);
+            }
+            if expired(&right, now) {
+                return Ok(Committed::Expired);
+            }
+            let mut meta = meta(tx)?;
+            let view: View = decode(&right.view, "view")?;
+            let (actor, index, generation) = (r.executor, meta.journal_length + 1, meta.generation);
+            let receipt = Receipt { x: r.x, n: r.n, index, generation };
+
+            if r.steps.is_empty() {
+                // §3.3: record (a, (), V) with V the right's view; the right advances, view kept.
+                let decl = view.encode();
+                tx.append_record(&RecordRow {
+                    index,
+                    generation,
+                    actor,
+                    steps: encode_steps(&[]),
+                    decl: Some(decl.clone()),
+                })?;
+                tx.put_right(&RightRow { n: r.n + 1, ..right })?;
+                let row = tx.executor(&actor)?.ok_or_else(|| corrupt("a right of a dead executor"))?;
+                let ctx = observe(tx, &actor)?.ok_or_else(|| corrupt("a right of a dead executor"))?;
+                let executable = ctx.encode() != decl;
+                tx.put_executor(&ExecutorRow { decl: Some(decl), executable, ..row })?;
+                tx.put_receipt(&receipt)?;
+                meta.journal_length = index;
+                tx.put_meta(&meta)?;
+                return Ok(Committed::Done(CommitResult {
+                    record: index,
+                    generation,
+                    next: Some((r.n + 1, view)),
+                    inputs_ignored: r.inputs.clone(),
+                }));
+            }
+
+            let local = check(&view, r.n, &r.steps).map_err(EngineError::IllegalStep)?;
+            let at = Position { actor, x: r.x, n: r.n, generation, record: index };
+            let realized =
+                realize(&mut StoreResources(&mut *tx), at, &view, &r.steps).map_err(|e| match e {
+                    RealizationError::Failed { step, check } => {
+                        EngineError::RealizationFailed { step, check }
+                    }
+                    RealizationError::CountLimit { step } => {
+                        EngineError::IllegalStep(IllegalStep { index: step, premise: Premise::CountLimit })
+                    }
+                    RealizationError::Resources(fault) => fault.into(),
+                })?;
+            tx.append_record(&RecordRow {
+                index,
+                generation,
+                actor,
+                steps: encode_steps(&realized.steps),
+                decl: None,
+            })?;
+            meta.journal_length = index;
+
+            let next = match local {
+                None => {
+                    tx.delete_right(&actor)?;
+                    None
+                }
+                Some(local) => {
+                    let updated = updated_view(&local, &realized.rho);
+                    tx.put_right(&RightRow { n: r.n + 1, view: updated.encode(), ..right })?;
+                    Some((r.n + 1, updated))
+                }
+            };
+
+            // Executable (§6.2, E-X1) and offer events (§7).
+            if !realized.ended {
+                let row = tx.executor(&actor)?.ok_or_else(|| corrupt("the actor vanished"))?;
+                tx.put_executor(&ExecutorRow { decl: None, executable: true, ..row })?;
+            }
+            for child in &realized.children {
+                emit(
+                    &self.scheduler,
+                    tx,
+                    &mut meta,
+                    child,
+                    &OfferEvent::Offerable { cause: OfferCause::Created },
+                    now,
+                )?;
+            }
+            for b in &realized.touched {
+                let Some(row) = tx.executor(b)? else { continue };
+                let mut became = false;
+                if let Some(decl) = &row.decl {
+                    let ctx = observe(tx, b)?.ok_or_else(|| corrupt("a touched executor vanished"))?;
+                    let executable = ctx.encode() != *decl;
+                    became = executable && !row.executable;
+                    tx.put_executor(&ExecutorRow { executable, ..row })?;
+                }
+                emit(&self.scheduler, tx, &mut meta, b, &OfferEvent::Touched, now)?;
+                if became && tx.right(b)?.is_none() {
+                    let event = OfferEvent::Offerable { cause: OfferCause::BecameExecutable };
+                    emit(&self.scheduler, tx, &mut meta, b, &event, now)?;
+                }
+            }
+
+            tx.put_receipt(&receipt)?;
+            let mut inputs_ignored = Vec::new();
+            let mut listed = BTreeSet::new();
+            for id in &r.inputs {
+                if !listed.insert(*id) {
+                    continue; // listed twice: taken once, by its first listing
+                }
+                match tx.input(*id)? {
+                    Some(mut input) if input.cre == actor && input.taken.is_none() => {
+                        input.taken = Some((index, generation));
+                        tx.put_input(&input)?;
+                    }
+                    _ => inputs_ignored.push(*id),
+                }
+            }
+            tx.put_meta(&meta)?;
+            Ok(Committed::Done(CommitResult { record: index, generation, next, inputs_ignored }))
+        })?;
+        match committed {
+            Committed::Done(result) => {
+                self.notifier.notify(Notice::Offerable);
+                Ok(result)
+            }
+            Committed::Expired => {
+                self.expire(&r.executor, r.x)?;
+                Err(EngineError::StaleRight)
+            }
+        }
+    }
+
+    /// D6 release (§3.4). `retry_after_ms` is a hint to the Scheduler only.
+    pub fn release(&self, r: &ReleaseRequest) -> Result<(), EngineError> {
+        self.write(|tx| {
+            let now = self.clock.now_ms();
+            held(tx, &r.executor, &r.worker, r.x)?;
+            let mut meta = meta(tx)?;
+            tx.delete_right(&r.executor)?;
+            let cause = OfferCause::Released { retry_after_ms: r.retry_after_ms };
+            offerable(&self.scheduler, tx, &mut meta, &r.executor, cause, now)?;
+            tx.put_meta(&meta)?;
+            Ok(())
+        })?;
+        self.notifier.notify(Notice::Offerable);
+        Ok(())
+    }
+
+    /// D6 revoke (§3.5): ends the executor's right, if any. Returns whether one ended.
+    pub fn revoke(&self, executor: &Cre) -> Result<bool, EngineError> {
+        let ended = self.write(|tx| {
+            if tx.right(executor)?.is_none() {
+                return Ok(false);
+            }
+            let now = self.clock.now_ms();
+            let mut meta = meta(tx)?;
+            tx.delete_right(executor)?;
+            offerable(&self.scheduler, tx, &mut meta, executor, OfferCause::Revoked, now)?;
+            tx.put_meta(&meta)?;
+            Ok(true)
+        })?;
+        if ended {
+            self.notifier.notify(Notice::Offerable);
+        }
+        Ok(ended)
+    }
+
+    /// `expire(cre, x)` (§3.5): a revoke guarded by the lease — only if the right still has
+    /// identity `x` and its lease has expired. Returns whether it ended the right.
+    pub fn expire(&self, executor: &Cre, x: u64) -> Result<bool, EngineError> {
+        let ended = self.write(|tx| {
+            let now = self.clock.now_ms();
+            match tx.right(executor)? {
+                Some(right) if right.x == x && expired(&right, now) => {}
+                _ => return Ok(false),
+            }
+            let mut meta = meta(tx)?;
+            tx.delete_right(executor)?;
+            offerable(&self.scheduler, tx, &mut meta, executor, OfferCause::LeaseExpired, now)?;
+            tx.put_meta(&meta)?;
+            Ok(true)
+        })?;
+        if ended {
+            self.notifier.notify(Notice::Offerable);
+        }
+        Ok(ended)
+    }
+
+    /// The reaper (§3.5): expires every right whose lease has passed, each in its own
+    /// transaction. Returns the executors whose right ended.
+    pub fn expire_leases(&self) -> Result<Vec<Cre>, EngineError> {
+        let now = self.clock.now_ms();
+        let listed = self.read(|tx| Ok(tx.expired_rights(now)?))?;
+        let mut ended = Vec::new();
+        for (cre, x) in listed {
+            if self.expire(&cre, x)? {
+                ended.push(cre);
+            }
+        }
+        Ok(ended)
+    }
+
+    /// Renews the listed rights held by `worker` with unexpired leases (§3.5); physical only.
+    pub fn heartbeat(&self, r: &HeartbeatRequest) -> Result<HeartbeatResult, EngineError> {
+        let (result, to_expire) = self.write(|tx| {
+            let now = self.clock.now_ms();
+            let mut result = HeartbeatResult::default();
+            let mut to_expire = Vec::new();
+            for (cre, x) in &r.rights {
+                match tx.right(cre)? {
+                    Some(right) if right.worker == r.worker && right.x == *x => {
+                        if expired(&right, now) {
+                            to_expire.push((*cre, *x));
+                            result.ended.push((*cre, *x));
+                        } else if right.lease_expires.is_some() {
+                            let lease_expires = Some(lease_end(now, r.lease_ms));
+                            tx.put_right(&RightRow { lease_expires, ..right })?;
+                            result.held.push((*cre, *x, lease_expires));
+                        } else {
+                            result.held.push((*cre, *x, None));
+                        }
+                    }
+                    _ => result.ended.push((*cre, *x)),
+                }
+            }
+            Ok((result, to_expire))
+        })?;
+        for (cre, x) in to_expire {
+            self.expire(&cre, x)?;
+        }
+        Ok(result)
+    }
+
+    /// D6 restore (§3.6, E6): the state replayed from `M0` with the first `prefix` records, the
+    /// generation incremented, every right ended, `Issued` kept.
+    pub fn restore(&self, prefix: u64) -> Result<RestoreResult, EngineError> {
+        let result = self.write(|tx| {
+            let now = self.clock.now_ms();
+            let mut meta = meta(tx)?;
+            if prefix > meta.journal_length {
+                return Err(EngineError::BadPrefix);
+            }
+            let (state, decls) = rebuild(tx, &meta, prefix)?;
+            let previous: BTreeMap<Cre, Option<u64>> =
+                tx.all_executors()?.into_iter().map(|row| (row.cre, row.offer_key)).collect();
+            tx.delete_all_rights()?;
+            let mut rows = Vec::with_capacity(state.executors.len());
+            for (cre, data) in &state.executors {
+                let decl = decls.get(cre).cloned().flatten();
+                let executable = executable_by_definition(&state, cre, decl.as_ref());
+                rows.push(ExecutorRow {
+                    decl: decl.map(|d| d.encode()),
+                    executable,
+                    ..new_executor(*cre, data)
+                });
+            }
+            let channels: Vec<_> = state.channels.values().map(channel_row).collect();
+            tx.replace_resources(&rows, &channels)?;
+            tx.truncate_records(prefix)?;
+            tx.delete_checkpoints_after(prefix)?;
+            meta.generation += 1;
+            meta.journal_length = prefix;
+            // Offers in the previous order of keys, then the others by executor (§3.6 step 7).
+            let mut offered: Vec<(bool, u64, Cre)> = rows
+                .iter()
+                .filter(|row| row.executable)
+                .map(|row| match previous.get(&row.cre).copied().flatten() {
+                    Some(key) => (false, key, row.cre),
+                    None => (true, 0, row.cre),
+                })
+                .collect();
+            offered.sort();
+            for (_, _, cre) in offered {
+                emit(
+                    &self.scheduler,
+                    tx,
+                    &mut meta,
+                    &cre,
+                    &OfferEvent::Offerable { cause: OfferCause::Restored },
+                    now,
+                )?;
+            }
+            tx.put_meta(&meta)?;
+            Ok(RestoreResult { generation: meta.generation, journal_length: prefix })
+        })?;
+        self.notifier.notify(Notice::Offerable);
+        Ok(result)
+    }
+
+    // ---- receipts and recovery (§8, §11) --------------------------------------------------------
+
+    /// The outcome of commit `(x, n)`, in one read transaction (§8).
+    pub fn outcome(&self, x: u64, n: u64) -> Result<Outcome, EngineError> {
+        self.read(|tx| {
+            if let Some(receipt) = tx.receipt(x, n)? {
+                let (record, generation) = (receipt.index, receipt.generation);
+                let present = tx.records(record, record)?.first().is_some_and(|r| r.generation == generation);
+                return Ok(if present {
+                    Outcome::Applied { record, generation }
+                } else {
+                    Outcome::RolledBack { record, generation }
+                });
+            }
+            let possible = tx.right_by_x(x)?.is_some_and(|right| right.n <= n);
+            Ok(Outcome::NotApplied { possible })
+        })
+    }
+
+    /// The rights a Worker holds (§11: finding an acquired right whose response was lost).
+    pub fn rights_of(&self, worker: &str) -> Result<Vec<RightSummary>, EngineError> {
+        self.read(|tx| Ok(tx.rights_of_worker(worker)?.into_iter().map(summary).collect()))
+    }
+
+    /// Every right, for operators.
+    pub fn rights(&self) -> Result<Vec<RightSummary>, EngineError> {
+        self.read(|tx| Ok(tx.all_rights()?.into_iter().map(summary).collect()))
+    }
+
+    // ---- external boundary (§13) ----------------------------------------------------------------
+
+    /// Binds `alias` to a live executor, or unbinds it (`None`). One alias per executor.
+    pub fn set_exposure(&self, alias: &str, executor: Option<&Cre>) -> Result<(), EngineError> {
+        self.write(|tx| {
+            let Some(cre) = executor else {
+                tx.delete_exposure(alias)?;
+                return Ok(());
+            };
+            if tx.executor(cre)?.is_none() {
+                return Err(EngineError::NotLive);
+            }
+            if tx.exposure_of(cre)?.is_some_and(|e| e.alias != alias) {
+                return Err(EngineError::AliasInUse);
+            }
+            tx.put_exposure(&Exposure { alias: alias.into(), cre: *cre })?;
+            Ok(())
+        })
+    }
+
+    pub fn submit_input(&self, alias: &str, body: &[u8]) -> Result<u64, EngineError> {
+        let (id, cre) = self.write(|tx| {
+            let now = self.clock.now_ms();
+            let cre = tx.exposure(alias)?.ok_or(EngineError::UnknownAlias)?.cre;
+            let id =
+                tx.insert_input(&NewInput { alias: alias.into(), cre, body: body.to_vec(), submitted: now })?;
+            let mut meta = meta(tx)?;
+            emit(&self.scheduler, tx, &mut meta, &cre, &OfferEvent::InputPending, now)?;
+            tx.put_meta(&meta)?;
+            Ok((id, cre))
+        })?;
+        self.notifier.notify(Notice::InputPending { executor: cre });
+        self.notifier.notify(Notice::Offerable);
+        Ok(id)
+    }
+
+    /// The pending inputs of an executor, oldest first, for the holder of its right.
+    /// The lease rule of §3.5 applies: on an expired lease nothing is read, the right is expired,
+    /// and the result is `stale_right`.
+    pub fn pending_inputs(&self, executor: &Cre, worker: &str, x: u64) -> Result<Vec<Input>, EngineError> {
+        let inputs = self.read(|tx| {
+            let right = held(tx, executor, worker, x)?;
+            if expired(&right, self.clock.now_ms()) {
+                return Ok(None);
+            }
+            let inputs = tx.pending_inputs(executor)?;
+            Ok(Some(
+                inputs
+                    .into_iter()
+                    .map(|i| Input { id: i.id, body: i.body, submitted: i.submitted })
+                    .collect(),
+            ))
+        })?;
+        match inputs {
+            Some(inputs) => Ok(inputs),
+            None => {
+                self.expire(executor, x)?;
+                Err(EngineError::StaleRight)
+            }
+        }
+    }
+
+    pub fn input_status(&self, alias: &str, id: u64) -> Result<InputStatus, EngineError> {
+        self.read(|tx| {
+            let input = tx.input(id)?.filter(|i| i.alias == alias).ok_or(EngineError::UnknownInput)?;
+            let Some((record, generation)) = input.taken else { return Ok(InputStatus::Pending) };
+            let present = tx.records(record, record)?.first().is_some_and(|r| r.generation == generation);
+            Ok(if present {
+                InputStatus::Committed { record, generation }
+            } else {
+                InputStatus::RolledBack { record, generation }
+            })
+        })
+    }
+
+    /// Records an output of an executor for the holder of its right; keeps the first per key.
+    /// The lease rule of §3.5 applies: on an expired lease nothing is written, the right is
+    /// expired, and the result is `stale_right`.
+    pub fn post_output(&self, r: &OutputRequest) -> Result<bool, EngineError> {
+        let stored = self.write(|tx| {
+            let now = self.clock.now_ms();
+            let right = held(tx, &r.executor, &r.worker, r.x)?;
+            if expired(&right, now) {
+                return Ok(None);
+            }
+            let output = NewOutput { cre: r.executor, key: r.key.clone(), body: r.body.clone(), posted: now };
+            Ok(Some(tx.insert_output_if_absent(&output)?))
+        })?;
+        match stored {
+            Some(stored) => Ok(stored),
+            None => {
+                self.expire(&r.executor, r.x)?;
+                Err(EngineError::StaleRight)
+            }
+        }
+    }
+
+    pub fn outputs(&self, alias: &str, after: u64, limit: u32) -> Result<Vec<Output>, EngineError> {
+        self.read(|tx| {
+            let cre = tx.exposure(alias)?.ok_or(EngineError::UnknownAlias)?.cre;
+            let outputs = tx.outputs(&cre, after, limit)?;
+            Ok(outputs
+                .into_iter()
+                .map(|o| Output { seq: o.seq, key: o.key, body: o.body, posted: o.posted })
+                .collect())
+        })
+    }
+
+    // ---- inspection (read transactions; never an observation for programs, D-O) ----------------
+
+    /// The logical snapshot (§14).
+    pub fn snapshot(&self) -> Result<LogicalSnapshot, EngineError> {
+        self.read(|tx| {
+            let meta = meta(tx)?;
+            let journal = tx.records(1, meta.journal_length)?.iter().map(record).collect::<Result<_, _>>()?;
+            let executors = tx
+                .all_executors()?
+                .iter()
+                .map(|row| Ok((row.cre, decode(&row.data, "data")?)))
+                .collect::<Result<_, StoreFault>>()?;
+            let channels = tx
+                .all_channels()?
+                .iter()
+                .map(|row| {
+                    let c = channel(row)?;
+                    Ok(SnapshotChannel {
+                        name: c.name,
+                        identity: c.identity,
+                        plus: (c.plus.owner, c.plus.h),
+                        minus: (c.minus.owner, c.minus.h),
+                    })
+                })
+                .collect::<Result<_, StoreFault>>()?;
+            let rights = tx
+                .all_rights()?
+                .into_iter()
+                .map(|r| {
+                    Ok(SnapshotRight {
+                        executor: r.cre,
+                        view: decode(&r.view, "view")?,
+                        worker: r.worker,
+                        x: r.x,
+                        n: r.n,
+                        observed_at: r.observed_at,
+                    })
+                })
+                .collect::<Result<_, StoreFault>>()?;
+            Ok(LogicalSnapshot {
+                generation: meta.generation,
+                journal,
+                executors,
+                channels,
+                rights,
+                issued: meta.next_right,
+                executable: tx.executable_executors()?,
+            })
+        })
+    }
+
+    /// Records `from ..` (1-based), at most `limit`.
+    pub fn journal(&self, from: u64, limit: u32) -> Result<Vec<(u64, Record)>, EngineError> {
+        self.read(|tx| {
+            let from = from.max(1);
+            let to = from.saturating_add(u64::from(limit)).saturating_sub(1);
+            let rows = if limit == 0 { Vec::new() } else { tx.records(from, to)? };
+            Ok(rows.iter().map(|row| Ok((row.index, record(row)?))).collect::<Result<_, StoreFault>>()?)
+        })
+    }
+
+    /// `Executable_EM`: every executable executor, with or without a right.
+    pub fn executable(&self) -> Result<Vec<Cre>, EngineError> {
+        self.read(|tx| Ok(tx.executable_executors()?))
+    }
+
+    /// Replays the journal from `M0` and compares the result, `decl` and `executable` with the
+    /// materialized state (§11); also the physical invariants every transition keeps.
+    pub fn verify(&self) -> Result<(), EngineError> {
+        self.read(|tx| {
+            let meta = meta(tx)?;
+            let (state, decls) = rebuild(tx, &meta, meta.journal_length)?;
+            let failed = |what: String| Err(EngineError::VerifyFailed(what));
+            let rows = tx.all_executors()?;
+            let materialized: BTreeMap<Cre, _> = rows
+                .iter()
+                .map(|row| Ok((row.cre, decode(&row.data, "data")?)))
+                .collect::<Result<_, StoreFault>>()?;
+            if materialized != state.executors {
+                return failed(format!(
+                    "executors differ from the replay: {materialized:?} vs {:?}",
+                    state.executors
+                ));
+            }
+            let channels: BTreeMap<ChannelName, Channel> = tx
+                .all_channels()?
+                .iter()
+                .map(|row| Ok((row.name, channel(row)?)))
+                .collect::<Result<_, StoreFault>>()?;
+            if channels != state.channels {
+                return failed(format!(
+                    "channels differ from the replay: {channels:?} vs {:?}",
+                    state.channels
+                ));
+            }
+            for row in &rows {
+                let decl = decls.get(&row.cre).cloned().flatten();
+                if row.decl != decl.as_ref().map(EngineValue::encode) {
+                    return failed(format!("decl of {:?} differs from its definition", row.cre));
+                }
+                if row.executable != executable_by_definition(&state, &row.cre, decl.as_ref()) {
+                    return failed(format!("executable of {:?} differs from its definition", row.cre));
+                }
+                if row.executable && row.offer_key.is_none() {
+                    return failed(format!("executable {:?} has no offer key", row.cre));
+                }
+            }
+            if !tx.records(meta.journal_length.saturating_add(1), u64::MAX)?.is_empty() {
+                return failed("records beyond journal_length".into());
+            }
+            if let Some(row) =
+                tx.records(1, meta.journal_length)?.iter().find(|r| r.generation > meta.generation)
+            {
+                return failed(format!("record {} of a later generation", row.index));
+            }
+            for right in tx.all_rights()? {
+                // The right's commits so far have receipts; its next one has none.
+                let previous = right.n.checked_sub(1).map(|n| tx.receipt(right.x, n)).transpose()?;
+                if previous.is_some_and(|r| r.is_none()) || tx.receipt(right.x, right.n)?.is_some() {
+                    return failed(format!("receipts of right {} disagree with n = {}", right.x, right.n));
+                }
+                if !state.executors.contains_key(&right.cre) {
+                    return failed(format!("a right of the dead executor {:?}", right.cre));
+                }
+                if right.x >= meta.next_right || right.observed_at > meta.journal_length {
+                    return failed(format!(
+                        "right {} of {:?} outside Issued or the journal",
+                        right.x, right.cre
+                    ));
+                }
+            }
+            Ok(())
+        })
+    }
+}
+
+// ---- helpers ------------------------------------------------------------------------------------
+
+fn corrupt(message: &str) -> EngineError {
+    EngineError::Corrupt(message.into())
+}
+
+fn meta<T: ReadTx + ?Sized>(tx: &T) -> Result<Meta, EngineError> {
+    tx.meta()?.ok_or_else(|| corrupt("the store is not initialized"))
+}
+
+/// Takes the next value of a counter, refusing at the bound (§2).
+fn next(counter: &mut u64) -> Result<u64, EngineError> {
+    if *counter >= COUNTER_BOUND {
+        return Err(EngineError::RightsExhausted);
+    }
+    *counter += 1;
+    Ok(*counter - 1)
+}
+
+/// The executor's right, if it is `(worker, x)`; else `stale_right`.
+fn held<T: ReadTx + ?Sized>(tx: &T, executor: &Cre, worker: &str, x: u64) -> Result<RightRow, EngineError> {
+    match tx.right(executor)? {
+        Some(right) if right.worker == worker && right.x == x => Ok(right),
+        _ => Err(EngineError::StaleRight),
+    }
+}
+
+/// `now + lease_ms`, below `2^63` like every stored integer.
+fn lease_end(now: u64, lease_ms: u64) -> u64 {
+    now.saturating_add(lease_ms).min(COUNTER_BOUND)
+}
+
+fn expired(right: &RightRow, now: u64) -> bool {
+    right.lease_expires.is_some_and(|t| t <= now)
+}
+
+fn summary(r: RightRow) -> RightSummary {
+    RightSummary {
+        executor: r.cre,
+        worker: r.worker,
+        x: r.x,
+        n: r.n,
+        observed_at: r.observed_at,
+        lease_expires: r.lease_expires,
+    }
+}
+
+fn record(row: &RecordRow) -> Result<Record, StoreFault> {
+    Ok(Record {
+        generation: row.generation,
+        actor: row.actor,
+        steps: decode_steps(&row.steps)?,
+        decl: row.decl.as_deref().map(|d| decode(d, "decl")).transpose()?,
+    })
+}
+
+fn offer_meta(row: &ExecutorRow) -> Result<OfferMeta, EngineError> {
+    let key = row.offer_key.ok_or_else(|| corrupt("an executable executor without an offer key"))?;
+    Ok(OfferMeta { key, not_before: row.not_before, state: row.sched_state.clone() })
+}
+
+/// Reports an event to the Scheduler and writes the metadata with the transition (§7). Each event
+/// takes the next `seq`.
+fn emit<P: Scheduler + ?Sized, W: WriteTx + ?Sized>(
+    scheduler: &P,
+    tx: &mut W,
+    meta: &mut Meta,
+    cre: &Cre,
+    event: &OfferEvent,
+    now: u64,
+) -> Result<(), EngineError> {
+    let Some(mut row) = tx.executor(cre)? else { return Ok(()) };
+    let mut offer =
+        OfferMeta { key: row.offer_key.unwrap_or(0), not_before: row.not_before, state: row.sched_state };
+    let seq = next(&mut meta.next_seq)?;
+    scheduler.on_event(event, &mut offer, now, seq);
+    row.offer_key = Some(offer.key);
+    row.not_before = offer.not_before;
+    row.sched_state = offer.state;
+    match event {
+        OfferEvent::Acquired => {
+            row.last_acquired = Some(now);
+            row.touched = false;
+        }
+        OfferEvent::Touched => row.touched = true,
+        _ => {}
+    }
+    tx.put_executor(&row)?;
+    Ok(())
+}
+
+/// `Offerable` for an executor that left the right and is executable.
+fn offerable<P: Scheduler + ?Sized, W: WriteTx + ?Sized>(
+    scheduler: &P,
+    tx: &mut W,
+    meta: &mut Meta,
+    cre: &Cre,
+    cause: OfferCause,
+    now: u64,
+) -> Result<(), EngineError> {
+    match tx.executor(cre)? {
+        Some(row) if row.executable => emit(scheduler, tx, meta, cre, &OfferEvent::Offerable { cause }, now),
+        _ => Ok(()),
+    }
+}
+
+/// `executable(a) ⇔ decl(a) = none ∨ enc(ctx(a)) ≠ decl(a)` (§6.1).
+fn executable_by_definition(state: &MemoryResources, cre: &Cre, decl: Option<&Context>) -> bool {
+    match decl {
+        None => true,
+        Some(decl) => infallible(context(state, cre)).is_none_or(|ctx| ctx.encode() != decl.encode()),
+    }
+}
+
+/// `Replay(M0, J≤i)` (E5) with each live executor's declaration: the context of its last record if
+/// that record is empty, none otherwise (none without a record) (§3.6 step 2, §6).
+type Rebuilt = (MemoryResources, BTreeMap<Cre, Option<Context>>);
+
+fn rebuild<T: ReadTx + ?Sized>(tx: &T, meta: &Meta, prefix: u64) -> Result<Rebuilt, EngineError> {
+    let mut state = decode_state(&meta.m0)?;
+    let mut decls: BTreeMap<Cre, Option<Context>> = BTreeMap::new();
+    let rows = if prefix == 0 { Vec::new() } else { tx.records(1, prefix)? };
+    if rows.len() as u64 != prefix {
+        return Err(corrupt("the journal has gaps"));
+    }
+    for row in &rows {
+        let record = record(row)?;
+        replay_record(&mut state, &record, row.index)
+            .map_err(|e| EngineError::Corrupt(format!("record {} does not replay: {e:?}", row.index)))?;
+        decls.insert(record.actor, record.decl.clone());
+    }
+    decls.retain(|cre, _| state.executors.contains_key(cre));
+    Ok((state, decls))
+}
+
+/// Checks `M0` (§12): executors `gen(k)` with distinct `k`; channels `init(k)` with distinct `k`,
+/// each end owned by an executor; exposures of executors, one alias each.
+fn validate(m0: &InitialConfig) -> Result<MemoryResources, EngineError> {
+    let invalid = |message: String| Err(EngineError::InvalidInitialConfig(message));
+    let mut state = MemoryResources::default();
+    for (k, data) in &m0.executors {
+        if state.executors.insert(Identity::Gen(*k), data.clone()).is_some() {
+            return invalid(format!("executor {k} given twice"));
+        }
+    }
+    for c in &m0.channels {
+        for owner in [c.plus.0, c.minus.0] {
+            if !state.executors.contains_key(&Identity::Gen(owner)) {
+                return invalid(format!("channel {}: owner {owner} is not an executor", c.k));
+            }
+        }
+        let channel = Channel {
+            name: ChannelName::Init(c.k),
+            identity: Identity::Gen(c.k),
+            plus: End { owner: Identity::Gen(c.plus.0), h: c.plus.1.clone() },
+            minus: End { owner: Identity::Gen(c.minus.0), h: c.minus.1.clone() },
+        };
+        if state.channels.insert(channel.name, channel).is_some() {
+            return invalid(format!("channel {} given twice", c.k));
+        }
+    }
+    let mut aliases = BTreeSet::new();
+    let mut exposed = BTreeSet::new();
+    for (alias, k) in &m0.exposure {
+        if !state.executors.contains_key(&Identity::Gen(*k)) {
+            return invalid(format!("alias {alias}: {k} is not an executor"));
+        }
+        if !aliases.insert(alias) || !exposed.insert(k) {
+            return invalid(format!("alias {alias}: one alias per executor and per name"));
+        }
+    }
+    Ok(state)
+}
