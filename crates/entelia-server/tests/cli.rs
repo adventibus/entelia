@@ -1,0 +1,256 @@
+//! The `entelia-server` binary: `init`, `serve` over TCP, `verify`, `backup` under load
+//! (`store-sqlite.md` SQ-5), token files created private, SIGTERM, usage and configuration errors.
+
+mod common;
+
+use std::io::{Read as _, Write as _};
+use std::net::TcpStream;
+use std::path::Path;
+use std::process::{Child, Command, Output, Stdio};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::{Duration, Instant};
+
+use common::{payload, ring};
+use serde_json::{Value, json};
+
+const BIN: &str = env!("CARGO_BIN_EXE_entelia-server");
+
+fn run(dir: &Path, args: &[&str]) -> Output {
+    Command::new(BIN).args(args).current_dir(dir).output().unwrap()
+}
+
+fn free_port() -> u16 {
+    std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port()
+}
+
+/// One HTTP/1.1 request on a fresh connection; returns the status and the JSON body (or null).
+fn http(
+    port: u16,
+    method: &str,
+    path: &str,
+    token: &str,
+    body: Option<&Value>,
+) -> std::io::Result<(u16, Value)> {
+    let mut stream = TcpStream::connect(("127.0.0.1", port))?;
+    stream.set_read_timeout(Some(Duration::from_secs(30)))?;
+    let body = body.map(Value::to_string).unwrap_or_default();
+    write!(
+        stream,
+        "{method} {path} HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {token}\r\n\
+         Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    )?;
+    let mut response = String::new();
+    stream.read_to_string(&mut response)?;
+    let status = response.split(' ').nth(1).and_then(|s| s.parse().ok()).unwrap_or(0);
+    let (head, rest) = response.split_once("\r\n\r\n").unwrap_or((&response, ""));
+    // The body may be chunked; the tests only send requests whose answers have a length.
+    assert!(!head.to_ascii_lowercase().contains("transfer-encoding: chunked"), "{head}");
+    let value = if rest.is_empty() { Value::Null } else { serde_json::from_str(rest).unwrap() };
+    Ok((status, value))
+}
+
+struct Serving {
+    child: Child,
+    port: u16,
+    worker: String,
+    admin: String,
+}
+
+impl Serving {
+    fn start(dir: &Path) -> Serving {
+        let child = Command::new(BIN)
+            .args(["serve", "--config", "server.toml"])
+            .current_dir(dir)
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let port = std::fs::read_to_string(dir.join("port")).unwrap().parse().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while TcpStream::connect(("127.0.0.1", port)).is_err() {
+            assert!(Instant::now() < deadline, "the server did not start listening");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let read = |f: &str| std::fs::read_to_string(dir.join(f)).unwrap().trim().to_string();
+        Serving { child, port, worker: read("worker.token"), admin: read("admin.token") }
+    }
+
+    fn engine(&self, op: &str, body: &Value) -> (u16, Value) {
+        http(self.port, "POST", &format!("/v1/engine/{op}"), &self.worker, Some(body)).unwrap()
+    }
+
+    fn admin(&self, op: &str) -> Value {
+        let (status, body) = http(self.port, "GET", &format!("/v1/admin/{op}"), &self.admin, None).unwrap();
+        assert_eq!(status, 200, "{body}");
+        body
+    }
+
+    /// SIGTERM, then the exit status and what the server logged.
+    fn terminate(mut self) -> (std::process::ExitStatus, String) {
+        let pid = self.child.id().to_string();
+        assert!(Command::new("kill").args(["-TERM", &pid]).status().unwrap().success());
+        let deadline = Instant::now() + Duration::from_secs(20);
+        let status = loop {
+            if let Some(status) = self.child.try_wait().unwrap() {
+                break status;
+            }
+            assert!(Instant::now() < deadline, "the server did not stop on SIGTERM");
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        let mut log = String::new();
+        self.child.stderr.take().unwrap().read_to_string(&mut log).unwrap();
+        (status, log)
+    }
+}
+
+/// A working directory with `m0.json` and `server.toml` (relative paths, a free port, no token
+/// files: `serve` creates them).
+fn workdir() -> tempfile::TempDir {
+    let dir = tempfile::tempdir().unwrap();
+    let port = free_port();
+    std::fs::write(dir.path().join("port"), port.to_string()).unwrap();
+    std::fs::write(dir.path().join("m0.json"), ring(4, 1).to_string()).unwrap();
+    let config = format!(
+        "[store]\npath = \"state.db\"\n\n[server]\nlisten = \"127.0.0.1:{port}\"\n\n\
+         [checkpoint]\ninterval_records = 50\n\n[log]\nlevel = \"info\"\nformat = \"text\"\n"
+    );
+    std::fs::write(dir.path().join("server.toml"), config).unwrap();
+    dir
+}
+
+fn ok(output: &Output) -> String {
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    String::from_utf8_lossy(&output.stdout).into_owned()
+}
+
+#[test]
+fn init_serve_backup_under_load_verify_and_restart() {
+    let dir = workdir();
+    let d = dir.path();
+    assert!(
+        ok(&run(d, &["init", "--initial", "m0.json", "--config", "server.toml"])).contains("initialized")
+    );
+    // A second init does not overwrite the store.
+    let again = run(d, &["init", "--initial", "m0.json", "--config", "server.toml"]);
+    assert!(!again.status.success());
+
+    let server = Arc::new(Serving::start(d));
+    #[cfg(unix)]
+    for token in ["worker.token", "admin.token"] {
+        use std::os::unix::fs::PermissionsExt as _;
+        let mode = std::fs::metadata(d.join(token)).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600, "{token}");
+    }
+
+    // Load: Workers acquire, commit and release over HTTP while the backups run.
+    let stop = Arc::new(AtomicBool::new(false));
+    let commits = Arc::new(AtomicU64::new(0));
+    let load: Vec<_> = (0..3)
+        .map(|w| {
+            let (server, stop, commits) = (Arc::clone(&server), Arc::clone(&stop), Arc::clone(&commits));
+            std::thread::spawn(move || {
+                let worker = format!("w{w}");
+                let mut i = 0u64;
+                while !stop.load(Ordering::Relaxed) {
+                    i += 1;
+                    let executor = format!("gen:{}", (w + i) % 4);
+                    let (status, a) = server.engine(
+                        "acquire",
+                        &json!({"worker": worker, "executor": executor, "lease_ms": 60_000}),
+                    );
+                    if status != 200 {
+                        continue;
+                    }
+                    let body = json!({"executor": executor, "worker": worker, "right": a["right"], "n": 0,
+                        "steps": [{"op": "comp", "data": payload(&[&format!("{worker}-{i}")])}]});
+                    let (status, c) = server.engine("commit", &body);
+                    assert_eq!(status, 200, "{c}");
+                    commits.fetch_add(1, Ordering::Relaxed);
+                    let (status, _) = server.engine(
+                        "release",
+                        &json!({"executor": executor, "worker": worker, "right": a["right"]}),
+                    );
+                    assert_eq!(status, 204);
+                }
+            })
+        })
+        .collect();
+    let mut backups = vec![];
+    for k in 0..3 {
+        std::thread::sleep(Duration::from_millis(300));
+        let name = format!("backup-{k}.db");
+        let before = commits.load(Ordering::Relaxed);
+        let out = ok(&run(d, &["backup", &name, "--config", "server.toml"]));
+        assert!(out.contains("verified"), "{out}");
+        backups.push((name, before));
+    }
+    stop.store(true, Ordering::Relaxed);
+    for t in load {
+        t.join().unwrap();
+    }
+    let total = commits.load(Ordering::Relaxed);
+    assert!(total > 30, "the load made progress: {total}");
+    let journal_length = server.admin("snapshot")["journal"].as_array().unwrap().len() as u64;
+    assert_eq!(journal_length, total);
+
+    // SIGTERM: a clean stop.
+    let server = Arc::into_inner(server).unwrap();
+    let (status, log) = server.terminate();
+    assert!(status.success(), "{status}: {log}");
+    assert!(log.contains("shutting down"), "{log}");
+
+    // Every backup opens, verifies, and holds a prefix of the history no shorter than the
+    // commits acknowledged before it started.
+    for (name, acknowledged) in &backups {
+        assert!(ok(&run(d, &["verify", "--state", name, "--config", "server.toml"])).contains("verified"));
+        let copy = d.join(format!("{name}.dir"));
+        std::fs::create_dir(&copy).unwrap();
+        std::fs::copy(d.join(name), copy.join("state.db")).unwrap();
+        let config = common::config_in(&copy);
+        let engine = entelia_server::serve::open_engine(&config, Default::default()).unwrap();
+        let (_, length) = engine.position().unwrap();
+        assert!(*acknowledged <= length && length <= total, "{name}: {acknowledged} ≤ {length} ≤ {total}");
+    }
+    assert!(ok(&run(d, &["verify", "--config", "server.toml"])).contains("verified"));
+
+    // A restart serves the same state.
+    let server = Serving::start(d);
+    let snapshot = server.admin("snapshot");
+    assert_eq!(snapshot["journal"].as_array().unwrap().len() as u64, total);
+    assert!(server.terminate().0.success());
+}
+
+#[test]
+fn usage_and_configuration_errors() {
+    let dir = workdir();
+    let d = dir.path();
+    for args in [&[][..], &["serve", "--bogus"], &["serve", "--config"]] {
+        let out = run(d, args);
+        assert_eq!(out.status.code(), Some(2), "{args:?}");
+        assert!(String::from_utf8_lossy(&out.stderr).contains("usage:"), "{args:?}");
+    }
+    let out = run(d, &["frobnicate"]);
+    assert_eq!(out.status.code(), Some(1));
+    // An unknown key, an unsupported backend: refused with the key named.
+    for (text, named) in
+        [("[server]\nport = 1\n", "port"), ("[store]\nbackend = \"postgres\"\n", "store.backend")]
+    {
+        std::fs::write(d.join("bad.toml"), text).unwrap();
+        let out = run(d, &["serve", "--config", "bad.toml"]);
+        assert_eq!(out.status.code(), Some(1));
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains(named),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+    // init without --initial; an invalid M0 leaves no store behind; serve without a store.
+    assert_eq!(run(d, &["init"]).status.code(), Some(1));
+    std::fs::write(d.join("bad.json"), json!({"executors": [], "channels": [{"id": 0, "plus": {"owner": 5, "payload": []}, "minus": {"owner": 5, "payload": []}}]}).to_string()).unwrap();
+    let out = run(d, &["init", "--initial", "bad.json", "--state", "x.db"]);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(!d.join("x.db").exists());
+    let out = run(d, &["serve", "--config", "server.toml"]);
+    assert_eq!(out.status.code(), Some(1), "{}", String::from_utf8_lossy(&out.stderr));
+}

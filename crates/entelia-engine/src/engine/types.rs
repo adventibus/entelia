@@ -162,6 +162,28 @@ pub struct LogicalSnapshot {
     pub executable: Vec<Cre>,
 }
 
+/// The current state without the journal, each right with its lease (`Engine::inspect`): the
+/// admin listings. Physical lease data is included; it is not part of the logical snapshot.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Inspection {
+    pub generation: u64,
+    pub journal_length: u64,
+    pub executors: Vec<(Cre, Payload)>,
+    pub channels: Vec<SnapshotChannel>,
+    /// Each right with its lease end, if leased.
+    pub rights: Vec<(SnapshotRight, Option<u64>)>,
+    pub executable: Vec<Cre>,
+}
+
+/// Records with the journal's position, read together (`Engine::journal_page`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct JournalPage {
+    pub generation: u64,
+    pub journal_length: u64,
+    /// `(index, record)`, from the requested index on.
+    pub records: Vec<(u64, Record)>,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SnapshotChannel {
     pub name: ChannelName,
@@ -226,7 +248,9 @@ impl EngineError {
             EngineError::StoreUnavailable(_) => "store_unavailable",
             EngineError::OutcomeUnknown(_) => "outcome_unknown",
             EngineError::InvalidInitialConfig(_) => "invalid_initial_config",
-            // No API code: the server answers 500 and stops (engine.md §17, store.md §3).
+            // No API code of its own: the transition may have applied (a commit whose checkpoint
+            // failed, engine.md §9), so the server answers `503 outcome_unknown` and stops (api.md
+            // §2.1, store.md §3).
             EngineError::Corrupt(_) | EngineError::VerifyFailed(_) => "internal",
         }
     }

@@ -1,0 +1,792 @@
+//! The HTTP adapter (`api.md`, `api/openapi.yaml`): each request is one Engine call or a read of
+//! physical metadata (`architecture.md` §2.3), run on the blocking pool. This module adds no
+//! semantics: it parses, authenticates, applies the configured limits, and maps results and
+//! errors to the API's forms.
+
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
+
+use axum::extract::{FromRequest, FromRequestParts, Path, Query, Request, State};
+use axum::http::request::Parts;
+use axum::http::{HeaderMap, StatusCode, header};
+use axum::middleware::{Next, from_fn_with_state};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post, put};
+use axum::{Json, Router};
+use entelia_engine::clock::SystemClock;
+use entelia_engine::engine::{
+    AcquireRequest, Activation, CommitRequest, Engine, EngineError, HeartbeatRequest, InputStatus, Outcome,
+    OutputRequest, ReleaseRequest,
+};
+use entelia_engine::scheduler::Fair;
+use entelia_engine::{Cre, Identity};
+use entelia_store_sqlite::SqliteStore;
+use serde::Deserialize;
+use serde::de::DeserializeOwned;
+use serde_json::{Value, json};
+use tokio::sync::Notify;
+
+use crate::config::Config;
+use crate::waiters::Waiters;
+use crate::wire;
+
+pub type ServerEngine = Engine<SqliteStore, SystemClock, Waiters, Fair>;
+
+/// What every handler shares.
+pub struct App {
+    pub engine: Arc<ServerEngine>,
+    pub config: Config,
+    pub waiters: Waiters,
+    pub worker_token: String,
+    pub admin_token: String,
+    pub external_token_dir: PathBuf,
+    /// Set when the Engine reported `Corrupt` (store.md §3): every later request is refused, and
+    /// `stopping` tells the server to shut down.
+    pub stopped: AtomicBool,
+    pub stopping: Notify,
+    /// Set at a shutdown signal: waiting acquires answer `204` at once, so the shutdown does not
+    /// wait for them.
+    pub draining: AtomicBool,
+}
+
+impl App {
+    /// Runs one Engine call on the blocking pool. `Corrupt` stops the server.
+    pub async fn call<T: Send + 'static>(
+        self: &Arc<Self>,
+        f: impl FnOnce(&ServerEngine) -> std::result::Result<T, EngineError> + Send + 'static,
+    ) -> std::result::Result<T, ApiError> {
+        if self.stopped.load(Ordering::SeqCst) {
+            return Err(ApiError::new(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "store_unavailable",
+                "the server is stopping",
+            ));
+        }
+        let engine = Arc::clone(&self.engine);
+        let result = tokio::task::spawn_blocking(move || f(&engine))
+            .await
+            .map_err(|e| ApiError::new(StatusCode::SERVICE_UNAVAILABLE, "outcome_unknown", e.to_string()))?;
+        result.map_err(|e| {
+            if let EngineError::Corrupt(message) | EngineError::VerifyFailed(message) = &e {
+                tracing::error!(%message, "the store is corrupt or the Engine failed a check; stopping");
+                self.stop();
+            }
+            ApiError::from(e)
+        })
+    }
+
+    pub fn stop(&self) {
+        self.stopped.store(true, Ordering::SeqCst);
+        // One waiter (`serve`); a permit is kept if it is not waiting yet.
+        self.stopping.notify_one();
+        self.waiters.offers().notify_waiters();
+    }
+
+    /// Ends every waiting acquire (`204`); new acquires do not wait.
+    pub fn drain(&self) {
+        self.draining.store(true, Ordering::SeqCst);
+        self.waiters.offers().notify_waiters();
+    }
+}
+
+// ---- errors ------------------------------------------------------------------------------------
+
+/// An error response: status and `{"error", "message", ...details}` (`api.md` §2.1).
+#[derive(Debug)]
+pub struct ApiError {
+    pub status: StatusCode,
+    pub code: &'static str,
+    pub message: String,
+    pub details: Option<Value>,
+}
+
+impl ApiError {
+    pub fn new(status: StatusCode, code: &'static str, message: impl Into<String>) -> Self {
+        Self { status, code, message: message.into(), details: None }
+    }
+
+    pub fn malformed(message: impl Into<String>) -> Self {
+        Self::new(StatusCode::BAD_REQUEST, "malformed", message)
+    }
+
+    fn unauthorized() -> Self {
+        Self::new(StatusCode::UNAUTHORIZED, "unauthorized", "missing or wrong bearer token")
+    }
+}
+
+impl From<EngineError> for ApiError {
+    fn from(e: EngineError) -> Self {
+        use StatusCode as S;
+        let message = format!("{e:?}");
+        let status = match &e {
+            EngineError::NotLive | EngineError::UnknownAlias | EngineError::UnknownInput => S::NOT_FOUND,
+            EngineError::RightHeld
+            | EngineError::NotExecutable
+            | EngineError::StaleRight
+            | EngineError::AliasInUse => S::CONFLICT,
+            EngineError::IllegalStep(_) | EngineError::BadPrefix => S::UNPROCESSABLE_ENTITY,
+            EngineError::RealizationFailed { .. } => S::INTERNAL_SERVER_ERROR,
+            EngineError::RightsExhausted
+            | EngineError::StoreUnavailable(_)
+            | EngineError::OutcomeUnknown(_) => S::SERVICE_UNAVAILABLE,
+            EngineError::InvalidInitialConfig(_) => S::BAD_REQUEST,
+            // The Engine stops (store.md §3): whether the request took effect is unknown to the
+            // caller (a commit may be applied with its checkpoint failed, engine.md §9).
+            EngineError::Corrupt(_) | EngineError::VerifyFailed(_) => {
+                // The details are in the server's log, not for clients.
+                let message = "the server stopped on an internal failure; the outcome is unknown";
+                return ApiError::new(S::SERVICE_UNAVAILABLE, "outcome_unknown", message);
+            }
+        };
+        let mut error = ApiError::new(status, e.code(), message);
+        if let EngineError::IllegalStep(illegal) = &e {
+            error.details = Some(json!({"index": illegal.index, "premise": illegal.premise.code()}));
+        }
+        error
+    }
+}
+
+impl IntoResponse for ApiError {
+    fn into_response(self) -> Response {
+        let mut body = json!({"error": self.code, "message": self.message});
+        if let Some(Value::Object(details)) = self.details {
+            body.as_object_mut().unwrap().extend(details);
+        }
+        (self.status, Json(body)).into_response()
+    }
+}
+
+type Result<T> = std::result::Result<T, ApiError>;
+
+// ---- extractors: every rejection is an API error -------------------------------------------------
+
+/// A JSON body within `server.max_request_bytes` (`413 too_large`), with no unknown field
+/// (`400 malformed`).
+pub struct Body<T>(pub T);
+
+impl<T: DeserializeOwned> FromRequest<Arc<App>> for Body<T> {
+    type Rejection = ApiError;
+
+    async fn from_request(req: Request, app: &Arc<App>) -> Result<Self> {
+        let limit = usize::try_from(app.config.server.max_request_bytes).unwrap_or(usize::MAX);
+        let bytes = axum::body::to_bytes(req.into_body(), limit).await.map_err(|e| {
+            let mut source: Option<&(dyn std::error::Error + 'static)> = Some(&e);
+            while let Some(error) = source {
+                if error.is::<http_body_util::LengthLimitError>() {
+                    let message = format!("the body exceeds {limit} bytes");
+                    return ApiError::new(StatusCode::PAYLOAD_TOO_LARGE, "too_large", message);
+                }
+                source = error.source();
+            }
+            ApiError::malformed(format!("the body could not be read: {e}"))
+        })?;
+        serde_json::from_slice(&bytes).map(Body).map_err(|e| ApiError::malformed(e.to_string()))
+    }
+}
+
+/// Query parameters; a malformed query is `400 malformed`.
+pub struct Q<T>(pub T);
+
+impl<T: DeserializeOwned + Send, S: Send + Sync> FromRequestParts<S> for Q<T> {
+    type Rejection = ApiError;
+
+    async fn from_request_parts(parts: &mut Parts, state: &S) -> Result<Self> {
+        Query::<T>::from_request_parts(parts, state)
+            .await
+            .map(|Query(t)| Q(t))
+            .map_err(|e| ApiError::malformed(e.body_text()))
+    }
+}
+
+/// Path parameters; a malformed one is `400 malformed`.
+pub struct P<T>(pub T);
+
+impl<T: DeserializeOwned + Send, S: Send + Sync> FromRequestParts<S> for P<T> {
+    type Rejection = ApiError;
+
+    async fn from_request_parts(parts: &mut Parts, state: &S) -> Result<Self> {
+        Path::<T>::from_request_parts(parts, state)
+            .await
+            .map(|Path(t)| P(t))
+            .map_err(|e| ApiError::malformed(e.body_text()))
+    }
+}
+
+// ---- authentication (architecture.md §3.11) ------------------------------------------------------
+
+fn bearer(headers: &HeaderMap) -> Option<&str> {
+    // The scheme is case-insensitive (RFC 7235 §2.1).
+    let value = headers.get(header::AUTHORIZATION)?.to_str().ok()?;
+    let (scheme, token) = value.split_once(' ')?;
+    scheme.eq_ignore_ascii_case("bearer").then_some(token.trim_start())
+}
+
+/// Compares without an early exit on the first differing byte.
+fn same_token(given: &str, expected: &str) -> bool {
+    given.len() == expected.len()
+        && given.bytes().zip(expected.bytes()).fold(0, |acc, (a, b)| acc | (a ^ b)) == 0
+}
+
+fn require(headers: &HeaderMap, expected: &str) -> Result<()> {
+    match bearer(headers) {
+        Some(given) if !expected.is_empty() && same_token(given, expected) => Ok(()),
+        _ => Err(ApiError::unauthorized()),
+    }
+}
+
+/// The worker plane's token, checked before the request is read any further.
+async fn worker_auth(State(app): State<Arc<App>>, request: Request, next: Next) -> Response {
+    match require(request.headers(), &app.worker_token) {
+        Ok(()) => next.run(request).await,
+        Err(e) => e.into_response(),
+    }
+}
+
+/// The admin plane's token, checked before the request is read any further.
+async fn admin_auth(State(app): State<Arc<App>>, request: Request, next: Next) -> Response {
+    match require(request.headers(), &app.admin_token) {
+        Ok(()) => next.run(request).await,
+        Err(e) => e.into_response(),
+    }
+}
+
+/// An alias's token is the content of `<external_token_dir>/<alias>`, read at each request so that
+/// aliases are granted and withdrawn while serving; a missing or empty file grants nothing. The
+/// alias is checked against the API's pattern first, so it never names another path.
+async fn alias_auth(
+    State(app): State<Arc<App>>,
+    P(params): P<std::collections::HashMap<String, String>>,
+    request: Request,
+    next: Next,
+) -> Response {
+    let given = bearer(request.headers()).map(str::to_string);
+    let check = async {
+        let alias = params.get("alias").ok_or_else(|| ApiError::malformed("no alias"))?;
+        check_alias(alias)?;
+        let expected = tokio::fs::read_to_string(app.external_token_dir.join(alias))
+            .await
+            .map_err(|_| ApiError::unauthorized())?;
+        let expected = expected.trim();
+        match given {
+            Some(given) if !expected.is_empty() && same_token(&given, expected) => Ok(()),
+            _ => Err(ApiError::unauthorized()),
+        }
+    };
+    match check.await {
+        Ok(()) => next.run(request).await,
+        Err(e) => e.into_response(),
+    }
+}
+
+/// `^[a-z0-9][a-z0-9._-]{0,63}$` (`api/openapi.yaml`).
+fn check_alias(alias: &str) -> Result<()> {
+    let ok = !alias.is_empty()
+        && alias.len() <= 64
+        && alias.bytes().enumerate().all(|(i, b)| {
+            b.is_ascii_lowercase() || b.is_ascii_digit() || (i > 0 && matches!(b, b'.' | b'_' | b'-'))
+        });
+    if ok {
+        Ok(())
+    } else {
+        Err(ApiError::malformed(format!("alias {alias:?} does not match ^[a-z0-9][a-z0-9._-]{{0,63}}$")))
+    }
+}
+
+// ---- common parsing ------------------------------------------------------------------------------
+
+fn executor(text: &str) -> Result<Cre> {
+    wire::parse_identity(text).map_err(ApiError::malformed)
+}
+
+fn worker(text: &str) -> Result<String> {
+    let chars = text.chars().count();
+    if (1..=128).contains(&chars) {
+        Ok(text.to_string())
+    } else {
+        Err(ApiError::malformed("worker: 1 to 128 characters"))
+    }
+}
+
+fn lease(app: &App, lease_ms: u64) -> Result<u64> {
+    let (min, max) = (app.config.lease.min_ms, app.config.lease.max_ms);
+    if (min..=max).contains(&lease_ms) {
+        Ok(lease_ms)
+    } else {
+        Err(ApiError::malformed(format!("lease_ms: between {min} and {max}")))
+    }
+}
+
+fn activation(a: &Activation) -> Value {
+    let mut value = json!({
+        "executor": wire::identity(&a.executor),
+        "right": a.x,
+        "n": a.n,
+        "view": wire::view(&a.view),
+        "observed_at": a.observed_at,
+    });
+    if let Some(expires) = a.lease_expires {
+        value["lease_expires_ms"] = json!(expires);
+    }
+    value
+}
+
+fn right_ref(cre: &Identity, x: u64) -> Value {
+    json!({"executor": wire::identity(cre), "right": x})
+}
+
+// ---- router --------------------------------------------------------------------------------------
+
+pub fn router(app: Arc<App>) -> Router {
+    let engine = Router::new()
+        .route("/v1/engine/acquire", post(acquire))
+        .route("/v1/engine/commit", post(commit))
+        .route("/v1/engine/release", post(release))
+        .route("/v1/engine/heartbeat", post(heartbeat))
+        .route("/v1/engine/rights", get(worker_rights))
+        .route("/v1/engine/commits/{right}/{n}", get(commit_outcome))
+        .route("/v1/engine/inputs", get(pending_inputs))
+        .route("/v1/engine/outputs", post(post_output))
+        .route_layer(from_fn_with_state(Arc::clone(&app), worker_auth));
+    let external = Router::new()
+        .route("/v1/external/{alias}/inputs", post(submit_input))
+        .route("/v1/external/{alias}/inputs/{id}", get(input_status))
+        .route("/v1/external/{alias}/outputs", get(read_outputs))
+        .route_layer(from_fn_with_state(Arc::clone(&app), alias_auth));
+    let admin = Router::new()
+        .route("/v1/admin/revoke", post(revoke))
+        .route("/v1/admin/restore", post(restore))
+        .route("/v1/admin/exposure/{alias}", put(set_exposure).delete(delete_exposure))
+        .route("/v1/admin/executable", get(list_executable))
+        .route("/v1/admin/journal", get(read_journal))
+        .route("/v1/admin/executors", get(list_executors))
+        .route("/v1/admin/channels", get(list_channels))
+        .route("/v1/admin/rights", get(list_rights))
+        .route("/v1/admin/snapshot", get(snapshot))
+        .route_layer(from_fn_with_state(Arc::clone(&app), admin_auth));
+    Router::new()
+        .merge(engine)
+        .merge(external)
+        .merge(admin)
+        .fallback(|| async { ApiError::new(StatusCode::NOT_FOUND, "malformed", "no such operation") })
+        .with_state(app)
+}
+
+// ---- Engine API (api.md §3) ----------------------------------------------------------------------
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AcquireBody {
+    worker: String,
+    executor: Option<String>,
+    lease_ms: Option<u64>,
+    wait_ms: Option<u64>,
+}
+
+/// §3.1. Without `executor`, a long-poll: the offer is retried when a notice arrives and at least
+/// every `acquire.recheck_ms`, until `wait_ms` has passed (engine.md §15).
+async fn acquire(State(app): State<Arc<App>>, Body(b): Body<AcquireBody>) -> Result<Response> {
+    let lease_ms = match b.lease_ms {
+        Some(ms) => Some(lease(&app, ms)?),
+        None if app.config.lease.allow_unleased => None,
+        None => return Err(ApiError::malformed("lease_ms is required (unleased rights are not allowed)")),
+    };
+    let wait_ms = b.wait_ms.unwrap_or(0);
+    if wait_ms > app.config.acquire.max_wait_ms {
+        return Err(ApiError::malformed(format!("wait_ms: at most {}", app.config.acquire.max_wait_ms)));
+    }
+    let request = AcquireRequest {
+        worker: worker(&b.worker)?,
+        executor: b.executor.as_deref().map(executor).transpose()?,
+        lease_ms,
+    };
+    let named = request.executor.is_some();
+    let deadline = Instant::now() + Duration::from_millis(wait_ms);
+    let recheck = Duration::from_millis(app.config.acquire.recheck_ms);
+    loop {
+        // Registered before the attempt, so a notice sent during it is not missed. A named acquire
+        // does not wait, so it does not register (it would take a wake-up meant for a waiter).
+        let notified = app.waiters.offers().notified();
+        tokio::pin!(notified);
+        if !named {
+            notified.as_mut().enable();
+        }
+        let r = request.clone();
+        if let Some(a) = app.call(move |e| e.acquire(&r)).await? {
+            if !named {
+                // The wake-up this waiter may have taken could stand for more than one offer.
+                app.waiters.offers().notify_one();
+            }
+            return Ok(Json(activation(&a)).into_response());
+        }
+        let now = Instant::now();
+        if named || now >= deadline || app.draining.load(Ordering::SeqCst) {
+            return Ok(StatusCode::NO_CONTENT.into_response());
+        }
+        let _ = tokio::time::timeout((deadline - now).min(recheck), notified).await;
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CommitBody {
+    executor: String,
+    worker: String,
+    right: u64,
+    n: u64,
+    steps: Vec<wire::WireStep>,
+    #[serde(default)]
+    inputs: Vec<u64>,
+}
+
+/// §3.2.
+async fn commit(State(app): State<Arc<App>>, Body(b): Body<CommitBody>) -> Result<Json<Value>> {
+    let request = CommitRequest {
+        executor: executor(&b.executor)?,
+        worker: worker(&b.worker)?,
+        x: b.right,
+        n: b.n,
+        steps: b
+            .steps
+            .iter()
+            .map(wire::parse_step)
+            .collect::<std::result::Result<_, _>>()
+            .map_err(ApiError::malformed)?,
+        inputs: b.inputs,
+    };
+    let result = app.call(move |e| e.commit(&request)).await?;
+    let mut body = json!({
+        "record": result.record,
+        "generation": result.generation,
+        "inputs_ignored": result.inputs_ignored,
+    });
+    match &result.next {
+        Some((n, view)) => {
+            body["n"] = json!(n);
+            body["view"] = wire::view(view);
+        }
+        None => body["ended"] = json!(true),
+    }
+    Ok(Json(body))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ReleaseBody {
+    executor: String,
+    worker: String,
+    right: u64,
+    retry_after_ms: Option<u64>,
+}
+
+/// §3.3.
+async fn release(State(app): State<Arc<App>>, Body(b): Body<ReleaseBody>) -> Result<StatusCode> {
+    if b.retry_after_ms.is_some_and(|ms| ms > 86_400_000) {
+        return Err(ApiError::malformed("retry_after_ms: at most 86400000"));
+    }
+    let request = ReleaseRequest {
+        executor: executor(&b.executor)?,
+        worker: worker(&b.worker)?,
+        x: b.right,
+        retry_after_ms: b.retry_after_ms,
+    };
+    app.call(move |e| e.release(&request)).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RightRefBody {
+    executor: String,
+    right: u64,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct HeartbeatBody {
+    worker: String,
+    lease_ms: u64,
+    rights: Vec<RightRefBody>,
+}
+
+/// §3.4.
+async fn heartbeat(State(app): State<Arc<App>>, Body(b): Body<HeartbeatBody>) -> Result<Json<Value>> {
+    let request = HeartbeatRequest {
+        worker: worker(&b.worker)?,
+        lease_ms: lease(&app, b.lease_ms)?,
+        rights: b.rights.iter().map(|r| Ok((executor(&r.executor)?, r.right))).collect::<Result<_>>()?,
+    };
+    let result = app.call(move |e| e.heartbeat(&request)).await?;
+    Ok(Json(json!({"ended": result.ended.iter().map(|(c, x)| right_ref(c, *x)).collect::<Vec<_>>()})))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct WorkerQuery {
+    worker: String,
+}
+
+/// §3.4a.
+async fn worker_rights(State(app): State<Arc<App>>, Q(q): Q<WorkerQuery>) -> Result<Json<Value>> {
+    let w = worker(&q.worker)?;
+    let rights = app.call(move |e| e.rights_of(&w)).await?;
+    let rights: Vec<Value> = rights
+        .iter()
+        .map(|r| {
+            let mut v = json!({"executor": wire::identity(&r.executor), "right": r.x, "n": r.n});
+            if let Some(expires) = r.lease_expires {
+                v["lease_expires_ms"] = json!(expires);
+            }
+            v
+        })
+        .collect();
+    Ok(Json(json!({"rights": rights})))
+}
+
+/// §3.5.
+async fn commit_outcome(State(app): State<Arc<App>>, P((x, n)): P<(u64, u64)>) -> Result<Json<Value>> {
+    let outcome = app.call(move |e| e.outcome(x, n)).await?;
+    Ok(Json(match outcome {
+        Outcome::Applied { record, generation } => {
+            json!({"status": "applied", "record": record, "generation": generation})
+        }
+        Outcome::RolledBack { record, generation } => {
+            json!({"status": "rolled_back", "record": record, "generation": generation})
+        }
+        Outcome::NotApplied { possible } => json!({"status": "not_applied", "possible": possible}),
+    }))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct HeldQuery {
+    executor: String,
+    worker: String,
+    right: u64,
+}
+
+/// §3.6.
+async fn pending_inputs(State(app): State<Arc<App>>, Q(q): Q<HeldQuery>) -> Result<Json<Value>> {
+    let (cre, w, x) = (executor(&q.executor)?, worker(&q.worker)?, q.right);
+    let inputs = app.call(move |e| e.pending_inputs(&cre, &w, x)).await?;
+    let inputs: Vec<Value> = inputs
+        .iter()
+        .map(|i| json!({"id": i.id, "input": wire::bytes(&i.body), "submitted_ms": i.submitted}))
+        .collect();
+    Ok(Json(json!({"inputs": inputs})))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct OutputBody {
+    executor: String,
+    worker: String,
+    right: u64,
+    key: String,
+    output: String,
+}
+
+/// §3.7.
+async fn post_output(State(app): State<Arc<App>>, Body(b): Body<OutputBody>) -> Result<Json<Value>> {
+    if !(1..=256).contains(&b.key.chars().count()) {
+        return Err(ApiError::malformed("key: 1 to 256 characters"));
+    }
+    let request = OutputRequest {
+        executor: executor(&b.executor)?,
+        worker: worker(&b.worker)?,
+        x: b.right,
+        key: b.key,
+        body: wire::parse_bytes(&b.output).map_err(ApiError::malformed)?,
+    };
+    let stored = app.call(move |e| e.post_output(&request)).await?;
+    Ok(Json(json!({"stored": stored})))
+}
+
+// ---- External API (api.md §4) --------------------------------------------------------------------
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct InputBody {
+    input: String,
+}
+
+async fn submit_input(
+    State(app): State<Arc<App>>,
+    P(alias): P<String>,
+    Body(b): Body<InputBody>,
+) -> Result<Response> {
+    let input = wire::parse_bytes(&b.input).map_err(ApiError::malformed)?;
+    let id = app.call(move |e| e.submit_input(&alias, &input)).await?;
+    Ok((StatusCode::ACCEPTED, Json(json!({"id": id}))).into_response())
+}
+
+async fn input_status(State(app): State<Arc<App>>, P((alias, id)): P<(String, u64)>) -> Result<Json<Value>> {
+    let status = app.call(move |e| e.input_status(&alias, id)).await?;
+    Ok(Json(match status {
+        InputStatus::Pending => json!({"status": "pending"}),
+        InputStatus::Committed { record, generation } => {
+            json!({"status": "committed", "record": record, "generation": generation})
+        }
+        InputStatus::RolledBack { record, generation } => {
+            json!({"status": "rolled_back", "record": record, "generation": generation})
+        }
+    }))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct OutputsQuery {
+    #[serde(default)]
+    after: u64,
+    limit: Option<u32>,
+}
+
+async fn read_outputs(
+    State(app): State<Arc<App>>,
+    P(alias): P<String>,
+    Q(q): Q<OutputsQuery>,
+) -> Result<Json<Value>> {
+    let limit = q.limit.unwrap_or(100);
+    if !(1..=1000).contains(&limit) {
+        return Err(ApiError::malformed("limit: 1 to 1000"));
+    }
+    let outputs = app.call(move |e| e.outputs(&alias, q.after, limit)).await?;
+    let outputs: Vec<Value> = outputs
+        .iter()
+        .map(|o| json!({"seq": o.seq, "key": o.key, "output": wire::bytes(&o.body), "posted_ms": o.posted}))
+        .collect();
+    Ok(Json(json!({"outputs": outputs})))
+}
+
+// ---- admin (api.md §5) ---------------------------------------------------------------------------
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ExecutorBody {
+    executor: String,
+}
+
+async fn revoke(State(app): State<Arc<App>>, Body(b): Body<ExecutorBody>) -> Result<StatusCode> {
+    let cre = executor(&b.executor)?;
+    app.call(move |e| e.revoke(&cre)).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RestoreBody {
+    prefix: u64,
+}
+
+async fn restore(State(app): State<Arc<App>>, Body(b): Body<RestoreBody>) -> Result<Json<Value>> {
+    let r = app.call(move |e| e.restore(b.prefix)).await?;
+    tracing::info!(prefix = b.prefix, generation = r.generation, "restored");
+    Ok(Json(json!({"generation": r.generation, "journal_length": r.journal_length})))
+}
+
+async fn set_exposure(
+    State(app): State<Arc<App>>,
+    P(alias): P<String>,
+    Body(b): Body<ExecutorBody>,
+) -> Result<StatusCode> {
+    check_alias(&alias)?;
+    let cre = executor(&b.executor)?;
+    app.call(move |e| e.set_exposure(&alias, Some(&cre))).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn delete_exposure(State(app): State<Arc<App>>, P(alias): P<String>) -> Result<StatusCode> {
+    check_alias(&alias)?;
+    app.call(move |e| e.set_exposure(&alias, None)).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn list_executable(State(app): State<Arc<App>>) -> Result<Json<Value>> {
+    let s = app.call(|e| e.inspect()).await?;
+    let held: std::collections::BTreeSet<Cre> = s.rights.iter().map(|(r, _)| r.executor).collect();
+    let listed: Vec<Value> = s
+        .executable
+        .iter()
+        .map(|c| json!({"executor": wire::identity(c), "right_held": held.contains(c)}))
+        .collect();
+    Ok(Json(json!({"executable": listed})))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct JournalQuery {
+    from: Option<u64>,
+    limit: Option<u32>,
+}
+
+async fn read_journal(State(app): State<Arc<App>>, Q(q): Q<JournalQuery>) -> Result<Json<Value>> {
+    let from = q.from.unwrap_or(1);
+    let limit = q.limit.unwrap_or(100);
+    if from == 0 || !(1..=1000).contains(&limit) {
+        return Err(ApiError::malformed("from: at least 1; limit: 1 to 1000"));
+    }
+    let page = app.call(move |e| e.journal_page(from, limit)).await?;
+    let records: Vec<Value> = page.records.iter().map(|(i, r)| wire::record(*i, r)).collect();
+    Ok(Json(
+        json!({"generation": page.generation, "journal_length": page.journal_length, "records": records}),
+    ))
+}
+
+async fn list_executors(State(app): State<Arc<App>>) -> Result<Json<Value>> {
+    let s = app.call(|e| e.inspect()).await?;
+    let executable: std::collections::BTreeSet<&Cre> = s.executable.iter().collect();
+    let executors: Vec<Value> = s
+        .executors
+        .iter()
+        .map(|(c, d)| {
+            json!({"executor": wire::identity(c), "data": wire::payload(d), "executable": executable.contains(c)})
+        })
+        .collect();
+    Ok(Json(json!({"executors": executors})))
+}
+
+async fn list_channels(State(app): State<Arc<App>>) -> Result<Json<Value>> {
+    let s = app.call(|e| e.inspect()).await?;
+    let end = |(owner, h): &(Identity, entelia_engine::Payload)| json!({"owner": wire::identity(owner), "h": wire::payload(h)});
+    let channels: Vec<Value> = s
+        .channels
+        .iter()
+        .map(|c| {
+            json!({"name": wire::channel(&c.name), "ref": wire::identity(&c.identity), "plus": end(&c.plus), "minus": end(&c.minus)})
+        })
+        .collect();
+    Ok(Json(json!({"channels": channels})))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RightsQuery {
+    worker: Option<String>,
+}
+
+async fn list_rights(State(app): State<Arc<App>>, Q(q): Q<RightsQuery>) -> Result<Json<Value>> {
+    let only = q.worker.as_deref().map(worker).transpose()?;
+    let s = app.call(|e| e.inspect()).await?;
+    let listed: Vec<Value> = s
+        .rights
+        .iter()
+        .filter(|(r, _)| only.as_ref().is_none_or(|w| *w == r.worker))
+        .map(|(r, lease)| {
+            let mut v = json!({
+                "executor": wire::identity(&r.executor), "worker": r.worker, "right": r.x, "n": r.n,
+                "view": wire::view(&r.view), "observed_at": r.observed_at,
+            });
+            if let Some(expires) = lease {
+                v["lease_expires_ms"] = json!(expires);
+            }
+            v
+        })
+        .collect();
+    Ok(Json(json!({"rights": listed})))
+}
+
+async fn snapshot(State(app): State<Arc<App>>) -> Result<Json<Value>> {
+    let s = app.call(|e| e.snapshot()).await?;
+    Ok(Json(wire::snapshot(&s)))
+}

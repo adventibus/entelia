@@ -440,8 +440,8 @@ path = "./state.db"
 [server]
 listen = "127.0.0.1:7400"
 max_request_bytes = 16777216
-worker_token_file = "./worker.token"
-admin_token_file = "./admin.token"
+worker_token_file = "./worker.token"   # created with a random token (mode 0600) if absent
+admin_token_file = "./admin.token"     # likewise
 external_token_dir = "./aliases"   # one token file per alias
 
 [lease]                            # a Worker gives lease_ms at acquire; absent = unleased
@@ -471,5 +471,6 @@ format = "json"
 Defaults make `entelia-server serve --state ./state.db` a complete system (`--state` sets
 `[store] path`). The checkpoint interval was set, and the scheduler values were kept, by the Phase 5
 measurements ([`measurements/phase-5.md`](measurements/phase-5.md)); the server's values (lease,
-acquire, request limits) are checked in Phase 6. Worker-side policies (capacity, lease length, retry and backoff) are SDK
+acquire, request limits) are the API's bounds (`api.md` §2.1): the file may narrow them, never
+widen them, and `serve` refuses a file outside them, an unknown key or an unsupported value. Worker-side policies (capacity, lease length, retry and backoff) are SDK
 parameters ([`spec/sdk.md`](spec/sdk.md) §6).

@@ -393,6 +393,37 @@ fn leases_expire_and_heartbeats_renew() {
     engine.verify().unwrap();
 }
 
+/// `inspect` is the snapshot without the journal, with each right's lease; `journal_page` is the
+/// snapshot's journal with its position.
+#[test]
+fn inspection_agrees_with_the_snapshot() {
+    let (clock, notifier) = (ManualClock::new(1_000), RecordingNotifier::default());
+    let engine = start(&bootstrap(), &clock, &notifier);
+    let leased = AcquireRequest { worker: "w".into(), executor: Some(g(0)), lease_ms: Some(500) };
+    let a = engine.acquire(&leased).unwrap().unwrap();
+    engine.commit(&commit(g(0), "w", a.x, 0, send(&a.view, e0(Sign::Plus), &["m"]))).unwrap();
+    engine
+        .acquire(&AcquireRequest { worker: "u".into(), executor: Some(g(1)), lease_ms: None })
+        .unwrap()
+        .unwrap();
+    let snapshot = engine.snapshot().unwrap();
+    let inspection = engine.inspect().unwrap();
+    assert_eq!(inspection.generation, snapshot.generation);
+    assert_eq!(inspection.journal_length, snapshot.journal.len() as u64);
+    assert_eq!(inspection.executors, snapshot.executors);
+    assert_eq!(inspection.channels, snapshot.channels);
+    assert_eq!(inspection.executable, snapshot.executable);
+    let rights: Vec<_> = inspection.rights.iter().map(|(r, _)| r.clone()).collect();
+    assert_eq!(rights, snapshot.rights);
+    let leases: Vec<_> = inspection.rights.iter().map(|(r, l)| (r.executor, *l)).collect();
+    assert_eq!(leases, vec![(g(0), Some(1_500)), (g(1), None)]);
+    let page = engine.journal_page(1, 10).unwrap();
+    assert_eq!((page.generation, page.journal_length), (snapshot.generation, 1));
+    let records: Vec<_> = page.records.into_iter().map(|(_, r)| r).collect();
+    assert_eq!(records, snapshot.journal);
+    assert!(engine.journal_page(2, 10).unwrap().records.is_empty());
+}
+
 // ---- restore, receipts (§3.6, §8) ------------------------------------------------------------
 
 #[test]

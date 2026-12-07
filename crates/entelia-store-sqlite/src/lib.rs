@@ -130,6 +130,28 @@ impl SqliteStore {
         })
     }
 
+    /// Copies the store at `source` into a new file `dest`, consistently, while a server may be
+    /// writing to it (`store-sqlite.md` §6, SQ-5): `VACUUM INTO` from a read transaction of its
+    /// own connection, which sees one committed state. `dest` must not exist. The copy is a store
+    /// of this format; open it with [`SqliteStore::open`] and check it with `verify`.
+    pub fn backup(source: &Path, dest: &Path) -> Result<(), OpenError> {
+        if dest.exists() {
+            return Err(OpenError(format!("{} exists", dest.display())));
+        }
+        let conn = schema::connect(source, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        schema::check_version(&conn)?;
+        let dest = dest.to_str().ok_or_else(|| OpenError(format!("{} is not UTF-8", dest.display())))?;
+        conn.execute("VACUUM INTO ?1", [dest])?;
+        // On disk, with its directory entry, before the copy is reported done.
+        let sync = |path: &Path| std::fs::File::open(path).and_then(|f| f.sync_all());
+        let dest = Path::new(dest);
+        let dir = dest.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or(Path::new("."));
+        sync(dest)
+            .and_then(|()| if cfg!(unix) { sync(dir) } else { Ok(()) })
+            .map_err(|e| OpenError(format!("cannot sync {}: {e}", dest.display())))?;
+        Ok(())
+    }
+
     /// A store in memory, for tests: the same schema and code paths on one connection.
     pub fn memory() -> Result<Self, OpenError> {
         let conn = Connection::open_in_memory()?;
