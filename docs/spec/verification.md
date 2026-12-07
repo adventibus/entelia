@@ -116,6 +116,13 @@ channels allocated earlier in the same execution; self-targeted `dup` and `xfer`
 touched executors with a declared context — written toward, given an endpoint by `dup` or `xfer` —
 including the change-back case `V0 → V1 → V0` of E-X2.
 
+Runs are reproducible: 12 histories per backend from a fixed seed by default, so the coverage
+counters are stable in CI; `ENTELIA_DIFF_CASES`, `ENTELIA_DIFF_LEN` and `ENTELIA_DIFF_SEED` widen or
+vary the run. The properties of §5 are checked inside the same histories. P-10's ordering part for
+`fair` is checked by the scheduler tests (§6a), since the differential runs use `fifo`, where an
+offered acquire answers none only when `Executable_DEM` is empty. [Clarified in implementation,
+increment 7.]
+
 The differential suite also runs once through a Store wrapper that runs every transaction
 function twice and keeps only the second run (Store guarantee 4), since SQLite runs it exactly
 once and would never exercise the Engine's retry safety.

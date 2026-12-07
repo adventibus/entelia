@@ -58,6 +58,7 @@ name = "entelia-store-sqlite"
 version = "0.1.0"
 dependencies = [
  "entelia-engine",
+ "entelia-test-oracle",
  "proptest",
  "rusqlite",
  "serde_json",
