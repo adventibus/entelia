@@ -9,6 +9,7 @@ a helper) and adds no rule of its own. The Engine checks everything again.
 from __future__ import annotations
 
 from collections.abc import Sequence
+from typing import Any
 
 from .wire import (
     Alloc,
@@ -210,6 +211,21 @@ class Execution:
 
     def term(self) -> None:
         self.add(Term())
+
+    def spawn_typed(self, program: Any, state: Any, sign: Sign = "+", chan: ChannelName | None = None) -> Endpoint:
+        """A child of the Standard Program ``program`` (an instance or the class) in ``state``,
+        which must be initial (sdk.md §4.4): exactly ``comp(d + v); spawn(v, chan, sign)`` with
+        ``v`` the typed state; both steps or, when either fails, neither."""
+        program = program() if isinstance(program, type) else program
+        program.check_initial(state)
+        v = program.typed_state(state)
+        view, count = self.view, len(self.steps)
+        try:
+            self.comp(self._current().data + v)
+            return self.spawn(v, sign, chan)
+        except IllegalStep:
+            self.view, self.steps[count:] = view, []
+            raise
 
     # ---- helpers, each exactly the listed steps --------------------------------------------------
 

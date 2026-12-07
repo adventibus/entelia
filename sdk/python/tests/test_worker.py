@@ -80,7 +80,7 @@ def test_programs_run_to_completion_on_two_workers(start_server):
         + [("test.pingpong", {"count": 0, "serve": True, "served": False}),
            ("test.pingpong", {"count": 0, "serve": False, "served": False})],
         channels=[(3, 4)],
-    ))
+    ), oracle=True)
     admin = server.admin()
     workers = [worker(server, [Counter(15), PingPong(10)], worker_id=f"w{i}") for i in range(2)]
     threads = [w.start() for w in workers]
@@ -184,7 +184,7 @@ def test_heartbeats_keep_a_long_activation(start_server):
 
 
 def test_a_revoked_activation_ends_and_the_executor_continues(start_server):
-    server = start_server(m0([("test.sleeper", {"count": 0})]))
+    server = start_server(m0([("test.sleeper", {"count": 0})]), oracle=True)
     admin = server.admin()
     sent: list[str] = []
     record = lambda r: sent.append(r.request.url.path)
@@ -209,7 +209,7 @@ def test_a_revoked_activation_ends_and_the_executor_continues(start_server):
 
 def test_program_failures_release_with_doubling_hints(start_server):
     server = start_server(m0([("test.faulty", {"mode": "raise"}), ("test.faulty", {"mode": "illegal"}),
-                              ("test.unknown", {})]), {"scheduler.max_retry_delay_ms": 100})
+                              ("test.unknown", {})]), {"scheduler.max_retry_delay_ms": 100}, oracle=True)
     bodies: list[dict] = []
 
     def record(response: httpx.Response) -> None:
@@ -244,7 +244,7 @@ def test_without_local_checks_the_engine_refuses(start_server):
 
 
 def test_capacity_bounds_concurrent_activations(start_server):
-    server = start_server(m0([("test.sleeper", {"count": 0})] * 6))
+    server = start_server(m0([("test.sleeper", {"count": 0})] * 6), oracle=True)
     admin = server.admin()
     w = worker(server, [Sleeper(0.3)], max_activations=2)
     t = w.start()
@@ -256,7 +256,7 @@ def test_capacity_bounds_concurrent_activations(start_server):
 
 
 def test_a_server_restart_is_survived(start_server):
-    server = start_server(m0([("test.counter", {"count": 0})] * 2))
+    server = start_server(m0([("test.counter", {"count": 0})] * 2), oracle=True)
     admin = server.admin()
     w = worker(server, [Counter(30, pause=0.02)])
     t = w.start()
@@ -297,7 +297,7 @@ def test_a_killed_worker_is_replaced(start_server, tmp_path: Path):
 
 
 def test_an_exposed_executor_takes_inputs_and_posts_outputs(start_server):
-    server = start_server(m0([("test.echo", {"seen": []})], exposure={"echo": 0}))
+    server = start_server(m0([("test.echo", {"seen": []})], exposure={"echo": 0}), oracle=True)
     admin, ext = server.admin(), server.external("echo")
     w = worker(server, [Echo()])
     t = w.start()
@@ -312,7 +312,7 @@ def test_an_exposed_executor_takes_inputs_and_posts_outputs(start_server):
 
 
 def test_stop_finishes_running_activations(start_server):
-    server = start_server(m0([("test.sleeper", {"count": 0})] * 2))
+    server = start_server(m0([("test.sleeper", {"count": 0})] * 2), oracle=True)
     admin = server.admin()
     w = worker(server, [Sleeper(1.0)])
     t = w.start()

@@ -234,6 +234,14 @@ Each is a named test in at least one of the layers above; the Phase 8 gate requi
 Run against a real server, with the SDK's checks on, and each case also through the oracle. For
 each item, what is checked and what it corresponds to (`sdk.md` §4.5):
 
+*Through the oracle:* the test clients record every acquire, commit and restore the server
+answers; when the test ends, `oracle-replay` (a binary of `entelia-test-oracle`) puts them in the
+server's order (rights in issue order, records in journal order, an acquire observed at `j`
+between records `j` and `j + 1`, restores separating phases), replays them on the oracle and
+requires the same rights, views, records and final logical snapshot (rights and leases aside:
+releases and expiries are not recorded). Worker processes killed by a test record into the same
+transcript and are killed only while no request is in flight.
+
 | C9 | Test |
 |---|---|
 | translation (C9.3) | for sample programs, the steps of each commit equal C9.3's: intake fragments `[read, comp]` / `[comp]`, then `ô`, then the final `comp`, none after `term`; `admit` and `handle` receive the same pre-event view (a program that records the views it was given); the final state is `t.state` even when it is falsy (`0`, `""`, `[]`, `None`), and `x_k` when no transition is taken |

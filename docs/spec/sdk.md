@@ -217,6 +217,8 @@ Graph = Callable[[Ctl, Ctl], bool] | frozenset[tuple[Ctl, Ctl]]
   input of an exposed executor (`api.md` §3.5) whose body `decode_input` accepts, taken in by
   Compute (`cem.md` K4). A body that does not decode is never offered as an event; it stays
   pending (the program may log it through an output).
+- **Defaults.** `admit` admits every event when the program defines `handle`, none otherwise;
+  `transition` is none; `rest` is false; `encode`, `decode` and `control` are the identity.
 - **Relations, functions.** `H` and `T` are relations; a program gives one choice (`handle`
   returns one successor, `transition` one pair or none). Any choice that is a function of
   `(Λ, x, e)` and `(Λ, x)` is an element of the relation, so the translation stays in
@@ -234,7 +236,7 @@ Engine's Scheduler (`scheduler.md`), which only decides which executor is acquir
 
 ```python
 class Schedule(Protocol):
-    def next_event(self, view: View, x: X, external: Sequence[Input],
+    def next_event(self, view: View, x: X, external: Sequence[ExternalEvent],
                    declined: Set[Event]) -> Event | None
     def take_transition(self, view: View, x: X, events_taken: int) -> bool
     def prefer_rest(self, view: View, x: X) -> bool
@@ -358,6 +360,7 @@ class Activation:                         # given to a program; one right
     def inputs(self) -> list[Input]       # pending external inputs (exposed executors)
     def output(self, key: str, body: bytes) -> None
     ended: bool                           # term committed, or the right was lost
+    stopping: bool                        # the Worker is stopping: finish soon
 
 class Program(Protocol):                  # Level 1 programs
     type: str

@@ -104,3 +104,10 @@ BY_CODE: dict[str, type[EnteliaError]] = {
         RightsExhausted, Unavailable, OutcomeUnknown,
     ]
 }
+
+
+class ProgramError(Exception):
+    """A program defect found by the SDK, not an API error: a local check failed (legality, or a
+    C9 check of a Standard Program, sdk.md §4.5) or the Engine refused the execution. Nothing
+    was sent, or nothing was applied; the Worker releases with a ``retry_after_ms`` hint
+    (worker.md §4.6)."""

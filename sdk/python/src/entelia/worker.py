@@ -26,7 +26,9 @@ from typing import Any, Protocol
 
 from . import codec, errors
 from .client import EngineClient
+from .errors import ProgramError
 from .execution import Execution, IllegalStep, check
+from .program import StandardProgram, run_standard
 from .wire import Alloc, Dup, Input, Payload, Right, Spawn, Step, View
 
 log = logging.getLogger("entelia.worker")
@@ -43,11 +45,6 @@ class CommitApplied(ActivationOver):
     the activation: the execution used names other than the canonical ones, so its view after the
     commit is not known. The runtime has released the right. A program that must act after its
     commits (outputs, K4) derives those actions from its state in a later activation."""
-
-
-class ProgramError(Exception):
-    """A local check failed or the Engine refused the execution: a program defect. The runtime
-    releases with a ``retry_after_ms`` hint (worker.md §4.6)."""
 
 
 class Program(Protocol):
@@ -85,6 +82,11 @@ class Activation:
     def view(self) -> View:
         """The current view: the acquired one, then the result of this activation's own commits."""
         return self.right.view
+
+    @property
+    def stopping(self) -> bool:
+        """The Worker is stopping: a program should finish (commit or return) soon."""
+        return self._worker._stopping.is_set()
 
     @property
     def state(self) -> tuple[str, codec.Value] | None:
@@ -161,6 +163,8 @@ class Worker:
             if program.type in self.programs:
                 raise ValueError(f"two programs for the type {program.type!r}")
             self.programs[program.type] = program
+        # The Standard Programs this Worker hosts: their spawns are checked to copy initial states.
+        self.hosted = {t: p for t, p in self.programs.items() if isinstance(p, StandardProgram)}
         self.worker_id = worker_id or f"{socket.gethostname()}/{os.getpid()}/{random.getrandbits(32):08x}"
         self.client = client or EngineClient(engine, token, timeout=max(60.0, wait_ms / 1000 + 10))
         self.max_activations = max_activations
@@ -321,7 +325,10 @@ class Worker:
                 hint = self.unknown_type_retry_ms
             else:
                 try:
-                    program.run(act)
+                    if isinstance(program, StandardProgram):
+                        run_standard(program, act, self.hosted, checks=self.checks)
+                    else:
+                        program.run(act)
                     self._failures.pop(right.executor, None)
                 except ActivationOver as e:  # whoever raised it marked the right ended if it is
                     log.info("activation of %s over: %s", right.executor, e)
