@@ -1,0 +1,19 @@
+[package]
+name = "entelia-engine"
+description = "Entelia Engine: the execution semantics of entelia-formal v0.1.0 over a Store contract"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+# Product independence (architecture.md §0.1, acceptance criterion 10): no database, network,
+# async runtime, framework or infrastructure crate (scripts/check-engine-deps.sh). General-purpose
+# libraries are added when justified by correctness, simplicity, performance or maintainability.
+[dependencies]
+
+[dev-dependencies]
+serde_json = "1"
+
+[lints]
+workspace = true
