@@ -4,10 +4,14 @@
 //! runtime or framework (`docs/architecture.md` §0.1).
 
 pub mod cbor;
+pub mod clock;
 pub mod encoding;
+pub mod engine;
 pub mod legality;
+pub mod notify;
 pub mod realization;
 pub mod resources;
+pub mod scheduler;
 pub mod store;
 #[cfg(feature = "store-conformance")]
 pub mod store_conformance;

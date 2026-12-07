@@ -238,37 +238,40 @@ impl EngineValue for Record {
     }
 }
 
-fn uints(values: &[u64]) -> Item {
+pub(crate) fn uints(values: &[u64]) -> Item {
     Item::Array(values.iter().map(|value| Item::Uint(*value)).collect())
 }
 
-fn array<'a>(item: &'a Item, what: &'static str) -> Result<&'a [Item], DecodeError> {
+pub(crate) fn array<'a>(item: &'a Item, what: &'static str) -> Result<&'a [Item], DecodeError> {
     match item {
         Item::Array(items) => Ok(items),
         _ => Err(DecodeError::Shape(what)),
     }
 }
 
-fn fixed<'a, const N: usize>(item: &'a Item, what: &'static str) -> Result<&'a [Item; N], DecodeError> {
+pub(crate) fn fixed<'a, const N: usize>(
+    item: &'a Item,
+    what: &'static str,
+) -> Result<&'a [Item; N], DecodeError> {
     array(item, what)?.try_into().map_err(|_| DecodeError::Shape(what))
 }
 
 /// An array whose first element is a variant tag.
-fn tagged<'a>(item: &'a Item, what: &'static str) -> Result<(u64, &'a [Item]), DecodeError> {
+pub(crate) fn tagged<'a>(item: &'a Item, what: &'static str) -> Result<(u64, &'a [Item]), DecodeError> {
     match array(item, what)? {
         [tag, rest @ ..] => Ok((uint(tag, what)?, rest)),
         [] => Err(DecodeError::Shape(what)),
     }
 }
 
-fn uint(item: &Item, what: &'static str) -> Result<u64, DecodeError> {
+pub(crate) fn uint(item: &Item, what: &'static str) -> Result<u64, DecodeError> {
     match item {
         Item::Uint(value) => Ok(*value),
         _ => Err(DecodeError::Shape(what)),
     }
 }
 
-fn bytes<'a>(item: &'a Item, what: &'static str) -> Result<&'a Vec<u8>, DecodeError> {
+pub(crate) fn bytes<'a>(item: &'a Item, what: &'static str) -> Result<&'a Vec<u8>, DecodeError> {
     match item {
         Item::Bytes(bytes) => Ok(bytes),
         _ => Err(DecodeError::Shape(what)),

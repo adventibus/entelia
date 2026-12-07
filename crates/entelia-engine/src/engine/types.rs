@@ -1,0 +1,259 @@
+//! Requests, results and errors of the Engine (engine.md §16, §17). Plain data over the logical
+//! values of §1.1.
+
+use crate::legality::IllegalStep;
+use crate::store::{StoreFault, TxError};
+use crate::value::{ChannelName, Cre, LocalStep, Payload, Record, Ref, View};
+
+/// The initial configuration `M0` (engine.md §12; api.md §6): executors `gen(k)`, channels
+/// `init(k)`, and the aliases exposed at the start.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct InitialConfig {
+    pub executors: Vec<(u64, Payload)>,
+    pub channels: Vec<InitialChannel>,
+    pub exposure: Vec<(String, u64)>,
+}
+
+/// A channel `init(k)` with each end's owner `gen(owner)` and payload.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct InitialChannel {
+    pub k: u64,
+    pub plus: (u64, Payload),
+    pub minus: (u64, Payload),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AcquireRequest {
+    pub worker: String,
+    /// Named acquire; `None` asks the Scheduler for an offer.
+    pub executor: Option<Cre>,
+    pub lease_ms: Option<u64>,
+}
+
+/// An acquired right: `(cre, x, n = 0, Λ, j)`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Activation {
+    pub executor: Cre,
+    pub x: u64,
+    pub n: u64,
+    pub view: View,
+    pub observed_at: u64,
+    pub lease_expires: Option<u64>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CommitRequest {
+    pub executor: Cre,
+    pub worker: String,
+    pub x: u64,
+    pub n: u64,
+    pub steps: Vec<LocalStep>,
+    /// Input ids the commit takes in (engine.md §13).
+    pub inputs: Vec<u64>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CommitResult {
+    pub record: u64,
+    pub generation: u64,
+    /// The right after the commit: `(n + 1, Λ'')`, or `None` if the execution ended with `term`.
+    pub next: Option<(u64, View)>,
+    pub inputs_ignored: Vec<u64>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReleaseRequest {
+    pub executor: Cre,
+    pub worker: String,
+    pub x: u64,
+    pub retry_after_ms: Option<u64>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HeartbeatRequest {
+    pub worker: String,
+    pub rights: Vec<(Cre, u64)>,
+    pub lease_ms: u64,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct HeartbeatResult {
+    /// Held rights with their (renewed, or absent for unleased) expiry.
+    pub held: Vec<(Cre, u64, Option<u64>)>,
+    /// Listed rights that are no longer held by the worker.
+    pub ended: Vec<(Cre, u64)>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RestoreResult {
+    pub generation: u64,
+    pub journal_length: u64,
+}
+
+/// The outcome of a commit `(x, n)` (engine.md §8).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Outcome {
+    Applied {
+        record: u64,
+        generation: u64,
+    },
+    RolledBack {
+        record: u64,
+        generation: u64,
+    },
+    /// No receipt; `possible` iff a right `x` is held at a number `≤ n`.
+    NotApplied {
+        possible: bool,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RightSummary {
+    pub executor: Cre,
+    pub worker: String,
+    pub x: u64,
+    pub n: u64,
+    pub observed_at: u64,
+    pub lease_expires: Option<u64>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Input {
+    pub id: u64,
+    pub body: Vec<u8>,
+    pub submitted: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum InputStatus {
+    Pending,
+    Committed { record: u64, generation: u64 },
+    RolledBack { record: u64, generation: u64 },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OutputRequest {
+    pub executor: Cre,
+    pub worker: String,
+    pub x: u64,
+    pub key: String,
+    pub body: Vec<u8>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Output {
+    pub seq: u64,
+    pub key: String,
+    pub body: Vec<u8>,
+    pub posted: u64,
+}
+
+/// The logical snapshot (engine.md §14): what the Engine, the oracle and the formal-run vectors
+/// are compared on. No physical metadata.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LogicalSnapshot {
+    pub generation: u64,
+    pub journal: Vec<Record>,
+    pub executors: Vec<(Cre, Payload)>,
+    pub channels: Vec<SnapshotChannel>,
+    pub rights: Vec<SnapshotRight>,
+    /// `Issued = {0, …, issued − 1}`.
+    pub issued: u64,
+    pub executable: Vec<Cre>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SnapshotChannel {
+    pub name: ChannelName,
+    pub identity: Ref,
+    pub plus: (Cre, Payload),
+    pub minus: (Cre, Payload),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SnapshotRight {
+    pub executor: Cre,
+    pub worker: String,
+    pub x: u64,
+    pub n: u64,
+    pub view: View,
+    pub observed_at: u64,
+}
+
+/// Errors (engine.md §17). None depends on other executors' commits since the observation.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum EngineError {
+    NotLive,
+    RightHeld,
+    NotExecutable,
+    StaleRight,
+    IllegalStep(IllegalStep),
+    BadPrefix,
+    UnknownAlias,
+    UnknownInput,
+    AliasInUse,
+    /// A defensive check failed: an Engine or Store defect, never a conflict.
+    RealizationFailed {
+        step: usize,
+        check: &'static str,
+    },
+    /// `next_right` (or the physical counter `next_seq`) reached its bound; nothing issued.
+    RightsExhausted,
+    StoreUnavailable(String),
+    OutcomeUnknown(String),
+    InvalidInitialConfig(String),
+    /// The store is empty, of another format, or its content violates the format.
+    Corrupt(String),
+    /// `verify` found the materialized state different from the replayed journal.
+    VerifyFailed(String),
+}
+
+impl EngineError {
+    /// The API's code (api.md §3).
+    pub fn code(&self) -> &'static str {
+        match self {
+            EngineError::NotLive => "not_live",
+            EngineError::RightHeld => "right_held",
+            EngineError::NotExecutable => "not_executable",
+            EngineError::StaleRight => "stale_right",
+            EngineError::IllegalStep(_) => "illegal_step",
+            EngineError::BadPrefix => "bad_prefix",
+            EngineError::UnknownAlias => "unknown_alias",
+            EngineError::UnknownInput => "unknown_input",
+            EngineError::AliasInUse => "alias_in_use",
+            EngineError::RealizationFailed { .. } => "realization_failed",
+            EngineError::RightsExhausted => "rights_exhausted",
+            EngineError::StoreUnavailable(_) => "store_unavailable",
+            EngineError::OutcomeUnknown(_) => "outcome_unknown",
+            EngineError::InvalidInitialConfig(_) => "invalid_initial_config",
+            // No API code: the server answers 500 and stops (engine.md §17, store.md §3).
+            EngineError::Corrupt(_) | EngineError::VerifyFailed(_) => "internal",
+        }
+    }
+}
+
+impl From<StoreFault> for EngineError {
+    fn from(fault: StoreFault) -> Self {
+        match fault.kind {
+            crate::store::FaultKind::Unavailable => EngineError::StoreUnavailable(fault.message),
+            crate::store::FaultKind::Corrupt => EngineError::Corrupt(fault.message),
+        }
+    }
+}
+
+impl From<TxError<EngineError>> for EngineError {
+    fn from(error: TxError<EngineError>) -> Self {
+        match error {
+            TxError::Aborted(error) => error,
+            TxError::Unavailable(message) => EngineError::StoreUnavailable(message),
+            TxError::Indeterminate(message) => EngineError::OutcomeUnknown(message),
+            TxError::Corrupt(message) => EngineError::Corrupt(message),
+        }
+    }
+}
+
+impl From<crate::cbor::DecodeError> for EngineError {
+    fn from(error: crate::cbor::DecodeError) -> Self {
+        EngineError::Corrupt(format!("stored value does not decode: {error:?}"))
+    }
+}
