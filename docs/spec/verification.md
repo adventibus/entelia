@@ -163,9 +163,13 @@ Checked after every transition of the generated histories, on the Engine alone:
   running acquire/commit/release loops over shared channels; afterwards `verify`, and the journal
   replayed through the oracle transition by transition. No commit of a held right with a legal
   execution is rejected (D-T at the DEM); every rejected commit is stale or illegal.
-- **Races on one executor.** Simultaneous named acquires: exactly one succeeds. Commit vs revoke,
-  commit vs lease expiry, commit vs restore: either the commit is applied and then the right ends,
-  or it is refused; never both, never partial.
+- **Races on one executor** (`sdk/python/tests/test_races.py`, through the server and the
+  recorder). Simultaneous named acquires: exactly one succeeds; simultaneous offered acquires: one
+  right per executable executor. Commit vs revoke, commit vs lease expiry, commit vs restore: either
+  the commit is applied and then the right ends (a restore then rolls it back), or it is refused;
+  never both, never partial; the journal and the commit's outcome agree. Each race repeats until
+  both of its outcomes have been seen, and the whole history is checked (§8b), which also judges
+  each order the server chose.
 - **Store contention.** The store conformance tests SC-6 and SC-7 under the Engine's transaction
   mix.
 
