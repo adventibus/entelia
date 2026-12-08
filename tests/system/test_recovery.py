@@ -99,6 +99,7 @@ def fail(s, x: str, how: str) -> dict:
     if how == "worker":
         return s.triggered(x)
     body = s.triggered(x, "pause")
+    s.expected_warnings.append("no connection:")  # any Worker's request during the outage
     s.server.stop(signal.SIGKILL)
     s.server.start()
     replayed(s)
