@@ -12,6 +12,7 @@ from typing import Any
 from entelia import codec
 from entelia.execution import Execution
 from entelia.program import (
+    NOT_DECODED,
     ChannelEvent,
     DefaultSchedule,
     ExternalEvent,
@@ -117,7 +118,7 @@ class Inbox(StandardProgram[dict]):
     def decode_input(self, body):
         if body.startswith(b"n:") and body[2:].isdigit():
             return int(body[2:])
-        return None
+        return NOT_DECODED
 
     def handle(self, view, x, event):
         SPY("handle", self, x, event, view)
@@ -360,7 +361,7 @@ class Child(StandardProgram[dict]):
     type = "sp.child"
 
     def decode(self, v):
-        return v if isinstance(v, dict) and set(v) == {"born", "name"} else None
+        return v if isinstance(v, dict) and set(v) == {"born", "name"} else NOT_DECODED
 
     def is_initial(self, x):
         return x.get("born") is False
@@ -404,7 +405,7 @@ class Relay(StandardProgram[dict]):
     type = "sp.relay"
 
     def decode_input(self, body):
-        return body[2:].decode() if body.startswith(b"v:") else None
+        return body[2:].decode() if body.startswith(b"v:") else NOT_DECODED
 
     def admit(self, view, x, event):
         return not (isinstance(event, ChannelEvent) and text(event) == "late" and len(x["got"]) < 2)

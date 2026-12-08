@@ -225,8 +225,7 @@ class Execution:
         which must be initial (sdk.md §4.4): exactly ``comp(d + v); spawn(v, chan, sign)`` with
         ``v`` the typed state; both steps or, when either fails, neither."""
         program = program() if isinstance(program, type) else program
-        program.check_initial(state)
-        v = program.typed_state(state)
+        v = program.initial_state(state)[1]
         view, count = self.view, len(self.steps)
         try:
             self.comp(self._current().data + v)

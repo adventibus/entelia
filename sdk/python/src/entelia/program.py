@@ -13,6 +13,7 @@ with at least one handler step or a transition. What can be checked at run time 
 from __future__ import annotations
 
 import copy
+import enum
 from collections.abc import Callable, Hashable, Mapping, Sequence
 from collections.abc import Set as AbstractSet
 from dataclasses import dataclass, field
@@ -30,6 +31,19 @@ X = TypeVar("X")
 Ctl = Hashable
 
 
+class NotDecoded(enum.Enum):
+    NOT_DECODED = "NOT_DECODED"
+
+    def __repr__(self) -> str:
+        return "NOT_DECODED"
+
+
+NOT_DECODED = NotDecoded.NOT_DECODED
+"""What ``decode`` returns for "not a state of this program" and ``decode_input`` for "not an
+input of this program" (Lean ``get : C → Option X``, ``none``). Out of band: ``None`` is a value
+like any other, so it can be a state and an input."""
+
+
 @dataclass(frozen=True)
 class ChannelEvent:
     """``(p, m)``: a payload ``m`` read from the observed endpoint ``p``."""
@@ -41,7 +55,7 @@ class ChannelEvent:
 @dataclass(frozen=True)
 class ExternalEvent:
     """A pending input ``ι`` of an exposed executor, decoded by ``decode_input``; an event is the
-    input, identified by its id."""
+    input, identified by its id (never compared by value)."""
 
     input_id: int
     value: Any = field(compare=False, hash=False)
@@ -51,16 +65,24 @@ Event = ChannelEvent | ExternalEvent
 
 
 @dataclass(frozen=True)
+class StateAfter(Generic[X]):
+    """``x'`` as a function of the ``Execution``, called once after the fragment: for a state that
+    names channels the fragment allocates, whose canonical names ``alloc(x, n, i)`` are known only
+    there (K3.2). It must depend only on the fragment's steps and add none."""
+
+    function: Callable[[Execution], X]
+
+
+@dataclass(frozen=True)
 class Transition(Generic[X]):
     """One ``(ô, x') ∈ T``: the successor state and the fragment that builds ``ô``.
 
-    ``state`` may also be a function of the ``Execution``, called once after the fragment: for a
-    state that names channels the fragment allocates, whose canonical names ``alloc(x, n, i)`` are
-    known only there (K3.2). It must depend only on the fragment's steps and add none. Every check
-    applies to the state it returns. A fragment may be dropped and run again later (sdk.md §4.3
-    step 3), so it must have no effect outside the execution it builds."""
+    ``state`` is the state value, or ``StateAfter(f)`` for a state computed from the execution
+    after the fragment. Any other value is a state, a callable one included. Every check applies to
+    the state ``x'``. A fragment may be dropped and run again later (sdk.md §4.3 step 3), so it
+    must have no effect outside the execution it builds."""
 
-    state: X | Callable[[Execution], X]
+    state: X | StateAfter[X]
     fragment: Callable[[Execution], None] = lambda ex: None
 
 
@@ -130,7 +152,9 @@ class StandardProgram(Generic[X]):
     def encode(self, x: X) -> codec.Value:
         return x
 
-    def decode(self, v: codec.Value) -> X | None:
+    def decode(self, v: codec.Value) -> X | NotDecoded:
+        """``dec``; ``NOT_DECODED``: not a state of this program. A program whose states exclude
+        ``None`` says so here, and a handler that forgets to return is then refused (P-1)."""
         return v
 
     def control(self, x: X) -> Ctl:
@@ -142,9 +166,9 @@ class StandardProgram(Generic[X]):
     def initial(self, **params: Any) -> X:
         raise NotImplementedError(f"{type(self).__name__} defines no initial-state constructor")
 
-    def decode_input(self, body: bytes) -> Any | None:
-        """The typed input ``In``; ``None``: not an input of this program (never offered)."""
-        return None
+    def decode_input(self, body: bytes) -> Any:
+        """The typed input ``In``; ``NOT_DECODED``: not an input of this program (never offered)."""
+        return NOT_DECODED
 
     # events and their policy (C9.2)
     def admit(self, view: View, x: X, event: Event) -> bool:
@@ -172,38 +196,47 @@ class StandardProgram(Generic[X]):
         except codec.EncodingError as e:
             raise ProgramError(f"{self.type}: a state outside the data model: {e}") from None
 
-    def state_of(self, data: Payload) -> X | None:
-        """``x`` if the data is exactly one typed state of this type that ``decode`` accepts."""
+    def state_of(self, data: Payload) -> X | NotDecoded:
+        """``x`` if the data is exactly one typed state of this type that ``decode`` accepts, else
+        ``NOT_DECODED``."""
         decoded = codec.decode_typed(data)
         if decoded is None or decoded[0] != self.type:
-            return None
-        return self.decode(decoded[1])  # None: not a state of this type
+            return NOT_DECODED
+        return self.decode(decoded[1])
+
+    def written(self, x: X, checks: bool = True) -> tuple[X, Payload]:
+        """The one boundary of every state the SDK writes (sdk.md §4.5): ``b = {⟨τ, enc(x)⟩}``,
+        ``x̂ = dec(b)``; with checks, ``enc(x̂)`` gives ``b`` again (byte idempotence) and
+        ``x̂ == x``. Returns ``(x̂, b)``: ``b`` is committed and ``x̂`` is the state every check and
+        every later handler sees, the state a recovery decodes (P-7). Neither comparison proves
+        ``dec(enc(x)) = x`` in ``X`` for a custom codec: that stays the author's obligation."""
+        b = self.typed_state(x)
+        back = self.state_of(b)
+        if back is NOT_DECODED:
+            raise ProgramError(f"{self.type}: decode refuses enc(x) for {x!r}")
+        if checks:
+            if self.typed_state(copy.deepcopy(back)) != b:
+                raise ProgramError(f"{self.type}: enc(dec(enc(x))) != enc(x) for {x!r} (decoded {back!r})")
+            if back != x:
+                raise ProgramError(f"{self.type}: decode(encode(x)) != x for {x!r} (got {back!r})")
+        return back, b
 
     def make_initial(self, **params: Any) -> X:
-        """``initial(**params)``, checked to be initial (and to satisfy the invariant)."""
-        x = self.initial(**params)
-        self.check_initial(x)
-        return x
+        """``initial(**params)`` as written (``x̂``), checked to be initial (and to satisfy the
+        invariant)."""
+        return self.initial_state(self.initial(**params))[0]
 
     def check_initial(self, x: X) -> None:
-        if x is None:
-            raise ProgramError(f"{self.type}: None is not a state")
-        if not self.is_initial(x):
-            raise ProgramError(f"{self.type}: not an initial state: {x!r}")
-        if not self.invariant(x):
-            raise ProgramError(f"{self.type}: an initial state violates the invariant: {x!r}")
-        self._round_trip(x)
+        self.initial_state(x)
 
-    def _round_trip(self, x: X) -> None:
-        """P-1: ``decode(encode(x)) == x`` (Lean ``WellFormed.dec_enc``)."""
-        try:
-            back = self.decode(codec.decode(codec.encode(self.encode(x))))
-        except codec.EncodingError as e:
-            raise ProgramError(f"{self.type}: a state outside the data model: {e}") from None
-        if x is None or back is None:  # None means "not a state" (state_of)
-            raise ProgramError(f"{self.type}: None is not a state (decode(encode(x)) gave {back!r})")
-        if back != x:
-            raise ProgramError(f"{self.type}: decode(encode(x)) != x for {x!r} (got {back!r})")
+    def initial_state(self, x: X) -> tuple[X, Payload]:
+        """``written(x)``, with ``is_initial`` and ``invariant`` checked on ``x̂``."""
+        x_hat, b = self.written(x)
+        if not self.is_initial(copy.deepcopy(x_hat)):
+            raise ProgramError(f"{self.type}: not an initial state: {x_hat!r}")
+        if not self.invariant(copy.deepcopy(x_hat)):
+            raise ProgramError(f"{self.type}: an initial state violates the invariant: {x_hat!r}")
+        return x_hat, b
 
 
 # ---- translation of one commit (C9.3) -----------------------------------------------------------
@@ -223,7 +256,8 @@ class Commit:
 
 def _edge(program: StandardProgram, graph: Graph | None, kind: str, x: Any, x1: Any) -> None:
     """P-2 (and P-4): an edge keeps ``control`` or follows the declared graph; with a projection,
-    keeps ``π`` or follows ``R_base``."""
+    keeps ``π`` or follows ``R_base``. ``control`` and ``π`` get copies, like every callback."""
+    x, x1 = copy.deepcopy(x), copy.deepcopy(x1)
     declared = program.handler_graph is not None or program.transition_graph is not None
     if declared:
         a, b = program.control(x), program.control(x1)
@@ -235,16 +269,15 @@ def _edge(program: StandardProgram, graph: Graph | None, kind: str, x: Any, x1: 
             raise ProgramError(f"{program.type}: a {kind} edge {pa!r} -> {pb!r} outside the base relation")
 
 
-def _state(program: StandardProgram, x: Any, checks: bool) -> None:
-    if checks:
-        if not program.invariant(x):
-            raise ProgramError(f"{program.type}: a state violates the invariant: {x!r}")
-        program._round_trip(x)
+def _invariant(program: StandardProgram, x: Any, checks: bool) -> None:
+    if checks and not program.invariant(copy.deepcopy(x)):
+        raise ProgramError(f"{program.type}: a state violates the invariant: {x!r}")
 
 
 def check_spawn(init: Payload, hosted: Mapping[str, StandardProgram]) -> None:
     """C9.3 clause 4 (Lean ``WellFormed.spawns_typed``, ``TypedInitialData``): a spawn copies exactly one typed
-    state; for a hosted type, one ``decode`` accepts that is initial and satisfies the invariant."""
+    state; for a hosted type, one ``decode`` accepts that is initial and satisfies the invariant,
+    and whose encoding gives the spawned data again (the child's first commit checks it too)."""
     decoded = codec.decode_typed(init)
     if decoded is None:
         raise ProgramError("a spawn whose payload is not exactly one typed state")
@@ -252,9 +285,10 @@ def check_spawn(init: Payload, hosted: Mapping[str, StandardProgram]) -> None:
     if child is None:
         return  # not hosted here: initiality is the author's obligation (sdk.md §4.4)
     x = child.decode(decoded[1])
-    if x is None:
+    if x is NOT_DECODED:
         raise ProgramError(f"a spawn of {decoded[0]} whose state does not decode")
-    child.check_initial(x)
+    if child.initial_state(x)[1] != init:
+        raise ProgramError(f"a spawn of {decoded[0]} whose state does not encode back to its data")
 
 
 def translate(
@@ -271,9 +305,11 @@ def translate(
     pending external inputs ``(id, body)``, oldest first (sdk.md §4.3)."""
     hosted = {program.type: program, **(hosted or {})}
     x0 = program.state_of(view.data)
-    if x0 is None:
+    if x0 is NOT_DECODED:
         raise ProgramError(f"the data is not one typed state of {program.type}")
-    _state(program, x0, checks)
+    if checks and program.typed_state(copy.deepcopy(x0)) != view.data:  # byte idempotence of the committed state
+        raise ProgramError(f"{program.type}: enc(dec(b)) != b for the committed state {x0!r}")
+    _invariant(program, x0, checks)
     schedule = program.schedule
 
     # 1. Rest, when the schedule prefers it.
@@ -285,14 +321,16 @@ def translate(
     external = []
     for id, body in inputs:
         value = program.decode_input(body)
-        if value is not None:  # an input that does not decode is never offered
+        if value is not NOT_DECODED:  # an input that does not decode is never offered
             external.append(ExternalEvent(id, value))
     states, events, taken = [x0], [], []
     declined: set[Event] = set()
-    xi = x0
+    xi, bi = x0, view.data  # x_i and the bytes written for it: b_0 is the committed data
     while True:
         remaining = [e for e in external if e.input_id not in taken]
-        event = schedule.next_event(ex.view, copy.deepcopy(xi), remaining, frozenset(declined))
+        # Each callback gets copies of the state and of the events, as of x_i (sdk.md §4.5).
+        event = schedule.next_event(ex.view, copy.deepcopy(xi), copy.deepcopy(remaining),
+                                    frozenset(copy.deepcopy(list(declined))))
         if event is None:
             break
         before = ex.view
@@ -300,28 +338,29 @@ def translate(
             if event.ep not in before.endpoints or not event.value or not event.value <= before.endpoints[event.ep]:
                 raise ProgramError(f"the schedule offered {event!r}, which has not arrived")
         else:
+            # Identified by its id; the value is the pending input's own decoded value.
             pending = next((e for e in remaining if e.input_id == getattr(event, "input_id", None)), None)
-            if pending is None or pending.value != event.value:
+            if pending is None:
                 raise ProgramError(f"the schedule offered {event!r}, not a pending input left")
             event = pending
         if event in declined:
             raise ProgramError(f"the schedule offered a declined event again: {event!r}")
-        if not program.admit(before, copy.deepcopy(xi), event):
+        if not program.admit(before, copy.deepcopy(xi), copy.deepcopy(event)):
             declined.add(event)  # deferred admission: the occurrence stays in h(p) (P-3)
             continue
-        x1 = program.handle(before, copy.deepcopy(xi), event)
+        x1, b1 = program.written(program.handle(before, copy.deepcopy(xi), copy.deepcopy(event)), checks)
         if checks:
             _edge(program, program.handler_graph, "handler", xi, x1)
-        _state(program, x1, checks)
+        _invariant(program, x1, checks)
         try:
             if isinstance(event, ChannelEvent):
                 ex.read(event.ep, event.value)
             else:
                 taken.append(event.input_id)
-            ex.comp(program.typed_state(x1))
+            ex.comp(b1)
         except IllegalStep as e:
             raise ProgramError(f"intake: {e}") from None
-        xi = x1
+        xi, bi = x1, b1
         states.append(x1)
         events.append(event)
 
@@ -343,9 +382,12 @@ def translate(
             t, term_dropped = None, True
     if t is not None:
         try:  # x', once the fragment's names are known
-            x_t = t.state(ex) if callable(t.state) else t.state
+            x_t = t.state.function(ex) if isinstance(t.state, StateAfter) else t.state
         except IllegalStep as e:
             raise ProgramError(f"transition state: {e}") from None
+        b_t = None
+        if ex.view is not None:  # written by the final comp: it passes the boundary (P-1)
+            x_t, b_t = program.written(x_t, checks)
         fragment = ex.steps[start:]
         for step in fragment:
             if isinstance(step, Read):  # Lean WellFormed.no_read: reads are intake only
@@ -354,16 +396,12 @@ def translate(
                 check_spawn(step.init, hosted)
         if checks:
             _edge(program, program.transition_graph, "transition", xi, x_t)
-            if not program.invariant(x_t):
-                raise ProgramError(f"{program.type}: a state violates the invariant: {x_t!r}")
-            if ex.view is not None:  # written by the final comp: it must round-trip (P-1)
-                program._round_trip(x_t)
+        _invariant(program, x_t, checks)
         states.append(x_t)
 
-    # 4. The final state: x' when a transition is taken (even a falsy one), else x_k.
-    final = x_t if t is not None else xi
+    # 4. The final state: x' when a transition is taken (even a falsy one or None), else x_k.
     if ex.view is not None:  # unless the fragment ended with term (Lean FinalFragment)
-        ex.comp(program.typed_state(final))
+        ex.comp(b_t if t is not None else bi)  # the checked bytes, never a re-encoding
 
     # 5. A step needs a handler step or a transition; otherwise the rest, or nothing.
     if events or t is not None:
@@ -391,7 +429,7 @@ def run_standard(program: StandardProgram, act: Activation, hosted: Mapping[str,
         if commit.kind == "none":
             return idle
         if commit.kind == "rest":
-            if any(program.decode_input(body) is not None for _, body in inputs):
+            if any(program.decode_input(body) is not NOT_DECODED for _, body in inputs):
                 raise ProgramError(f"{program.type}: a rest with a pending input left (K4)")
             act.rest()
             return False
