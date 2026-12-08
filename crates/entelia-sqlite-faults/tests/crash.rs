@@ -24,7 +24,9 @@
 //! Power loss (the OS losing written pages) is not simulated: it is SQLite's guarantee under
 //! `synchronous = FULL` (`store-sqlite.md` §2), not the Engine's.
 
+// The JSON forms the differential suite shares with the oracle (one definition, not a copy).
 #[path = "../../entelia-store-sqlite/tests/differential/json.rs"]
+#[allow(dead_code)]
 mod json;
 
 use std::collections::BTreeMap;
@@ -146,8 +148,10 @@ type ChildEngine<'a> = Engine<Killing, &'a ManualClock, &'a RecordingNotifier, F
 /// The acknowledgement file: before each transition its intent, one JSON line
 /// `{"intent": {"op", …}}` with the arguments in the oracle's forms (`now` is the clock's time),
 /// and once it has returned its result, `{"done": {…}}`. A kill leaves at most the last intent
-/// without its result. A transition takes effect in its first write transaction (a commit may
-/// then write a checkpoint in a second).
+/// without its result. In this workload a transition takes effect in its first write transaction
+/// (a commit may then write a checkpoint in a second). That is not true of the Engine in general:
+/// a commit or heartbeat on an expired lease writes nothing, then expires the right in a second
+/// transaction. The workload never does that.
 struct Acks<'a>(std::fs::File, &'a AtomicU64);
 
 impl Acks<'_> {
@@ -187,7 +191,7 @@ fn workload(engine: &ChildEngine<'_>, clock: &ManualClock, acks: &Path, rounds: 
         }
         let ending = round % 4;
         let lease_ms = (ending != 2).then_some(LEASE_MS);
-        let named = if round % 3 == 0 {
+        let named = if round % 3 == 2 {
             let executable = engine.snapshot().unwrap().executable;
             executable.get(round as usize % executable.len().max(1)).copied()
         } else {
@@ -363,6 +367,9 @@ fn crash(dir: &Path, kill: &str, sigkill: Option<(usize, Duration)>) -> Run {
         let start = Instant::now();
         while std::fs::read_to_string(&acks).map_or(0, |t| t.matches(r#"{"done""#).count()) < n {
             assert!(start.elapsed() < Duration::from_secs(60), "{kill}: fewer than {n} acknowledgements");
+            if let Some(status) = child.try_wait().unwrap() {
+                panic!("{kill}: the child ended before {n} acknowledgements: {status:?}");
+            }
             std::thread::sleep(Duration::from_micros(200));
         }
         std::thread::sleep(delay);
@@ -415,12 +422,13 @@ fn crash(dir: &Path, kill: &str, sigkill: Option<(usize, Duration)>) -> Run {
     };
     // Killed inside the transition's first write transaction, it did not take effect; inside a
     // later one or after any, it did.
-    if let Some(intent) = pending {
+    if let Kill::Inside(_) | Kill::AfterCommit(_) = Kill::parse(kill) {
+        let intent =
+            pending.unwrap_or_else(|| panic!("{kill}: killed in a transaction outside every transition"));
         let first = intent["write"].as_u64().unwrap();
         match Kill::parse(kill) {
             Kill::Inside(k) => assert_eq!(resolved, Some(k > first), "{kill}: {intent}"),
-            Kill::AfterCommit(_) => assert_eq!(resolved, Some(true), "{kill}: {intent}"),
-            _ => {}
+            _ => assert_eq!(resolved, Some(true), "{kill}: {intent}"),
         }
     }
     // Every commit of the resolved history has its outcome: applied, or rolled back by a restore.
@@ -474,7 +482,10 @@ struct Transition {
 
 fn transitions(text: &str) -> Vec<Transition> {
     let mut list: Vec<Transition> = vec![];
-    for line in text.lines() {
+    // A parent's kill may cut the last line short (a write can stop at a page boundary): text after
+    // the last newline is dropped. A cut intent never started; a cut result leaves it pending.
+    let whole = &text[..text.rfind('\n').map_or(0, |i| i + 1)];
+    for line in whole.lines() {
         let line: Value = serde_json::from_str(line).unwrap();
         if let Some(done) = line.get("done") {
             let last = list.last_mut().expect("a result after its intent");
@@ -515,7 +526,7 @@ fn step(state: &Replay, intent: &Value, done: Option<&Value>) -> Vec<Replay> {
                 (None, Some(cre)) => vec![cre.to_string()],
                 (None, None) => state.oracle.executable_dem(),
             };
-            let lease = intent["lease_ms"].as_u64().map(|ms| number("now") + ms);
+            let lease = intent["lease_ms"].as_u64().map(|ms| number("now").saturating_add(ms));
             candidates
                 .into_iter()
                 .map(|cre| {
@@ -531,7 +542,9 @@ fn step(state: &Replay, intent: &Value, done: Option<&Value>) -> Vec<Replay> {
         }
         "commit" => {
             let (x, n) = (number("x"), number("n"));
-            next.oracle.commit(&text("cre"), &text("worker"), x, n, &intent["steps"]).unwrap();
+            if next.oracle.commit(&text("cre"), &text("worker"), x, n, &intent["steps"]).unwrap().is_none() {
+                next.leases.remove(&text("cre")); // ended with `term`
+            }
             let (record, generation) = (next.oracle.journal_len(), next.oracle.generation());
             if let Some(done) = done {
                 assert_eq!(done["record"].as_u64(), Some(record), "{intent}");
@@ -542,7 +555,10 @@ fn step(state: &Replay, intent: &Value, done: Option<&Value>) -> Vec<Replay> {
         }
         "heartbeat" => {
             assert!(next.oracle.right(&text("cre")).is_some(), "{intent}");
-            next.leases.insert(text("cre"), Some(number("now") + number("lease_ms")));
+            let lease = next.leases.get_mut(&text("cre")).expect("a held right");
+            if lease.is_some() {
+                *lease = Some(number("now").saturating_add(number("lease_ms")));
+            }
             vec![next]
         }
         "release" => {
@@ -618,17 +634,12 @@ fn every_write_transaction_killed_before_its_commit() {
 fn every_write_transaction_killed_after_its_commit() {
     let dir = tempfile::tempdir().unwrap();
     let (writes, _) = free_run(dir.path());
-    let mut applied = 0;
     for k in 0..writes {
         let kill = format!("after:{k}");
         let run = crash(dir.path(), &kill, None);
         assert_killed(&run, &kill);
-        // Every transition here is one write transaction: killed after it, it took effect.
-        assert_ne!(run.resolved, Some(false), "{kill}: a committed transaction lost");
-        applied += usize::from(run.resolved == Some(true));
+        assert_eq!(run.resolved, Some(true), "{kill}: a committed transaction lost");
     }
-    eprintln!("{applied} of {writes} kills after a commit left the last transition unacknowledged");
-    assert!(applied > 0);
 }
 
 #[test]
