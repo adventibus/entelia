@@ -305,8 +305,28 @@ def test_a_legal_write_beyond_the_count_range_is_a_limit_not_illegal():
     with pytest.raises(RepresentationLimit) as e:
         check(full, 0, [Write(plus(E), Payload.zero, Payload.of("m"))])
     assert (e.value.index, e.value.limit) == (1, "count")
+    # The builder checks premises only (counts are unbounded); the limit is the commit's check.
+    ex = Execution(full, 0, 0)
+    ex.write(plus(E), Payload.of("m"))
     with pytest.raises(RepresentationLimit):
-        Execution(full, 0, 0).write(plus(E), Payload.of("m"))
+        check(full, 0, ex.steps)
+
+
+def test_an_illegal_step_after_a_count_beyond_the_range_is_illegal():
+    """Counts are exact in the check: a later illegal step makes the execution illegal, and only a
+    legal one is refused as a limit, at the first step that went beyond."""
+    big = View(Payload({b"m": 2**64 - 1}), {plus(E): Payload.of("m")})
+    read = Read(plus(E), Payload.zero, Payload.of("m"))
+    with pytest.raises(IllegalStep) as e:
+        check(big, 0, [read, Write(plus(Init(5)), Payload.zero, Payload.zero)])
+    assert (e.value.index, e.value.premise) == (2, "endpoint_not_owned")
+    half = Payload({b"m": 2**63})
+    with pytest.raises(RepresentationLimit) as e:
+        check(big, 0, [read, Write(plus(E), half, half)])  # 2^64 = 2^63 + 2^63: legal
+    assert e.value.index == 1
+    with pytest.raises(RepresentationLimit) as e:
+        check(big, 0, [read, Comp(Payload.zero)])  # back in range at the end: still beyond at 1
+    assert e.value.index == 1
 
 
 def test_builder_premise_order_and_atomic_helpers():

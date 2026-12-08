@@ -98,8 +98,9 @@ class Activation:
 
     def commit(self, steps: Sequence[Step] | Execution, inputs: Sequence[int] = ()) -> None:
         """Commits a local execution (or ``[]``, the rest). Checked locally first; a refused one
-        raises ``ProgramError`` (``RepresentationLimit`` for a legal one beyond the representation);
-        a lost right or an unsettled outcome raises ``ActivationOver``."""
+        raises ``ProgramError``; a legal one beyond the representation raises
+        ``RepresentationLimit`` (not a ``ProgramError``); a lost right or an unsettled outcome
+        raises ``ActivationOver``."""
         if isinstance(steps, Execution):
             steps = steps.steps
         steps = list(steps)
@@ -395,6 +396,8 @@ class Worker:
                 raise RepresentationLimit(e.index, e.limit) from None
             except (errors.OutcomeUnknown, errors.RealizationFailed) as e:  # unknown: §4.2
                 uncertain = True
+                if isinstance(e, errors.RealizationFailed):  # logged whatever the outcome says
+                    log.error("the Engine reported a defect on %s: %s", right.executor, e)
                 outcome = self._settle_commit(right)
                 if outcome == "resend":
                     if isinstance(e, errors.RealizationFailed):  # an Engine fault; it would repeat

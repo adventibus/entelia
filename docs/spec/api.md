@@ -40,10 +40,11 @@ long-lived special right (K4).
   gets `401` whatever its body or parameters.
 - **Errors:** status code plus a body `{"error": <code>, "message": <text>, ...details}`. The codes
   are those of [`engine.md`](engine.md) §17 plus `malformed`, `unauthorized`, `too_large`. Each
-  code has one class (engine.md §17): refused (`4xx` premises), invalid right (`409
-  stale_right`), representation limit (`422 limit_exceeded`), resource exhausted (`503
-  rights_exhausted`, `413 too_large`), unavailable (`503 store_unavailable`), uncertain (`503
-  outcome_unknown`), defect (`500 realization_failed`). A client acts on the code, not on the
+  code has one class (engine.md §17): refused (`4xx` premises, `400 malformed`, `401
+  unauthorized`), invalid right (`409 stale_right`), representation limit (`422
+  limit_exceeded`, `413 too_large`), resource exhausted (`503 rights_exhausted`), unavailable
+  (`503 store_unavailable`), uncertain (`503 outcome_unknown`), defect (`500
+  realization_failed`). A client acts on the code, not on the
   status alone: `422` is either `illegal_step` (the proposal is wrong) or `limit_exceeded` (it is
   right, and too large to represent).
 - **Unavailability, two kinds.** `503 store_unavailable`: the request had no effect; it may be
@@ -152,8 +153,8 @@ applied whatever other executors committed since the observation (D-T at the DEM
 
 A legal execution can still be refused by a limit of the implementation, with nothing applied
 (the list is in [`engine.md`](engine.md) §17):
-- `422 limit_exceeded {index, limit}`: step `index` would make a count exceed `2^64 − 1`
-  (`limit: count`), on the view or on the actual state;
+- `422 limit_exceeded {index, limit}`: the execution is legal, and step `index` is the first after
+  which a count is above `2^64 − 1` (`limit: count`), on the view or on the actual state;
 - `413 too_large`: the request body is above its bound;
 - `503 rights_exhausted`: the global event counter is at its bound.
 

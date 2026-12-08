@@ -184,10 +184,10 @@ advances to `(w, x, n + 1, Λ'', j)` with `Upd^ρ(Λ', Λ'')`, or ends if `Λ' =
 3. **Empty commit.** If `steps = []`, continue with §3.3.
 4. **Legality.** `LExec_n` on the right's view, by the algorithm of §4. It reads nothing from the
    Store. Failure → `illegal_step` with the step index and the failed premise. A legal execution
-   whose local result has a count above `2^64 − 1` → `limit_exceeded` (§4). [F, D3]
+   that reaches a view with a count above `2^64 − 1` → `limit_exceeded` (§4). [F, D3]
 5. **Realization.** By the algorithm of §5 on the actual state, producing the realized steps, the
-   new resource state, `ρ`, and the set of touched executors. A count above `2^64 − 1` on the
-   actual state → `limit_exceeded` (§4). A failed defensive check → `realization_failed`, an
+   new resource state, `ρ`, and the set of touched executors. A `write` to an end whose dual is
+   outside the view, beyond `2^64 − 1` there → `limit_exceeded` (§4). A failed defensive check → `realization_failed`, an
    Engine defect, never a conflict (D-T at the DEM). [F, D5]
 6. **Record.** Append record `|J| + 1 = (η, cre, realized steps, none)`. [F, E3]
 7. **Right.** If the execution ends with `term`: delete the right. Else write
@@ -333,20 +333,21 @@ check(Λ, n, steps):
   `term_not_empty`, `term_not_first_commit`, `term_view_not_closed`, `step_after_term`.
 - `check` requires at least one step (D3, `m ≥ 1`); a commit routes `[]` to the empty commit
   (§3.3), so the internal `empty_execution` never reaches the API.
-- **Representation limit [I].** Counts are `u64`; D3's are unbounded. A legal step whose effect
-  would make a count exceed `2^64 − 1` is refused with `limit_exceeded {index, limit: count}`
-  before the commit has any effect. It is not a premise and never reported as `illegal_step`.
-  It arises in three places:
-  - `read`'s `d + v`, on the view;
-  - `write`'s `h(p̄) + v` when `p̄` is in the view;
-  - during realization (§5), `write`'s `h(p) + v` on the actual state when `p̄` is outside the
-    view.
+- **Representation limit [I].** Counts are `u64`; D3's are unbounded. The check counts exactly,
+  so a premise never fails because a sum is large, and every step is checked. A legal execution
+  that reaches a view with a count above `2^64 − 1` is refused with
+  `limit_exceeded {index, limit: count}`, where `index` is the first step after which a count is
+  beyond the range. Nothing is applied. It is not a premise; an execution with any illegal step
+  is `illegal_step`, wherever the count went beyond.
 
-  In the last case `h(p)` holds what was written through `p` before the observation; only the
-  owner of `p` writes there, and later commits of others can only read from it. So another
-  executor's commit since the observation can remove such a refusal, never cause it. A premise of
-  the form `x = y + z` whose sum is not representable is simply false (`data_mismatch`,
-  `payload_mismatch`): the given total is representable, so it cannot equal the sum.
+  On the actual state, realization (§5) can meet one more case: `write` through `p` when `p̄` is
+  outside the view, so the view does not show `h(p)`. There `h(p) + v` beyond the range is
+  `limit_exceeded` too. `h(p)` holds what the actor wrote through `p`, before the observation or
+  earlier in this execution: only the owner of `p` writes there, and others' commits only read
+  from it. So another executor's commit since the observation can remove such a refusal, never
+  cause it. Every other sum of realization is fixed by the legal execution on the view (the
+  actor's data, a read payload), so its overflow is a failed defensive check
+  (`realization_failed`).
 
 The SDK runs the same algorithm before sending ([`sdk.md`](sdk.md) §3); the Engine never trusts it.
 
@@ -804,9 +805,13 @@ these limits refuses it before any effect:
   at observation, not on later commits.
 - Store integers are kept below `2^63`. A value beyond that is `Corrupt`, reported as
   `outcome_unknown`. Unreachable in practice.
+- The Store's own size limits. SQLite stores a value of at most 10^9 bytes by default, and an
+  executor's data or a channel end's payload is one value. A commit that would make one larger is
+  answered `store_unavailable` today, and retrying it cannot succeed. Classifying it as a limit is
+  open (audit C3, step 4).
 
-No refusal of a premise depends on other executors' commits since the observation; of the limits,
-only `next_seq` does.
+No refusal of a premise depends on other executors' commits since the observation. Of the limits,
+only `next_seq` can be caused by them; they can remove `limit_exceeded`.
 
 ---
 

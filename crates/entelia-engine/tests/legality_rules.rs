@@ -258,6 +258,30 @@ fn legal_steps_beyond_the_count_range_are_a_limit_not_illegal() {
 }
 
 #[test]
+fn an_illegal_step_after_a_count_beyond_the_range_is_illegal() {
+    // The check counts exactly, so it goes on after the first count beyond 2^64 − 1: an illegal
+    // step later makes the execution illegal, not a limit.
+    let max = u64::MAX;
+    let v = view(&[("m", max)], &[(ep(0, Plus), &[("m", 1)])]);
+    let read = Read { p: ep(0, Plus), u: p(&[]), v: p(&[("m", 1)]) };
+    let foreign = Write { p: ep(5, Plus), d0: p(&[]), v: p(&[]) };
+    assert_eq!(refused(&v, 0, &[read.clone(), foreign]), (2, Premise::EndpointNotOwned));
+    let too_big = Comp { data: p(&[("m", max)]) };
+    assert_eq!(
+        refused(&v, 0, &[read.clone(), too_big, Close { e: init(7) }]),
+        (3, Premise::EndpointNotOwned)
+    );
+    // A premise over the exact counts: data 2^64 split into 2^63 + 2^63 is a legal write; the
+    // execution is refused only as a limit, at the step that first went beyond.
+    let half = p(&[("m", 1 << 63)]);
+    let split = Write { p: ep(0, Plus), d0: half.clone(), v: half };
+    assert_eq!(beyond_a_limit(&v, &[read.clone(), split]), LimitExceeded { index: 1, limit: Limit::Count });
+    // Back within the range at the end: still refused, at the step that went beyond.
+    let small = Comp { data: p(&[]) };
+    assert_eq!(beyond_a_limit(&v, &[read, small]), LimitExceeded { index: 1, limit: Limit::Count });
+}
+
+#[test]
 fn premise_codes_are_the_api_codes() {
     let codes: Vec<_> = [
         Premise::EndpointNotOwned,

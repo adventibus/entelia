@@ -57,7 +57,7 @@ activations concurrently, up to its own capacity (§5).
 | `200` with `ended: true` | applied; the executor terminated, the right ended | the activation is over |
 | `409 stale_right` | the right is not `(worker, right, n)` now: revoked, expired, released, ended by a restore — **or** this same commit was applied and its reply was lost | do not resubmit blindly; if the reply to an earlier attempt of this `(right, n)` was lost, use §4.2; otherwise the activation is over |
 | `422 illegal_step` | the execution is not legal on the right's view | a Worker or program defect: release with `retry_after_ms` (§4.6) and report |
-| `422 limit_exceeded` | legal, but a count of its result would exceed `2^64 − 1`; not applied | not a program defect: release with `retry_after_ms` (§4.6) and report it as a limit; it can only go away when the state changes (the reader of the channel takes messages) |
+| `422 limit_exceeded` | legal, but a count would exceed `2^64 − 1`; not applied | not a program defect: release with `retry_after_ms` (§4.6) and report it as a limit. On the view it repeats for as long as the program proposes the same execution there. On a channel end whose dual is outside the view it can go away when the reader takes messages |
 | `500 realization_failed` | an Engine defect; not applied | settle as §4.2 first (the SDK does); then release with `retry_after_ms` (§4.6) and report it as an Engine defect |
 | `503 rights_exhausted` | the Engine's event counter is at its bound; not applied | release with `retry_after_ms` (§4.6) and report it as an exhausted resource |
 | `503 store_unavailable` | not applied | retry the same commit (after backoff) |

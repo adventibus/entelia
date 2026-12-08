@@ -35,7 +35,7 @@ names the formal item it checks in its name (for example `d6_acquire_requires_ex
 | D7 atomic, durable transitions | §3, store | store conformance; crash tests |
 | D-2, D-3, D-5 | §3, §8 | property P-3, P-4; concurrency tests |
 | D-4 `Rel` for held rights | §5 | property P-5 (via the oracle's `Rel`) |
-| D-I, D-T at the DEM | §3.2, §5 | property P-6: no legal commit is rejected |
+| D-I, D-T at the DEM | §3.2, §5 | property P-6: no legal commit is rejected, except by a limit of `engine.md` §17 |
 | D12, E12.3 Executable, E-X1, E-X2 | §6 | property P-7; unit |
 | E4 identities, E5 replay, E6 restore | §3.6, §8 | oracle; property P-1 |
 | K2.1 free multisets | §1, §5 | unit; oracle |
@@ -151,7 +151,7 @@ Checked after every transition of the generated histories, on the Engine alone:
 | P-3 | a right identity is held by at most one executor; once ended, never held again | D-2 |
 | P-4 | `(x, n)` is applied at most once, across restores (receipt uniqueness and journal) | D-3 |
 | P-5 | every held right satisfies `Rel(Λ, j, k, cre)` and `j ≤ |J|` (checked with the oracle's `Rel`) | D-4 |
-| P-6 | every proposal the generator built as `LExec_n` under a held right was applied | D-T at the DEM |
+| P-6 | every proposal the generator built as `LExec_n` under a held right was applied (its counts stay far below the limit; refusals by a limit are tested apart, audit C2) | D-T at the DEM |
 | P-7 | `executable` changes only as E-X1/E-X2 allow | E-X1, E-X2 |
 | P-8 | allocation names are `(x, n, i)` and never repeat; identities never repeat | K3.1, G3 |
 | P-9 | message accounting: for each channel end, written = read + current payload over the retained journal | G5 |
