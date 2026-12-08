@@ -444,6 +444,23 @@ fn a_heartbeat_may_shorten_a_lease() {
 }
 
 #[test]
+fn a_heartbeat_does_not_lease_an_unleased_right() {
+    // An unleased right, heartbeated, then refused with no revoke or restore: nothing explains it.
+    let mut h = History::new();
+    let x = h.acquire("gen:0", "w", None);
+    h.push(Kind::Heartbeat {
+        worker: "w".into(),
+        lease_ms: 1000,
+        rights: vec![("gen:0".into(), x)],
+        ended: Answer::Known(Default::default()),
+    });
+    h.clock += 4000.0;
+    h.commit_answered("gen:0", "w", x, 0, send_a(), stale());
+    let why = fails(h.check());
+    assert!(why.contains("no lease expiry"), "{why}");
+}
+
+#[test]
 fn an_outcome_may_follow_a_silent_expiry() {
     let mut h = History::new();
     let end = h.clock + 12.0;

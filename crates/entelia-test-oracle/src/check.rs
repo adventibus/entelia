@@ -447,9 +447,11 @@ impl Checker {
                             }
                         } else if held(&s.oracle) {
                             // The server sets the lease to its now + lease_ms, replacing the old one,
-                            // which may be longer.
+                            // which may be longer. An unleased right stays unleased (engine.md §3.5).
                             let renewed = op.send.floor() + *lease_ms as f64;
-                            if let Some(lease) = s.leases.get_mut(x) {
+                            if let Some(lease) = s.leases.get_mut(x)
+                                && lease.earliest_end.is_some()
+                            {
                                 lease.earliest_end = Some(renewed);
                             }
                         } else {

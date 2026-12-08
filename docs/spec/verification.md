@@ -159,10 +159,34 @@ Checked after every transition of the generated histories, on the Engine alone:
 
 ## 6. Concurrency tests
 
-- **Concurrent Workers, one Engine.** `W` threads (Rust) and `W` processes (Python over HTTP), each
-  running acquire/commit/release loops over shared channels; afterwards `verify`, and the journal
-  replayed through the oracle transition by transition. No commit of a held right with a legal
-  execution is rejected (D-T at the DEM); every rejected commit is stale or illegal.
+- **A concurrent workload, one Engine** (`sdk/python/tests/test_concurrent.py`, through the server
+  and the recorder). Four Worker threads and an administrator run at once with no coordination,
+  over three seeds. Between them they use every transition that creates, changes or ends a right.
+  The Workers do:
+  - named and offered acquires, with a 1 s lease, a 60 s lease or none;
+  - commits computed from the view: empty, computation only, or every incoming message read and a
+    message written on every owned endpoint;
+  - deliberately stale commits;
+  - heartbeats;
+  - outliving 1 s leases, after which the next commit must be refused (§3.2 of `engine.md`);
+  - releases, and abandoning short-leased rights.
+
+  The administrator revokes, and restores to recent prefixes. Program steps that move ownership
+  (spawn, dup, xfer, close, term) and the External API are not part of this workload; the Core
+  scenarios cover them.
+
+  Each caller checks what it can know. Only `stale_right` is tolerated, so a legal commit refused as
+  illegal fails the test. The whole history is checked (§8b): some order respecting real time must
+  exist under which the oracle gives every recorded answer, the final snapshot included. A lease
+  expiry is inferred only where the right is leased and its lease may have ended.
+
+  D-T is therefore checked strictly for 60 s and unleased rights: their refusal needs an observed
+  revoke or restore. For a 1 s right it is checked only within its first second.
+
+  A faulty server build whose restore keeps the rights failed the check in 2 of 3 seeds. The Rust
+  differential suites are sequential: they compare every transition's result and snapshot in
+  lockstep with the oracle. The only threaded Rust Engine test is the fairness-at-scale test of
+  the schedulers.
 - **Races on one executor** (`sdk/python/tests/test_races.py`, through the server and the
   recorder). Simultaneous named acquires: exactly one succeeds; simultaneous offered acquires: one
   right per executable executor. Commit vs revoke, commit vs lease expiry, commit vs restore: either
@@ -287,8 +311,9 @@ Three kinds of fact are kept apart:
 
 - *observed*: what the recorder logged and the outcomes the server gave;
 - *inferred*: events no answer shows but the history admits, reported with the verdict: a lease
-  expiry, placed only where the lease can have ended (the `lease_ms` the request asked for, from
-  when the acquire or last heartbeat was sent; no later than the answer that needs it); the effect,
+  expiry, placed only on a leased right and only where its lease can have ended (the `lease_ms` the
+  request asked for, from when the acquire or last heartbeat was sent; a heartbeat leaves an
+  unleased right unleased; no later than the answer that needs it); the effect,
   or not, of a request whose answer is lost or still pending (an acquire tried both ways and on
   every executable executor if none was named; a commit settled by its outcome when no other
   request carried the same `(x, n)`, else tried both ways);
