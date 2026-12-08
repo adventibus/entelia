@@ -38,7 +38,7 @@ from typing import Any
 from entelia import codec
 from entelia.errors import ProgramError
 from entelia.execution import Execution
-from entelia.program import ChannelEvent, ExternalEvent, StandardProgram, Transition, translate
+from entelia.program import NOT_DECODED, ChannelEvent, ExternalEvent, StandardProgram, StateAfter, Transition, translate
 from entelia.wire import Alloc, Endpoint, Init, Payload, View
 from entelia.worker import Activation
 
@@ -116,7 +116,7 @@ class Witness(StandardProgram[dict]):
                 "log": [], "out": [], "served": 0}
 
     def decode(self, v):
-        return v if isinstance(v, dict) and self.KEYS <= set(v) else None
+        return v if isinstance(v, dict) and self.KEYS <= set(v) else NOT_DECODED
 
     def control(self, x):
         return env_kind(x["env"])
@@ -330,7 +330,7 @@ class Witness(StandardProgram[dict]):
             made["req"] = ["register", n, ref(g)]
             ex.send(r, msg(made["req"]))
 
-        return Transition(lambda ex: {**x, "wait": [made["req"], ref(r)]}, fragment)
+        return Transition(StateAfter(lambda ex: {**x, "wait": [made["req"], ref(r)]}), fragment)
 
     def deliver(self, x, rest, g: Endpoint, row: str, r: Endpoint | None, gs: str = "") -> Transition:
         """One delivery commit (C6.1): inheritance and substitution ``dup`` across ``r``, ``xfer``
@@ -355,7 +355,7 @@ class Witness(StandardProgram[dict]):
                 slots[f"d:{gs}"] = ref(ep(made["d"]).dual)
             return {**x, "plan": rest, "slots": slots, "log": [*x["log"], ["delivered", row, ref(g), made["d"]]]}
 
-        return Transition(state, fragment)
+        return Transition(StateAfter(state), fragment)
 
 
 # ---- provisioning (C4.1), shared by the Registry and the Provider -----------------------------------
@@ -426,7 +426,7 @@ class Provisioner(Witness):
                 y["D"] = [*after["D"], [keep_as, made["q"]]]
             return y
 
-        return Transition(state, fragment)
+        return Transition(StateAfter(state), fragment)
 
     def refuse(self, x, after: dict, m: Any, rho: Endpoint) -> Transition:
         """Refusal: read, compute, write ``refused``; nothing is transferred (C4.1)."""
@@ -580,8 +580,8 @@ class Provider(Provisioner):
         try:
             v = codec.decode(body)
         except codec.EncodingError:
-            return None
-        return v if isinstance(v, list) and len(v) == 2 and v[0] == "prov" else None
+            return NOT_DECODED
+        return v if isinstance(v, list) and len(v) == 2 and v[0] == "prov" else NOT_DECODED
 
     def external(self, view, x, event):
         return {**x, "Q": [*x["Q"], [event.value, None, event.value[1] not in x["blocked"]]]}
@@ -645,7 +645,7 @@ class User(StandardProgram[dict]):
         return {"items": []}
 
     def decode(self, v):
-        return v if isinstance(v, dict) and set(v) == {"items"} and isinstance(v["items"], list) else None
+        return v if isinstance(v, dict) and set(v) == {"items"} and isinstance(v["items"], list) else NOT_DECODED
 
     def is_initial(self, x):
         return x["items"] == []
@@ -654,11 +654,11 @@ class User(StandardProgram[dict]):
         try:
             v = codec.decode(body)
         except codec.EncodingError:
-            return None
+            return NOT_DECODED
         ok = isinstance(v, list) and v and all(
             isinstance(i, list) and ((len(i) == 2 and i[0] == "send") or (len(i) == 3 and i[0] == "regVia"))
             for i in v)
-        return v if ok else None
+        return v if ok else NOT_DECODED
 
     def handle(self, view, x, event):
         if isinstance(event, ExternalEvent):

@@ -156,11 +156,11 @@ class StandardProgram(Generic[X]):
 
     # state, codec and control (C9.2; Lean dec, enc, control)
     def encode(self, x: X) -> Value                        # enc, into the codec's data model (§2)
-    def decode(self, v: Value) -> X | None                 # dec; None: not a state of this program (so None is never a state)
+    def decode(self, v: Value) -> X | NotDecoded           # dec; NOT_DECODED: not a state of this program
     def control(self, x: X) -> Ctl                         # control : X → S
     def is_initial(self, x: X) -> bool                     # Init ⊆ X
     def initial(self, **params) -> X                       # a constructor of initial states
-    def decode_input(self, body: bytes) -> In | None       # typed external input (C9.2; Lean `Input`)
+    def decode_input(self, body: bytes) -> In | NotDecoded # typed external input (C9.2; Lean `Input`)
 
     # events and their policy (C9.2)
     def admit(self, view: View, x: X, event: Event) -> bool               # Admit(Λ, x, e)
@@ -181,9 +181,13 @@ class StandardProgram(Generic[X]):
 @dataclass(frozen=True) class ExternalEvent: input_id: int; value: In        # ι ∈ In, decoded
 Event = ChannelEvent | ExternalEvent
 
+NOT_DECODED: NotDecoded                                    # "not a state" / "not an input", out of band
+
 @dataclass(frozen=True) class Transition(Generic[X]):
-    state: X | Callable[[Execution], X]                    # x', or x' from the Execution after ô
+    state: X | StateAfter[X]                               # x' (any value, a callable one too), or StateAfter
     fragment: Callable[[Execution], None]                  # builds ô on the Execution
+@dataclass(frozen=True) class StateAfter(Generic[X]):
+    function: Callable[[Execution], X]                     # x' from the Execution after ô
 
 Graph = Callable[[Ctl, Ctl], bool] | frozenset[tuple[Ctl, Ctl]]
 @dataclass(frozen=True) class Projection:
@@ -193,14 +197,18 @@ Graph = Callable[[Ctl, Ctl], bool] | frozenset[tuple[Ctl, Ctl]]
 
 - **States and their codec.** The executor's private data between commits is exactly
   `{⟨τ, enc(x)⟩}` (`codec.typed(τ, encode(x))`, §2), and `x` is `decode` of it. `encode` must be
-  injective with `decode(encode(x)) == x` (Lean `WellFormed.dec_enc`); the type of `enc(x)` is `τ`
-  by construction (`WellFormed.typed`). A program keeps **no state outside its data**: program
+  injective with `decode(encode(x)) = x` in `X` (Lean `WellFormed.dec_enc`); the type of `enc(x)` is `τ`
+  by construction (`WellFormed.typed`). `decode` returns `NOT_DECODED` for a value that is not a
+  state (Lean `get : C → Option X`, `none`), never `None`: `X` is any type, and `None` (`null`) is
+  a state of every program whose `decode` accepts it, as with the default identity codec. A
+  program whose states exclude `None` returns `NOT_DECODED` for it; a handler that forgets to
+  return is then refused (§4.5). A program keeps **no state outside its data**: program
   objects are stateless, and nothing a Worker remembers between commits is part of `x` (P-7).
 - **Control.** `control` is the projection onto `S` (Lean `control`); the graphs are relations on `S`. A
   program without a separate control part uses `control = lambda x: x`.
 - **Initial states.** `Init` is `is_initial`; `initial(**params)` constructs states and the SDK
   checks `is_initial` (and `invariant`) on every state it constructs. The SEM instance's initial
-  states of type `τ` are defined from the program: `Init_τ = {s | decode(s) ≠ None ∧
+  states of type `τ` are defined from the program: `Init_τ = {s | decode(s) ≠ NOT_DECODED ∧
   is_initial(decode(s))}`, so the program's `Init` and the instance's agree by construction (Lean
   `InitAgree`). A spawn copies a typed initial state (§4.4); executors of `M0` with this type must
   start in such a state (a hypothesis of P-2, P-6 and P-7, §4.5).
@@ -219,8 +227,10 @@ Graph = Callable[[Ctl, Ctl], bool] | frozenset[tuple[Ctl, Ctl]]
   maintainers; nothing in the model changes.
 - **External events** are the program's typed input (C9.2; Lean `InputEvent.external (i : Input)`): a pending
   input of an exposed executor (`api.md` §3.5) whose body `decode_input` accepts, taken in by
-  Compute (`cem.md` K4). A body that does not decode is never offered as an event; it stays
-  pending (the program may log it through an output).
+  Compute (`cem.md` K4). `In` is any type, `None` included; `decode_input` returns `NOT_DECODED`
+  for a body that is not an input of the program (the default for every body). Such a body is
+  never offered as an event; it stays pending (the program may log it through an output). An
+  event is identified by its input id, never compared by value.
 - **Defaults.** `admit` admits every event when the program defines `handle`, none otherwise;
   `transition` is none; `rest` is false; `encode`, `decode` and `control` are the identity.
 - **Relations, functions.** `H` and `T` are relations; a program gives one choice (`handle`
@@ -250,7 +260,8 @@ class Schedule(Protocol):
   `x_{i−1}` and the not-yet-taken external inputs; candidates `admit` declined in this commit are
   passed back so the schedule moves on. A channel event's `value` must be a sub-payload of the
   current incoming payload of `ep` (`view.endpoints[ep]`, i.e. `h^Λ(p)`); an external event
-  must be a pending input not yet taken in this commit, with its decoded value. `None` ends intake.
+  must be a pending input not yet taken in this commit, identified by its `input_id`; the SDK
+  takes it with its own decoded value. `None` ends intake.
 - `take_transition` decides whether the commit asks `transition` after intake (default: yes).
 - `prefer_rest` decides, when `Rest(Λ0, x0)` holds, whether the commit is the rest even if a step
   could be built (default: no).
@@ -282,12 +293,13 @@ exactly one typed state of `τ`):
    (never the rest: an executor that rests may stay dormant for good), the activation releases,
    and the next activation's first commit takes it. A fragment must therefore have no effect
    outside the execution it builds.
-4. **Final state.** `x' = t.state if t is not None else x_k`; when `t.state` is a function, `x'`
-   is its value on the execution after the fragment — for a state that names channels the
+4. **Final state.** `x' = t.state if t is not None else x_k`; when `t.state` is
+   `StateAfter(f)`, `x'` is `f` of the execution after the fragment (any other value, a callable
+   one included, is the state itself) — for a state that names channels the
    fragment allocated (a registry's entry `D(n) = q` for the spawn end `q` of the same commit,
    C5.1), whose canonical names `alloc(x, n, i)` are known only there (K3.2). It is called once and
    must depend only on the fragment's steps and add none. The checks of §4.5
-   apply to that `x'`. Append `comp({⟨τ, enc(x')⟩})`
+   apply to that `x'` as written. Append `comp({⟨τ, enc(x')⟩})`
    unless the fragment ended with `term` (then nothing; Lean `FinalFragment`).
 5. **Step or not.** The steps form a commit (B's step alternative) when `k ≥ 1` or a transition was
    chosen; it must be a legal local execution (checked locally, §3, and by the Engine). Otherwise,
@@ -316,7 +328,7 @@ child starts in a state of its program (type preservation across the spawn).
 
 | C9 | What | Runtime check by the SDK | Guarantee (formal) | Author's obligation |
 |---|---|---|---|---|
-| P-1 | the translation is an SEM program | structure of the commit (§4.3), legality (`check`), no read in fragments, the final typed state, `decode(encode(x)) == x` on every state written, typed spawns (§4.4) | every execution of `P` is a CEM execution (`programs_of_wellFormed`) | view-agreement of `admit`, `handle`, `transition`, `rest` (clause 1) |
+| P-1 | the translation is an SEM program | structure of the commit (§4.3), legality (`check`), no read in fragments, the final typed state, the boundary below on every state written, typed spawns (§4.4) | every execution of `P` is a CEM execution (`programs_of_wellFormed`) | view-agreement of `admit`, `handle`, `transition`, `rest` (clause 1) |
 | P-2 | graph conformance; refinement | each handler edge: `control(x_i) == control(x_{i−1})` or `handler_graph`; each transition edge likewise with `transition_graph`; with a projection, `π(x') == π(x)` or `R_base`; a violation refuses the commit locally. No graph declared: nothing checked, P-2 not claimed | the expansion of the history follows the graph; its π-image is a base run up to stuttering (`history_follows_graph`, `history_refines`), restores included. Hypotheses: `WellFormed`, `FollowsGraph`, `InitAgree` (by construction, §4.1), executors starting in typed initial states | the graphs say what is intended; `M0` executors of the type start initial; spawned states of unhosted types are initial |
 | P-3 | event handling, deferral | reads only in intake, only of admitted events (structure) | every read is an admitted, handled event (`translation_read_handled`); a declined occurrence stays in `h(p)` (G5) | deferred work kept in `D`; eventual handling is not claimed |
 | P-4 | state preservation | `control` unchanged on a state-preserving handler edge (part of P-2's check) | by definition | what a preserving handler changes in `D` |
@@ -324,14 +336,28 @@ child starts in a state of its program (type preservation across the spawn).
 | P-6 | invariants | `invariant` on every state of the expansion (`x0` at decode, each `x_i` and `x'`), on constructed initial states and on hosted spawned states; a violation refuses the commit locally | holds at every state of the expansion, committed states included (`history_preserves_invariant`); hypotheses as P-2 | the invariant holds initially and is preserved by the edges |
 | P-7 | recovery | state decoded from the data at every activation; nothing kept in the Worker | after failure, revoke or restore, `x` decodes to a committed state of `P` (`history_expansion`); hypotheses as P-2 | progress is not claimed |
 
-`None` is never a state: `decode` returns it for "not a state", so an initial, handled or
-transition state `None`, or one `decode(encode(x))` gives back as `None`, is refused (P-1). Each
-of `admit`, `handle`, `transition` and the schedule receives its own copy of `x_{i−1}`: changing
-it in place changes nothing, and every edge is checked between the state before and the state
-returned. An external event the schedule returns must be one of the pending inputs it was given,
-with that input's decoded value. A Level 2 activation never rests while a pending input decodes
-(`decode_input` is not `None`): the rest would leave the input waiting on an executor that no
-longer runs (K4); such a rest is a program error.
+**The boundary of a written state.** Every state the SDK writes — a constructed or spawned
+initial state, each handler state `x_i` and a transition's `x'` (unless the fragment ended with
+`term`) — passes one boundary: `b = {⟨τ, enc(x)⟩}` and `x̂ = decode(b)`, which must not be
+`NOT_DECODED`; with checks on, `enc(x̂)` must give `b` again (byte idempotence) and `x̂ == x`. The
+edge, invariant, control and projection checks run on `x̂`, `b` is committed, and `x̂` is the
+state every later handler, transition and the schedule see. So the SDK never accepts before a
+commit a state it would refuse after it, and one commit taking `k` events writes what `k`
+commits write, each from the decoded committed state (P-7). `x0` is the decoded committed
+state; with checks on, `enc(x0)` must give the committed data again. Byte idempotence and Python
+`==` do not prove `decode(encode(x)) = x` in `X` for a custom codec: a codec that maps a state to
+a different state that compares equal passes them. That round trip is the author's obligation;
+a property that depends on what the codec does not keep (the order of a map's keys, a subclass)
+is not a property of `X`.
+
+Each of `admit`, `handle`, `transition` and the schedule receives its own copy of `x_{i−1}`
+(`copy.deepcopy`): changing it in place changes nothing, and every edge is checked between the
+state before and the state returned. **The SDK adds two conditions** to C9: states must survive
+`copy.deepcopy`, and a schedule must not offer again, in the same commit, an event `admit`
+declined (a program error). An external event the schedule returns must be one of the pending
+inputs it was given, identified by its id. A Level 2 activation never rests while a pending
+input decodes (`decode_input` is not `NOT_DECODED`): the rest would leave the input waiting on
+an executor that no longer runs (K4); such a rest is a program error.
 
 A local check that fails is a program error: nothing is sent; the activation releases with a
 `retry_after_ms` hint (§6, `worker.md` §4.6). Checks can be disabled per Worker for measurement

@@ -23,11 +23,14 @@ from entelia import codec
 from entelia.errors import ProgramError
 from entelia.execution import Execution, IllegalStep
 from entelia.program import (
+    NOT_DECODED,
     ChannelEvent,
     DefaultSchedule,
     StandardProgram,
+    StateAfter,
     Transition,
     check_spawn,
+    run_standard,
     translate,
 )
 from entelia.wire import (
@@ -64,6 +67,7 @@ from .standard_programs import (
     Ticker,
     Worklist,
     m0,
+    text,
 )
 
 FAST = {"wait_ms": 500, "backoff": Backoff(0.02, 0.2), "error_retry_ms": 100, "max_error_retry_ms": 200}
@@ -140,7 +144,7 @@ def view(program, x, endpoints=None) -> View:
 # ---- translation (C9.3), locally -----------------------------------------------------------------
 
 
-@pytest.mark.parametrize("final", [0, "", []], ids=repr)
+@pytest.mark.parametrize("final", [0, "", [], None], ids=repr)
 def test_translation_structure_and_falsy_final_state(final):
     """``[read, comp]`` per channel event, the fragment, then the final ``comp`` of ``t.state``,
     even when falsy; ``admit`` and ``handle`` see the same pre-event view."""
@@ -330,7 +334,7 @@ def test_illegal_fragment_is_a_program_error():
 # ---- against a real server, through the oracle --------------------------------------------------------
 
 
-@pytest.mark.parametrize("final", [0, "", []], ids=repr)
+@pytest.mark.parametrize("final", [0, "", [], None], ids=repr)
 def test_translation_on_the_server(start_server, final):
     """P-1: after every commit the data is one typed state of τ; the commits are C9.3's."""
     program = type("FalsyCollect", (Collect,), {"type": "sp.collect", "final": final})
@@ -628,25 +632,26 @@ def test_a_transition_outside_its_graph_is_refused():
 # ---- review additions: None states, copies, inputs, idle releases, kills, restores ----------------
 
 
-def test_none_is_never_a_state():
-    """``None`` means "not a state" (``state_of``): refused as an initial state, as a handler's
-    or a transition's state, and when ``decode`` gives it back."""
-    collect = Collect()
-    with pytest.raises(ProgramError, match="None is not a state"):
-        collect.check_initial(None)
-    collect.final = None
-    with pytest.raises(ProgramError, match="None is not a state"):
-        translate(collect, view(collect, ["a", "b"], {minus(E): Payload.of("c")}), x=1, n=0)
+def test_a_program_whose_states_exclude_none_refuses_a_forgotten_return():
+    """``None`` is a state unless the program's ``decode`` says otherwise; one that does refuses a
+    handler that forgot to return, through the boundary of every written state (P-1)."""
 
     class Forgetful(Collect):
         type = "sp.forgetful"
 
         def decode(self, v):
-            return None if v == ["a"] else v
+            return NOT_DECODED if v is None else v
+
+        def handle(self, view, x, event):
+            x.append(text(event))  # and returns nothing
 
     forgetful = Forgetful()
-    with pytest.raises(ProgramError, match="None is not a state"):
+    with pytest.raises(ProgramError, match=r"decode refuses enc\(x\)"):
+        forgetful.check_initial(None)
+    with pytest.raises(ProgramError, match=r"decode refuses enc\(x\)"):
         translate(forgetful, view(forgetful, [], {minus(E): Payload.of("a")}), x=1, n=0)
+    with pytest.raises(ProgramError, match="not one typed state"):
+        translate(forgetful, view(forgetful, None), x=1, n=0)
 
 
 def test_a_state_changed_in_place_is_still_checked():
@@ -683,14 +688,21 @@ def test_a_state_changed_in_place_is_still_checked():
 
 
 def test_a_schedule_cannot_change_an_input():
-    """The schedule picks a pending input; its value is the decoded body, not one it makes up."""
+    """The schedule picks a pending input by its id; its value is the decoded body, not one the
+    schedule makes up, and an id that is not pending is refused."""
     from entelia.program import ExternalEvent
 
     class Forger(DefaultSchedule):
+        def __init__(self, shift=0):
+            self.shift = shift
+
         def next_event(self, view, x, external, declined):
-            return ExternalEvent(external[0].input_id, 1000) if external and not declined else None
+            return ExternalEvent(external[0].input_id + self.shift, 1000) if external else None
 
     program = type("ForgedInbox", (Inbox,), {"schedule": Forger(), "type": "sp.inbox.forged"})()
+    c = translate(program, view(program, {"total": 0, "words": []}), x=1, n=0, inputs=[(4, b"n:5")])
+    assert c.inputs == [4] and c.states[-1]["total"] == 5
+    program = type("ForgedInbox", (Inbox,), {"schedule": Forger(1), "type": "sp.inbox.forged"})()
     with pytest.raises(ProgramError, match="not a pending input"):
         translate(program, view(program, {"total": 0, "words": []}), x=1, n=0, inputs=[(4, b"n:5")])
 
@@ -864,7 +876,7 @@ def test_a_transition_state_naming_the_fragments_channels():
             def fragment(ex):
                 ends.append(ex.spawn_typed(Child, Child().make_initial(name="k")))
 
-            return Transition(lambda ex: {"children": [ends[0].to_json()["chan"]["alloc"]]}, fragment)
+            return Transition(StateAfter(lambda ex: {"children": [ends[0].to_json()["chan"]["alloc"]]}), fragment)
 
     keeper = Keeper()
     c = translate(keeper, view(keeper, {"children": []}), x=7, n=3, hosted={"sp.child": Child()})
@@ -885,7 +897,7 @@ def test_a_fragment_ending_in_term_is_taken_only_by_a_first_commit():
         type = "sp.ending"
 
         def decode_input(self, body):
-            return body.decode() if body == b"end" else None
+            return body.decode() if body == b"end" else NOT_DECODED
 
         def handle(self, view, x, event):
             return {"ending": True}
@@ -913,7 +925,7 @@ def test_a_dropped_term_is_rolled_back_and_never_becomes_a_rest():
         type = "sp.closing"
 
         def decode_input(self, body):
-            return body.decode() if body == b"end" else None
+            return body.decode() if body == b"end" else NOT_DECODED
 
         def handle(self, view, x, event):
             return {"ending": True}
@@ -937,3 +949,193 @@ def test_a_dropped_term_is_rolled_back_and_never_becomes_a_rest():
     assert c.kind == "step" and c.steps == [Comp(typed(p, {"ending": True}))] * 2
     assert translate(p, view(p, {"ending": True}), x=1, n=1).kind == "none"
     assert translate(p, view(p, {"ending": True}), x=1, n=0).steps == [Comp(Payload.of("scratch")), Term()]
+
+
+# ---- the value space of C9 (audit D1–D4): None, the written-state boundary, inputs by id ---------
+
+
+class Ident(StandardProgram):
+    """The identity program on the whole codec value space: its typed input is any encoded value,
+    and a handler's state is the input it takes. It never rests."""
+
+    type = "sp.ident"
+
+    def initial(self, **params):
+        return params["x"]
+
+    def decode_input(self, body):
+        try:
+            return codec.decode(body)
+        except codec.EncodingError:
+            return NOT_DECODED
+
+    def handle(self, view, x, event):
+        return event.value
+
+
+def values(rng: random.Random, depth: int = 0):
+    """A generated codec value, ``None`` and nested ``None`` included, maps in a random key order."""
+    kind = rng.choice(["none", "bool", "int", "bytes", "str"] + (["list", "map"] * 2 if depth < 3 else []))
+    if kind == "none":
+        return None
+    if kind == "bool":
+        return rng.random() < 0.5
+    if kind == "int":
+        return rng.choice([0, -1, 1, codec.INT_MIN, codec.INT_MAX, rng.randint(-10**6, 10**6)])
+    if kind == "bytes":
+        return rng.randbytes(rng.randint(0, 3))
+    if kind == "str":
+        return rng.choice(["", "a", "b", "ab", "é", "z" * 3])
+    if kind == "list":
+        return [values(rng, depth + 1) for _ in range(rng.randint(0, 3))]
+    keys = rng.sample(["a", "b", "c", "aa", "é", ""], rng.randint(0, 4))
+    return {k: values(rng, depth + 1) for k in keys}
+
+
+def test_none_and_nested_none_are_states_and_inputs():
+    """D1, D2: ``None`` is a value like any other (C9.2, ``X`` and ``In`` any types): an initial
+    state, a committed state translated again, a handled state and an input."""
+    p = Ident()
+    rng = random.Random(9)
+    cases = [None, [None], {"k": None}, [{"k": [None]}]] + [values(rng) for _ in range(200)]
+    for x, y in zip(cases, cases[1:] + cases[:1]):
+        assert p.make_initial(x=x) == x
+        c = translate(p, view(p, x), x=1, n=0, inputs=[(3, codec.encode(y))])
+        assert c.kind == "step" and c.inputs == [3] and c.states == [x, y]
+        assert c.steps == [Comp(typed(p, y))] * 2
+    # A pending None is an input: a rest with it left is refused (K4).
+    sleepy = type("SleepyIdent", (Ident,), {"type": "sp.ident.sleepy", "admit": lambda *a: False,
+                                             "rest": lambda *a: True})()
+    with pytest.raises(ProgramError, match="K4"):
+        run_standard(sleepy, FakeActivation(sleepy, None, [(1, codec.encode(None))]))
+
+
+def test_a_null_state_is_committed_and_recovered_on_the_server(start_server):
+    """D1: a committed ``null`` state is decoded again by a later activation and a new Worker."""
+    server = start_server(m0([("sp.ident", None)], exposure={"in": 0}))
+    ext, admin = server.external("in"), server.admin()
+    first = ext.submit("in", codec.encode(None))
+    run(server, [Ident], lambda a: ext.status("in", first)["status"] == "committed")
+    assert states(admin)["gen:0"] == ("sp.ident", None)
+    second = ext.submit("in", codec.encode([None, {"k": None}]))
+    run(server, [Ident], lambda a: ext.status("in", second)["status"] == "committed")
+    assert states(admin)["gen:0"] == ("sp.ident", [None, {"k": None}])
+    third = ext.submit("in", codec.encode(None))
+    run(server, [Ident], lambda a: ext.status("in", third)["status"] == "committed")
+    assert states(admin)["gen:0"] == ("sp.ident", None)
+
+
+class Queue(StandardProgram):
+    """The audit's D3 reproduction: ``head`` is the first key of ``q``, an invariant that depends
+    on insertion order, which the codec's maps do not have."""
+
+    type = "sp.queue"
+
+    def invariant(self, x):
+        return not x["q"] or next(iter(x["q"])) == x["head"]
+
+    def handle(self, view, x, event):
+        m = text(event)
+        return {"head": m, "q": {m: 1, **x["q"]}}
+
+
+def test_the_checks_run_on_the_state_as_committed():
+    """D3: the handler's object satisfies the invariant, the state it encodes to does not. The
+    SDK refuses it before the commit, as a later commit would refuse the committed state."""
+    q = Queue()
+    x0 = {"head": "x", "q": {"x": 1}}
+    q.check_initial(x0)
+    with pytest.raises(ProgramError, match="invariant"):
+        translate(q, view(q, x0, {minus(E): Payload.of("y")}), x=1, n=0)
+    committed = codec.decode_typed(typed(q, {"head": "y", "q": {"y": 1, "x": 1}}))[1]
+    assert not q.invariant(committed)  # what the old SDK committed, then refused at every commit
+
+
+class Tagged(dict):
+    """A ``dict`` subclass a handler may return; the state as committed is a plain map."""
+
+
+class Merge(StandardProgram):
+    """Merges each input map into ``m`` and records, per event, what the handler saw of the state
+    it was given: the first key of ``m`` (an order) and whether ``m`` is a plain map."""
+
+    type = "sp.merge"
+
+    def decode_input(self, body):
+        return codec.decode(body)
+
+    def handle(self, view, x, event):
+        seen = [next(iter(x["m"]), ""), type(x["m"]) is dict]
+        return {"m": Tagged({**event.value, **x["m"]}), "seen": [*x["seen"], seen]}
+
+
+def test_one_commit_of_k_events_equals_k_commits_from_the_committed_states():
+    """D3, recovery equivalence (P-7): every handler sees the state as a recovery would decode it,
+    so one commit taking ``k`` events writes what ``k`` commits write, each starting from the
+    decoded committed state. The inputs are maps in generated key orders."""
+    p = Merge()
+    rng = random.Random(3)
+    for _ in range(50):
+        keys = ["a", "b", "c", "d", "aa", "é"]
+        k = rng.randint(1, 5)
+        bodies = [codec.encode({key: rng.randint(0, 9) for key in rng.sample(keys, rng.randint(1, 4))}) for _ in range(k)]
+        x0 = {"m": {}, "seen": []}
+        one = translate(p, view(p, x0), x=1, n=0, inputs=list(enumerate(bodies)))
+        data, written = typed(p, x0), []
+        for i, body in enumerate(bodies):
+            c = translate(p, View(data, {}), x=1, n=0, inputs=[(i, body)])
+            assert c.inputs == [i]
+            data = c.steps[-1].data
+            written.append(data)
+        assert [s.data for s in one.steps[:k]] == written
+        assert one.steps[-1].data == written[-1]
+        assert one.states[1:] == [codec.decode_typed(d)[1] for d in written]
+
+
+def test_a_callable_state_is_a_state_and_state_after_is_a_function():
+    """D4: ``Transition(f)`` takes ``f`` as the state, ``Transition(StateAfter(f))`` calls ``f``
+    on the execution after the fragment."""
+
+    def a(): ...  # noqa: E704
+
+    def b(): ...  # noqa: E704
+
+    table = {"a": a, "b": b}
+
+    class Steps(StandardProgram):
+        type = "sp.steps"
+        later = False
+
+        def encode(self, x):
+            return x.__name__
+
+        def decode(self, v):
+            return table.get(v, NOT_DECODED)
+
+        def transition(self, view, x):
+            if x is not a:
+                return None
+            return Transition(StateAfter(lambda ex: b)) if self.later else Transition(b)
+
+    p = Steps()
+    c = translate(p, view(p, "a"), x=1, n=0)
+    assert c.states == [a, b] and c.steps == [Comp(typed(p, "b"))]
+    p.later = True
+    assert translate(p, view(p, "a"), x=1, n=0).states == [a, b]
+
+
+def test_a_nan_input_is_identified_by_its_id():
+    """D4: a pending input is identified by its id, so a value unequal to itself is taken."""
+
+    class Floats(StandardProgram):
+        type = "sp.floats"
+
+        def decode_input(self, body):
+            return float(body)
+
+        def handle(self, view, x, event):
+            return x + 1
+
+    p = Floats()
+    c = translate(p, view(p, 0), x=1, n=0, inputs=[(5, b"nan"), (6, b"1.5")])
+    assert c.inputs == [5, 6] and c.states == [0, 1, 2]
