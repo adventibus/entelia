@@ -155,6 +155,54 @@ class Transcript:
         return ordered
 
 
+def gated_client(url: str, token: str, transcript: Path, die: Path) -> EngineClient:
+    """For a Worker process a test kills (``kill_at_boundary``): an ``EngineClient`` recording into
+    the transcript that, once ``die`` exists, sends no new request and exits with status 137
+    (releasing nothing, as a crash) when none is in flight. A ``SIGKILL`` could land while another
+    activation's commit is applied but its answer not yet recorded, and the oracle would miss it
+    (verification.md §8a: killed only while no request is in flight)."""
+    gate, busy, dying = threading.Condition(), [0], [False]
+
+    def done(_response: httpx.Response | None = None) -> None:
+        with gate:
+            busy[0] -= 1
+            gate.notify_all()
+
+    class Gate(httpx.HTTPTransport):
+        def handle_request(self, request: httpx.Request) -> httpx.Response:
+            with gate:
+                while dying[0]:
+                    gate.wait()
+                busy[0] += 1
+            try:
+                return super().handle_request(request)
+            except BaseException:
+                done()
+                raise
+
+    def watch() -> None:
+        while not die.exists():
+            time.sleep(0.01)
+        with gate:
+            dying[0] = True
+            gate.wait_for(lambda: not busy[0], timeout=10)  # a request whose answer failed never ends
+            os._exit(137)
+
+    threading.Thread(target=watch, daemon=True).start()
+    return EngineClient(url, token, hooks=[Transcript(transcript), done], transport=Gate())
+
+
+def kill_at_boundary(child: subprocess.Popen, die: Path) -> None:
+    """Kills a Worker process made with ``gated_client`` between two of its requests."""
+    die.touch()
+    try:
+        assert child.wait(30) == 137, child.returncode
+    finally:
+        if child.poll() is None:
+            child.kill()
+            child.wait()
+
+
 @pytest.fixture(scope="session")
 def oracle_bin() -> Path:
     if "ENTELIA_ORACLE_BIN" in os.environ:

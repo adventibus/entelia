@@ -11,7 +11,6 @@ from __future__ import annotations
 import itertools
 import json
 import random
-import signal
 import subprocess
 import sys
 import time
@@ -45,6 +44,8 @@ from entelia.wire import (
     step_from_json,
 )
 from entelia.worker import Backoff, Worker
+
+from .conftest import kill_at_boundary
 
 from . import standard_programs as sp
 from .standard_programs import (
@@ -414,16 +415,15 @@ def test_deferred_admission_survives_a_restore(start_server):
 
 def kill_in_handler(server, tmp_path: Path, programs: str, until_spied: str,
                     setup: str = "sp.Worklist.pause = 30.0"):
-    """A Worker process whose handler sleeps (``setup``); killed (``SIGKILL``) while it is in the
-    handler (once the spy saw ``until_spied``). It records its transitions in the server's
-    transcript."""
+    """A Worker process whose handler sleeps (``setup``); killed while it is in the handler (once
+    the spy saw ``until_spied``), with no request of its own in flight. It records its
+    transitions in the server's transcript."""
     script = tmp_path / "doomed.py"
     script.write_text(
         "import sys\n"
         f"sys.path.insert(0, {str(HERE.parent)!r})\n"
-        "from entelia.client import EngineClient\n"
         "from entelia.worker import Worker\n"
-        "from tests.conftest import Transcript\n"
+        "from tests.conftest import gated_client\n"
         "from tests import standard_programs as sp\n"
         "from pathlib import Path\n"
         f"{setup}\n"
@@ -431,17 +431,16 @@ def kill_in_handler(server, tmp_path: Path, programs: str, until_spied: str,
         "    def __call__(self, what, program, x, event, view):\n"
         "        Path(sys.argv[3]).write_text(what)\n"
         "sp.SPY.__class__ = Mark\n"
-        "client = EngineClient(sys.argv[1], sys.argv[2], hooks=[Transcript(Path(sys.argv[4]))])\n"
+        "client = gated_client(sys.argv[1], sys.argv[2], Path(sys.argv[4]), Path(sys.argv[5]))\n"
         f"Worker(sys.argv[1], [{programs}], client=client, lease_ms=1000, wait_ms=500, worker_id='doomed').run()\n"
     )
-    mark = tmp_path / "mark"
+    mark, die = tmp_path / "mark", tmp_path / "die"
     child = subprocess.Popen([sys.executable, str(script), server.url, server.token("worker.token"), str(mark),
-                              str(server.transcript.path)])
+                              str(server.transcript.path), str(die)])
     try:
         until(lambda: mark.exists() and mark.read_text() == until_spied, 30, "the doomed Worker is in its handler")
     finally:
-        child.send_signal(signal.SIGKILL)
-        child.wait()
+        kill_at_boundary(child, die)
 
 
 def test_atomic_intake_and_deferred_work_across_a_worker_kill(start_server, tmp_path: Path):
@@ -491,6 +490,12 @@ def test_ticker_transition_only_commits(start_server):
     assert [len(c["steps"]) for c in sent] == [1] * 5 + [0]
 
 
+def progress(mark: Path) -> int:
+    """The count a Worker wrote last; read once, as the Worker may be rewriting it."""
+    text = mark.read_text() if mark.exists() else ""
+    return int(text) if text.isdigit() else -1
+
+
 def test_worker_replacement_and_restore(start_server, tmp_path: Path):
     """P-7: executors moved between Workers at random (kills) continue from their committed state;
     after a restore each decoded state is the one its last kept record wrote."""
@@ -504,24 +509,22 @@ def test_worker_replacement_and_restore(start_server, tmp_path: Path):
             "import sys\n"
             f"sys.path.insert(0, {str(HERE.parent)!r})\n"
             "from pathlib import Path\n"
-            "from entelia.client import EngineClient\n"
             "from entelia.worker import Worker\n"
-            "from tests.conftest import Transcript\n"
+            "from tests.conftest import gated_client\n"
             "from tests import standard_programs as sp\n"
             "class Slow(sp.Ticker):\n"
             f"    limit, mark, pause = 40, {str(mark)!r}, 0.1\n"
-            "client = EngineClient(sys.argv[1], sys.argv[2], hooks=[Transcript(Path(sys.argv[3]))])\n"
+            "client = gated_client(sys.argv[1], sys.argv[2], Path(sys.argv[3]), Path(sys.argv[4]))\n"
             "Worker(sys.argv[1], [Slow], client=client, lease_ms=1000, wait_ms=500).run()\n"
         )
+        die = tmp_path / f"die{round_}"
         child = subprocess.Popen([sys.executable, str(script), server.url, server.token("worker.token"),
-                                  str(server.transcript.path)])
+                                  str(server.transcript.path), str(die)])
         calls = rng.randint(3, 12)
-        # Killed while a transition sleeps: no request is in flight, so the transcript is whole.
-        until(lambda mark=mark, calls=calls: mark.exists() and mark.read_text().isdigit()
-              and int(mark.read_text()) >= calls, 30,
-              "the Worker made progress")
-        child.send_signal(signal.SIGKILL)
-        child.wait()
+        # Killed between two of its requests: other activations may be committing meanwhile, so a
+        # SIGKILL could lose an applied commit from the transcript.
+        until(lambda mark=mark, calls=calls: progress(mark) >= calls, 30, "the Worker made progress")
+        kill_at_boundary(child, die)
     limit40 = type("Ticker40", (Ticker,), {"limit": 40})
     run(server, [limit40], timeout=60)
     assert {e: s for e, s in states(admin).items()} == {f"gen:{k}": ("sp.ticker", 40) for k in range(3)}

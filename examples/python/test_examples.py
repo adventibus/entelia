@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import logging
-import signal
 import subprocess
 import sys
 import textwrap
@@ -25,6 +24,7 @@ from entelia import codec
 from entelia.client import EngineClient
 from entelia.wire import Payload
 from entelia.worker import Backoff, Worker
+from tests.conftest import kill_at_boundary
 
 HERE = Path(__file__).resolve().parent
 FAST = {"wait_ms": 500, "backoff": Backoff(0.02, 0.2), "error_retry_ms": 100, "idle_retry_ms": 200}
@@ -195,7 +195,8 @@ def test_echo_through_the_external_api(start_server):
 
 def worker_process(server, tmp_path: Path, name: str, body: str) -> subprocess.Popen:
     """A Worker process running ``body`` (after the imports), recording its transitions in the
-    server's transcript for the oracle."""
+    server's transcript for the oracle; ``kill_at_boundary(child, tmp_path / f"{name}.die")``
+    kills it between two of its requests."""
     script = tmp_path / f"{name}.py"
     script.write_text(textwrap.dedent(f"""\
         import sys
@@ -204,11 +205,11 @@ def worker_process(server, tmp_path: Path, name: str, body: str) -> subprocess.P
         sys.path.insert(0, {str(HERE.parents[1] / "sdk" / "python")!r})
         from entelia.client import EngineClient
         from entelia.worker import Worker
-        from tests.conftest import Transcript
-        client = EngineClient(sys.argv[1], sys.argv[2], hooks=[Transcript(Path(sys.argv[3]))])
+        from tests.conftest import gated_client
+        client = gated_client(sys.argv[1], sys.argv[2], Path(sys.argv[3]), Path(sys.argv[4]))
         """) + textwrap.dedent(body))
     return subprocess.Popen([sys.executable, str(script), server.url, server.token("worker.token"),
-                             str(server.transcript.path)])
+                             str(server.transcript.path), str(tmp_path / f"{name}.die")])
 
 
 def test_recoverable_across_a_worker_kill_and_a_restore(start_server, tmp_path: Path):
@@ -231,8 +232,7 @@ def test_recoverable_across_a_worker_kill_and_a_restore(start_server, tmp_path: 
         until(lambda: mark.exists() and mark.read_text().isdigit() and int(mark.read_text()) >= 6, 30,
               "the slow Worker took in six numbers")
     finally:
-        child.send_signal(signal.SIGKILL)
-        child.wait()
+        kill_at_boundary(child, tmp_path / "slow.die")
     tally, = of_type(admin, recoverable.TALLY)
     assert 6 <= len(tally["items"]) < 20 and tally["items"] == order[:len(tally["items"])]
     run(server, recoverable.PROGRAMS)
