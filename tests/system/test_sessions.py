@@ -18,7 +18,7 @@ def requester(service: str) -> dict:
     """A requester created in an environment: the composition unit through its own registry."""
     return kind(w.REQUESTER, w.Requester.initial(plan=[
         ["ask", "env", ["lookup", service], "p"], ["ask", "p", ["prov", "leaf"], "g"],
-        ["deliver", "g", "inherit", "env"], ["call", "g", "hi"]]), "E1")
+        ["deliver", "g", "inherit", "env"], ["call", "g", "hi"], ["call", "g", "again"]]), "E1")
 
 
 ENV_KINDS = {"requester": requester("service"), "requester-shared": requester("shared")}
@@ -69,19 +69,23 @@ def settled(s) -> bool:
     return all(not v[1].get("plan") and v[1].get("wait") is None for v in s.states().values() if v[0] != w.USER)
 
 
-def test_7_8_9_environments_shared_provider_isolation(system):
-    s = system(bootstrap(ROOT_KINDS))
+def build(s, scale: float = 1.0) -> None:
+    """Drives the system of scenarios 7–9 from ``u`` until every plan is done (``scale``: longer
+    timeouts, for a run with failures)."""
     names = ["env-A", "prov-A", "prov-B", "shared", "envprov", "reqprov"]
     reqs = [["create", n, n if n in ROOT_KINDS else "envreg"] for n in names]
     s.submit(*[["send", r] for r in reqs])
-    s.await_answers(*reqs)
+    s.await_answers(*reqs, timeout=60 * scale)
     s.submit(["send", ["create", "conf", "configurator"]])
-    s.await_answers(["create", "conf", "configurator"])
-    until(lambda: settled(s), 90, "Env-A configured")
+    s.await_answers(["create", "conf", "configurator"], timeout=60 * scale)
+    until(lambda: settled(s), 90 * scale, "Env-A configured")
     s.submit(["send", ["create", "framer", "framer"]])
-    s.await_answers(["create", "framer", "framer"])
-    until(lambda: settled(s) and s.quiet(), 120, "every plan done")
-    h = s.history()
+    s.await_answers(["create", "framer", "framer"], timeout=60 * scale)
+    until(lambda: settled(s) and s.quiet(), 120 * scale, "every plan done")
+
+
+def check_7_8(s, h) -> dict:
+    """Scenarios 7 and 8 on the history at a quiet point; returns what scenario 9 needs."""
     D = dict(s.states()[ROOT][1]["D"])
     ids = {n: h.creation_of_entry(D[n]) for n in D}
     EA, PA, PB_, SH, FR = ids["env-A"], ids["prov-A"], ids["prov-B"], ids["shared"], ids["framer"]
@@ -145,6 +149,15 @@ def test_7_8_9_environments_shared_provider_isolation(system):
             assert codec.decode_typed(c.steps[i - 1].init)[1]["env"][0] == "pending", "E3: Pending(h) only"
     assert h.owners[w.ep(st[SH]["env"][1]).dual] == ROOT, "the provider's own environment is neither"
     assert all(h.owners[w.ep(st[c]["env"][1]).dual] != ROOT for c in shared_children.values())
+    return {"st": st, "typ": typ, "EA": EA, "PA": PA, "PB_": PB_}
+
+
+def test_7_8_9_environments_shared_provider_isolation(system):
+    s = system(bootstrap(ROOT_KINDS))
+    build(s)
+    h = s.history()
+    found = check_7_8(s, h)
+    st, typ, EA, PA, PB_ = (found[k] for k in ("st", "typ", "EA", "PA", "PB_"))
 
     # ---- scenario 9: isolation by ownership; explicit sharing ----
     (RA,) = [x for x in st if typ[x] == w.REQUESTER and "toPB" in st[x]["slots"]]

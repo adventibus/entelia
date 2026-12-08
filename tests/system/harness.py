@@ -13,25 +13,60 @@ from pathlib import Path
 from typing import Any
 
 from entelia import codec
-from entelia.wire import Endpoint, Payload, Step, step_from_json
+from entelia.wire import Endpoint, Payload, Read, Step, step_from_json
 
 import witnesses as w
 
 HERE = Path(__file__).resolve().parent
 SDK = HERE.parents[1] / "sdk" / "python"
 WORKER = textwrap.dedent(f"""\
-    import logging, sys
+    import logging, os, sys, threading, time
     from pathlib import Path
     sys.path[:0] = [{str(HERE)!r}, {str(SDK)!r}]
+    import httpx
     from entelia.client import EngineClient
     from entelia.worker import Backoff, Worker
     from tests.conftest import Transcript
     import witnesses
-    url, token, transcript, name, lease_ms = sys.argv[1:6]
+    url, token, transcript, name, lease_ms, types = sys.argv[1:7]
+    programs = [p for p in witnesses.PROGRAMS if types == "all" or p.type != witnesses.LEAF]
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s %(message)s")
-    client = EngineClient(url, token, hooks=[Transcript(Path(transcript))])
-    Worker(url, witnesses.PROGRAMS, client=client, worker_id=name, lease_ms=int(lease_ms), wait_ms=500,
-           backoff=Backoff(0.02, 0.2), error_retry_ms=100, idle_retry_ms=200, max_activations=4).run()
+
+    # The test's kill (System.crash_worker): the process exits at once, releasing nothing, but at a
+    # request boundary, so that every commit the server applied is in the oracle's transcript.
+    gate, busy, dying = threading.Condition(), [0], [False]
+
+    def done(_response=None):
+        with gate:
+            busy[0] -= 1
+            gate.notify_all()
+
+    class Gate(httpx.HTTPTransport):
+        def handle_request(self, request):
+            with gate:
+                while dying[0]:
+                    gate.wait()
+                busy[0] += 1
+            try:
+                return super().handle_request(request)
+            except BaseException:
+                done()
+                raise
+
+    def watch(path=Path(transcript).parent / "die" / name):
+        while not path.exists():
+            time.sleep(0.01)
+        with gate:
+            dying[0] = True
+            while busy[0]:
+                gate.wait()
+            os._exit(137)
+
+    threading.Thread(target=watch, daemon=True).start()
+    client = EngineClient(url, token, hooks=[Transcript(Path(transcript)), done], transport=Gate())
+    Worker(url, programs, client=client, worker_id=name, lease_ms=int(lease_ms), wait_ms=500,
+           backoff=Backoff(0.02, 0.2), error_retry_ms=100, idle_retry_ms=200, unknown_type_retry_ms=200,
+           max_activations=4).run()
     """)
 
 
@@ -49,6 +84,7 @@ class System:
     workers: dict[str, subprocess.Popen] = field(default_factory=dict)
     count: int = 0
     logs: list = field(default_factory=list)
+    submitted: list = field(default_factory=list)  # the external inputs to u
 
     def __post_init__(self) -> None:
         self.dir.mkdir(parents=True, exist_ok=True)
@@ -58,20 +94,33 @@ class System:
 
     # ---- Workers ----------------------------------------------------------------------------------
 
-    def start_worker(self, lease_ms: int = 2000) -> str:
+    def start_worker(self, lease_ms: int = 2000, *, leaf: bool = True) -> str:
+        """A Worker process running every witness, or every witness but the Leaf (``leaf=False``:
+        it releases leaf executors at once)."""
         name = f"worker-{self.count}"
         self.count += 1
         log = open(self.dir / f"{name}.log", "ab")  # noqa: SIM115 — closed at shutdown
         self.logs.append(log)
         self.workers[name] = subprocess.Popen(
             [sys.executable, str(self.dir / "worker.py"), self.server.url, self.server.token("worker.token"),
-             str(self.server.transcript.path), name, str(lease_ms)], stdout=log, stderr=log)
+             str(self.server.transcript.path), name, str(lease_ms), "all" if leaf else "no-leaf"],
+            stdout=log, stderr=log)
         return name
 
     def kill_worker(self, name: str) -> None:
         p = self.workers.pop(name)
         p.send_signal(signal.SIGKILL)
         p.wait()
+
+    def crash_worker(self, name: str) -> None:
+        """Kills a Worker between two of its requests (it exits releasing nothing; its rights end by
+        expiry): a SIGKILL during a request could lose an applied commit from the transcript."""
+        die = self.server.transcript.path.parent / "die"
+        die.mkdir(exist_ok=True)
+        (die / name).touch()
+        p = self.workers.pop(name)
+        p.wait(20)
+        assert p.returncode == 137, (name, p.returncode)
 
     def stop_workers(self) -> None:
         """Stops every Worker gracefully (SIGTERM) and waits for it."""
@@ -106,10 +155,21 @@ class System:
 
     def submit(self, *items: list) -> int:
         """External input to ``u``: a list of items ``["send", r]`` / ``["regVia", n, ref]``."""
-        return self.user.submit("user", codec.encode(list(items)))
+        id = self.user.submit("user", codec.encode(list(items)))
+        self.submitted.append(id)
+        return id
 
     def answers(self) -> list[Any]:
-        """What ``u`` read and reported (C11.1), in output order."""
+        """What ``u`` read, in journal order: the messages of its committed reads (admin
+        inspection). ``u`` also reports them as External API outputs (C11.1), but an output is
+        posted after its commit and is lost when the right ends in between (K4): its reads leave
+        its state unchanged, so no later activation can post it again."""
+        from core_checks import decoded
+        return [v for r in self.records() if r["actor"] == "gen:0"
+                for st in self.steps(r) if isinstance(st, Read) for v in decoded(st.value)]
+
+    def reported(self) -> list[Any]:
+        """What ``u`` reported as External API outputs, in output order."""
         return [codec.decode(o["output"]) for o in self.user.outputs("user")]
 
     def answer_to(self, request: list) -> Any:
