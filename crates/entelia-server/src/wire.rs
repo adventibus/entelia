@@ -5,7 +5,9 @@
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
-use entelia_engine::engine::{InitialChannel, InitialConfig, LogicalSnapshot};
+use entelia_engine::engine::{
+    InitialChannel, InitialConfig, LogicalSnapshot, SnapshotChannel, StateAtPrefix,
+};
 use entelia_engine::{
     ChannelName, Context, Endpoint, Identity, LocalStep, Payload, RealizedStep, Record, Sign,
 };
@@ -228,19 +230,6 @@ pub fn snapshot(s: &LogicalSnapshot) -> Value {
             })
         })
         .collect();
-    let executors: Map<String, Value> =
-        s.executors.iter().map(|(c, d)| (identity(c), json!({"data": payload(d)}))).collect();
-    let end = |(owner, h): &(Identity, Payload)| json!({"owner": identity(owner), "h": payload(h)});
-    let channels: Map<String, Value> = s
-        .channels
-        .iter()
-        .map(|c| {
-            (
-                channel_key(&c.name),
-                json!({"ref": identity(&c.identity), "+": end(&c.plus), "-": end(&c.minus)}),
-            )
-        })
-        .collect();
     let rights: Map<String, Value> = s
         .rights
         .iter()
@@ -254,12 +243,43 @@ pub fn snapshot(s: &LogicalSnapshot) -> Value {
     json!({
         "generation": s.generation,
         "journal": journal,
-        "executors": executors,
-        "channels": channels,
+        "executors": executors(&s.executors),
+        "channels": channels(&s.channels),
         "rights": rights,
         "issued": s.issued,
         "executable": s.executable.iter().map(identity).collect::<Vec<_>>(),
     })
+}
+
+/// The executors and channels after a journal prefix (`/v1/admin/snapshot?prefix=i`): the
+/// snapshot's `executors` and `channels`, with the position; no rights, `issued` or journal.
+pub fn state_at(s: &StateAtPrefix) -> Value {
+    json!({
+        "generation": s.generation,
+        "journal_length": s.journal_length,
+        "prefix": s.prefix,
+        "executors": executors(&s.executors),
+        "channels": channels(&s.channels),
+    })
+}
+
+/// The snapshot's `executors`: each executor's data, keyed by identity.
+fn executors(executors: &[(Identity, Payload)]) -> Map<String, Value> {
+    executors.iter().map(|(c, d)| (identity(c), json!({"data": payload(d)}))).collect()
+}
+
+/// The snapshot's `channels`, keyed by [`channel_key`].
+fn channels(channels: &[SnapshotChannel]) -> Map<String, Value> {
+    let end = |(owner, h): &(Identity, Payload)| json!({"owner": identity(owner), "h": payload(h)});
+    channels
+        .iter()
+        .map(|c| {
+            (
+                channel_key(&c.name),
+                json!({"ref": identity(&c.identity), "+": end(&c.plus), "-": end(&c.minus)}),
+            )
+        })
+        .collect()
 }
 
 /// The canonical text of a channel name, a key of the snapshot's `channels`.

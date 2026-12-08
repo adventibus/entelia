@@ -254,10 +254,12 @@ alias (`/v1/admin/exposure`).
 | `POST /v1/admin/revoke` `{executor, right?}` → `204` | ends the executor's right, if any; with `right`, only if it is that one | D6 revoke |
 | `POST /v1/admin/restore` `{prefix, expected_generation?}` → `200 {generation, journal_length}` | with `expected_generation`, the generation is that one (`409 generation_changed {generation}`, checked in the restore's transaction); `0 ≤ prefix ≤ |J|` (`422 bad_prefix`); replays `M0` with the first `prefix` records, generation + 1, ends every right, keeps issued rights | D6 restore, E6 |
 | `PUT /v1/admin/exposure/{alias}` `{executor}` / `DELETE` | bind / unbind an alias | K4 exposure (configuration) |
+| `GET /v1/admin/exposure` → `{generation, exposure: [{alias, executor}…]}` | every bound alias, ascending by alias, read in one transaction; an alias stays bound to an executor that ended | K4 exposure (configuration) |
 | `GET /v1/admin/executable` | `Executable_DEM` and executors executable with a right held | E12.3, D12 |
 | `GET /v1/admin/journal?from=&limit=` | records: index, generation, actor, realized steps, declared context | E3 |
 | `GET /v1/admin/executors`, `/channels`, `/rights` | live executors (data, executable), channels (identity, owners, payloads), rights (all, or one worker's with `?worker=`), so an operator can find and revoke rights, unleased ones included | — |
 | `GET /v1/admin/snapshot` | the logical snapshot ([`engine.md`](engine.md) §14) | — |
+| `GET /v1/admin/snapshot?prefix=i` → `{generation, journal_length, prefix, executors, channels}` | the executors and channels of `Replay(M0, J≤i)`, as a restore to `i` would make them, written nowhere; the current generation and journal length; `0 ≤ i ≤ |J|` (`422 bad_prefix`). No rights, leases, `issued` or `executable`: the journal does not determine them. Records: `/v1/admin/journal` | E5 |
 
 Inspection is for operators and tests; it is never an observation for programs (D-O). Who may
 restore is the deployment's access control (E6).

@@ -363,6 +363,33 @@ paths:
         '422': {$ref: '#/components/responses/Error'}
         '503': {$ref: '#/components/responses/Unavailable'}
 
+  /v1/admin/exposure:
+    get:
+      tags: [admin]
+      operationId: listExposure
+      summary: Every alias and the executor it names, ascending by alias (inspection only)
+      responses:
+        '200':
+          description: The exposures, with the generation, read in one read transaction. An alias stays bound to an executor that ended (`term`).
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required: [generation, exposure]
+                properties:
+                  generation: {type: integer, minimum: 0}
+                  exposure:
+                    type: array
+                    items:
+                      type: object
+                      additionalProperties: false
+                      required: [alias, executor]
+                      properties:
+                        alias: {type: string, pattern: '^[a-z0-9][a-z0-9._-]{0,63}$'}
+                        executor: {$ref: '#/components/schemas/ExecutorId'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+
   /v1/admin/exposure/{alias}:
     put:
       tags: [admin]
@@ -535,14 +562,31 @@ paths:
     get:
       tags: [admin]
       operationId: snapshot
-      summary: Logical snapshot (docs/spec/engine.md §14), for tests and operators
+      summary: Logical snapshot (docs/spec/engine.md §14), or the state after a journal prefix
+      description: |
+        Without `prefix`: the current logical snapshot. With `prefix=i`: the executors and
+        channels of `Replay(M0, J≤i)`, replayed as restore does and written nowhere, with the
+        current generation and journal length. Rights, leases, `issued` and `executable` are not
+        part of it (the journal does not determine them); the records are read from
+        `/v1/admin/journal`. Read in one read transaction.
+      parameters:
+        - {name: prefix, in: query, required: false, schema: {type: integer, minimum: 0}}
       responses:
         '200':
-          description: The logical snapshot.
+          description: The logical snapshot, or with `prefix` the state after that prefix.
           content:
             application/json:
-              schema: {type: object}
+              schema:
+                anyOf:
+                  - {$ref: '#/components/schemas/Snapshot'}
+                  - {$ref: '#/components/schemas/StateAtPrefix'}
+        '400': {$ref: '#/components/responses/Malformed'}
         '401': {$ref: '#/components/responses/Unauthorized'}
+        '422':
+          description: '`bad_prefix`: `prefix` is greater than the journal length.'
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Error'}
 
 components:
   securitySchemes:
@@ -842,6 +886,52 @@ components:
       properties:
         owner: {$ref: '#/components/schemas/ExecutorId'}
         h: {$ref: '#/components/schemas/Payload'}
+    SnapshotExecutors:
+      type: object
+      description: Live executors keyed by identity.
+      additionalProperties:
+        type: object
+        additionalProperties: false
+        required: [data]
+        properties:
+          data: {$ref: '#/components/schemas/Payload'}
+    SnapshotChannels:
+      type: object
+      description: 'Live channels keyed by name: init:<k> or alloc:<right>:<n>:<i>.'
+      additionalProperties:
+        type: object
+        additionalProperties: false
+        required: [ref, '+', '-']
+        properties:
+          ref: {type: string, description: 'Channel identity: gen:<k> or at:<generation>:<record>:<step>.'}
+          '+': {$ref: '#/components/schemas/ChannelEnd'}
+          '-': {$ref: '#/components/schemas/ChannelEnd'}
+    Snapshot:
+      type: object
+      description: The logical snapshot (docs/spec/engine.md §14).
+      additionalProperties: false
+      required: [generation, journal, executors, channels, rights, issued, executable]
+      properties:
+        generation: {type: integer, minimum: 0}
+        journal: {type: array, items: {type: object}}
+        executors: {$ref: '#/components/schemas/SnapshotExecutors'}
+        channels: {$ref: '#/components/schemas/SnapshotChannels'}
+        rights: {type: object}
+        issued: {type: integer, minimum: 0}
+        executable:
+          type: array
+          items: {$ref: '#/components/schemas/ExecutorId'}
+    StateAtPrefix:
+      type: object
+      description: The executors and channels of `Replay(M0, J≤prefix)`, with the current generation and journal length. No rights, leases, `issued` or `executable`.
+      additionalProperties: false
+      required: [generation, journal_length, prefix, executors, channels]
+      properties:
+        generation: {type: integer, minimum: 0}
+        journal_length: {type: integer, minimum: 0}
+        prefix: {type: integer, minimum: 0}
+        executors: {$ref: '#/components/schemas/SnapshotExecutors'}
+        channels: {$ref: '#/components/schemas/SnapshotChannels'}
     Error:
       type: object
       required: [error, message]

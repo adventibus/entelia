@@ -75,6 +75,7 @@ Read operations (available in read and write transactions):
 | `executable_executors()` | every `cre` with `executable` |
 | `all_executors()`, `all_channels()`, `all_rights()` | everything, in key order |
 | `exposure(alias)`, `exposure_of(cre)`, `exposed_count()` | Exposure lookups |
+| `exposures()` | every Exposure, ascending by `alias` |
 | `input(id)`, `pending_inputs(cre)` | Input; pending inputs of `cre` ascending by `id` |
 | `outputs(cre, after_seq, limit)` | Outputs ascending by `seq` |
 
@@ -104,8 +105,8 @@ a lookup by one finds nothing, and a bound (`now`, an upper index) of one covers
 
 The contract states the queries, not the indexes. A conforming backend serves each in time
 proportional to its result (plus a logarithmic factor) on any size of store, except the `all_*`
-operations, which are linear: `executor`, `channel`, `right`, `right_by_x`, `receipt`, `input`,
-`exposure`, `channels_of`, `expired_rights`, `offer_candidates`, `records(from, to)`,
+operations and `exposures()`, which are linear: `executor`, `channel`, `right`, `right_by_x`,
+`receipt`, `input`, `exposure`, `channels_of`, `expired_rights`, `offer_candidates`, `records(from, to)`,
 `checkpoint_at_or_before`, `pending_inputs`, `outputs`, `clear_due_delays`. For
 `offer_candidates` the result is the page plus the executors whose `not_before` has passed and not
 yet been cleared; the Engine clears them in every offered acquire (`engine.md` §3.1), so each delay

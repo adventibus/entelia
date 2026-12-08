@@ -689,6 +689,18 @@ The common representation in which the Engine, the oracle and the formal-run vec
 Physical metadata (leases, offer fields, receipts, inbox, outbox, checkpoints) is not in it.
 `issued` stands for `{0, …, issued − 1}`; the oracle keeps the set and is compared on that form.
 
+Two more reads serve the admin listings ([`api.md`](api.md) §5), each in one read transaction and
+writing nothing:
+
+- **The state after a prefix** (`state_at(i)`, `0 ≤ i ≤ |J|`, else `BadPrefix`): the `executors`
+  and `channels` above for `Replay(M0, J≤i)` (E5), replayed as restore does (§3.6 step 2, from the
+  latest checkpoint at or before `i`, §9), with the current generation and journal length. It
+  carries no `rights`, `issued` or `executable`: rights and `Issued` are not in the journal, so a
+  past prefix does not determine them. At `i = |J|` it equals the current snapshot's executors and
+  channels; at `i = 0` those of `M0`.
+- **The exposures** (`exposures()`): every alias and the executor it names, ascending by alias,
+  with the generation (§13).
+
 ---
 
 ## 15. Contracts the Engine defines besides the Store

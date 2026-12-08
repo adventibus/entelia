@@ -395,8 +395,8 @@ class EngineClient:
     def post_output(self, right: Right, key: str, output: bytes) -> bool   # stored
 
 class ExternalClient:   # submit(alias, bytes) -> id; status(alias, id); outputs(alias, after)
-class AdminClient:      # revoke, restore, set_exposure, delete_exposure, journal, executors, channels,
-                        # rights(worker=None), executable, snapshot
+class AdminClient:      # revoke, restore, set_exposure, delete_exposure, exposure, journal, executors,
+                        # channels, rights(worker=None), executable, snapshot(prefix=None)
 ```
 
 One method per API operation; errors map to exceptions named after the API error codes

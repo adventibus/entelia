@@ -369,6 +369,7 @@ pub fn router(app: Arc<App>) -> Router {
     let admin = Router::new()
         .route("/v1/admin/revoke", post(revoke))
         .route("/v1/admin/restore", post(restore))
+        .route("/v1/admin/exposure", get(list_exposure))
         .route("/v1/admin/exposure/{alias}", put(set_exposure).delete(delete_exposure))
         .route("/v1/admin/executable", get(list_executable))
         .route("/v1/admin/journal", get(read_journal))
@@ -722,6 +723,16 @@ async fn delete_exposure(State(app): State<Arc<App>>, P(alias): P<String>) -> Re
     Ok(StatusCode::NO_CONTENT)
 }
 
+async fn list_exposure(State(app): State<Arc<App>>) -> Result<Json<Value>> {
+    let listing = app.call(|e| e.exposures()).await?;
+    let exposure: Vec<Value> = listing
+        .exposures
+        .iter()
+        .map(|(alias, cre)| json!({"alias": alias, "executor": wire::identity(cre)}))
+        .collect();
+    Ok(Json(json!({"generation": listing.generation, "exposure": exposure})))
+}
+
 async fn list_executable(State(app): State<Arc<App>>) -> Result<Json<Value>> {
     let s = app.call(|e| e.inspect()).await?;
     let held: std::collections::BTreeSet<Cre> = s.rights.iter().map(|(r, _)| r.executor).collect();
@@ -806,7 +817,18 @@ async fn list_rights(State(app): State<Arc<App>>, Q(q): Q<RightsQuery>) -> Resul
     Ok(Json(json!({"rights": listed})))
 }
 
-async fn snapshot(State(app): State<Arc<App>>) -> Result<Json<Value>> {
-    let s = app.call(|e| e.snapshot()).await?;
-    Ok(Json(wire::snapshot(&s)))
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SnapshotQuery {
+    prefix: Option<u64>,
+}
+
+/// The logical snapshot, or with `prefix` the executors and channels after `J≤prefix`.
+async fn snapshot(State(app): State<Arc<App>>, Q(q): Q<SnapshotQuery>) -> Result<Json<Value>> {
+    let Some(prefix) = q.prefix else {
+        let s = app.call(|e| e.snapshot()).await?;
+        return Ok(Json(wire::snapshot(&s)));
+    };
+    let s = app.call(move |e| e.state_at(prefix)).await?;
+    Ok(Json(wire::state_at(&s)))
 }

@@ -230,5 +230,14 @@ class AdminClient:
     def executable(self) -> JSON:
         return self.http.request("GET", "/v1/admin/executable").json()["executable"]
 
-    def snapshot(self) -> JSON:
-        return self.http.request("GET", "/v1/admin/snapshot").json()
+    def exposure(self) -> JSON:
+        """``{"generation", "exposure": [{"alias", "executor"}…]}``, ascending by alias."""
+        return self.http.request("GET", "/v1/admin/exposure").json()
+
+    def snapshot(self, prefix: int | None = None) -> JSON:
+        """The logical snapshot; with ``prefix``, the executors and channels after the first
+        ``prefix`` records, with ``generation``, ``journal_length`` and ``prefix`` and no rights,
+        ``issued`` or ``executable`` (api.md §5). Read only; a prefix beyond the journal raises
+        ``BadPrefix``."""
+        params = {"prefix": prefix} if prefix is not None else None
+        return self.http.request("GET", "/v1/admin/snapshot", params=params).json()

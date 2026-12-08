@@ -747,6 +747,46 @@ impl<S: Store, C: Clock, N: Notifier, P: Scheduler> Engine<S, C, N, P> {
         })
     }
 
+    /// Every exposure, ascending by alias, with the generation, in one read transaction (§13). An
+    /// alias may name an executor that is no longer live (`term`); it stays bound.
+    pub fn exposures(&self) -> Result<ExposureListing, EngineError> {
+        self.read(|tx| {
+            let meta = meta(tx)?;
+            let exposures = tx.exposures()?.into_iter().map(|e| (e.alias, e.cre)).collect();
+            Ok(ExposureListing { generation: meta.generation, exposures })
+        })
+    }
+
+    /// The executors and channels after the journal prefix `J≤prefix`, replayed as restore does
+    /// (§3.6 step 2: from the latest checkpoint at or before it, or from `M0`), in one read
+    /// transaction. Nothing is written. `BadPrefix` if `prefix` exceeds the journal length.
+    pub fn state_at(&self, prefix: u64) -> Result<StateAtPrefix, EngineError> {
+        self.read(|tx| {
+            let meta = meta(tx)?;
+            if prefix > meta.journal_length {
+                return Err(EngineError::BadPrefix);
+            }
+            let (state, _) = rebuild(tx, &meta, prefix)?;
+            let channels = state
+                .channels
+                .into_values()
+                .map(|c| SnapshotChannel {
+                    name: c.name,
+                    identity: c.identity,
+                    plus: (c.plus.owner, c.plus.h),
+                    minus: (c.minus.owner, c.minus.h),
+                })
+                .collect();
+            Ok(StateAtPrefix {
+                generation: meta.generation,
+                journal_length: meta.journal_length,
+                prefix,
+                executors: state.executors.into_iter().collect(),
+                channels,
+            })
+        })
+    }
+
     /// The generation, the journal length and records `from ..` (at most `limit`), in one read
     /// transaction.
     pub fn journal_page(&self, from: u64, limit: u32) -> Result<JournalPage, EngineError> {

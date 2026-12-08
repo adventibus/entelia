@@ -422,6 +422,14 @@ impl ReadTx for SqliteTx<'_> {
         })
     }
 
+    fn exposures(&self) -> Result<Vec<Exposure>, StoreFault> {
+        self.op(|c| {
+            let query = "SELECT alias, cre FROM exposure ORDER BY alias";
+            let raw = |row: &Row<'_>| -> Raw<(String, String)> { Ok((row.get(0)?, row.get(1)?)) };
+            all(c, query, [], raw, |(alias, cre)| Ok(Exposure { alias, cre: keys::parse_cre(&cre)? }))
+        })
+    }
+
     fn exposed_count(&self) -> Result<u32, StoreFault> {
         self.op(|c| {
             let count: i64 =

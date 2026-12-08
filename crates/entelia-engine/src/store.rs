@@ -195,6 +195,8 @@ pub trait ReadTx {
     fn all_rights(&self) -> Result<Vec<RightRow>, StoreFault>;
     fn exposure(&self, alias: &str) -> Result<Option<Exposure>, StoreFault>;
     fn exposure_of(&self, cre: &Cre) -> Result<Option<Exposure>, StoreFault>;
+    /// Every exposure, ascending by alias.
+    fn exposures(&self) -> Result<Vec<Exposure>, StoreFault>;
     fn exposed_count(&self) -> Result<u32, StoreFault>;
     fn input(&self, id: u64) -> Result<Option<InputRow>, StoreFault>;
     /// Pending (not taken) inputs of `cre`, ascending by id.

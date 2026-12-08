@@ -1123,7 +1123,8 @@ fn classify(
                     .collect(),
             }
         }
-        ("GET", "/v1/admin/snapshot") if status == Some(200) => {
+        // The state after a prefix (`?prefix=`) is a read of the past, not checked here.
+        ("GET", "/v1/admin/snapshot") if status == Some(200) && request["query"]["prefix"].is_null() => {
             Kind::Snapshot { snapshot: reply.cloned().unwrap_or_default() }
         }
         ("POST", "/v1/admin/revoke") => match (lost, status) {

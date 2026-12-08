@@ -175,6 +175,26 @@ pub struct Inspection {
     pub executable: Vec<Cre>,
 }
 
+/// Every alias and the executor it names, ascending by alias, with the generation, read together
+/// (`Engine::exposures`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ExposureListing {
+    pub generation: u64,
+    pub exposures: Vec<(String, Cre)>,
+}
+
+/// The executors and channels of `Replay(M0, J≤prefix)` (E5), with the current generation and
+/// journal length, read together (`Engine::state_at`). Rights, leases and `Issued` are not part of
+/// it: they are not recorded in the journal, so a past prefix does not determine them.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StateAtPrefix {
+    pub generation: u64,
+    pub journal_length: u64,
+    pub prefix: u64,
+    pub executors: Vec<(Cre, Payload)>,
+    pub channels: Vec<SnapshotChannel>,
+}
+
 /// Records with the journal's position, read together (`Engine::journal_page`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct JournalPage {
