@@ -187,13 +187,22 @@ class AdminClient:
     def close(self) -> None:
         self.http.close()
 
-    def revoke(self, executor: str) -> None:
-        self.http.request("POST", "/v1/admin/revoke", body={"executor": executor})
+    def revoke(self, executor: str, right: int | None = None) -> None:
+        """Ends the executor's right; with ``right``, only that one, so a repeat ends no newer right."""
+        body: dict[str, Any] = {"executor": executor}
+        if right is not None:
+            body["right"] = right
+        self.http.request("POST", "/v1/admin/revoke", body=body)
 
-    def restore(self, prefix: int) -> tuple[int, int]:
+    def restore(self, prefix: int, expected_generation: int | None = None) -> tuple[int, int]:
         """Restores to the first ``prefix`` records; returns ``(generation, journal_length)``.
-        Never repeat a restore blindly (api.md §2.1)."""
-        r = self.http.request("POST", "/v1/admin/restore", body={"prefix": prefix}).json()
+        With ``expected_generation`` it applies only at that generation (else ``GenerationChanged``),
+        so it may be repeated after an uncertain answer; without it, never repeat blindly
+        (api.md §2.1)."""
+        body: dict[str, Any] = {"prefix": prefix}
+        if expected_generation is not None:
+            body["expected_generation"] = expected_generation
+        r = self.http.request("POST", "/v1/admin/restore", body=body).json()
         return r["generation"], r["journal_length"]
 
     def set_exposure(self, alias: str, executor: str) -> None:

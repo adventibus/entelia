@@ -490,6 +490,13 @@ def test_ticker_transition_only_commits(start_server):
     assert [len(c["steps"]) for c in sent] == [1] * 5 + [0]
 
 
+def reached(mark: Path, calls: int) -> bool:
+    """Whether the Worker's mark counts ``calls`` ticks. Read once: the Worker rewrites the file
+    in place, so a second read can catch it empty."""
+    text = mark.read_text() if mark.exists() else ""
+    return text.isdigit() and int(text) >= calls
+
+
 def test_worker_replacement_and_restore(start_server, tmp_path: Path):
     """P-7: executors moved between Workers at random (kills) continue from their committed state;
     after a restore each decoded state is the one its last kept record wrote."""
@@ -514,11 +521,11 @@ def test_worker_replacement_and_restore(start_server, tmp_path: Path):
         child = subprocess.Popen([sys.executable, str(script), server.url, server.token("worker.token")])
         calls = rng.randint(3, 12)
         # Killed while a transition sleeps (the recorder keeps the history whatever the moment).
-        until(lambda mark=mark, calls=calls: mark.exists() and mark.read_text().isdigit()
-              and int(mark.read_text()) >= calls, 30,
-              "the Worker made progress")
-        child.send_signal(signal.SIGKILL)
-        child.wait()
+        try:
+            until(lambda mark=mark, calls=calls: reached(mark, calls), 30, "the Worker made progress")
+        finally:  # killed whatever happened: a failed wait must not leave the Worker running
+            child.send_signal(signal.SIGKILL)
+            child.wait()
     limit40 = type("Ticker40", (Ticker,), {"limit": 40})
     run(server, [limit40], timeout=60)
     assert {e: s for e, s in states(admin).items()} == {f"gen:{k}": ("sp.ticker", 40) for k in range(3)}

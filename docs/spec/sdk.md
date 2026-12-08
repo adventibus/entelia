@@ -128,9 +128,12 @@ class Execution:
 - **`term`** checks `O = ∅`, `n = 0` and that the activation's observed view is closed (D3); with
   endpoints to others, end in two activations ([`worker.md`](worker.md) §7).
 - `check(view, n, steps) -> View | None` and `IllegalStep(index, premise)` use the premise names of
-  [`engine.md`](engine.md) §4. Counts are unbounded in the check, as in D3. A legal execution with
-  a count above `2^64 − 1` in its result raises `RepresentationLimit(index, limit)` instead. That
-  result includes `comp`'s data, so no payload the SDK would send exceeds the wire's range. The
+  [`engine.md`](engine.md) §4. Counts are unbounded in the check, as in D3, so an illegal step
+  is reported as illegal wherever it comes. Only an execution legal to its end, in which some view
+  it reaches has a count above `2^64 − 1`, raises `RepresentationLimit(index, limit)` instead, with
+  the first such step. That view includes `comp`'s data, so no payload the SDK would send exceeds
+  the wire's range. The builder methods check premises only; the limit is checked when the steps
+  are checked as a whole. The
   check cannot see a limit on an end whose dual is outside the view; the Engine answers that one
   with `limit_exceeded`.
 

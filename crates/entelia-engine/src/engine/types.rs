@@ -213,6 +213,10 @@ pub enum EngineError {
     /// A legal execution beyond a limit of the representation; nothing applied.
     LimitExceeded(LimitExceeded),
     BadPrefix,
+    /// A guarded restore found another generation than expected; nothing happened.
+    GenerationChanged {
+        generation: u64,
+    },
     UnknownAlias,
     UnknownInput,
     AliasInUse,
@@ -263,6 +267,7 @@ impl EngineError {
             | EngineError::NotExecutable
             | EngineError::IllegalStep(_)
             | EngineError::BadPrefix
+            | EngineError::GenerationChanged { .. }
             | EngineError::UnknownAlias
             | EngineError::UnknownInput
             | EngineError::AliasInUse
@@ -288,6 +293,7 @@ impl EngineError {
             EngineError::IllegalStep(_) => "illegal_step",
             EngineError::LimitExceeded(_) => "limit_exceeded",
             EngineError::BadPrefix => "bad_prefix",
+            EngineError::GenerationChanged { .. } => "generation_changed",
             EngineError::UnknownAlias => "unknown_alias",
             EngineError::UnknownInput => "unknown_input",
             EngineError::AliasInUse => "alias_in_use",

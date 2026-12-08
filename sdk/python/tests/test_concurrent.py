@@ -41,8 +41,10 @@ SHORT_LEASE_MS = 1000
 
 def steps_for(right, rng: random.Random, tag: str):
     """Steps legal under the right's view: empty, a computation, or every incoming message read and
-    a new message written on every owned endpoint."""
-    kind = rng.randrange(3)
+    a new message written on every owned endpoint. Empty commits are rarer: each takes its executor
+    out of the executable set until a message reaches it or a restore (E12.3), and too many drain
+    the pool."""
+    kind = rng.choices([0, 1, 2], weights=[1, 2, 3])[0]
     if kind == 0:
         return []
     data = Payload.of(f"d {tag}")
@@ -65,18 +67,24 @@ def worker(server, name: str, seed: int, seen: Counter, lock: threading.Lock) ->
         with lock:
             seen[what] += 1
 
-    for i in range(ITERATIONS):
+    # ITERATIONS rounds that got work or a refusal: a round offered nothing (the pool drained for a
+    # moment, or the machine is loaded) does not count, so the volume does not depend on timing.
+    # The deadline only bounds a run that never gets work; the coverage check then reports it.
+    i, deadline = 0, time.monotonic() + 120
+    while i < ITERATIONS and time.monotonic() < deadline:
         lease_ms = rng.choice([None, SHORT_LEASE_MS, 60_000])
         executor = f"gen:{rng.randrange(EXECUTORS)}" if rng.random() < 0.4 else None
         try:
             right = engine.acquire(name, executor=executor, lease_ms=lease_ms)
         except (errors.RightHeld, errors.NotExecutable) as e:
             count(type(e).__name__)
+            i += 1
             continue
         if right is None:
             count("nothing offered")
             time.sleep(0.01)
             continue
+        i += 1
         count("acquired")
         outlive = lease_ms == SHORT_LEASE_MS and rng.random() < 0.5
         if outlive:
