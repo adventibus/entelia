@@ -3,7 +3,7 @@
 Local tests call ``translate`` on hand-built views and compare the steps with C9.3 exactly. Server
 tests run sample programs (``standard_programs.py``) on a Worker against a real server with the
 SDK's checks on; every transition they make is recorded and replayed on the oracle when the test
-ends (``start_server(..., oracle=True)``), and every response is checked against the API document.
+ends (``start_server(...)``), and every response is checked against the API document.
 """
 
 from __future__ import annotations
@@ -334,7 +334,7 @@ def test_illegal_fragment_is_a_program_error():
 def test_translation_on_the_server(start_server, final):
     """P-1: after every commit the data is one typed state of τ; the commits are C9.3's."""
     program = type("FalsyCollect", (Collect,), {"type": "sp.collect", "final": final})
-    server = start_server(m0([("sp.collect", []), ("sp.idle", {})], [(1, 0, [], ["a", "b", "c"])]), oracle=True)
+    server = start_server(m0([("sp.collect", []), ("sp.idle", {})], [(1, 0, [], ["a", "b", "c"])]))
     run(server, [program, Idle])
     assert states(server.admin())["gen:0"] == ("sp.collect", final)
     first, second = commits(server, "gen:0")
@@ -347,7 +347,7 @@ def test_translation_on_the_server(start_server, final):
 
 
 def test_typed_input_on_the_server(start_server):
-    server = start_server(m0([("sp.inbox", {"total": 0, "words": []})], exposure={"in": 0}), oracle=True)
+    server = start_server(m0([("sp.inbox", {"total": 0, "words": []})], exposure={"in": 0}))
     ext = server.external("in")
     junk, five, seven = ext.submit("in", b"junk"), ext.submit("in", b"n:5"), ext.submit("in", b"n:7")
     admin = server.admin()
@@ -367,7 +367,7 @@ def test_graphs_invariants_and_projection_on_the_server(start_server):
     server = start_server(m0(
         [("sp.door", door.make_initial()), ("sp.idle", {}), ("sp.door.bad", door.make_initial()), ("sp.idle", {})],
         [(1, 0, [], ["open", "x", "open", "y"]), (0, 1), (3, 2, [], ["z"]), (2, 3)],
-    ), oracle=True)
+    ))
     admin = server.admin()
     run(server, [Door, Idle, BadDoor], lambda a: states(a)["gen:0"][1]["count"] == 4 and quiet_but(a, "gen:2"))
     xs = [door.make_initial()] + [x for c in commits(server, "gen:0") for x in expansion(door, c)]
@@ -397,8 +397,7 @@ def quiet_but(admin, executor: str) -> bool:
 def test_deferred_admission_survives_a_restore(start_server):
     """P-3: ``b`` declined in the first commit stays in ``h(p)`` and is read later; restored to
     the prefix before it was read, it is read again."""
-    server = start_server(m0([("sp.picky", {"phase": 0, "read": []}), ("sp.idle", {})], [(1, 0, [], ["a", "b"])]),
-                          oracle=True)
+    server = start_server(m0([("sp.picky", {"phase": 0, "read": []}), ("sp.idle", {})], [(1, 0, [], ["a", "b"])]))
     admin = server.admin()
     run(server, [Picky, Idle])
     assert states(admin)["gen:0"][1] == {"phase": 1, "read": ["a", "b"]}
@@ -444,7 +443,7 @@ def test_atomic_intake_and_deferred_work_across_a_worker_kill(start_server, tmp_
     """P-5: killed after the handler ran, before the commit: the occurrence is still in ``h(p)``
     and the state unchanged. P-3 deferred work: queued by a handler, done by a later transition."""
     server = start_server(m0([("sp.worklist", {"queue": [], "done": []}), ("sp.idle", {})],
-                             [(1, 0, [], ["j1", "j2"]), (0, 1)]), oracle=True)
+                             [(1, 0, [], ["j1", "j2"]), (0, 1)]))
     admin = server.admin()
     kill_in_handler(server, tmp_path, "sp.Worklist, sp.Idle", "handle")
     assert states(admin)["gen:0"][1] == {"queue": [], "done": []}
@@ -464,7 +463,7 @@ def test_atomic_intake_and_deferred_work_across_a_worker_kill(start_server, tmp_
 
 def test_typed_spawn_on_the_server(start_server):
     SPY.calls.clear()
-    server = start_server(m0([("sp.parent", {"spawned": 0})]), oracle=True)
+    server = start_server(m0([("sp.parent", {"spawned": 0})]))
     run(server, [Parent, Child])
     st = states(server.admin())
     children = [s for e, s in st.items() if e != "gen:0"]
@@ -480,7 +479,7 @@ def test_typed_spawn_on_the_server(start_server):
 
 
 def test_ticker_transition_only_commits(start_server):
-    server = start_server(m0([("sp.ticker", 0)]), oracle=True)
+    server = start_server(m0([("sp.ticker", 0)]))
     run(server, [Ticker])
     assert states(server.admin())["gen:0"] == ("sp.ticker", 5)
     sent = commits(server, "gen:0")
@@ -491,7 +490,7 @@ def test_worker_replacement_and_restore(start_server, tmp_path: Path):
     """P-7: executors moved between Workers at random (kills) continue from their committed state;
     after a restore each decoded state is the one its last kept record wrote."""
     rng = random.Random(5)
-    server = start_server(m0([("sp.ticker", 0)] * 3), oracle=True)
+    server = start_server(m0([("sp.ticker", 0)] * 3))
     admin = server.admin()
     for round_ in range(3):
         script = tmp_path / f"w{round_}.py"
@@ -543,7 +542,7 @@ def test_a_schedule_changes_the_order_never_the_meaning(start_server, schedule):
     program = type("ScheduledDoor", (Door,), {"schedule": base})
     door = Door()
     server = start_server(m0([("sp.door", door.make_initial()), ("sp.idle", {})],
-                             [(1, 0, [], ["open", "a", "b", "open"]), (0, 1)]), oracle=True)
+                             [(1, 0, [], ["open", "a", "b", "open"]), (0, 1)]))
     run(server, [program, Idle])
     final = states(server.admin())["gen:0"][1]
     assert (final["count"], final["ctl"]) == (4, "closed") and door.invariant(final)
@@ -580,7 +579,7 @@ def test_ender_on_the_server(start_server):
         def transition(self, view, x):
             return Transition("gone", lambda ex: ex.term())
 
-    server = start_server(m0([("sp.ender", "live"), ("sp.idle", {})]), oracle=True)
+    server = start_server(m0([("sp.ender", "live"), ("sp.idle", {})]))
     run(server, [Ender, Idle])
     assert list(states(server.admin())) == ["gen:1"]
     [c] = commits(server, "gen:0")
@@ -591,7 +590,7 @@ def test_an_input_is_rolled_back_with_its_record(start_server):
     """P-5: the input is marked taken by exactly the record that took it in; a restore before
     that record rolls the marking back with it (architecture.md §3.9: it is not offered again;
     the client resubmits)."""
-    server = start_server(m0([("sp.inbox", {"total": 0, "words": []})], exposure={"in": 0}), oracle=True)
+    server = start_server(m0([("sp.inbox", {"total": 0, "words": []})], exposure={"in": 0}))
     ext, admin = server.external("in"), server.admin()
     five = ext.submit("in", b"n:5")
     run(server, [Inbox], lambda a: states(a)["gen:0"][1]["total"] == 5)
@@ -747,7 +746,7 @@ def acquires(server, executor: str) -> int:
 def test_an_input_the_program_does_not_take_does_not_spin(start_server):
     """A pending body ``decode_input`` refuses keeps the executor eligible; each activation that
     does nothing releases with ``idle_retry_ms``, so it is offered at that pace, not in a loop."""
-    server = start_server(m0([("sp.inbox", {"total": 0, "words": []})], exposure={"in": 0}), oracle=True)
+    server = start_server(m0([("sp.inbox", {"total": 0, "words": []})], exposure={"in": 0}))
     ext = server.external("in")
     junk = ext.submit("in", b"junk")
     w = Worker(server.url, [Inbox], client=server.engine(), **{**FAST, "idle_retry_ms": 500})
@@ -770,7 +769,7 @@ def test_mixed_and_batched_intake_on_the_server(start_server):
     server = start_server(m0([("sp.inbox", {"total": 0, "words": []}), ("sp.idle", {}),
                               ("sp.inbox.batch", {"total": 0, "words": []}), ("sp.idle", {})],
                              [(1, 0, [], ["w", "v"]), (3, 2, [], ["x", "y", "x"])],
-                             exposure={"in": 0, "batch": 2}), oracle=True)
+                             exposure={"in": 0, "batch": 2}))
     ext, admin = server.external("in"), server.admin()
     one = [ext.submit("in", b"n:5"), ext.submit("in", b"n:7")]
     two = [server.external("batch").submit("batch", b"n:3")]
@@ -790,7 +789,7 @@ def test_deferred_work_survives_a_kill_between_queueing_and_working(start_server
     """P-3: jobs queued in ``D`` by one commit; the Worker killed in the transition that does the
     second: the queue is in the state, and the job is done exactly once by a later Worker."""
     server = start_server(m0([("sp.worklist", {"queue": [], "done": []}), ("sp.idle", {})],
-                             [(1, 0, [], ["j1", "j2"]), (0, 1)]), oracle=True)
+                             [(1, 0, [], ["j1", "j2"]), (0, 1)]))
     admin = server.admin()
     kill_in_handler(server, tmp_path, "sp.Worklist, sp.Idle", "work", setup="sp.Worklist.work_pause = 30.0")
     assert states(admin)["gen:0"][1] == {"queue": ["j2"], "done": ["j1"]}
@@ -804,8 +803,7 @@ def test_deferred_work_survives_a_kill_between_queueing_and_working(start_server
 def test_deferred_admission_survives_a_kill(start_server, tmp_path: Path):
     """P-3, P-5: ``b`` declined first, then the Worker is killed in the handler that admits it:
     ``b`` still waits in ``h(p)`` and is read by a later Worker, once."""
-    server = start_server(m0([("sp.picky", {"phase": 0, "read": []}), ("sp.idle", {})], [(1, 0, [], ["a", "b"])]),
-                          oracle=True)
+    server = start_server(m0([("sp.picky", {"phase": 0, "read": []}), ("sp.idle", {})], [(1, 0, [], ["a", "b"])]))
     admin = server.admin()
     kill_in_handler(server, tmp_path, "sp.Picky, sp.Idle", "handle b", setup="sp.Picky.pause = 30.0")
     assert states(admin)["gen:0"][1] == {"phase": 1, "read": ["a"]}
@@ -820,7 +818,7 @@ def test_projection_and_invariant_across_a_restore(start_server):
     continued from it is again a base run up to stuttering."""
     door = Door()
     server = start_server(m0([("sp.door", door.make_initial()), ("sp.idle", {})],
-                             [(1, 0, [], ["open", "x", "open", "y"]), (0, 1)]), oracle=True)
+                             [(1, 0, [], ["open", "x", "open", "y"]), (0, 1)]))
     admin = server.admin()
     run(server, [Door, Idle])
     first = [c for c in commits(server, "gen:0") if c["steps"]][0]
@@ -841,7 +839,7 @@ def test_each_executor_is_checked_against_its_own_type(start_server):
     commits are refused, the other runs on."""
     server = start_server(m0([("sp.ledger", {"total": 0, "items": []}), ("sp.idle", {}),
                               ("sp.lossy", {"n": 0}), ("sp.idle", {})],
-                             [(1, 0, [], ["2", "3"]), (3, 2, [], ["s"])]), oracle=True)
+                             [(1, 0, [], ["2", "3"]), (3, 2, [], ["s"])]))
     admin = server.admin()
     run(server, [Ledger, Lossy, Idle], lambda a: states(a)["gen:0"][1]["total"] == 5 and quiet_but(a, "gen:2"))
     assert commits(server, "gen:2") == []

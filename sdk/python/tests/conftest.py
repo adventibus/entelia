@@ -314,14 +314,14 @@ class Server:
 
 @pytest.fixture
 def start_server(server_bin: Path, oracle_bin: Path, tmp_path: Path):
-    """``start_server(m0, config, oracle=False)``: a new store from ``m0`` and a server over it.
+    """``start_server(m0, config, oracle=True)``: a new store from ``m0`` and a server over it.
     Config keys are ``"section.key"`` strings, e.g. ``{"scheduler.idle_offer_interval_ms": 500}``.
-    With ``oracle``, every transition through this server's clients is recorded and replayed on
-    the oracle when the test ends."""
+    With ``oracle`` (the default), the server runs behind the recorder and its history is checked
+    when the test ends (verification.md §8b)."""
     servers: list[Server] = []
     NONCONFORMING.clear()
 
-    def start(m0: dict[str, Any], config: dict[str, Any] | None = None, *, oracle: bool = False) -> Server:
+    def start(m0: dict[str, Any], config: dict[str, Any] | None = None, *, oracle: bool = True) -> Server:
         d = tmp_path / f"server{len(servers)}"
         (d / "aliases").mkdir(parents=True)
         port = free_port()

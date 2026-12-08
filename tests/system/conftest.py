@@ -23,12 +23,12 @@ from harness import System  # noqa: E402
 @pytest.fixture
 def system(start_server, tmp_path: Path):
     """``system(m0, workers=3, config=None)``: a server on the oracle and Worker processes. Its
-    Workers are stopped before the server's oracle replay, and none may have logged a program
+    Workers are stopped before the server's history check, and none may have logged a program
     failure."""
     systems: list[System] = []
 
     def make(m0: dict, workers: int = 3, config: dict | None = None) -> System:
-        server = start_server(m0, {"lease.reaper_interval_ms": 200, **(config or {})}, oracle=True)
+        server = start_server(m0, {"lease.reaper_interval_ms": 200, **(config or {})})
         s = System(server, tmp_path / f"system{len(systems)}")
         systems.append(s)
         for _ in range(workers):

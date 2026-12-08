@@ -17,7 +17,7 @@ from .conftest import CHECKED, conforms, ring
 
 
 def test_engine_operations(start_server):
-    server = start_server(ring(3), oracle=True)
+    server = start_server(ring(3))
     engine = server.engine()
     before = CHECKED[0]
 

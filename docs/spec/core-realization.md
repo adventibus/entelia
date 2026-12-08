@@ -15,8 +15,9 @@ what they built survives Worker replacement, failures and restore.
 
 Every scenario is checked twice (`verification.md` §9a):
 
-- **Logical (Engine):** the independent oracle replays the journal and agrees with the Engine's
-  logical snapshot after every transition; the history is a legal CEM history.
+- **Logical (Engine):** the independent oracle accepts the Engine's recorded history
+  (`verification.md` §8b): there is an order of its operations in which the oracle gives every
+  recorded answer and the final logical snapshot, so the history is a legal CEM history.
 - **Program-level (Core):** assertions on the composition the witnesses built — who owns which
   endpoint, which registry a program uses, which entries a registry holds, which requests were
   answered or refused — stated in §5 per scenario and traced to Core in §6.

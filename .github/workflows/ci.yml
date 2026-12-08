@@ -30,7 +30,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - uses: astral-sh/setup-uv@v6
-      - name: Build the server the SDK tests run against, and the oracle replay
+      - name: Build the server the SDK tests run against, and the history checker
         run: cargo build -p entelia-server -p entelia-test-oracle --bins --locked
       - name: Python SDK tests (Python 3.11, the oldest supported)
         working-directory: sdk/python

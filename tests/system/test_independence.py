@@ -257,7 +257,7 @@ def test_11_worker_independence(system):
 
     # (iii) A killed Worker's execution leaves no record: the commit it had computed is refused
     # under the right it held, once revoked by the operator or expired; the Engine applies nothing
-    # (409: no record), and the oracle replays every transition at the end of the test.
+    # (409: no record), and the oracle checks the recorded history at the end of the test.
     assert expiring.abandoned and revoked.get("body") == revoking.abandoned
     raw = InteropWorker(s.server.url, s.server.token("worker.token"), "late", observe=observer(s.server))
     until(lambda: not s.admin.rights(worker="api-0"), 10, "the abandoned right expires")

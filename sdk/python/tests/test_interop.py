@@ -93,7 +93,7 @@ def test_counter_and_ping_pong_with_an_sdk_worker_alongside(start_server):
         + [("test.pingpong", {"count": 0, "serve": True, "served": False}),
            ("test.pingpong", {"count": 0, "serve": False, "served": False})],
         channels=[(3, 4)],
-    ), oracle=True)
+    ))
     admin = server.admin()
     sdk = Worker(server.url, [Counter(20, pause=0.005), PingPong(10)], client=server.engine(),
                  worker_id="sdk", max_activations=2, **FAST)
@@ -135,7 +135,7 @@ def test_a_standard_program_translated_by_hand(start_server):
     external ``[comp]`` listed in ``inputs``, then a transition that writes, then the final
     ``comp``; ``late`` declined and taken in by a later commit; a rest by the executor that may
     rest. They equal the SDK's translation of the same view. Then an SDK Worker continues."""
-    server = start_server(m0(RELAY, RELAY_CHANNELS, exposure={"r": 0}), oracle=True)
+    server = start_server(m0(RELAY, RELAY_CHANNELS, exposure={"r": 0}))
     admin, ext = server.admin(), server.external("r")
     x_id, junk = ext.submit("r", b"v:x"), ext.submit("r", b"junk")
     api_only = interop(server)
