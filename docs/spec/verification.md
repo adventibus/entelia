@@ -194,7 +194,7 @@ Checked after every transition of the generated histories, on the Engine alone:
 | Zombie commit | a Worker whose lease expired commits: refused (D-2), even after another Worker acquired |
 | Lost commit response | response dropped by a proxy after the Engine applied it; `outcome` says `applied`; a resubmission is refused; no double effect (D-3) |
 | Lost request | request dropped before the Engine; `outcome` says `not_applied, possible: true`; resubmission applied once |
-| Engine killed | `SIGKILL` at random points (SQ-1); every acknowledged transition present, none partial; rights and leases survive; `verify` passes |
+| Engine killed | `SIGKILL` inside and after every write transaction, at every `write` and `sync`, and at random points (SQ-1); the store is the oracle's state after the acknowledged transitions, the last unacknowledged one applied or not (full snapshot, rights and leases); none partial; `verify` passes |
 | Restore during activations | all rights end; later commits refused; `outcome` of commits after the prefix is `rolled_back`; inputs taken by them `rolled_back` |
 | Restart with held rights | rights present after restart; expired leases revoked by the first reaper pass |
 | Indeterminate commit | a Store wrapper reports `Indeterminate` after committing, or before: the Engine returns `outcome_unknown` and does not retry; `outcome` gives the truth either way |
