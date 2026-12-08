@@ -13,7 +13,7 @@ The workspace rules in `../CLAUDE.md` also apply (branches, versions, releases).
   replaces `9d3b2d1`, the first `v0.1.0`, which was withdrawn. The semantics did not change: the
   semantic audit found 7,519 of 7,519 constants equal (`reports/naming/audit/` in
   `entelia-formal`). Old → new Lean names are in `reports/naming/correspondence.tsv`. Citations
-  here use the `c6e3dbb` names, module paths and labels; the labels are unchanged.
+  here use the `c6e3dbb` names, module paths and labels; the labels are unchanged (two notations were renamed: `TermSide` → `TermCond`, `Ref_E` → `Cre_E`).
 
 ## Architecture
 

@@ -152,11 +152,11 @@ class StandardProgram(Generic[X]):
 
     # state, codec and control (C9.2; Lean dec, enc, control)
     def encode(self, x: X) -> Value                        # enc, into the codec's data model (§2)
-    def decode(self, v: Value) -> X | None                 # get; None: not a state of this program (so None is never a state)
-    def control(self, x: X) -> Ctl                         # ctl : X → S
+    def decode(self, v: Value) -> X | None                 # dec; None: not a state of this program (so None is never a state)
+    def control(self, x: X) -> Ctl                         # control : X → S
     def is_initial(self, x: X) -> bool                     # Init ⊆ X
     def initial(self, **params) -> X                       # a constructor of initial states
-    def decode_input(self, body: bytes) -> In | None       # typed external input In (C9.2)
+    def decode_input(self, body: bytes) -> In | None       # typed external input (C9.2; Lean `Input`)
 
     # events and their policy (C9.2)
     def admit(self, view: View, x: X, event: Event) -> bool               # Admit(Λ, x, e)
@@ -192,7 +192,7 @@ Graph = Callable[[Ctl, Ctl], bool] | frozenset[tuple[Ctl, Ctl]]
   injective with `decode(encode(x)) == x` (Lean `WellFormed.dec_enc`); the type of `enc(x)` is `τ`
   by construction (`WellFormed.typed`). A program keeps **no state outside its data**: program
   objects are stateless, and nothing a Worker remembers between commits is part of `x` (P-7).
-- **Control.** `control` is the projection `ctl` onto `S`; the graphs are relations on `S`. A
+- **Control.** `control` is the projection onto `S` (Lean `control`); the graphs are relations on `S`. A
   program without a separate control part uses `control = lambda x: x`.
 - **Initial states.** `Init` is `is_initial`; `initial(**params)` constructs states and the SDK
   checks `is_initial` (and `invariant`) on every state it constructs. The SEM instance's initial
@@ -213,7 +213,7 @@ Graph = Callable[[Ctl, Ctl], bool] | frozenset[tuple[Ctl, Ctl]]
   occurrence in the batch is read once, in the commit of the handler's state change (G5,
   `read_occurrences_written`). The difference between the prose and the Lean is noted for the formal
   maintainers; nothing in the model changes.
-- **External events** are the program's typed input `In` (C9.2; Lean `InputEvent.external (i : Input)`): a pending
+- **External events** are the program's typed input (C9.2; Lean `InputEvent.external (i : Input)`): a pending
   input of an exposed executor (`api.md` §3.5) whose body `decode_input` accepts, taken in by
   Compute (`cem.md` K4). A body that does not decode is never offered as an event; it stays
   pending (the program may log it through an output).
