@@ -4,9 +4,9 @@
 //! The "server" answers are made by a reference run on a second oracle, then altered where a test
 //! plays a faulty server.
 
-use entelia_test_oracle::check::{Acquired, Answer, Checker, CommitAnswer, Inference, Kind, Op, Verdict};
 use entelia_test_oracle::Oracle;
-use serde_json::{json, Value};
+use entelia_test_oracle::check::{Acquired, Answer, Checker, CommitAnswer, Inference, Kind, Op, Verdict};
+use serde_json::{Value, json};
 
 /// `gen:0` and `gen:1`, joined by `init(0)` (`+` at `gen:0`, `-` at `gen:1`).
 fn m0() -> Value {
@@ -71,7 +71,12 @@ impl History {
 
     fn release(&mut self, cre: &str, worker: &str, x: u64) {
         self.reference.release(cre, worker, x).expect("reference release");
-        self.push(Kind::Release { executor: cre.into(), worker: worker.into(), x, answer: Answer::Known(true) });
+        self.push(Kind::Release {
+            executor: cre.into(),
+            worker: worker.into(),
+            x,
+            answer: Answer::Known(true),
+        });
     }
 
     fn snapshot(&mut self) {
@@ -194,7 +199,11 @@ fn a_stale_right_answer_needs_an_end_it_never_invents() {
         x,
         n: 0,
         steps: send_a(),
-        answer: Answer::Known(CommitAnswer::Refused { code: "stale_right".into(), index: None, premise: None }),
+        answer: Answer::Known(CommitAnswer::Refused {
+            code: "stale_right".into(),
+            index: None,
+            premise: None,
+        }),
     });
     h.snapshot();
     fails(h.check());
@@ -210,7 +219,11 @@ fn a_stale_right_answer_needs_an_end_it_never_invents() {
         x,
         n: 0,
         steps: send_a(),
-        answer: Answer::Known(CommitAnswer::Refused { code: "stale_right".into(), index: None, premise: None }),
+        answer: Answer::Known(CommitAnswer::Refused {
+            code: "stale_right".into(),
+            index: None,
+            premise: None,
+        }),
     });
     h.snapshot();
     assert!(matches!(passes(h.check()).as_slice(), [Inference::Expiry { .. }]));
@@ -289,8 +302,31 @@ fn a_restore_ends_every_right_and_outcomes_report_rolled_back() {
         x,
         n: 1,
         steps: json!([]),
-        answer: Answer::Known(CommitAnswer::Refused { code: "stale_right".into(), index: None, premise: None }),
+        answer: Answer::Known(CommitAnswer::Refused {
+            code: "stale_right".into(),
+            index: None,
+            premise: None,
+        }),
     });
     h.snapshot();
     assert_eq!(passes(h.check()), vec![]);
+}
+
+#[test]
+fn operations_the_oracle_does_not_model_cost_no_search() {
+    // Thirty listings overlapping everything: left out of the search, so a budget that suffices
+    // without them suffices with them.
+    let mut h = History::new();
+    let x = h.acquire("gen:0", "w", None);
+    h.commit("gen:0", "w", x, 0, send_a());
+    h.snapshot();
+    for i in 0..30 {
+        h.ops.push(Op {
+            id: 100 + i,
+            send: 0.0,
+            recv: 1e9,
+            kind: Kind::Other { what: "GET /v1/admin/executors".into() },
+        });
+    }
+    assert!(matches!(Checker::new(h.ops).with_budget(10).run(Oracle::new(&m0())), Verdict::Pass { .. }));
 }

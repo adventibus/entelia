@@ -42,7 +42,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::hash::{DefaultHasher, Hash, Hasher};
 
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 
 use crate::{Oracle, Rejection};
 
@@ -73,22 +73,69 @@ pub enum Kind {
         lease_ms: Option<u64>,
         answer: Answer<Acquired>,
     },
-    AcquireRefused { worker: String, executor: String, code: String },
-    Commit { executor: String, worker: String, x: u64, n: u64, steps: Value, answer: Answer<CommitAnswer> },
-    Release { executor: String, worker: String, x: u64, answer: Answer<bool> },
-    Heartbeat { worker: String, lease_ms: u64, rights: Vec<(String, u64)>, ended: Answer<BTreeSet<u64>> },
+    AcquireRefused {
+        worker: String,
+        executor: String,
+        code: String,
+    },
+    Commit {
+        executor: String,
+        worker: String,
+        x: u64,
+        n: u64,
+        steps: Value,
+        answer: Answer<CommitAnswer>,
+    },
+    Release {
+        executor: String,
+        worker: String,
+        x: u64,
+        answer: Answer<bool>,
+    },
+    Heartbeat {
+        worker: String,
+        lease_ms: u64,
+        rights: Vec<(String, u64)>,
+        ended: Answer<BTreeSet<u64>>,
+    },
     /// Pending inputs or an output post: the right `(worker, x)` was held (`true`) or not.
-    RightCheck { executor: String, worker: String, x: u64, held: bool },
-    RightsOf { worker: String, rights: BTreeSet<(String, u64, u64)> },
-    AdminRights { rights: BTreeSet<(String, String, u64, u64)> },
-    Snapshot { snapshot: Value },
-    Revoke { executor: String, answer: Answer<()> },
-    Restore { prefix: u64, answer: Answer<Option<(u64, u64)>> },
-    Outcome { x: u64, n: u64, answer: Value },
+    RightCheck {
+        executor: String,
+        worker: String,
+        x: u64,
+        held: bool,
+    },
+    RightsOf {
+        worker: String,
+        rights: BTreeSet<(String, u64, u64)>,
+    },
+    AdminRights {
+        rights: BTreeSet<(String, String, u64, u64)>,
+    },
+    Snapshot {
+        snapshot: Value,
+    },
+    Revoke {
+        executor: String,
+        answer: Answer<()>,
+    },
+    Restore {
+        prefix: u64,
+        answer: Answer<Option<(u64, u64)>>,
+    },
+    Outcome {
+        x: u64,
+        n: u64,
+        answer: Value,
+    },
     /// The server started again: its start rule revokes every unleased right, or keeps them.
-    Start { revoke_unleased: bool },
+    Start {
+        revoke_unleased: bool,
+    },
     /// Recorded, with no DEM meaning or not checked here (the External API, exposure, reads).
-    Other { what: String },
+    Other {
+        what: String,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -104,10 +151,18 @@ pub struct Acquired {
 pub enum CommitAnswer {
     /// Applied as `record` in `generation`; the view after, `None` after `term`. `view` is
     /// `Unknown` for a commit known applied only by its outcome.
-    Applied { record: u64, generation: u64, view: Answer<Option<Value>> },
+    Applied {
+        record: u64,
+        generation: u64,
+        view: Answer<Option<Value>>,
+    },
     /// Not applied, as the outcome query settled.
     NotApplied,
-    Refused { code: String, index: Option<u64>, premise: Option<String> },
+    Refused {
+        code: String,
+        index: Option<u64>,
+        premise: Option<String>,
+    },
 }
 
 /// What a passing check had to infer: reported, never hidden.
@@ -158,6 +213,10 @@ const DEFAULT_BUDGET: u64 = 2_000_000;
 
 impl Checker {
     pub fn new(mut ops: Vec<Op>) -> Checker {
+        // An operation the oracle does not model changes no state, so it fits anywhere in its own
+        // window whatever the order of the others (linearizability is local): leaving it out of
+        // the search changes no verdict and saves orderings.
+        ops.retain(|op| !matches!(op.kind, Kind::Other { .. }));
         ops.sort_by(|a, b| a.send.total_cmp(&b.send).then(a.id.cmp(&b.id)));
         let keys = ops
             .iter()
@@ -167,7 +226,14 @@ impl Checker {
                 h.finish()
             })
             .collect();
-        Checker { ops, keys, budget: DEFAULT_BUDGET, nodes: 0, failed: HashSet::new(), deepest: (0, String::new()) }
+        Checker {
+            ops,
+            keys,
+            budget: DEFAULT_BUDGET,
+            nodes: 0,
+            failed: HashSet::new(),
+            deepest: (0, String::new()),
+        }
     }
 
     pub fn with_budget(mut self, budget: u64) -> Checker {
@@ -176,7 +242,13 @@ impl Checker {
     }
 
     pub fn run(mut self, oracle: Oracle) -> Verdict {
-        let state = State { oracle, receipts: BTreeMap::new(), leases: BTreeMap::new(), now: f64::MIN, inferred: vec![] };
+        let state = State {
+            oracle,
+            receipts: BTreeMap::new(),
+            leases: BTreeMap::new(),
+            now: f64::MIN,
+            inferred: vec![],
+        };
         let placed = vec![false; self.ops.len()];
         match self.search(&state, &placed, 0, 0) {
             Ok(Some(inferred)) => Verdict::Pass { inferred },
@@ -191,13 +263,22 @@ impl Checker {
                 }
             }
             Err(()) => Verdict::Inconclusive {
-                reason: format!("the search budget ({} states) ran out before an order was found or ruled out", self.budget),
+                reason: format!(
+                    "the search budget ({} states) ran out before an order was found or ruled out",
+                    self.budget
+                ),
             },
         }
     }
 
     /// Depth-first: the next operation is one that no unplaced operation precedes in real time.
-    fn search(&mut self, state: &State, placed: &[bool], count: usize, key: u64) -> Result<Option<Vec<Inference>>, ()> {
+    fn search(
+        &mut self,
+        state: &State,
+        placed: &[bool],
+        count: usize,
+        key: u64,
+    ) -> Result<Option<Vec<Inference>>, ()> {
         if count == self.ops.len() {
             return Ok(Some(state.inferred.clone()));
         }
@@ -209,8 +290,10 @@ impl Checker {
         if self.failed.contains(&memo) {
             return Ok(None);
         }
-        let first_answer =
-            (0..self.ops.len()).filter(|&i| !placed[i]).map(|i| self.ops[i].recv).fold(f64::INFINITY, f64::min);
+        let first_answer = (0..self.ops.len())
+            .filter(|&i| !placed[i])
+            .map(|i| self.ops[i].recv)
+            .fold(f64::INFINITY, f64::min);
         let mut candidates: Vec<usize> =
             (0..self.ops.len()).filter(|&i| !placed[i] && self.ops[i].send <= first_answer).collect();
         candidates.sort_by(|&a, &b| self.ops[a].recv.total_cmp(&self.ops[b].recv));
@@ -258,7 +341,8 @@ impl Checker {
             }
             Kind::Commit { executor, worker, x, n, steps, answer } => match answer {
                 Answer::Known(CommitAnswer::Applied { record, generation, view }) => {
-                    commit_applied(s, executor, worker, *x, *n, steps, *record, *generation, view).map(|s| vec![s])
+                    commit_applied(s, executor, worker, *x, *n, steps, *record, *generation, view)
+                        .map(|s| vec![s])
                 }
                 Answer::Known(CommitAnswer::NotApplied) => Ok(vec![s]),
                 Answer::Known(CommitAnswer::Refused { code, index, premise }) => {
@@ -273,7 +357,9 @@ impl Checker {
                         {
                             Ok(())
                         }
-                        other => Err(Need::No(format!("the oracle gives {other:?}, the server {code} {index:?} {premise:?}"))),
+                        other => Err(Need::No(format!(
+                            "the oracle gives {other:?}, the server {code} {index:?} {premise:?}"
+                        ))),
                     })
                     .map(|s| vec![s])
                 }
@@ -285,9 +371,17 @@ impl Checker {
                     let mut yes = s;
                     if yes.oracle.clone().commit(executor, worker, *x, *n, steps).is_ok() {
                         let (record, generation) = (yes.oracle.journal_len() + 1, yes.oracle.generation());
-                        if let Ok(mut y) =
-                            commit_applied(yes.clone(), executor, worker, *x, *n, steps, record, generation, &Answer::Unknown)
-                        {
+                        if let Ok(mut y) = commit_applied(
+                            yes.clone(),
+                            executor,
+                            worker,
+                            *x,
+                            *n,
+                            steps,
+                            record,
+                            generation,
+                            &Answer::Unknown,
+                        ) {
                             y.inferred.push(Inference::Lost { op: op.id, happened: true });
                             out.push(y);
                         }
@@ -302,12 +396,14 @@ impl Checker {
                     .release(executor, worker, *x)
                     .map(|()| vec![s.clone()])
                     .map_err(|r| format!("the oracle refuses the release: {r:?}")),
-                Answer::Known(false) => expect_with_expiries(s, op, |o| match o.clone().release(executor, worker, *x) {
-                    Err(Rejection::StaleRight) => Ok(()),
-                    Ok(()) => Err(Need::End(executor.clone())),
-                    Err(r) => Err(Need::No(format!("{r:?}"))),
-                })
-                .map(|s| vec![s]),
+                Answer::Known(false) => {
+                    expect_with_expiries(s, op, |o| match o.clone().release(executor, worker, *x) {
+                        Err(Rejection::StaleRight) => Ok(()),
+                        Ok(()) => Err(Need::End(executor.clone())),
+                        Err(r) => Err(Need::No(format!("{r:?}"))),
+                    })
+                    .map(|s| vec![s])
+                }
                 Answer::Unknown => {
                     let mut not = s.clone();
                     not.inferred.push(Inference::Lost { op: op.id, happened: false });
@@ -326,13 +422,16 @@ impl Checker {
                     let mut s = s;
                     let mut error = None;
                     for (executor, x) in rights {
-                        let held = |o: &Oracle| o.right(executor).is_some_and(|(w, r, _)| w == *worker && r == *x);
+                        let held =
+                            |o: &Oracle| o.right(executor).is_some_and(|(w, r, _)| w == *worker && r == *x);
                         if ended.contains(x) {
                             if held(&s.oracle) {
                                 match end_by_expiry(s.clone(), op, executor) {
                                     Some(t) => s = t,
                                     None => {
-                                        error = Some(format!("right {x} of {executor} is held and not expirable here"));
+                                        error = Some(format!(
+                                            "right {x} of {executor} is held and not expirable here"
+                                        ));
                                         break;
                                     }
                                 }
@@ -363,8 +462,12 @@ impl Checker {
                 .map(|s| vec![s])
             }
             Kind::RightsOf { worker, rights } => expect_with_expiries(s, op, |o| {
-                let mine: BTreeSet<(String, u64, u64)> =
-                    o.rights().into_iter().filter(|(_, w, _, _)| w == worker).map(|(c, _, x, n)| (c, x, n)).collect();
+                let mine: BTreeSet<(String, u64, u64)> = o
+                    .rights()
+                    .into_iter()
+                    .filter(|(_, w, _, _)| w == worker)
+                    .map(|(c, _, x, n)| (c, x, n))
+                    .collect();
                 match mine.difference(rights).next() {
                     Some((c, _, _)) if rights.is_subset(&mine) => Err(Need::End(c.clone())),
                     _ if mine == *rights => Ok(()),
@@ -394,7 +497,9 @@ impl Checker {
                     .find(|c| theirs.is_some_and(|t| !t.contains_key(*c)));
                 match extra {
                     Some(c) => Err(Need::End(c.clone())),
-                    None => Err(Need::No(format!("the snapshots differ: {}", first_difference(&mine, snapshot)))),
+                    None => {
+                        Err(Need::No(format!("the snapshots differ: {}", first_difference(&mine, snapshot))))
+                    }
                 }
             })
             .map(|s| vec![s]),
@@ -421,12 +526,17 @@ impl Checker {
                         if got == (*generation, *length) {
                             Ok(vec![s.clone()])
                         } else {
-                            Err(format!("the oracle gives (generation, length) {got:?}, the server {:?}", (generation, length)))
+                            Err(format!(
+                                "the oracle gives (generation, length) {got:?}, the server {:?}",
+                                (generation, length)
+                            ))
                         }
                     }),
                 Answer::Known(None) => match s.oracle.clone().restore(*prefix) {
                     Err(Rejection::BadPrefix) => Ok(vec![s]),
-                    other => Err(format!("the server refused the restore as bad_prefix, the oracle gives {other:?}")),
+                    other => Err(format!(
+                        "the server refused the restore as bad_prefix, the oracle gives {other:?}"
+                    )),
                 },
                 Answer::Unknown => {
                     let mut not = s.clone();
@@ -481,9 +591,11 @@ impl Checker {
             return Err(format!("asked for {requested:?}, given {}", a.executor));
         }
         if s.oracle.right(&a.executor).is_some() {
-            s = end_by_expiry(s, op, &a.executor).ok_or_else(|| format!("{} holds a right that cannot have ended", a.executor))?;
+            s = end_by_expiry(s, op, &a.executor)
+                .ok_or_else(|| format!("{} holds a right that cannot have ended", a.executor))?;
         }
-        let (x, view, obs) = s.oracle.acquire(&a.executor, worker).map_err(|r| format!("the oracle refuses: {r:?}"))?;
+        let (x, view, obs) =
+            s.oracle.acquire(&a.executor, worker).map_err(|r| format!("the oracle refuses: {r:?}"))?;
         if (x, &view, obs) != (a.x, &a.view, a.observed_at) {
             return Err(format!(
                 "(right, observed_at) by the oracle ({x}, {obs}), by the server ({}, {}){}",
@@ -496,7 +608,14 @@ impl Checker {
         Ok(s)
     }
 
-    fn acquire_lost(&mut self, s: State, op: &Op, worker: &str, requested: &Option<String>, lease_ms: Option<u64>) -> Vec<State> {
+    fn acquire_lost(
+        &mut self,
+        s: State,
+        op: &Op,
+        worker: &str,
+        requested: &Option<String>,
+        lease_ms: Option<u64>,
+    ) -> Vec<State> {
         let mut out = vec![];
         let mut not = s.clone();
         not.inferred.push(Inference::Lost { op: op.id, happened: false });
@@ -539,7 +658,11 @@ fn expect_with_expiries(
             Err(Need::No(why)) => return Err(why),
             Err(Need::End(executor)) => match end_by_expiry(s.clone(), op, &executor) {
                 Some(t) => s = t,
-                None => return Err(format!("it needs {executor}'s right ended, and no lease expiry can explain it here")),
+                None => {
+                    return Err(format!(
+                        "it needs {executor}'s right ended, and no lease expiry can explain it here"
+                    ));
+                }
             },
         }
     }
@@ -573,10 +696,16 @@ fn commit_applied(
     generation: u64,
     view: &Answer<Option<Value>>,
 ) -> Result<State, String> {
-    let after = s.oracle.commit(executor, worker, x, n, steps).map_err(|r| format!("the oracle refuses the commit: {r:?}"))?;
+    let after = s
+        .oracle
+        .commit(executor, worker, x, n, steps)
+        .map_err(|r| format!("the oracle refuses the commit: {r:?}"))?;
     let got = (s.oracle.journal_len(), s.oracle.generation());
     if got != (record, generation) {
-        return Err(format!("(record, generation) by the oracle {got:?}, by the server {:?}", (record, generation)));
+        return Err(format!(
+            "(record, generation) by the oracle {got:?}, by the server {:?}",
+            (record, generation)
+        ));
     }
     if let Answer::Known(v) = view {
         if after != *v {
@@ -713,10 +842,9 @@ pub fn read_history(log: &str, facts: &Value) -> (Vec<Op>, Vec<String>) {
                 let bound = downs.iter().copied().find(|d| *d >= t_send);
                 match bound {
                     Some(b) => (b, None),
-                    None => {
-                        problems.push(format!("operation {id} has no answer and no outage to bound it"));
-                        (f64::INFINITY, None)
-                    }
+                    // Still in flight when the log was read: it may take effect at any point
+                    // after it was sent, the final snapshot included, or never.
+                    None => (f64::INFINITY, None),
                 }
             }
         };
@@ -731,7 +859,13 @@ fn s(v: &Value) -> String {
 }
 
 /// One request and its answer (`None`: lost) as an operation.
-fn classify(request: &Value, answer: Option<&Value>, facts: &Value, problems: &mut Vec<String>, id: u64) -> Kind {
+fn classify(
+    request: &Value,
+    answer: Option<&Value>,
+    facts: &Value,
+    problems: &mut Vec<String>,
+    id: u64,
+) -> Kind {
     let path = request["path"].as_str().unwrap_or_default();
     let method = request["method"].as_str().unwrap_or_default();
     let body = &request["body"];
@@ -761,9 +895,13 @@ fn classify(request: &Value, answer: Option<&Value>, facts: &Value, problems: &m
                     }),
                 },
                 (_, Some(204), _) => other("nothing offered"),
-                (_, _, _) if matches!(code.as_deref(), Some("not_live" | "right_held" | "not_executable")) => {
+                (_, _, _)
+                    if matches!(code.as_deref(), Some("not_live" | "right_held" | "not_executable")) =>
+                {
                     match requested {
-                        Some(executor) => Kind::AcquireRefused { worker, executor, code: code.unwrap_or_default() },
+                        Some(executor) => {
+                            Kind::AcquireRefused { worker, executor, code: code.unwrap_or_default() }
+                        }
                         None => other("refused without an executor"),
                     }
                 }
@@ -836,7 +974,12 @@ fn classify(request: &Value, answer: Option<&Value>, facts: &Value, problems: &m
                 (true, _, _) => Answer::Unknown,
                 _ => return other(&format!("refused: {code:?}")),
             };
-            Kind::Heartbeat { worker: s(&body["worker"]), lease_ms: body["lease_ms"].as_u64().unwrap_or(0), rights, ended }
+            Kind::Heartbeat {
+                worker: s(&body["worker"]),
+                lease_ms: body["lease_ms"].as_u64().unwrap_or(0),
+                rights,
+                ended,
+            }
         }
         ("GET", "/v1/engine/inputs") | ("POST", "/v1/engine/outputs") => {
             let q = if method == "GET" { &request["query"] } else { body };
@@ -856,18 +999,31 @@ fn classify(request: &Value, answer: Option<&Value>, facts: &Value, problems: &m
             rights: reply
                 .into_iter()
                 .flat_map(|r| r["rights"].as_array().into_iter().flatten())
-                .map(|r| (s(&r["executor"]), r["right"].as_u64().unwrap_or(u64::MAX), r["n"].as_u64().unwrap_or(u64::MAX)))
-                .collect(),
-        },
-        ("GET", "/v1/admin/rights") if status == Some(200) && request["query"]["worker"].is_null() => Kind::AdminRights {
-            rights: reply
-                .into_iter()
-                .flat_map(|r| r["rights"].as_array().into_iter().flatten())
                 .map(|r| {
-                    (s(&r["executor"]), s(&r["worker"]), r["right"].as_u64().unwrap_or(u64::MAX), r["n"].as_u64().unwrap_or(u64::MAX))
+                    (
+                        s(&r["executor"]),
+                        r["right"].as_u64().unwrap_or(u64::MAX),
+                        r["n"].as_u64().unwrap_or(u64::MAX),
+                    )
                 })
                 .collect(),
         },
+        ("GET", "/v1/admin/rights") if status == Some(200) && request["query"]["worker"].is_null() => {
+            Kind::AdminRights {
+                rights: reply
+                    .into_iter()
+                    .flat_map(|r| r["rights"].as_array().into_iter().flatten())
+                    .map(|r| {
+                        (
+                            s(&r["executor"]),
+                            s(&r["worker"]),
+                            r["right"].as_u64().unwrap_or(u64::MAX),
+                            r["n"].as_u64().unwrap_or(u64::MAX),
+                        )
+                    })
+                    .collect(),
+            }
+        }
         ("GET", "/v1/admin/snapshot") if status == Some(200) => {
             Kind::Snapshot { snapshot: reply.cloned().unwrap_or_default() }
         }
@@ -900,8 +1056,13 @@ fn classify(request: &Value, answer: Option<&Value>, facts: &Value, problems: &m
             }
         }
         _ => {
-            if path.starts_with("/v1/engine/") && !path.starts_with("/v1/engine/commits/") && path != "/v1/engine/rights" {
-                problems.push(format!("operation {id}: an Engine request the checker does not read: {method} {path}"));
+            if path.starts_with("/v1/engine/")
+                && !path.starts_with("/v1/engine/commits/")
+                && path != "/v1/engine/rights"
+            {
+                problems.push(format!(
+                    "operation {id}: an Engine request the checker does not read: {method} {path}"
+                ));
             }
             other(if lost { "lost" } else { "read or no DEM meaning" })
         }

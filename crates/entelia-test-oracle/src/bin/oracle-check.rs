@@ -9,9 +9,9 @@
 
 use std::collections::BTreeMap;
 
-use entelia_test_oracle::check::{oracle_m0, read_history, Checker, Kind, Verdict};
 use entelia_test_oracle::Oracle;
-use serde_json::{json, Value};
+use entelia_test_oracle::check::{Checker, Kind, Verdict, oracle_m0, read_history};
+use serde_json::{Value, json};
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
@@ -40,7 +40,9 @@ fn main() {
         .expect("the checker panicked");
     let (name, detail, inferred, code) = match verdict {
         _ if !problems.is_empty() => ("inconclusive", problems.join("; "), vec![], 2),
-        _ if snapshots == 0 => ("inconclusive", "no snapshot of the server's state was recorded".into(), vec![], 2),
+        _ if snapshots == 0 => {
+            ("inconclusive", "no snapshot of the server's state was recorded".into(), vec![], 2)
+        }
         Verdict::Pass { inferred } => ("pass", String::new(), inferred, 0),
         Verdict::Fail { reason } => ("fail", reason, vec![], 1),
         Verdict::Inconclusive { reason } => ("inconclusive", reason, vec![], 2),
