@@ -338,6 +338,16 @@ lease's exact end and a release's exact moment are known only within their windo
 the recorded history conforms; it does not show that every reachable history does (§4 and §6 cover
 breadth).
 
+**Limits of the check (scope freeze, Milestone 1).** The check covers the operations listed above
+and no others. In particular:
+- A commit refused as `limit_exceeded` changes no state and is left out like an unmodelled
+  operation. The limit is checked by its own Engine and HTTP tests, not here.
+- The oracle's counts are `u64`, and the generators stay far below `2^64` (audit C2, deferred).
+- Combinations of API calls and physical failures beyond those the tests produce (Worker and
+  server kills, lost answers, outages, restores under load) are not modelled.
+Extending the check beyond these limits is deferred. A defect in it is fixed only where it would
+make a required check wrong.
+
 **The check's own validation.** `crates/entelia-test-oracle/tests/check.rs` gives conforming
 histories (passes, including overlapping and reordered ones) and non-conforming ones: a second
 right while one is held, an expiry before the lease can end, a commit after its release, a
