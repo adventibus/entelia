@@ -35,6 +35,7 @@ CONFIGURATOR = [  # in Root's environment: configures Env-A through an endpoint 
     ["ask", "env", ["lookup", "env-A"], "ea"], ["ask", "env", ["lookup", "prov-A"], "pa"],
     ["regvia", "ea", "service", "pa"],
     ["ask", "env", ["lookup", "shared"], "ps"], ["regvia", "ea", "shared", "ps"],
+    ["await", "go"],  # until Env-B's requesters exist: the two environments' requesters interleave
     ["ask", "ea", ["create", "reqA", "requester"], None],
     ["ask", "ea", ["create", "reqA2", "requester-shared"], None],
 ]
@@ -45,6 +46,8 @@ FRAMER = [  # a registry that frames Env-B in itself, configures it, and introdu
     ["ask", "env", ["lookup", "shared"], "ps"], ["regvia", "gB", "shared", "ps"],
     ["ask", "gB", ["create", "reqB", "requester"], None],
     ["ask", "gB", ["create", "reqB2", "requester-shared"], None],
+    ["ask", "env", ["lookup", "conf"], "toConf"], ["ask", "env", ["lookup", "shared"], "token"],
+    ["share", "token", "toConf", "go"],  # releases the configurator (scenario 8's interleaving)
     # scenario 9: a sharer in Env-A and a receiver in Env-B (substitution), then introduced
     ["ask", "env", ["lookup", "env-A"], "ea"], ["ask", "env", ["lookup", "reqprov"], "rp"],
     ["ask", "rp", ["prov", "sharer"], "gRA"], ["deliver", "gRA", "subst", "ea"],
@@ -79,8 +82,8 @@ def build(s, scale: float = 1.0) -> None:
     s.await_answers(*reqs, timeout=60 * scale)
     s.submit(["send", ["create", "conf", "configurator"]])
     s.await_answers(["create", "conf", "configurator"], timeout=60 * scale)
-    # Env-B is made as soon as Env-A has its entries, so the two environments' requesters run
-    # interleaved (scenario 8)
+    # Env-B is made once Env-A has its entries; the configurator creates Env-A's requesters only
+    # after the framer has created Env-B's (scenario 8: interleaved)
     def configured() -> bool:
         D = dict(s.states()[ROOT][1]["D"])
         env_a = s.history(at_quiet=False).creation_of_entry(D["env-A"])
@@ -140,7 +143,10 @@ def check_7_8(s, h) -> dict:
         delivered_to(h, dlc, env_registry)  # inheritance: the child gets its requester's environment
         persistent_access(h, child, env_registry, dlc.commit.index)
 
-    # ---- scenario 8: the shared provider serves both environments ----
+    # ---- scenario 8: the shared provider serves both environments, in interleaved order ----
+    spans = {x: (h.of(x)[0].index, h.of(x)[-1].index) for x in in_env(EA) + in_env(EB) if x in st}
+    assert any(a0 < c.index < a1 for xa in in_env(EA) for a0, a1 in [spans[xa]] for xb in in_env(EB)
+               for c in h.of(xb)), "Env-B's requesters commit while Env-A's are running"
     shared_children = {}
     for env_registry in (EA, EB):
         (req,) = [x for x in in_env(env_registry) if ["lookup", "shared"] in [v[1] for v in st[x]["log"] if v[0] == "ok"]]

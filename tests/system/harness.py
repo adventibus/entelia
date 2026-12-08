@@ -36,7 +36,7 @@ WORKER = textwrap.dedent(f"""\
 
     # The test's kill (System.crash_worker): the process exits at once, releasing nothing, but at a
     # request boundary, so that every commit the server applied is in the oracle's transcript.
-    gate, busy, dying = threading.Condition(), [0], [False]
+    gate, busy, dying, parked = threading.Condition(), [0], [False], [0]
 
     def done(_response=None):
         with gate:
@@ -47,10 +47,13 @@ WORKER = textwrap.dedent(f"""\
 
     def exit_now(own=0):
         # no new request; the others in flight are answered and recorded first (``own``: the
-        # calling thread's own request, which is not waited for)
+        # calling thread's own request, which is not waited for; ``parked``: those of every
+        # thread exiting so)
         with gate:
             dying[0] = True
-            gate.wait_for(lambda: busy[0] <= own, timeout=10)  # a request whose answer failed never ends
+            parked[0] += own
+            gate.notify_all()
+            gate.wait_for(lambda: busy[0] <= parked[0], timeout=10)  # a failed answer never ends
             os._exit(137)
 
     # A trigger the test armed for the next commit of an executor, taken by one Worker only (rename
@@ -151,6 +154,7 @@ class System:
         return name
 
     def kill_worker(self, name: str) -> None:
+        self.disturb()
         p = self.workers.pop(name)
         p.send_signal(signal.SIGKILL)
         p.wait()

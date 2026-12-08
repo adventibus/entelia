@@ -80,6 +80,7 @@ class Chaos:
     def compare(self, view: dict, x: str, steps) -> None:
         """Each API-only computation equals the SDK's translation of the Leaf witness on the same
         view (C9.3): the same steps, the same rest, or nothing to commit."""
+        # x and n name only allocated channels and spawns, which a Leaf without a plan never makes
         commit = translate(w.Leaf(), View.from_json(view), x, 0)
         expected = {"rest": [], "none": None}.get(commit.kind, [st.to_json() for st in commit.steps])
         if steps != expected:
@@ -87,7 +88,7 @@ class Chaos:
 
     def committed(self, worker: ApiLeafWorker, x: str) -> None:
         if self.phase == "api" and all(a.abandoned for a in self.apis if a.worker_id in ("api-0", "api-1")):
-            if self.s.states()[x][1]["served"] < CALLS:  # L has activations left
+            if self.s.states()[x][1]["served"] <= CALLS - 2:  # L has a call for the SDK, one for API
                 self.L, self.phase = x, "to-sdk"
                 for a in self.apis:
                     a.kill()
@@ -147,8 +148,8 @@ class Chaos:
             self.alternate()
             time.sleep(0.02)
         body = self.s.triggered(ROOT)
-        held = {r["executor"] for r in self.s.admin.rights(worker=body["worker"])}
-        assert ROOT in held, "it died holding Root's right"
+        assert body["executor"] == ROOT, "it died at Root's commit, holding Root's right"
+        held = {ROOT} | {r["executor"] for r in self.s.admin.rights(worker=body["worker"])}
         self.events.append(("root", body["worker"]))
         self.held_committed(body["worker"], held)
 
@@ -223,14 +224,18 @@ def test_11_worker_independence(system):
         chaos.add()
     revoked = {}
 
+    def died(worker: ApiLeafWorker, body: dict) -> None:  # P (iv) right after the kill
+        chaos.held_committed(worker.worker_id, [body["executor"]])
+
     def revoke_now(worker: ApiLeafWorker, body: dict) -> None:
+        died(worker, body)
         # it died holding the right: an operator revokes it before its lease expires
         assert body["executor"] in [r["executor"] for r in s.admin.rights(worker=worker.worker_id)]
         s.disturb()
         s.admin.revoke(body["executor"])
         revoked["body"] = body
 
-    expiring = chaos.api("api-0", abandon=True)
+    expiring = chaos.api("api-0", abandon=True, on_abandon=died)
     revoking = chaos.api("api-1", abandon=True, on_abandon=revoke_now)
     chaos.thread.start()
     try:
@@ -260,7 +265,6 @@ def test_11_worker_independence(system):
     for body in (expiring.abandoned, revoking.abandoned):
         status, answer = raw.call("POST", "/v1/engine/commit", body)
         assert (status, answer["error"]) == (409, "stale_right"), (status, answer)
-        chaos.held_committed(body["worker"], [body["executor"]])  # P (iv) for the API-only Workers
     assert len(s.records()) == before and not chaos.failures, chaos.failures
 
     h = s.history()
