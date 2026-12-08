@@ -163,40 +163,41 @@ def gated_client(url: str, token: str, transcript: Path, die: Path) -> EngineCli
     (verification.md §8a: killed only while no request is in flight)."""
     gate, busy, dying = threading.Condition(), [0], [False]
 
-    def done(_response: httpx.Response | None = None) -> None:
-        with gate:
-            busy[0] -= 1
-            gate.notify_all()
+    client = EngineClient(url, token, hooks=[Transcript(transcript)])
+    send = client.http.request
 
-    class Gate(httpx.HTTPTransport):
-        def handle_request(self, request: httpx.Request) -> httpx.Response:
+    def request(*args, **kwargs) -> httpx.Response:
+        with gate:
+            while dying[0]:
+                gate.wait()
+            busy[0] += 1
+        try:  # the hooks, the transcript's among them, run inside the request
+            return send(*args, **kwargs)
+        finally:
             with gate:
-                while dying[0]:
-                    gate.wait()
-                busy[0] += 1
-            try:
-                return super().handle_request(request)
-            except BaseException:
-                done()
-                raise
+                busy[0] -= 1
+                gate.notify_all()
+
+    client.http.request = request
 
     def watch() -> None:
-        while not die.exists():
+        while not die.exists():  # polled: another process creates it
             time.sleep(0.01)
         with gate:
             dying[0] = True
-            gate.wait_for(lambda: not busy[0], timeout=10)  # a request whose answer failed never ends
-            os._exit(137)
+            drained = gate.wait_for(lambda: not busy[0], timeout=10)
+            os._exit(137 if drained else 3)  # 3: a request still in flight, so not a clean kill
 
     threading.Thread(target=watch, daemon=True).start()
-    return EngineClient(url, token, hooks=[Transcript(transcript), done], transport=Gate())
+    return client
 
 
 def kill_at_boundary(child: subprocess.Popen, die: Path) -> None:
     """Kills a Worker process made with ``gated_client`` between two of its requests."""
     die.touch()
     try:
-        assert child.wait(30) == 137, child.returncode
+        code = child.wait(30)
+        assert code == 137, f"the Worker exited with {code}, not at a request boundary (137)"
     finally:
         if child.poll() is None:
             child.kill()
