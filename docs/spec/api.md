@@ -39,7 +39,14 @@ long-lived special right (K4).
   `401`). The token is checked before the request is read further: an unauthenticated request
   gets `401` whatever its body or parameters.
 - **Errors:** status code plus a body `{"error": <code>, "message": <text>, ...details}`. The codes
-  are those of [`engine.md`](engine.md) §17 plus `malformed`, `unauthorized`, `too_large`.
+  are those of [`engine.md`](engine.md) §17 plus `malformed`, `unauthorized`, `too_large`. Each
+  code has one class (engine.md §17): refused (`4xx` premises, `400 malformed`, `401
+  unauthorized`), invalid right (`409 stale_right`), representation limit (`422
+  limit_exceeded`, `413 too_large`), resource exhausted (`503 rights_exhausted`), unavailable
+  (`503 store_unavailable`), uncertain (`503 outcome_unknown`), defect (`500
+  realization_failed`). A client acts on the code, not on the
+  status alone: `422` is either `illegal_step` (the proposal is wrong) or `limit_exceeded` (it is
+  right, and too large to represent).
 - **Unavailability, two kinds.** `503 store_unavailable`: the request had no effect; it may be
   retried. `503 outcome_unknown`: the request may or may not have taken effect; settle it as below
   before anything else. A corrupt store or a failed Engine check (`Corrupt`, engine.md §9, §17)
@@ -140,10 +147,16 @@ whose lease has expired is revoked first, by a separate revoke, so its commit fa
 `close` not in `O`), `data_mismatch` (`write`: `d ≠ rest + value`), `payload_mismatch` (`read`:
 `incoming ≠ rest + value`), `not_contained` (`spawn`: `init ⊄ d`), `name_in_use` (`spawn`, `dup`:
 an end of the name is in `O`), `close_nonempty`, `term_not_empty` (`O ≠ ∅`), `term_not_first_commit`
-(`n ≠ 0`), `term_view_not_closed`, `step_after_term`; and `count_limit`, not a premise but the
-representation limit of a count above `2^64 − 1` ([`engine.md`](engine.md) §4). There is no other premise:
-the commit is applied whatever other executors committed since the observation (D-T at the DEM),
-and `Executable` is not checked (E12.3).
+(`n ≠ 0`), `term_view_not_closed`, `step_after_term`. There is no other premise: the commit is
+applied whatever other executors committed since the observation (D-T at the DEM), and
+`Executable` is not checked (E12.3).
+
+A legal execution can still be refused by a limit of the implementation, with nothing applied
+(the list is in [`engine.md`](engine.md) §17):
+- `422 limit_exceeded {index, limit}`: the execution is legal, and step `index` is the first after
+  which a count is above `2^64 − 1` (`limit: count`), on the view or on the actual state;
+- `413 too_large`: the request body is above its bound;
+- `503 rights_exhausted`: the global event counter is at its bound.
 
 Effect: the execution is realized on the actual state and appended as one journal record, in one
 atomic, durable transaction: a read consumes exactly the value the Worker consumed and keeps

@@ -1,7 +1,7 @@
 //! Properties of `LExec` over random views and steps (small alphabets, so that many steps are
 //! legal and many are not).
 
-use entelia_engine::legality::{IllegalStep, check};
+use entelia_engine::legality::check;
 use entelia_engine::{Context, Endpoint, LocalStep, Payload, Sign, View};
 use proptest::prelude::*;
 
@@ -19,7 +19,7 @@ proptest! {
         let expected = match check(&v, 0, &first) {
             Err(e) => Err(e),
             Ok(middle) => check(&middle.unwrap(), 0, &second)
-                .map_err(|e| IllegalStep { index: e.index + first.len(), ..e }),
+                .map_err(|e| e.shifted(first.len())),
         };
         prop_assert_eq!(whole, expected);
     }
@@ -37,7 +37,7 @@ proptest! {
             let expected = match check(&v, 0, first) {
                 Err(e) => Err(e),
                 Ok(middle) => check(&middle.unwrap(), 0, second)
-                    .map_err(|e| IllegalStep { index: e.index + first.len(), ..e }),
+                    .map_err(|e| e.shifted(first.len())),
             };
             prop_assert_eq!(&whole, &expected);
         }

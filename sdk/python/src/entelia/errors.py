@@ -59,6 +59,21 @@ class IllegalStepError(EnteliaError):
         return self.details["premise"]
 
 
+class LimitExceeded(EnteliaError):
+    """``limit_exceeded``: a legal execution whose result exceeds a limit of the representation,
+    at step ``index`` (1-based); ``limit`` is ``count`` (engine.md §4). Nothing was applied."""
+
+    code = "limit_exceeded"
+
+    @property
+    def index(self) -> int:
+        return self.details["index"]
+
+    @property
+    def limit(self) -> str:
+        return self.details["limit"]
+
+
 class BadPrefix(EnteliaError):
     code = "bad_prefix"
 
@@ -100,10 +115,28 @@ BY_CODE: dict[str, type[EnteliaError]] = {
     cls.code: cls
     for cls in [
         Malformed, Unauthorized, TooLarge, NotLive, RightHeld, NotExecutable, StaleRight,
-        IllegalStepError, BadPrefix, UnknownAlias, UnknownInput, AliasInUse, RealizationFailed,
+        IllegalStepError, LimitExceeded, BadPrefix, UnknownAlias, UnknownInput, AliasInUse, RealizationFailed,
         RightsExhausted, Unavailable, OutcomeUnknown,
     ]
 }
+
+
+class RepresentationLimit(Exception):
+    """Not a program defect: a legal execution whose result exceeds a limit of the representation
+    (a count above ``2^64 − 1``, engine.md §4), found by the local check or answered
+    ``limit_exceeded``. ``index`` is the step (1-based), ``limit`` the limit's code. Nothing was
+    sent, or nothing was applied; the Worker releases with a ``retry_after_ms`` hint."""
+
+    def __init__(self, index: int, limit: str) -> None:
+        super().__init__(f"step {index}: the {limit} limit of the representation")
+        self.index = index
+        self.limit = limit
+
+
+class EngineDefect(Exception):
+    """Not a program defect: the Engine reported one of its own (``realization_failed``) for an
+    execution that is not applied. The Worker releases with a ``retry_after_ms`` hint and logs it
+    as an error."""
 
 
 class ProgramError(Exception):

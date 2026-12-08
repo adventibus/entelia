@@ -126,7 +126,9 @@ impl From<EngineError> for ApiError {
             | EngineError::NotExecutable
             | EngineError::StaleRight
             | EngineError::AliasInUse => S::CONFLICT,
-            EngineError::IllegalStep(_) | EngineError::BadPrefix => S::UNPROCESSABLE_ENTITY,
+            EngineError::IllegalStep(_) | EngineError::LimitExceeded(_) | EngineError::BadPrefix => {
+                S::UNPROCESSABLE_ENTITY
+            }
             EngineError::RealizationFailed { .. } => S::INTERNAL_SERVER_ERROR,
             EngineError::RightsExhausted
             | EngineError::StoreUnavailable(_)
@@ -141,8 +143,14 @@ impl From<EngineError> for ApiError {
             }
         };
         let mut error = ApiError::new(status, e.code(), message);
-        if let EngineError::IllegalStep(illegal) = &e {
-            error.details = Some(json!({"index": illegal.index, "premise": illegal.premise.code()}));
+        match &e {
+            EngineError::IllegalStep(illegal) => {
+                error.details = Some(json!({"index": illegal.index, "premise": illegal.premise.code()}));
+            }
+            EngineError::LimitExceeded(limit) => {
+                error.details = Some(json!({"index": limit.index, "limit": limit.limit.code()}));
+            }
+            _ => {}
         }
         error
     }

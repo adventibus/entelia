@@ -183,10 +183,12 @@ advances to `(w, x, n + 1, Λ'', j)` with `Upd^ρ(Λ', Λ'')`, or ends if `Λ' =
    follows: a right exists only for a live executor (a `term` ends it). [F]
 3. **Empty commit.** If `steps = []`, continue with §3.3.
 4. **Legality.** `LExec_n` on the right's view, by the algorithm of §4. It reads nothing from the
-   Store. Failure → `illegal_step` with the step index and the failed premise. [F, D3]
+   Store. Failure → `illegal_step` with the step index and the failed premise. A legal execution
+   that reaches a view with a count above `2^64 − 1` → `limit_exceeded` (§4). [F, D3]
 5. **Realization.** By the algorithm of §5 on the actual state, producing the realized steps, the
-   new resource state, `ρ`, and the set of touched executors. A failed defensive check →
-   `realization_failed`, an Engine defect, never a conflict (D-T at the DEM). [F, D5]
+   new resource state, `ρ`, and the set of touched executors. A `write` to an end whose dual is
+   outside the view, beyond `2^64 − 1` there → `limit_exceeded` (§4). A failed defensive check → `realization_failed`, an
+   Engine defect, never a conflict (D-T at the DEM). [F, D5]
 6. **Record.** Append record `|J| + 1 = (η, cre, realized steps, none)`. [F, E3]
 7. **Right.** If the execution ends with `term`: delete the right. Else write
    `(worker, x, n + 1, Λ'', j)` with `Λ'' = Upd^ρ(Λ')` (§5.3). The lease is unchanged. [F]
@@ -331,12 +333,21 @@ check(Λ, n, steps):
   `term_not_empty`, `term_not_first_commit`, `term_view_not_closed`, `step_after_term`.
 - `check` requires at least one step (D3, `m ≥ 1`); a commit routes `[]` to the empty commit
   (§3.3), so the internal `empty_execution` never reaches the API.
-- **Representation limit [I].** Counts are `u64`. A step whose effect would make a count exceed
-  `2^64 − 1` (the sum in `read`'s `d + v` or in `write`'s `h(p̄) + v`, in the view here or in the
-  actual state during realization, §5, where arrivals can make `h` larger) is refused with
-  `count_limit` before the commit has any effect. This is not a D3 premise but a limit of the representation,
-  like `rights_exhausted` (§2); a premise of the form `x = y + z` whose sum is not representable is
-  simply false (`data_mismatch`, `payload_mismatch`).
+- **Representation limit [I].** Counts are `u64`; D3's are unbounded. The check counts exactly,
+  so a premise never fails because a sum is large, and every step is checked. A legal execution
+  that reaches a view with a count above `2^64 − 1` is refused with
+  `limit_exceeded {index, limit: count}`, where `index` is the first step after which a count is
+  beyond the range. Nothing is applied. It is not a premise; an execution with any illegal step
+  is `illegal_step`, wherever the count went beyond.
+
+  On the actual state, realization (§5) can meet one more case: `write` through `p` when `p̄` is
+  outside the view, so the view does not show `h(p)`. There `h(p) + v` beyond the range is
+  `limit_exceeded` too. `h(p)` holds what the actor wrote through `p`, before the observation or
+  earlier in this execution: only the owner of `p` writes there, and others' commits only read
+  from it. So another executor's commit since the observation can remove such a refusal, never
+  cause it. Every other sum of realization is fixed by the legal execution on the view (the
+  actor's data, a read payload), so its overflow is a failed defensive check
+  (`realization_failed`).
 
 The SDK runs the same algorithm before sending ([`sdk.md`](sdk.md) §3); the Engine never trusts it.
 
@@ -574,7 +585,7 @@ declared context of each live executor that has one, in identity order (§1.3).
 - **Serialization retries** are the Store's: the transaction function may run several times
   ([`store.md`](store.md) §3). The functions read the Clock once at the start of each run.
 - **Workers compute concurrently**; only their transitions are serialized, and a commit is never
-  rejected because of others' commits (D-T at the DEM). The DEM's concurrency lies between
+  rejected because of others' commits (D-T at the DEM, up to the limits listed in §17). The DEM's concurrency lies between
   commits, never inside one (D6).
 - **Notifications** are sent after commit, outside the transaction (§15).
 - **Several Engine instances** over one Store would be correct under the contract, because no
@@ -755,22 +766,52 @@ types are plain data with the logical values of §1.1.
 
 ## 17. Errors
 
-| Error | Raised by | Meaning | Formal |
-|---|---|---|---|
-| `not_live` | named acquire, exposure | no live executor with that identity | D6 acquire |
-| `right_held` | named acquire | the executor holds a right | D6 acquire |
-| `not_executable` | named acquire | not in `Executable_EM` | D12 |
-| `stale_right` | commit, release, pending inputs, output | no right `(worker, x[, n])` for the executor; or its lease has expired, and the right is then expired (§3.5): commit, pending inputs and output write and return nothing, then run `expire(cre, x)` | D6, D-2 |
-| `illegal_step {index, premise}` | commit | not an `LExec_n` on the right's view | D3 |
-| `bad_prefix` | restore | `i > |J|` | E6 |
-| `unknown_alias`, `unknown_input`, `alias_in_use` | External API, exposure | — | — |
-| `realization_failed` | commit | a defensive check failed: an Engine or Store defect | D-T at the DEM |
-| `rights_exhausted` | acquire; any transition that reports an offer event (§7) | `next_right`, or the event counter `next_seq`, reached its bound (§2); nothing written | D6 `x ∉ Issued`; a representation limit for `next_seq` |
-| `store_unavailable` | any | the Store did not commit; nothing happened; the call may be retried | D7 |
-| `outcome_unknown` | any write | the Store's commit is indeterminate; settle with `outcome` (§8) before retrying | D7 |
-| `invalid_initial_config` | init | §12 | K5 |
+Every error has one class; a caller acts on the class (`ErrorClass` in the code, exhaustive):
 
-No error depends on other executors' commits since the observation.
+| Class | Meaning | Effect |
+|---|---|---|
+| refused | a premise of the formal transition fails | nothing happened |
+| invalid right | the right named is not held (any more) | nothing happened |
+| representation limit | a legal step whose result the representation cannot hold | nothing happened |
+| resource exhausted | a finite resource of the implementation is used up | nothing happened |
+| unavailable | the Store did not commit | nothing happened; retry |
+| uncertain | the Store's commit is indeterminate | settle before anything else |
+| defect | an Engine or Store defect was detected | the server stops (`Corrupt`); see the row |
+
+| Error | Class | Raised by | Meaning | Formal |
+|---|---|---|---|---|
+| `not_live` | refused | named acquire, exposure | no live executor with that identity | D6 acquire |
+| `right_held` | refused | named acquire | the executor holds a right | D6 acquire |
+| `not_executable` | refused | named acquire | not in `Executable_EM` | D12 |
+| `stale_right` | invalid right | commit, release, pending inputs, output | no right `(worker, x[, n])` for the executor; or its lease has expired, and the right is then expired (§3.5): commit, pending inputs and output write and return nothing, then run `expire(cre, x)` | D6, D-2 |
+| `illegal_step {index, premise}` | refused | commit | not an `LExec_n` on the right's view | D3 |
+| `limit_exceeded {index, limit}` | representation limit | commit | a legal execution whose step `index` would make a count exceed `2^64 − 1` (`limit: count`, §4) | none: D3 counts are unbounded |
+| `bad_prefix` | refused | restore | `i > |J|` | E6 |
+| `unknown_alias`, `unknown_input`, `alias_in_use` | refused | External API, exposure | — | K4 |
+| `realization_failed` | defect | commit | a defensive check failed: an Engine or Store defect | D-T at the DEM |
+| `rights_exhausted` | resource exhausted | acquire; any transition that reports an offer event (§7) | `next_right`, or the event counter `next_seq`, reached its bound (§2); nothing written | D6 `x ∉ Issued` for `next_right`; none for `next_seq` |
+| `store_unavailable` | unavailable | any | the Store did not commit; nothing happened; the call may be retried | D7 |
+| `outcome_unknown` | uncertain | any write | the Store's commit is indeterminate; settle with `outcome` (§8) before retrying | D7 |
+| `invalid_initial_config` | refused | init | §12 | K5 |
+| `Corrupt`, `VerifyFailed` (no API code) | defect | any | the store violates its format or a check of the Engine failed; a transition may have applied (§9); the server answers `outcome_unknown` and stops | — |
+
+**D-T at the DEM, as implemented.** A legal `LExec_n` under a held right is applied, unless one of
+these limits refuses it before any effect:
+- `limit_exceeded`: a count above `2^64 − 1` (§4). Another executor's commit since the
+  observation can only remove it.
+- `rights_exhausted`: the global event counter `next_seq` at its bound, when the commit reports
+  an offer event. Unreachable in practice; it depends on every transition.
+- `too_large` (API): the request body above its bound (16 MiB by default). It depends on the view
+  at observation, not on later commits.
+- Store integers are kept below `2^63`. A value beyond that is `Corrupt`, reported as
+  `outcome_unknown`. Unreachable in practice.
+- The Store's own size limits. SQLite stores a value of at most 10^9 bytes by default, and an
+  executor's data or a channel end's payload is one value. A commit that would make one larger is
+  answered `store_unavailable` today, and retrying it cannot succeed. Classifying it as a limit is
+  open (audit C3, step 4).
+
+No refusal of a premise depends on other executors' commits since the observation. Of the limits,
+only `next_seq` can be caused by them; they can remove `limit_exceeded`.
 
 ---
 

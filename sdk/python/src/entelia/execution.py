@@ -11,6 +11,7 @@ from __future__ import annotations
 from collections.abc import Sequence
 from typing import Any
 
+from .errors import RepresentationLimit
 from .wire import (
     Alloc,
     ChannelName,
@@ -47,7 +48,7 @@ def _sum_is(a: Payload, b: Payload, total: Payload) -> bool:
 
 def _apply(view: View, step: Step) -> View:
     """One step other than ``term`` on the view reached so far: its premise, then its effect.
-    Raises ``ValueError(premise)`` when the premise fails."""
+    Raises ``ValueError(premise)`` when the premise fails. Counts are unbounded here, as in D3."""
     endpoints = dict(view.endpoints)
     match step:
         case Comp(data):
@@ -58,21 +59,15 @@ def _apply(view: View, step: Step) -> View:
             if not _sum_is(rest, value, view.data):
                 raise ValueError("data_mismatch")
             if p.dual in endpoints:
-                incoming = endpoints[p.dual] + value
-                if not incoming.fits():
-                    raise ValueError("count_limit")
-                endpoints[p.dual] = incoming
+                endpoints[p.dual] = endpoints[p.dual] + value
             return View(rest, endpoints)
         case Read(p, rest, value):
             if p not in endpoints:
                 raise ValueError("endpoint_not_owned")
             if not _sum_is(rest, value, endpoints[p]):
                 raise ValueError("payload_mismatch")
-            data = view.data + value
-            if not data.fits():
-                raise ValueError("count_limit")
             endpoints[p] = rest
-            return View(data, endpoints)
+            return View(view.data + value, endpoints)
         case Spawn(init, chan, sign):
             if not init <= view.data:
                 raise ValueError("not_contained")
@@ -127,13 +122,26 @@ def _step(observed: View, n: int, local: View | None, step: Step, index: int) ->
 
 def check(view: View, n: int, steps: Sequence[Step]) -> View | None:
     """``LExec_n``: the view after the steps, or ``None`` after ``term``; raises ``IllegalStep``.
+    Counts are unbounded, as in D3, so every step is checked. A legal execution that reaches a
+    view with a count above ``2^64 − 1`` raises ``RepresentationLimit`` at the first step that
+    does. Every payload a step carries is part of that view or of the one before it, so no
+    payload sent is beyond the range.
     At least one step (D3, ``m ≥ 1``): ``[]`` is the empty commit, not an execution."""
     if not steps:
         raise IllegalStep(0, "empty_execution")
     local: View | None = view
+    beyond: int | None = None  # the first step after which a count is beyond the representation
     for i, step in enumerate(steps, start=1):
         local = _step(view, n, local, step, i)
+        if beyond is None and local is not None and not _fits(local):
+            beyond = i
+    if beyond is not None:
+        raise RepresentationLimit(beyond, "count")
     return local
+
+
+def _fits(view: View) -> bool:
+    return view.data.fits() and all(h.fits() for h in view.endpoints.values())
 
 
 class Execution:

@@ -141,7 +141,7 @@ in CI (`cargo tree -p entelia-engine` must not contain `rusqlite`, `axum`, `hype
 | Public interface | `Engine::{init, open, acquire, commit, release, revoke, restore, outcome, inspect}` over a `Store`; the data types of the wire model; the Store, Clock, Notifier and Scheduler contracts, and the default Scheduler `fair`; the Store conformance suite (feature `store-conformance`). |
 | Internal structure | [`spec/engine.md`](spec/engine.md): values and encoding, transitions, legality, realization, Executable, offers, journal and receipts, restore, boundary bookkeeping. |
 | Formal correspondence | D1, D2, D3, D5, D6, D7, D12; E4, E6, E12.3; K2.1, K3.1. |
-| Must | apply every legal `LExec_n` under a held right (D-T at the DEM); reject only on the premises of D6; keep `Issued` across restores. |
+| Must | apply every legal `LExec_n` under a held right (D-T at the DEM), up to the implementation's listed limits (`spec/engine.md` §17); reject only on the premises of D6 or those limits; keep `Issued` across restores. |
 | Must not | interpret messages or types; contain programs, roles, type routing, management operations, view refresh, optimistic-concurrency checks; depend on a concrete product. |
 | Tests | unit tests per premise; formal runs; differential tests against the oracle; property tests. |
 

@@ -1,7 +1,7 @@
 //! Requests, results and errors of the Engine (engine.md §16, §17). Plain data over the logical
 //! values of §1.1.
 
-use crate::legality::IllegalStep;
+use crate::legality::{IllegalStep, LimitExceeded};
 use crate::store::{StoreFault, TxError};
 use crate::value::{ChannelName, Cre, LocalStep, Payload, Record, Ref, View};
 
@@ -202,7 +202,7 @@ pub struct SnapshotRight {
     pub observed_at: u64,
 }
 
-/// Errors (engine.md §17). None depends on other executors' commits since the observation.
+/// Errors (engine.md §17), each of one class ([`ErrorClass`]).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum EngineError {
     NotLive,
@@ -210,6 +210,8 @@ pub enum EngineError {
     NotExecutable,
     StaleRight,
     IllegalStep(IllegalStep),
+    /// A legal execution beyond a limit of the representation; nothing applied.
+    LimitExceeded(LimitExceeded),
     BadPrefix,
     UnknownAlias,
     UnknownInput,
@@ -230,7 +232,52 @@ pub enum EngineError {
     VerifyFailed(String),
 }
 
+/// The class of an error (engine.md §17). A caller acts on the class, not on the code.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ErrorClass {
+    /// A premise of the formal transition fails (D6, D3, E6, K4, K5): the request is not a step of
+    /// the model here. Nothing happened.
+    Refused,
+    /// The right named is not held (any more): ended by release, revoke, lease expiry, restore or
+    /// `term`. Nothing happened.
+    InvalidRight,
+    /// A legal step whose result the representation cannot hold. Nothing happened.
+    RepresentationLimit,
+    /// A finite resource of the implementation is used up (right identities, event numbers).
+    /// Nothing happened.
+    ResourceExhausted,
+    /// The Store did not commit: nothing happened; the request may be retried.
+    Unavailable,
+    /// The request may or may not have taken effect; settle it before anything else.
+    Uncertain,
+    /// An Engine or Store defect was detected. A transition may have applied (`Corrupt`).
+    Defect,
+}
+
 impl EngineError {
+    /// The error's class. Exhaustive: a new error must be given one.
+    pub fn class(&self) -> ErrorClass {
+        match self {
+            EngineError::NotLive
+            | EngineError::RightHeld
+            | EngineError::NotExecutable
+            | EngineError::IllegalStep(_)
+            | EngineError::BadPrefix
+            | EngineError::UnknownAlias
+            | EngineError::UnknownInput
+            | EngineError::AliasInUse
+            | EngineError::InvalidInitialConfig(_) => ErrorClass::Refused,
+            EngineError::StaleRight => ErrorClass::InvalidRight,
+            EngineError::LimitExceeded(_) => ErrorClass::RepresentationLimit,
+            EngineError::RightsExhausted => ErrorClass::ResourceExhausted,
+            EngineError::StoreUnavailable(_) => ErrorClass::Unavailable,
+            EngineError::OutcomeUnknown(_) => ErrorClass::Uncertain,
+            EngineError::RealizationFailed { .. }
+            | EngineError::Corrupt(_)
+            | EngineError::VerifyFailed(_) => ErrorClass::Defect,
+        }
+    }
+
     /// The API's code (api.md §3).
     pub fn code(&self) -> &'static str {
         match self {
@@ -239,6 +286,7 @@ impl EngineError {
             EngineError::NotExecutable => "not_executable",
             EngineError::StaleRight => "stale_right",
             EngineError::IllegalStep(_) => "illegal_step",
+            EngineError::LimitExceeded(_) => "limit_exceeded",
             EngineError::BadPrefix => "bad_prefix",
             EngineError::UnknownAlias => "unknown_alias",
             EngineError::UnknownInput => "unknown_input",

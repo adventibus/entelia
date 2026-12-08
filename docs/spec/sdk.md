@@ -128,7 +128,11 @@ class Execution:
 - **`term`** checks `O = ∅`, `n = 0` and that the activation's observed view is closed (D3); with
   endpoints to others, end in two activations ([`worker.md`](worker.md) §7).
 - `check(view, n, steps) -> View | None` and `IllegalStep(index, premise)` use the premise names of
-  [`engine.md`](engine.md) §4.
+  [`engine.md`](engine.md) §4. Counts are unbounded in the check, as in D3. A legal execution with
+  a count above `2^64 − 1` in its result raises `RepresentationLimit(index, limit)` instead. That
+  result includes `comp`'s data, so no payload the SDK would send exceeds the wire's range. The
+  check cannot see a limit on an end whose dual is outside the view; the Engine answers that one
+  with `limit_exceeded`.
 
 ## 4. Level 2 — `entelia.program` [F, Core C9]
 
@@ -364,7 +368,12 @@ class AdminClient:      # revoke, restore, set_exposure, delete_exposure, journa
 ```
 
 One method per API operation; errors map to exceptions named after the API error codes
-(`StaleRight`, `IllegalStepError`, `NotExecutable`, `Unavailable`, …).
+(`StaleRight`, `IllegalStepError`, `LimitExceeded`, `NotExecutable`, `Unavailable`, …).
+
+The Worker keeps the classes of [`engine.md`](engine.md) §17 apart. A refused proposal is a
+`ProgramError`. A legal one beyond the representation is a `RepresentationLimit`, not a program
+defect. An Engine defect is an `EngineDefect`. All three release the right with a growing
+`retry_after_ms` and are logged as what they are ([`worker.md`](worker.md) §4.6).
 
 ## 6. Worker runtime — `entelia.worker` [F, K3; I, worker.md]
 

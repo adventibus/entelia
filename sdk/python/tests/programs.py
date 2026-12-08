@@ -7,7 +7,7 @@ import time
 from typing import Any
 
 from entelia import codec
-from entelia.wire import Init, Payload, Write, plus
+from entelia.wire import Comp, Init, Payload, Write, plus
 from entelia.worker import Activation
 
 
@@ -108,6 +108,19 @@ class Faulty:
         if state["mode"] == "raise":
             raise RuntimeError("the program failed")
         act.commit([Write(plus(Init(99)), Payload.zero, Payload.zero)])
+
+
+class Flood:
+    """Writes ``2^64 − 1`` copies of a message on ``init(0)+`` at every activation: the first commit
+    fills the channel, the next is beyond the count range (its dual is outside the view, so only
+    the Engine sees it)."""
+
+    type = "test.flood"
+
+    def run(self, act: Activation) -> None:
+        many = Payload({b"m": 2**64 - 1})
+        data = act.view.data
+        act.commit([Comp(data + many), Write(plus(Init(0)), data, many)])
 
 
 class Echo:

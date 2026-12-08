@@ -26,7 +26,7 @@ from typing import Any, Protocol
 
 from . import codec, errors
 from .client import EngineClient
-from .errors import ProgramError
+from .errors import EngineDefect, ProgramError, RepresentationLimit
 from .execution import Execution, IllegalStep, check
 from .program import StandardProgram, run_standard
 from .wire import Alloc, Dup, Input, Payload, Right, Spawn, Step, View
@@ -98,7 +98,9 @@ class Activation:
 
     def commit(self, steps: Sequence[Step] | Execution, inputs: Sequence[int] = ()) -> None:
         """Commits a local execution (or ``[]``, the rest). Checked locally first; a refused one
-        raises ``ProgramError``; a lost right or an unsettled outcome raises ``ActivationOver``."""
+        raises ``ProgramError``; a legal one beyond the representation raises
+        ``RepresentationLimit`` (not a ``ProgramError``); a lost right or an unsettled outcome
+        raises ``ActivationOver``."""
         if isinstance(steps, Execution):
             steps = steps.steps
         steps = list(steps)
@@ -335,11 +337,18 @@ class Worker:
                     self._failures.pop(right.executor, None)
                 except ActivationOver as e:  # whoever raised it marked the right ended if it is
                     log.info("activation of %s over: %s", right.executor, e)
-                except Exception as e:  # noqa: BLE001 — any program failure releases with a hint
+                except Exception as e:  # noqa: BLE001 — every failure releases with a growing hint
                     failures = self._failures.get(right.executor, 0) + 1
                     self._failures[right.executor] = failures
                     hint = min(self.error_retry_ms * 2 ** (failures - 1), self.max_error_retry_ms)
-                    log.warning("program %s failed on %s: %s", program.type, right.executor, e)
+                    if isinstance(e, RepresentationLimit | errors.RightsExhausted):
+                        # The program is right; the implementation cannot hold the result (or has
+                        # used up a resource). Retrying later helps only if the state changes.
+                        log.warning("%s on %s: a limit of the implementation: %s", program.type, right.executor, e)
+                    elif isinstance(e, EngineDefect):
+                        log.error("%s on %s: an Engine defect: %s", program.type, right.executor, e)
+                    else:
+                        log.warning("program %s failed on %s: %s", program.type, right.executor, e)
         finally:
             with self._lock:
                 self._active.pop(right.x, None)
@@ -383,12 +392,16 @@ class Worker:
                 raise ActivationOver("stale right") from None
             except errors.IllegalStepError as e:
                 raise ProgramError(f"the Engine refused step {e.index}: {e.premise}") from None
+            except errors.LimitExceeded as e:
+                raise RepresentationLimit(e.index, e.limit) from None
             except (errors.OutcomeUnknown, errors.RealizationFailed) as e:  # unknown: §4.2
                 uncertain = True
+                if isinstance(e, errors.RealizationFailed):  # logged whatever the outcome says
+                    log.error("the Engine reported a defect on %s: %s", right.executor, e)
                 outcome = self._settle_commit(right)
                 if outcome == "resend":
                     if isinstance(e, errors.RealizationFailed):  # an Engine fault; it would repeat
-                        raise ProgramError(f"the Engine could not realize the commit: {e}") from None
+                        raise EngineDefect(f"the Engine could not realize the commit: {e}") from None
                     if self._sleep(next(delays)):
                         raise ActivationOver("stopping") from None  # not applied: still held, released
                     continue

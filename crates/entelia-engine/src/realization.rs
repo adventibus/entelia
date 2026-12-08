@@ -248,9 +248,11 @@ pub mod change {
                 let mut channel = existing(resources, p.chan)?;
                 require(channel.end(p.sign).owner == *actor, "the actor owns the written endpoint")?;
                 let data = live(resources, actor)?;
-                let consumed = d0.checked_add(v).map_err(|_| Error::CountLimit)?;
+                // d0 + v is the actor's data, which fits: an overflow is a failed check.
+                let consumed = d0.checked_add(v).map_err(|_| Error::Failed("the actor's data is d0 + v"))?;
                 require(consumed == data, "the actor's data is d0 + v")?;
                 let end = channel.end_mut(p.sign);
+                // The one limit of realization (engine.md §4): p̄ outside the view, h(p) full.
                 end.h = end.h.checked_add(v).map_err(|_| Error::CountLimit)?;
                 resources.put_executor(actor, d0)?;
                 resources.put_channel(&channel)?;
@@ -259,10 +261,13 @@ pub mod change {
                 // Rule 4.10: q[u + v] + b[d] → q[u] + b[d + v], for o(q̄) = b.
                 let mut channel = existing(resources, q.chan)?;
                 require(channel.end(q.sign.flip()).owner == *actor, "the actor owns the reading endpoint")?;
-                let payload = u.checked_add(v).map_err(|_| Error::CountLimit)?;
+                // u + v is the read payload and d + v the actor's data after a legal read on its
+                // view (equal to its actual data): both fit, so an overflow is a failed check.
+                let payload = u.checked_add(v).map_err(|_| Error::Failed("the read payload is u + v"))?;
                 require(channel.end(q.sign).h == payload, "the read payload is u + v")?;
                 let data = live(resources, actor)?;
-                let data = data.checked_add(v).map_err(|_| Error::CountLimit)?;
+                let data =
+                    data.checked_add(v).map_err(|_| Error::Failed("the actor's data after the read fits"))?;
                 channel.end_mut(q.sign).h = u.clone();
                 resources.put_executor(actor, &data)?;
                 resources.put_channel(&channel)?;

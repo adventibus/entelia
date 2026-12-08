@@ -70,10 +70,15 @@ paths:
               schema: {$ref: '#/components/schemas/Error'}
         '413': {$ref: '#/components/responses/Error'}
         '422':
-          description: '`illegal_step`: not an LExec_n on the right''s view.'
+          description: >-
+            `illegal_step`: not an LExec_n on the right's view. `limit_exceeded`: a legal execution
+            whose result exceeds a limit of the representation (a count above 2^64 − 1); nothing applied.
           content:
             application/json:
-              schema: {$ref: '#/components/schemas/IllegalStep'}
+              schema:
+                oneOf:
+                  - {$ref: '#/components/schemas/IllegalStep'}
+                  - {$ref: '#/components/schemas/LimitExceeded'}
         '500':
           description: '`realization_failed`: an Engine defect (D-T at the DEM), never a conflict.'
           content:
@@ -837,18 +842,30 @@ components:
         error:
           type: string
           enum: [malformed, unauthorized, too_large, not_live, right_held, not_executable, stale_right,
-                 illegal_step, bad_prefix, unknown_alias, unknown_input, alias_in_use,
+                 illegal_step, limit_exceeded, bad_prefix, unknown_alias, unknown_input, alias_in_use,
                  rights_exhausted, realization_failed, store_unavailable, outcome_unknown]
         message: {type: string}
     IllegalStep:
       allOf:
         - $ref: '#/components/schemas/Error'
         - type: object
-          required: [index, premise]
+          required: [error, index, premise]
           properties:
+            error: {const: illegal_step}
             index: {type: integer, minimum: 1}
             premise:
               type: string
               enum: [endpoint_not_owned, data_mismatch, payload_mismatch, not_contained, name_in_use,
                      close_nonempty, term_not_empty, term_not_first_commit, term_view_not_closed,
-                     step_after_term, count_limit]
+                     step_after_term]
+    LimitExceeded:
+      allOf:
+        - $ref: '#/components/schemas/Error'
+        - type: object
+          required: [error, index, limit]
+          properties:
+            error: {const: limit_exceeded}
+            index: {type: integer, minimum: 1}
+            limit:
+              type: string
+              enum: [count]

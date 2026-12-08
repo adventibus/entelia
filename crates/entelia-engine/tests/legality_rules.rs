@@ -1,7 +1,7 @@
 //! Local legality (formal D3, `LExec_n`; engine.md §4): each rule's premise and effect, each
 //! failure, and steps checked against the view reached so far.
 
-use entelia_engine::legality::{IllegalStep, Premise, check, is_closed};
+use entelia_engine::legality::{IllegalStep, Limit, LimitExceeded, Premise, Refused, check, is_closed};
 use entelia_engine::{ChannelName, Context, Endpoint, LocalStep, Payload, Sign, View};
 
 use LocalStep::*;
@@ -28,8 +28,17 @@ fn legal(view: &View, steps: &[LocalStep]) -> View {
 }
 
 fn refused(view: &View, n: u64, steps: &[LocalStep]) -> (usize, Premise) {
-    let IllegalStep { index, premise } = check(view, n, steps).unwrap_err();
-    (index, premise)
+    match check(view, n, steps).unwrap_err() {
+        Refused::Illegal(IllegalStep { index, premise }) => (index, premise),
+        Refused::Limit(limit) => panic!("a limit, not a premise: {limit}"),
+    }
+}
+
+fn beyond_a_limit(view: &View, steps: &[LocalStep]) -> LimitExceeded {
+    match check(view, 0, steps).unwrap_err() {
+        Refused::Limit(limit) => limit,
+        Refused::Illegal(illegal) => panic!("illegal, not a limit: {illegal}"),
+    }
 }
 
 #[test]
@@ -235,16 +244,41 @@ fn each_step_is_checked_on_the_view_reached_so_far() {
 }
 
 #[test]
-fn counts_beyond_the_representable_range_are_refused_not_wrapped() {
+fn legal_steps_beyond_the_count_range_are_a_limit_not_illegal() {
+    // Both steps are legal in D3 (counts are unbounded there); their results exceed 2^64 − 1.
     let max = u64::MAX;
     let v = view(&[("m", max)], &[(ep(0, Plus), &[("m", 1)]), (ep(0, Minus), &[("m", max)])]);
     let read = Read { p: ep(0, Plus), u: p(&[]), v: p(&[("m", 1)]) };
-    assert_eq!(refused(&v, 0, &[read]), (1, Premise::CountLimit));
+    assert_eq!(beyond_a_limit(&v, &[read]), LimitExceeded { index: 1, limit: Limit::Count });
     let write = Write { p: ep(0, Plus), d0: p(&[("m", max - 1)]), v: p(&[("m", 1)]) };
-    assert_eq!(refused(&v, 0, &[write]), (1, Premise::CountLimit));
+    assert_eq!(beyond_a_limit(&v, &[write]), LimitExceeded { index: 1, limit: Limit::Count });
     // A split whose sum is unrepresentable cannot equal the data: an ordinary mismatch.
     let split = Write { p: ep(0, Plus), d0: p(&[("m", max)]), v: p(&[("m", 1)]) };
     assert_eq!(refused(&v, 0, &[split]), (1, Premise::DataMismatch));
+}
+
+#[test]
+fn an_illegal_step_after_a_count_beyond_the_range_is_illegal() {
+    // The check counts exactly, so it goes on after the first count beyond 2^64 − 1: an illegal
+    // step later makes the execution illegal, not a limit.
+    let max = u64::MAX;
+    let v = view(&[("m", max)], &[(ep(0, Plus), &[("m", 1)])]);
+    let read = Read { p: ep(0, Plus), u: p(&[]), v: p(&[("m", 1)]) };
+    let foreign = Write { p: ep(5, Plus), d0: p(&[]), v: p(&[]) };
+    assert_eq!(refused(&v, 0, &[read.clone(), foreign]), (2, Premise::EndpointNotOwned));
+    let too_big = Comp { data: p(&[("m", max)]) };
+    assert_eq!(
+        refused(&v, 0, &[read.clone(), too_big, Close { e: init(7) }]),
+        (3, Premise::EndpointNotOwned)
+    );
+    // A premise over the exact counts: data 2^64 split into 2^63 + 2^63 is a legal write; the
+    // execution is refused only as a limit, at the step that first went beyond.
+    let half = p(&[("m", 1 << 63)]);
+    let split = Write { p: ep(0, Plus), d0: half.clone(), v: half };
+    assert_eq!(beyond_a_limit(&v, &[read.clone(), split]), LimitExceeded { index: 1, limit: Limit::Count });
+    // Back within the range at the end: still refused, at the step that went beyond.
+    let small = Comp { data: p(&[]) };
+    assert_eq!(beyond_a_limit(&v, &[read, small]), LimitExceeded { index: 1, limit: Limit::Count });
 }
 
 #[test]
@@ -260,7 +294,6 @@ fn premise_codes_are_the_api_codes() {
         Premise::TermNotFirstCommit,
         Premise::TermViewNotClosed,
         Premise::StepAfterTerm,
-        Premise::CountLimit,
     ]
     .iter()
     .map(|premise| premise.code())
