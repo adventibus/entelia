@@ -11,6 +11,12 @@ approval is required only for the stop conditions of the goal (formal or specifi
 architecture or scope change, breaking API change, unresolvable correctness issue, no progress,
 destructive repository operation, release).
 
+**Corrective phase (since 2026-12-08).** The maintainer accepted the semantic integrity and
+root-cause audit ([`milestone-1-audit.md`](milestone-1-audit.md)) and decided Q1–Q12, recorded
+there with the correction sequence. Corrections go through reviewed PRs, each naming the original
+contract, the root cause, the affected paths and the regression strategy. PR #25 is closed apart
+from its harness fix; PR #23 is reworked on the corrected verification.
+
 ## Phase 4 — Reference runtime
 
 | # | Increment | PR | State | Verification |
