@@ -491,3 +491,49 @@ fn the_memo_tells_apart_states_that_differ_only_in_receipts() {
     h.snapshot();
     assert_eq!(passes(h.check()), vec![Inference::Lost { op: 1, happened: true }]);
 }
+
+/// The guarded restore (api.md §2.1): applied at the expected generation; elsewhere only a
+/// `generation_changed` naming the current generation, or nothing, is admitted.
+#[test]
+fn a_guarded_restore_applies_only_at_its_generation() {
+    let restore = |expected, answer, changed| Kind::Restore { prefix: 0, expected, answer, changed };
+    // Applied at 0, then refused at 0 with generation 1: passes.
+    let mut h = History::new();
+    h.reference.restore(0).expect("restore");
+    h.push(restore(Some(0), Answer::Known(Some((1, 0))), None));
+    h.push(restore(Some(0), Answer::Known(None), Some(1)));
+    h.snapshot();
+    assert_eq!(passes(h.check()), vec![]);
+    // A repeat answered 200: the server cannot have applied it at generation 1.
+    let mut h = History::new();
+    h.push(restore(Some(0), Answer::Known(Some((1, 0))), None));
+    h.push(restore(Some(0), Answer::Known(Some((2, 0))), None));
+    fails(h.check());
+    // generation_changed naming another generation than the current one.
+    let mut h = History::new();
+    h.push(restore(Some(0), Answer::Known(Some((1, 0))), None));
+    h.push(restore(Some(0), Answer::Known(None), Some(5)));
+    fails(h.check());
+    // generation_changed at the expected generation.
+    let mut h = History::new();
+    h.push(restore(Some(0), Answer::Known(None), Some(0)));
+    fails(h.check());
+}
+
+/// The guarded revoke: it ends the right only if it is the one named.
+#[test]
+fn a_guarded_revoke_ends_only_the_right_named() {
+    let revoke = |right| Kind::Revoke { executor: "gen:0".into(), right, answer: Answer::Known(()) };
+    // Naming another right: the right stays held.
+    let mut h = History::new();
+    let x = h.acquire("gen:0", "w", None);
+    h.push(revoke(Some(x + 1)));
+    h.snapshot();
+    assert_eq!(passes(h.check()), vec![]);
+    // Naming it: it ends, so a snapshot that still shows it fails.
+    let mut h = History::new();
+    let x = h.acquire("gen:0", "w", None);
+    h.push(revoke(Some(x)));
+    h.snapshot();
+    fails(h.check());
+}

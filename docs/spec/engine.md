@@ -235,25 +235,28 @@ to its endpoints (`Rep(Λ, V)`); the right becomes `(w, x, n + 1, Λ, j)`, view 
 **D6 revoke [F]:** no premise; `Right(cre) := ⊥`.
 
 1. Delete the right if any. Revoking an executor without a right changes nothing and succeeds.
+   With the guard `right = x` [I] (`revoke_if`), only a right of identity `x` is deleted; another
+   is kept, so a repeated revoke never ends a newer right.
 2. Offer metadata: if `executable`, Scheduler event `Offerable { Revoked }` (or `LeaseExpired`).
 
 **Leases [I].** `expire(cre, x)` is a revoke guarded by the lease, in its own transaction: if the
 executor's right still has identity `x` and `lease_expires ≤ now`, it is the revoke above (event
 `LeaseExpired`); otherwise it changes nothing. So an expiry never ends a right issued after the
 expired one was seen. `expire_leases()` lists `expired_rights(now)` and runs `expire(cre, x)` for
-each; the server calls it every `lease.reaper_interval_ms` (the reaper). Commit, heartbeat, output and
-pending inputs apply the same rule to the right they touch: in their own write transaction, an
-expired right is ended (the revoke above, event `LeaseExpired`) and nothing else is written, and
-the right is reported as ended (`stale_right`). Pending inputs read first; when the right looks
-expired, a write transaction decides again. The refusal and the end are therefore one
-transaction: never `stale_right` with the right still held, whatever the wall clock does. The lease is never a premise of commit. A commit and an expiry
+each; the server calls it every `lease.reaper_interval_ms` (the reaper). Commit, output and pending
+inputs apply the same rule to the right they hold: in their own write transaction, an expired
+right is ended (the revoke above, event `LeaseExpired`), nothing else is written, and the answer
+is `stale_right`. Pending inputs read first; when the right looks expired, a write transaction
+decides again. A refusal for expiry and the end of the right are therefore one transaction,
+whatever the wall clock does. (A `stale_right` for another reason, such as a wrong `n`, leaves the
+right as it is.) The lease is never a premise of commit. A commit and an expiry
 of one right are ordered by their transactions — the commit is applied and the right then ends, or
 the right ends and the commit is refused (D-2); never both, never part.
 
 `heartbeat(worker, [(executor, x)…], lease_ms)` renews, in one transaction, each listed right that
 is held by `worker` with identity `x` and whose lease has not expired; a listed unleased right is
-reported held and stays unleased. The others are returned as ended (expired ones after
-`expire(cre, x)`). Renewal is physical: it changes no DEM state.
+reported held and stays unleased. The others are returned as ended; an expired one is ended in
+the same transaction (the revoke above). Renewal is physical: it changes no DEM state.
 
 **Unleased rights** (no `lease_ms`) are accepted only if the server allows them
 (`lease.allow_unleased`, for tests and trusted setups). They have no automatic failure recovery:
@@ -775,7 +778,7 @@ Every error has one class; a caller acts on the class (`ErrorClass` in the code,
 | Class | Meaning | Effect |
 |---|---|---|
 | refused | a premise of the formal transition fails | nothing happened |
-| invalid right | the right named is not held (any more) | nothing happened |
+| invalid right | the right named is not held (any more) | nothing happened, except that a right refused for its expired lease is ended in the same transaction (§3.5) |
 | representation limit | a legal step whose result the representation cannot hold | nothing happened |
 | resource exhausted | a finite resource of the implementation is used up | nothing happened |
 | unavailable | the Store did not commit | nothing happened; retry |

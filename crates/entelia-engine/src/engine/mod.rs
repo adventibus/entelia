@@ -610,8 +610,8 @@ impl<S: Store, C: Clock, N: Notifier, P: Scheduler> Engine<S, C, N, P> {
     }
 
     /// The pending inputs of an executor, oldest first, for the holder of its right.
-    /// The lease rule of §3.5 applies: on an expired lease nothing is read, the right is expired,
-    /// and the result is `stale_right`.
+    /// The lease rule of §3.5 applies: on an expired lease nothing is read; a write transaction
+    /// checks again and, if it is still expired, ends the right and answers `stale_right`.
     pub fn pending_inputs(&self, executor: &Cre, worker: &str, x: u64) -> Result<Vec<Input>, EngineError> {
         let inputs = self.read(|tx| {
             let right = held(tx, executor, worker, x)?;
@@ -677,8 +677,8 @@ impl<S: Store, C: Clock, N: Notifier, P: Scheduler> Engine<S, C, N, P> {
     }
 
     /// Records an output of an executor for the holder of its right; keeps the first per key.
-    /// The lease rule of §3.5 applies: on an expired lease nothing is written, the right is
-    /// expired, and the result is `stale_right`.
+    /// The lease rule of §3.5 applies: on an expired lease the right is ended in the same
+    /// transaction and nothing else is written; the result is `stale_right`.
     pub fn post_output(&self, r: &OutputRequest) -> Result<bool, EngineError> {
         let stored = self.write(|tx| {
             let now = self.clock.now_ms();
