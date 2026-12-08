@@ -852,3 +852,93 @@ The audit is accepted as the basis for corrective work. Milestone 1 remains inco
 - Routine approved corrections proceed autonomously through reviewed PRs. Approval is needed before an unresolved material architectural decision or an incompatible API change beyond those approved here.
 - Each correction names the original contract, the root cause, every affected path and the general regression strategy.
 - Milestone 1 is not complete because CI passes. Stop at the final gate with evidence for every acceptance criterion, every audit finding and every remaining limitation.
+
+## Scope freeze (maintainer, 2026-12-08, later the same day)
+
+The corrective work was turning into an open-ended verification project. The maintainer froze the
+scope. Milestone 1 delivers a correct, simple and reliable execution infrastructure for
+Core-compatible programs. It does not deliver an exhaustive verification system. The architecture
+and the formal semantics stay as they are.
+
+**Remaining work, in this order:**
+1. Engine and Store.
+2. The Engine–Worker protocol: the first priority.
+3. The SDK's C9 defects.
+4. Final system verification on the existing tests.
+
+**Rules:**
+- No further extension of the history checker, of the audit or of the test infrastructure.
+- A checker defect is fixed only where it undermines a required check; otherwise its coverage and
+  limits are documented.
+- Unsupported operations are documented as unsupported.
+- A potential risk that has not been reproduced is checked by a concrete test. It does not lead
+  to a redesign.
+- The acceptance criteria of [`milestone-1.md`](milestone-1.md) are unchanged.
+
+**Q5, revised by the maintainer.** This replaces the approved acquire id and cancel contract for
+Milestone 1.
+
+Finite leases are the normal operational contract:
+- The SDK Worker always acquires with a finite lease and renews only the rights it knows.
+- A right whose acquire answer was lost is therefore never renewed. It ends by expiry, and its
+  executor is offered again.
+- Recovery is bounded by the lease, and needs no request identity.
+
+Unleased rights exist only where the server allows them (`lease.allow_unleased`):
+- An unleased right whose acquire answer was lost can stay held until an admin revoke, a restore
+  or a restart. This is a documented limitation.
+- The texts that call listing and releasing rights the way to recover it are corrected (B1).
+
+Acquire ids and cancellation are a separate, stronger requirement. They are deferred.
+
+**Justification.**
+- Safety does not depend on Q5: a right issued to nobody can commit nothing.
+- Under finite leases, liveness (D-E) holds by expiry.
+
+### Classification of the findings
+
+**Classes:**
+- **Blocking:** a release-blocking correctness defect, fixed in Milestone 1.
+- **Gap:** a required regression test or verification gap, closed in Milestone 1.
+- **Limitation:** a documented implementation limitation.
+- **Deferred:** a deferred improvement.
+- **Resolved:** fixed by the PR named.
+
+| Finding | Class | Action |
+|---|---|---|
+| A1, A4–A7 recorder, synthesized revokes, rights and generations, lost answers, event order | Resolved | #28 |
+| A2 arbitrary-point kills; A8 drain gate | Resolved | #30 (scenario 12), the harness's drain gate |
+| A3 SQ-1 on the oracle | Resolved | #32 |
+| A9 races and a concurrent workload | Resolved | #31, #34, #36 |
+| Checker: unbounded counts, `limit_exceeded`, every API and failure combination | Limitation | Unmodelled operations change no state and are left out of the search (`verification.md` §8b) |
+| B1 uncertain acquire | Limitation (leased: recovered by expiry) | Q5 revised above; texts corrected; a regression test with the writer held |
+| B2 settling an uncertain restore by the generation | Blocking (false claim) | Optional `expected_generation` on restore, checked inside its transaction (Q6) |
+| B3 a repeated revoke ends a newer right | Blocking (small) | Optional right number on revoke (Q6) |
+| B4 lease-expiry refusal and revoke in two transactions | Blocking (small) | Revoke inside the same transaction |
+| B5 `possible: false` wording | Gap (text) | "for an issued `x`" |
+| B6 stop paths treat unknown as over | Blocking | Release unless the right is known to have ended |
+| B′1 putting a backup file back | Limitation | Documented as unsupported and not a restore; fencing deferred (Q7) |
+| B′2 restore trusts checkpoints | Limitation | `verify` checks them; documented |
+| B′3 no activation time limit | Blocking | A per-activation limit without a commit; past it, the right is no longer renewed and is released (Q10) |
+| B′4 `ended` not set by a lost heartbeat | Blocking | `ended` reflects a lost right; checked between handlers |
+| B′5 a partitioned Worker keeps its rights | Blocking | After `lease_ms` without a successful heartbeat, every activation is lost |
+| B′6 lifecycle rows marked missing | Gap | Targeted SDK tests: late heartbeat after a restore, a program ignoring cancellation, a selective revoke, a live Worker without progress, a restore with Workers running and their reuse |
+| C1 count overflow as illegal | Resolved | #35 |
+| C2 D-T near `2^64` in the generators | Deferred | The limit has its Engine and HTTP regression tests (#35) |
+| C3 `next_seq`, Store integers | Resolved | #35 (classes, documented) |
+| C3 request size on read and write (Q9) | Limitation | `413 too_large` documented as a representation limit; a smaller wire form is deferred (an API change) |
+| C3 SQLite value size | Limitation | Documented; reported as `store_unavailable` |
+| C4 | No defect | — |
+| C5 scheduler in the Core scenarios | Resolved | #29 |
+| D1, D2 `None` as a state or an input | Blocking | Decoding failure out of band (Q3) |
+| D3 checks on the handler's object, a different representative committed | Blocking | One encode/decode boundary; checks on the decoded state (Q3) |
+| D4 callable state taken for a state function | Blocking | Explicit forms in `Transition` (Q3) |
+| D4 pending inputs compared with `!=` | Blocking (minor) | Inputs identified by position, not by value |
+| D4 copies for the other callbacks | Gap | Covered by D3's boundary |
+| D4 property tests | Gap | Targeted generated-value tests for D1 and D3, without a new framework |
+| D4 SDK-added conditions | Limitation | Documented in `sdk.md` |
+| E1 output delivery apart from the Core semantics | Gap (text) | `core-realization.md` keeps the two objectives apart |
+| E2 #11 and #12 | Resolved | #30 |
+| E2 #1 "no other Engine operation" | Limitation | Stated as checked by review, not by a test |
+| E3 further scenario gaps | Deferred | Listed in `core-realization.md` |
+| Q12 language-independent vectors | Deferred | No other SDK in Milestone 1 |
