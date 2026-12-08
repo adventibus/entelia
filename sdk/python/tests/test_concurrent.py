@@ -41,8 +41,10 @@ SHORT_LEASE_MS = 1000
 
 def steps_for(right, rng: random.Random, tag: str):
     """Steps legal under the right's view: empty, a computation, or every incoming message read and
-    a new message written on every owned endpoint."""
-    kind = rng.randrange(3)
+    a new message written on every owned endpoint. Empty commits are rarer: each takes its executor
+    out of the executable set until a message reaches it or a restore (E12.3), and too many drain
+    the pool."""
+    kind = rng.choices([0, 1, 2], weights=[1, 2, 3])[0]
     if kind == 0:
         return []
     data = Payload.of(f"d {tag}")
