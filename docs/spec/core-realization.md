@@ -3,7 +3,7 @@
 **Status:** complete for Phase 8 (gate review against `v0.1.0`, 2026-12-08: the Core runs'
 scenarios, obligation kinds, hypotheses and X1's endpoint corrected; see `milestone-1-status.md`). Requirement:
 [`milestone-1.md`](../plans/milestone-1.md), acceptance criteria 13–15 and Phase 8. Formal
-baseline: `entelia-formal` `v0.1.0` (`9d3b2d1`), `spec/core.md` C3–C11 and `lean/Entelia/Core/`.
+baseline: `entelia-formal` `v0.1.0` (`c6e3dbb`), `spec/core.md` C3–C11 and `lean/Entelia/Core/`.
 
 ## 1. Purpose and what is claimed
 
@@ -73,10 +73,10 @@ contract it must satisfy; the Lean witness it follows is named where one exists.
 
 | Witness | Program | Must satisfy | Follows |
 |---|---|---|---|
-| **User** `u` | turns external input items `send(r)` and `regVia(n, p)` into channel requests on `e₀⁺`; reports the answers it reads as External API outputs (an output is posted after its commit and lost when the right ends in between, K4, so the tests read `u`'s answers from its committed reads by admin inspection, and learn there the references they pass in `regVia`); never transfers `e₀⁺`; never rests while external input may arrive | C11.1 (retention, provenance) | `Admin.lean` `userP` |
-| **Registry** `Registry[Allow, Prov, Res]` | entries `D`, deferred work, RegistryRef, provider part; requests `create(n, k)`, `register(n, f)`, `unregister(n)`, `lookup(n)` through any owned endpoint; ordinary provisioning requests `["prov", k]` through any owned endpoint for its provider part (a request class disjoint from the registry requests); `Allow` at intake, effect conditions at the transition; failed work dropped with a `refused` answer | C5.1, contract R (C5.2) incl. `Consistent` (a designation is dropped before its endpoint is given away), R-1, R-3–R-5; R-2 and its provider part's contract P (`provider_of_registry`) on the commits that follow the Generic program (not on extension commits) | `Witness/Registry.lean` |
-| **Root** | the Generic Registry instance of C5.1 with `Allow_r` (lookup through any endpoint; create, register, unregister only through `e₀⁻`), `Res = {e₀⁻}`, RegistryRef `Self` | C5.1 instance; for the revised Root only R-4 with `Allow_r` is a Core statement (additions through `e₀⁻`) | `Witness/Registry.lean` as instanced in Run A; `Admin.lean` `rootP` is legacy |
-| **Provider** `Provider[Prov]` | provisioning commit of C4.1 (spawn with `s₀`; grants `G`; handover over `ρ`); external requests `ρ = ext` through a deployment exposure; environment clause E0, E2, E3 by policy; a refused request yields no child and no endpoint (this witness refuses in a commit of its own that transfers nothing); a self-request is a witness extension (Core allows it: V-2′ self-target); its ending path (return, `term`) is an extension outside Core | C4.1, contract P (C4.2), V-1–V-2′; V-0 on the commits that follow the Generic program | `Witness/Provider.lean` |
+| **User** `u` | turns external input items `send(r)` and `regVia(n, p)` into channel requests on `e₀⁺`; reports the answers it reads as External API outputs (an output is posted after its commit and lost when the right ends in between, K4, so the tests read `u`'s answers from its committed reads by admin inspection, and learn there the references they pass in `regVia`); never transfers `e₀⁺`; never rests while external input may arrive | C11.1 (retention, provenance) | `Bootstrap.lean` `UserRootParams.userProgram` |
+| **Registry** `Registry[Allow, Prov, Res]` | entries `D`, deferred work, RegistryRef, provider part; requests `create(n, k)`, `register(n, f)`, `unregister(n)`, `lookup(n)` through any owned endpoint; ordinary provisioning requests `["prov", k]` through any owned endpoint for its provider part (a request class disjoint from the registry requests); `Allow` at intake, effect conditions at the transition; failed work dropped with a `refused` answer | C5.1, contract R (C5.2) incl. `Consistent` (a designation is dropped before its endpoint is given away), R-1, R-3–R-5; R-2 and its provider part's contract P (`provider_of_registry`) on the commits that follow the Generic program (not on extension commits) | `Witness/GenericRegistry.lean` |
+| **Root** | the Generic Registry instance of C5.1 with `Allow_r` (lookup through any endpoint; create, register, unregister only through `e₀⁻`), `Res = {e₀⁻}`, RegistryRef `Self` | C5.1 instance; for the revised Root only R-4 with `Allow_r` is a Core statement (additions through `e₀⁻`) | `Witness/GenericRegistry.lean` as instanced in Run A; `Bootstrap.lean` `UserRootParams.rootProgram` is legacy |
+| **Provider** `Provider[Prov]` | provisioning commit of C4.1 (spawn with `s₀`; grants `G`; handover over `ρ`); external requests `ρ = ext` through a deployment exposure; environment clause E0, E2, E3 by policy; a refused request yields no child and no endpoint (this witness refuses in a commit of its own that transfers nothing); a self-request is a witness extension (Core allows it: V-2′ self-target); its ending path (return, `term`) is an extension outside Core | C4.1, contract P (C4.2), V-1–V-2′; V-0 on the commits that follow the Generic program | `Witness/GenericProvider.lean` |
 | **Requester** | runs the composition unit C6.4: lookup, request, receive the handover end `g`, deliver an environment by one of the four rows (inheritance, Self, framing, substitution), then use the child | C6.1 E3 delivery, H1–H2 | Run C's requester |
 | **Leaf service** | a typed service (echo with state) that may be created with any RegistryRef; accepts an environment by the acceptance clause; looks names up through its environment; returns ends with `xfer e e`; ends with `term` from a closed view | C6.1 child's side, H3; C3.6; K7; when registered, R-6's hypothesis (it never transfers the registered end's counterpart) | Run C's `B`, Run E's `X` |
 | **Delegating registry** | a Registry that, on a local miss for `lookup(n)`, gives **no** answer to that lookup; its policy looks `n` up at its own environment registry and sends the endpoint it receives to the requester in a later commit as a witness-level `["forward", n, ref]` message | contract R and X1 for every answer it gives (it gives no ok-answer to a lookup it cannot serve itself, since forwarding a received end is not Core's lookup, C5.2(3)); not the Generic Registry, so R-2 is **not** claimed for it; the forwarding is outside contract R (C3.4 operation scope) | — (composition policy, C6.0, C12.5) |
@@ -120,8 +120,8 @@ Each scenario lists its assertions; "oracle" is implied for every one. `P(x)` is
 assertion on decoded state or ownership; `F(x)` a failure injected.
 
 **Hypotheses first.** Each conditional Core statement is asserted only after its hypotheses are
-checked on the journal and the inspected state, as Run C does (`lookupCond`, `provCond`, `keep_*`,
-`otherCommitsA`): retention, PeerRetained, `NoOtherMove`/`NoMoveAfter`, `DeliveryUndisturbed`,
+checked on the journal and the inspected state, as Run C does (`lookup_conditions`, `provisioning_conditions`, `keptByHolder_*`,
+`noEnvironmentMessage_other_commits_A`): retention, PeerRetained, `NoOtherMove`/`NoMoveAfter`, `DeliveryUndisturbed`,
 the temporal order of C6.4. A failed hypothesis is reported apart from a failed conclusion: it
 shows a witness or a scenario outside the statement, not a violation of it.
 
@@ -160,7 +160,7 @@ shows a witness or a scenario outside the statement, not a violation of it.
    counterparts, under its hypotheses (`NoOtherMove` for `q`, the access ends, `k̄` and `ρ̄`;
    `NoMoveAfter` for `g`, which matters for the self-request); a refused request yields no child
    and no endpoint; V-0 (the provider keeps its endpoints) on the commits that follow the Generic
-   program; the external request's effect (C4.1 external provisioning, `ext_effect`); a granted
+   program; the external request's effect (C4.1 external provisioning, `external_provisioning_effect`); a granted
    capability is usable: the child's request through `f_k` is read by `o(k̄)` and answered
    (Run A, `arrived4`, `child_connected`); a registry provisioning ordinarily — `prov(k)` through
    one of its endpoints — hands the child over to `o(ρ̄)`, leaves its table unchanged, and no entry
@@ -224,10 +224,10 @@ shows a witness or a scenario outside the statement, not a violation of it.
     `close`, and `term` once the registry owns nothing (K7, D-I): asserted as safety — every
     `close` and `term` committed is legal, and `term` comes only from a closed view while the
     registry owns nothing; that the registry gets there is **[impl]** (C6.5 dismantling claims
-    safety only); a `term` in the same commit as the returns is refused (`term_refused`). Ending
+    safety only); a `term` in the same commit as the returns is refused (`terminate_refused_open_view`). Ending
     by a child (Run E): a leaf child returns every endpoint it holds, each to the owner of its
     dual (`xfer e e`, `release_step`), commits `term` in a fresh activation from a closed view
-    (`owns_none`, D-I), and its provider then provisions again (`ended`, `provisioned2`). R-2 and
+    (`child_owns_nothing`, D-I), and its provider then provisions again (`ended`, `provisioned2`). R-2 and
     V-0 are asserted on the commits that follow the Generic programs, not on extension commits
     (returns, closes, `term`). Stop: a `["stop"]`
     message is delivered and the receiver's policy decides; nothing else ends; no witness treats
@@ -241,7 +241,7 @@ shows a witness or a scenario outside the statement, not a violation of it.
     failures; (ii) no Worker identity appears in logical or program state; (iii) the committed
     history is legal (oracle), and revoked or expired executions leave no record; (iv) after a
     kill, each executor's decoded state is a committed state of its program (P-7,
-    `core_history`); where inputs matter, the comparison is over the same *committed* external
+    `history_expansion`); where inputs matter, the comparison is over the same *committed* external
     inputs — an input a killed Worker read but did not commit stays `pending` and a later commit
     takes it in; only an input whose taking commit a restore removed is `rolled_back` and not
     offered again (`architecture.md` §3.9; CEM K4, DEM D7). Criterion 14 is met by (i)–(iv) with
@@ -274,17 +274,18 @@ shows a witness or a scenario outside the statement, not a violation of it.
     gets there is **[impl]**.
 
 **Core runs realized.** Each Lean run is replayed as a scenario with real Workers, its assertions
-restated structurally: `Run.lean` (C9 handlers in one commit: scenario family 0, below),
-`AdminRun.lean` (legacy `rootP`: scenario 2, as AdminRun evidence only), `RunA.lean`
-(construction from the bootstrap, a provider and its use of a granted capability: scenarios 1, 2
-and 4), `RunB.lean` (a registry child with a non-empty initial table by E0, restore before a
-lookup answer and re-execution by another Worker: scenarios 5 and 12), `RunC.lean` (the
-composition unit with E1 and E3 inheritance: scenarios 5, 6), `RunD.lean` (registry and provider
-roles in one executor, ordinary provisioning by a registry: scenario 4), `RunE.lean` (external
-provisioning, E2, a child's return of every end and `term`, provisioning again: scenarios 4, 5,
-10). Scenario family 0 is the C9 set of `verification.md` §8a run as system tests. The scenarios of
-`verification.md` §7a (Engine-level) are covered by `verification.md` §6, §7 and §9, not here;
-Phase 8's acceptance requires them as well.
+restated structurally: `Runs/ProgramRun.lean` (C9 handlers in one commit: scenario family 0, below),
+`Runs/BootstrapRun.lean` (legacy `rootProgram`: scenario 2, as BootstrapRun evidence only),
+`Runs/Provisioning.lean` (Run A: construction from the bootstrap, a provider and its use of a
+granted capability: scenarios 1, 2 and 4), `Runs/RuntimeRegistry.lean` (Run B: a registry child with
+a non-empty initial table by E0, restore before a lookup answer and re-execution by another Worker:
+scenarios 5 and 12), `Runs/Composition.lean` (Run C: the composition unit with E1 and E3
+inheritance: scenarios 5, 6), `Runs/CombinedRoles.lean` (Run D: registry and provider roles in one
+executor, ordinary provisioning by a registry: scenario 4), `Runs/ExternalProvisioning.lean` (Run E:
+external provisioning, E2, a child's return of every end and `term`, provisioning again: scenarios
+4, 5, 10). Scenario family 0 is the C9 set of `verification.md` §8a run as system tests. The
+scenarios of `verification.md` §7a (Engine-level) are covered by `verification.md` §6, §7 and §9,
+not here; Phase 8's acceptance requires them as well.
 
 ## 6. Traceability
 
@@ -296,32 +297,32 @@ under `lean/Entelia/`).
 | Core | Kind | Lean | Lean run | Scenario: assertion |
 |---|---|---|---|---|
 | C3.1 request/response | d | — | A, C | 2, 4: answers on the request's channel, to `o(p̄)` at that commit |
-| C3.2 no order | d | `Msgs` (`CEM/Instance.lean`) | all | 7, 8: interleaved requests; witnesses use no order |
+| C3.2 no order | d | `MessageMultiset` (`CEM/Instance.lean`) | all | 7, 8: interleaved requests; witnesses use no order |
 | C3.3 handover only by `xfer` | d | — | A–E | 9: naming grants nothing; `endpoint_not_owned` |
-| C3.4 X1 answers grounded | D, O, T | `Contract/Request.lean` `AnswersGrounded`, `answer_accepted` | A–E (contracts R/P; vacuous in E's `provider_run`); C (`system_composition`) | 2, 3, 4: every ok-answer, written through `c̄`, has an accepted read of its request through the same `c̄` in the same or an earlier commit and its effects in between, inclusive (checked on the journal); the delegating registry gives no ok-answer to a forwarded lookup |
+| C3.4 X1 answers grounded | D, O, T | `Contract/Request.lean` `AnswersGrounded`, `answer_accepted` | A–E (contracts R/P; vacuous in E's `provider_satisfies_contract_throughout`); C (`system_composition`) | 2, 3, 4: every ok-answer, written through `c̄`, has an accepted read of its request through the same `c̄` in the same or an earlier commit and its effects in between, inclusive (checked on the journal); the delegating registry gives no ok-answer to a forwarded lookup |
 | C3.5 X2 Stop | D, O (`StopReserved` restricts programs; its theorems are K7's, inherited) | `Protocol.stop`, `StopDistinct`, `StopReserved` | every run as a hypothesis (`stop := False`); never exercised | 10: Stop delivered, receiver decides, nothing else ends; no witness treats `["stop"]` as a request or answer |
 | C3.6 X3 return, close | d + T | `release_step` | E (computed) | 10, 13: `xfer e e` returns; `close` of drained channels |
 | C3.7 external contracts | form | — | none | not checked: a form, no theorem; `u`'s external input only (scenario 1) |
-| C4.1 provisioning commit | D | `Witness/Provider.lean` | A, B, C, E; D (registry's provider part) | 4 |
-| C4.1 external provisioning | D | `ext_effect` | E | 4: request through a deployment exposure, `ρ = ext`, no handover end |
-| V-0 retention | d | recorded derivation (`provFrag_owned`, `grants_path`; Theorem 5.10) | — | 4: provider's endpoints kept across provisioning and refusals, on the commits that follow the Generic program |
+| C4.1 provisioning commit | D | `Witness/GenericProvider.lean` | A, B, C, E; D (registry's provider part) | 4 |
+| C4.1 external provisioning | D | `external_provisioning_effect` | E | 4: request through a deployment exposure, `ρ = ext`, no handover end |
+| V-0 retention | d | recorded derivation (`providerPart_steps_keep_owned`, `grantSteps_keep_owned`; Theorem 5.10) | — | 4: provider's endpoints kept across provisioning and refusals, on the commits that follow the Generic program |
 | V-1 | T | `provisioning_correctness` | A, B, D, E | 4: new child, `s₀ ∈ Init_τ`, allowed by `Prov` |
-| V-2 exact initial set | T | `provisioning_correctness`, `Provider.childHeld_owner` (`Contract/ChildHeld.lean`) | A, B, D, E | 4: owned set equality after the creating commit |
+| V-2 exact initial set | T | `provisioning_correctness`, `Provider.childHeld_owner` (`Contract/Proofs/ChildHeld.lean`) | A, B, D, E | 4: owned set equality after the creating commit |
 | V-2′ counterparts | T | `child_counterparts` | C | 4 (incl. self-request), 6 |
-| C4.2 contract P | O | `Provider.Contract`, `ProvisioningEffect`, `Provider.childHeld` | A–E (`provider_run`) | 4 |
+| C4.2 contract P | O | `Provider.Contract`, `ProvisioningEffect`, `Provider.childHeld` | A–E (`provider_satisfies_contract_throughout`) | 4 |
 | C4.2 refusal | O | `Provider.Contract` | A | 4: no child and no endpoint for the refused request |
-| C5.1 operations | D | `Witness/Registry.lean` | A–D (Generic Registry); B (non-empty initial table); AdminRun (legacy `rootP`) | 1, 2 |
-| C5.1 `RInit`, R-1's creating-commit hypothesis | D | `Witness/Registry.lean` | B | 5: a registry child created with a non-empty table |
+| C5.1 operations | D | `Witness/GenericRegistry.lean` | A–D (Generic Registry); B (non-empty initial table); BootstrapRun (legacy `rootProgram`) | 1, 2 |
+| C5.1 `RInit`, R-1's creating-commit hypothesis | D | `Witness/GenericRegistry.lean` | B | 5: a registry child created with a non-empty table |
 | R-1 entries owned | T | `registration_consistency` | B | 1, 2, 10 |
-| R-2 retention | d | recorded derivation (`frag_owned`, `grants_path`; Theorem 5.10) | — | 2, 10: registry keeps entries' endpoints, on the commits that follow the Generic program |
-| C5.2(1) consistency | O | `Registry.Consistent` | A–D (`registry_run`) | 2, 10, 13 |
-| R-3 distinct, unreserved | d | recorded (`ent` is a function), `Consistent` (`EntriesUnreserved`) | A–D (`registry_run`, `Consistent`); AdminRun (`names_run`, `config_run`; refuses `register(9, e₀⁻)`), never a duplicate | 2: duplicate name and `e₀⁻` refused |
-| R-4 additions accepted | T | `additions_accepted` | A–D (`registry_run`) | 1, 2: each entry traced to an accepted request; for Root, through `e₀⁻` (`Allow_r`) |
-| C5.2(2) addition assignment, ok-meaning of unregister | O | `Registry.AdditionAssignment` | A–D (`registry_run`); none for unregister | 2 |
-| C5.2(3) fresh binding, independence | O | `Registry.LookupEffect` (in `Registry.Result`) | A–D (`registry_run`; A computes it, `discovered`); independence in none | 2: two lookups of one name give two distinct channels |
+| R-2 retention | d | recorded derivation (`transition_keeps_owned`, `grantSteps_keep_owned`; Theorem 5.10) | — | 2, 10: registry keeps entries' endpoints, on the commits that follow the Generic program |
+| C5.2(1) consistency | O | `Registry.Consistent` | A–D (`registry_satisfies_contract_throughout`) | 2, 10, 13 |
+| R-3 distinct, unreserved | d | recorded (`ent` is a function), `Consistent` (`EntriesUnreserved`) | A–D (`registry_satisfies_contract_throughout`, `Consistent`); BootstrapRun (`names_run`, `configuration_endpoint_run`; refuses `register(9, e₀⁻)`), never a duplicate | 2: duplicate name and `e₀⁻` refused |
+| R-4 additions accepted | T | `additions_accepted` | A–D (`registry_satisfies_contract_throughout`) | 1, 2: each entry traced to an accepted request; for Root, through `e₀⁻` (`Allow_r`) |
+| C5.2(2) addition assignment, ok-meaning of unregister | O | `Registry.AdditionAssignment` | A–D (`registry_satisfies_contract_throughout`); none for unregister | 2 |
+| C5.2(3) fresh binding, independence | O | `Registry.LookupEffect` (in `Registry.Result`) | A–D (`registry_satisfies_contract_throughout`; A computes it, `discovered`); independence in none | 2: two lookups of one name give two distinct channels |
 | R-5 lookup connects | T | `discovery_correctness` | B, C (A computes the binding) | 2, 3, 10 |
-| R-5′ lookup reaches the provider | T | `discovery_correctness` | B, C (PeerRetained in `lookupCond`) | 7, 9, 10: under PeerRetained of the registered providers |
-| R-6 service keeps end | T | `c_owner_kept` (`CEM/Proofs/Compose.lean`) | C | 2, 10: hypothesis on the registered service, not a registry obligation |
+| R-5′ lookup reaches the provider | T | `discovery_correctness` | B, C (PeerRetained in `lookup_conditions`) | 7, 9, 10: under PeerRetained of the registered providers |
+| R-6 service keeps end | T | `owner_kept_along_segment` (`CEM/Proofs/Composition.lean`) | C | 2, 10: hypothesis on the registered service, not a registry obligation |
 | registry ⇒ provider role | T | `provider_of_registry` | D | 4 |
 | C6.0 RegistryRef | D | `RegistryRef` | B, C, E | 5, 6: decoded references |
 | C6.1 E0 | D | `ProvisioningEnvironment`, `CreationEnvironment` | B (provisioning) | 5: by provisioning and by Create (gap in Lean runs) |
@@ -343,23 +344,23 @@ under `lean/Entelia/`).
 | C6.5 reconfiguration | d | — | none | 10 |
 | C6.5 creation independence | d (K7) | — | E | 10 |
 | C6.5 dismantling | d | — | none | 10, 13: safety only (legal `close`, `term` from a closed view owning nothing); reaching it is [impl] |
-| C6.5 administration | d | — | A (revised Root, `Allow_r`); AdminRun (legacy evidence) | 2: configuration through `e₀⁻` only, traced to `Allow_r` (tested, not a Core theorem) |
-| C7 bootstrap | D | `M0`, `valid_M0` of `Core/Run.lean`, `AdminRun.lean`, `RunA.lean`, `RunC.lean` (B, D, E reuse them) | all | 1 |
+| C6.5 administration | d | — | A (revised Root, `Allow_r`); BootstrapRun (legacy evidence) | 2: configuration through `e₀⁻` only, traced to `Allow_r` (tested, not a Core theorem) |
+| C7 bootstrap | D | `M0`, `valid_M0` of `Runs/ProgramRun.lean`, `Runs/BootstrapRun.lean`, `Runs/Provisioning.lean`, `Runs/Composition.lean` (B, D, E reuse them) | all | 1 |
 | C7 Root is not the Engine | d | — | none | 11, 12: Root's Worker killed and replaced |
-| C9 P-1–P-7 | T (P-4 by definition, P-5 derived; P-7 without progress) | `Proofs/Program.lean` (`programs_of`, `sprog_read`), `Proofs/History.lean` | every run (`programs`); `Run.lean` (P-1–P-3, P-6); B (restore) | 0 (`verification.md` §8a), 11, 12 |
-| C11.1 User | D, T | `userP`, `user_provenance`, `core_user_owner` (retention) | AdminRun; `userP` also in A–E | 1, 2 |
-| C11.2 Root (legacy `rootP`) | D, T | `rootP`, `root_config`, `core_provenance` | AdminRun | legacy evidence only; the revised Root is C5.1's instance (row C5.1, R-4) |
-| K7 / D-I `term` only by self | T | `term_refused` (`Distributed/Run.lean`, a concrete example), `D_I`/`d_I` (`Distributed/`) | E | 10, 13 |
+| C9 P-1–P-7 | T (P-4 by definition, P-5 derived; P-7 without progress) | `StandardProgram/Proofs/Translation.lean` (`programs_of_wellFormed`, `translation_read_handled`), `StandardProgram/Proofs/History.lean` | every run (`programs`); `Runs/ProgramRun.lean` (P-1–P-3, P-6); B (restore) | 0 (`verification.md` §8a), 11, 12 |
+| C11.1 User | D, T | `UserRootParams.userProgram`, `user_provenance`, `user_live_retains_e0` (retention) | BootstrapRun; `userProgram` also in A–E | 1, 2 |
+| C11.2 Root (legacy `rootProgram`) | D, T | `UserRootParams.rootProgram`, `root_admin_only_configuration`, `request_provenance` | BootstrapRun | legacy evidence only; the revised Root is C5.1's instance (row C5.1, R-4) |
+| K7 / D-I `term` only by self | T | `terminate_refused_open_view` (`Distributed/Run.lean`, a concrete example), `ClosedObservedViewExact`/`closed_observed_view_exact` (`Distributed/`) | E | 10, 13 |
 
 Not checked: C6.6 (a decision record, no statement) and C11.3 (superseded).
 
 Items the Lean runs never exercise and Milestone 1 does (from the review of the runs): unregister
-(in no run, AdminRun included) and reconfiguration; register by the revised Registry witness
-(only AdminRun's legacy Root registers; Runs A–E only Create); the Self, framing and substitution
+(in no run, BootstrapRun included) and reconfiguration; register by the revised Registry witness
+(only BootstrapRun's legacy Root registers; Runs A–E only Create); the Self, framing and substitution
 rows; E0 by registry Create; acceptance by a registry child (`d ∈ Res`) and a state-dependent
 `Res`; multi-link inheritance; rest and wake of a pending child; a raced second `env`; a shared
 provider across environments; provider refusal at intake (Run A's provider refuses only at
 execution); Stop; graceful dismantling and `close`; observed return; revoke or expiry without
 restore, and Worker kill (Run B only restores and re-acquires); a server crash; the API-only
 Worker; restore with an environment pending, delivered or accepted; self-requests; refusal by the
-revised Registry witness (only AdminRun's legacy `rootP` refuses).
+revised Registry witness (only BootstrapRun's legacy `rootProgram` refuses).

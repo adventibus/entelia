@@ -187,8 +187,9 @@ fn term_needs_an_empty_view_the_first_commit_and_a_closed_observation() {
     );
     assert_eq!(refused(&closed, 0, &[Term, Term]), (1, Premise::TermNotEmpty));
 
-    // As `term_refused` of `Distributed/Run.lean` (D-L5): a spawned executor's view {e⁻} is not closed. Emptying the
-    // view locally does not help: closedness is that of the right's view at observation.
+    // As `terminate_refused_open_view` of `Distributed/Run.lean` (D-L5): a spawned executor's view
+    // {e⁻} is not closed. Emptying the view locally does not help: closedness is that of the
+    // right's view at observation.
     let open = view(&[], &[(ep(0, Minus), &[])]);
     assert!(!is_closed(&open));
     assert_eq!(

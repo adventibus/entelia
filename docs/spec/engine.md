@@ -1,6 +1,6 @@
 # Engine specification
 
-**Status:** approved (Phase 3, 2026-12-07). Implements `entelia-formal` `v0.1.0` (`9d3b2d1`)
+**Status:** approved (Phase 3, 2026-12-07). Implements `entelia-formal` `v0.1.0` (`c6e3dbb`)
 in the crate `entelia-engine`. Decisions it applies: [`../architecture.md`](../architecture.md) §3.
 Store contract: [`store.md`](store.md). API binding: [`api.md`](api.md).
 
@@ -28,7 +28,7 @@ between calls, so any number of calls may run concurrently and a restart loses n
 | channel name | `init(k)`, `k ∈ ℕ`, for a channel of `M0`; `alloc(x, n, i)` for an allocation | K3.1 |
 | endpoint | `(chan, sign)`, `sign ∈ {+, −}`; `p̄` flips the sign | M4 |
 | executor identity (`Cre`) | `gen(k)` for executor `k` of `M0`; `at(η, i, s)` for the executor spawned at step `s` of record `i` in generation `η` | E4.1 |
-| channel identity (`Ref`) | `gen(k)` for `init(k)`; `at(η, i, s)` for the channel allocated at step `s` of record `i` | E4.1 |
+| channel identity (`Cre_E`) | `gen(k)` for `init(k)`; `at(η, i, s)` for the channel allocated at step `s` of record `i` | E4.1 |
 | context | `(d, O, (h(p̄))_{p ∈ O})`: data, owned endpoints, incoming payloads | E12, Def. 5.2 |
 | view | a context together with the right that holds it; only `O` and the incoming payloads of `O` are meaningful | D2 |
 | local step | `comp`, `write`, `read`, `spawn`, `dup`, `xfer`, `close`, `term` on local names | D3 |
@@ -382,7 +382,7 @@ for t at position i = 1..m:
     close(e):        E := ρ(e)
                      defensive: owner(E⁺) = owner(E⁻) = a; h(E⁺) = h(E⁻) = 0   # Rel clause 4
                      emit redc(E);                           delete channel E
-    term:            defensive: a owns no endpoint           # TermSide, from D-I
+    term:            defensive: a owns no endpoint           # TermCond, from D-I
                      emit rede(a);                           delete executor a
 ```
 
@@ -518,7 +518,7 @@ decl)`.
 **Identities [F, E4].** A spawn at step `s` of record `r` gives the child `at(η, r, s)` and the
 channel `alloc(x, n, s)` the identity `at(η, r, s)`; a `dup` gives its channel the identity
 `at(η, r, s)`. `M0`'s executors and channels are `gen(k)`. Steps are numbered from 1 (K3.1, Lean
-`CEM/Names.lean`).
+`CEM/ChannelNames.lean`).
 
 **Receipts [I, `architecture.md` §3.8].** Every commit, empty or not, writes `(x, n) → (r, η)` in
 its own transaction. Receipts are never deleted or changed, by restore or otherwise.
@@ -778,15 +778,15 @@ No error depends on other executors' commits since the observation.
 
 | Engine | Formal | Lean |
 |---|---|---|
-| §3.1 acquire | D6 acquire, D12 | `DStepL.acquire` |
-| §3.2 commit | D6 commit, D5, K3.1 | `DStepL.commit`, `CStepL`, `PNames` |
-| §3.3 empty commit | D6, D12, E12.3 | `DStepL.commitEmpty`, `CommitEmpty` |
-| §3.4–3.5 release, revoke | D6 | `DStepL.release`, `DStepL.revoke` |
-| §3.6 restore | D6, E6 | `DStepL.restore`, `restore` |
-| §4 legality | D3 | `LStep`, `lapply`, `LExec`, `LExecN`, `Closed` |
-| §5 realization, `Upd^ρ` | D5, D-V2, D-I | `Realize`, `UpdR` |
-| §5 read residual | D5 table, K2.1 | `Arr` (replaced by cancellation; equivalence tested) |
-| §6 Executable | E12.3, D12 | `ctx`, `lastDecl`, `Executable` |
-| §8 identities | E4 | `Cre`, `ids` |
-| §12 initial configuration | K5, E3 | `Valid4`, `InitNames` |
+| §3.1 acquire | D6 acquire, D12 | `DEMStep.acquire` |
+| §3.2 commit | D6 commit, D5, K3.1 | `DEMStep.commit`, `CEMStep`, `PrescribedNames` |
+| §3.3 empty commit | D6, D12, E12.3 | `DEMStep.commitEmpty`, `EmptyCommit` |
+| §3.4–3.5 release, revoke | D6 | `DEMStep.release`, `DEMStep.revoke` |
+| §3.6 restore | D6, E6 | `DEMStep.restore`, `Restore` |
+| §4 legality | D3 | `LocalStep`, `applyLocalStep`, `LocalExecution`, `LocalExecutionAtCount`, `LocalView.Closed` |
+| §5 realization, `Upd^ρ` | D5, D-V2, D-I | `Realize`, `ViewAfterCommit` |
+| §5 read residual | D5 table, K2.1 | `arrivals` (replaced by cancellation; equivalence tested) |
+| §6 Executable | E12.3, D12 | `context`, `lastDeclaredContext`, `Executable` |
+| §8 identities | E4 | `ExecutorIdentity`, `identities` |
+| §12 initial configuration | K5, E3 | `Valid4`, `InitialNames` |
 | §2 `Issued` as a counter | D6 `x ∉ Issued` | `issued` |

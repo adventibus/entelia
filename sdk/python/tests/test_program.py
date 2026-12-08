@@ -563,7 +563,7 @@ def test_a_schedule_changes_the_order_never_the_meaning(start_server, schedule):
 
 
 def test_a_fragment_ending_with_term_has_no_final_comp():
-    """Lean ``Fin``: after ``term`` nothing; the transition's state is still checked."""
+    """Lean ``FinalFragment``: after ``term`` nothing; the transition's state is still checked."""
 
     class Ender(StandardProgram):
         type = "sp.ender"

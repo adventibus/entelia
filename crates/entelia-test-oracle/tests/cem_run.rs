@@ -1,5 +1,5 @@
 //! The formal CEM run (`tests/vectors/runs/cem-run.json`, transcribed from
-//! `lean/Entelia/CEM/Run.lean` at `9d3b2d1`) replayed through the oracle: every expected view,
+//! `lean/Entelia/CEM/Run.lean` at `c6e3dbb`) replayed through the oracle: every expected view,
 //! observation position, record, updated view and the restore's generation must be equal.
 
 use entelia_test_oracle::Oracle;

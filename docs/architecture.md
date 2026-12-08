@@ -3,7 +3,7 @@
 **Status:** approved (2026-12-07), with the Phase 3 specifications. Architecture decisions are
 reopened only for a concrete engineering problem. Source of truth for component
 boundaries and every implementation decision the formal specification leaves open. Project
-definition: [`overview.md`](overview.md). Formal baseline: `entelia-formal` `v0.1.0` (`9d3b2d1`).
+definition: [`overview.md`](overview.md). Formal baseline: `entelia-formal` `v0.1.0` (`c6e3dbb`).
 
 ## 0. Design criteria
 
@@ -251,7 +251,7 @@ What the Engine still needs, item by item:
 | arrivals `Arr`, `α` | no | replaced by subtraction (above) |
 | renaming `ρ` | yes | local allocation names that are not canonical (D5) |
 | `q̄ ∈ O^Λ` (view) and the current owner of `q̄` (state) | both | the view update follows the view; the actual target is the current owner (D3, D5) |
-| `TermSide`, zero payloads at `close` | guaranteed (D-I; `Rel` clause 4) | checked defensively; a failure is `realization_failed`, an Engine defect |
+| `TermCond`, zero payloads at `close` | guaranteed (D-I; `Rel` clause 4) | checked defensively; a failure is `realization_failed`, an Engine defect |
 | the view returned after a commit | `Upd^ρ` of the **local** result | never read from the actual state, so no arrival or hidden endpoint enters it (D-V2) |
 
 ### 3.2 Executable maintenance (formal definition, physical index)

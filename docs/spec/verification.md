@@ -66,7 +66,7 @@ decimal strings of the Lean's worker numbers. Every `expect` must match exactly.
 | Vector | Source | Instance | Status |
 |---|---|---|---|
 | `cem-run.json` | `CEM/Run.lean` | CEM (free multisets, `ℓ` unrestricted, names `(x, n, i)`) | transcribed 2026-12-07: 38 transitions (12 acquire, 17 commit, 7 release, 1 revoke, 1 restore); replayed by an independent throwaway checker, all 17 records, views and observation positions agree |
-| Core runs A–E, `AdminRun` | `Core/*.lean` | CEM | after the integration gate (Core programs) |
+| Core runs A–E, `BootstrapRun` | `Core/Runs/*.lean` | CEM | after the integration gate (Core programs) |
 
 `Execution/Run.lean`, `Distributed/Run.lean` and `Specialized/Run.lean` are runs of other
 instances (for example `(ℕ, max, 0)` payloads with `ℓ` = increment), which the Engine does not
@@ -87,9 +87,9 @@ over its own types, written from the formal text and Lean, not from the Engine:
 - state `(M, J, η)`, `Right`, `Issued` as a set; payloads as free multisets;
 - `LExec`, `LExec_n`, `Closed` (D3); `Observe` (D2);
 - `Arr` and the D5 walk with `ρ` and `α` (the read residual computed as `u + α(p)`, not by
-  subtraction), `TermSide`, `Upd^ρ`;
+  subtraction), `TermCond`, `Upd^ρ`;
 - `Replay`, `Id_J`, `CId_J` (E4, E5); `restore` (E6);
-- `ctx`, `lastDecl`, `Executable_EM`, `Executable_DEM` from the journal, recomputed from scratch
+- `context`, `lastDeclaredContext`, `Executable_EM`, `Executable_DEM` from the journal, recomputed from scratch
   after every transition (no incremental maintenance);
 - `Rel` (D4), used by property P-5.
 

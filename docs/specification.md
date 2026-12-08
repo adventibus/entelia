@@ -4,7 +4,7 @@ One source of truth per decision. Other documents link to it instead of restatin
 
 | Question | Source of truth | Status |
 |---|---|---|
-| Execution semantics: steps, rights, views, realization, Executable, journal, restore, names, Core contracts | `adventibus/entelia-formal` `v0.1.0` (`9d3b2d1`) | released; changed only there |
+| Execution semantics: steps, rights, views, realization, Executable, journal, restore, names, Core contracts | `adventibus/entelia-formal` `v0.1.0` (`c6e3dbb`) | released; changed only there |
 | Purpose, scope, terminology, Milestone 1 deliverables and exclusions | [`overview.md`](overview.md) | approved in principle; Phase 1 |
 | Design criteria, product independence, component boundaries, every implementation choice the formal specification leaves open | [`architecture.md`](architecture.md) | approved in principle; Phase 2 |
 | Engine: values, transitions and their transactions, legality, realization, Executable, offers, receipts, restore, concurrency, logical snapshot | [`spec/engine.md`](spec/engine.md) | Phase 3 draft |

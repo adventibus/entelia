@@ -1,5 +1,5 @@
 //! The Distributed Execution Machine, local side and realization (`distributed.md` D2–D5;
-//! Lean `Distributed/View.lean`, `Distributed/Realize.lean`), with the CEM allocation names
+//! Lean `Distributed/LocalExecution.lean`, `Distributed/Realization.lean`), with the CEM allocation names
 //! (`cem.md` K3.1).
 
 use std::collections::BTreeMap;
@@ -9,7 +9,7 @@ use serde_json::Value;
 use crate::em::{self, Ids, Label, Machine, Record, TStep};
 use crate::values::{ChanName, Endpoint, Payload, Reference, Sign, View};
 
-/// D3 / `View.lean` `LStep`: local steps, on local names, naming no other executor.
+/// D3 / `LocalExecution.lean` `LocalStep`: local steps, on local names, naming no other executor.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum LStep {
     Comp { d: Payload },
@@ -49,7 +49,7 @@ impl LStep {
     }
 }
 
-/// `View.lean` `LLegal(Λ, t)`: the premise of a local step on the view (D3 table). `Err`
+/// `LocalExecution.lean` `LegalLocalStep(Λ, t)`: the premise of a local step on the view (D3 table). `Err`
 /// names the first failed conjunct, in the order the conjuncts are written.
 fn local_legal(view: &View, t: &LStep) -> Result<(), &'static str> {
     let check = |ok: bool, premise: &'static str| if ok { Ok(()) } else { Err(premise) };
@@ -90,7 +90,7 @@ fn local_legal(view: &View, t: &LStep) -> Result<(), &'static str> {
     }
 }
 
-/// `View.lean` `lapply(Λ, t)`: the effect of a local step on the view; `None` after `term`.
+/// `LocalExecution.lean` `applyLocalStep(Λ, t)`: the effect of a local step on the view; `None` after `term`.
 /// A write to `p` adds to `h(p)`, the incoming payload of `p̄`, which is kept only if `p̄ ∈ O`
 /// (the value off `O` has no meaning, D2). A dup or xfer across `q` keeps the new peer end, or
 /// `p`, exactly when `q̄ ∈ O` (option 3, D12).
@@ -131,17 +131,17 @@ fn local_apply(view: &View, t: &LStep) -> Option<View> {
     Some(next)
 }
 
-/// `View.lean` `Closed(Λ)`: every endpoint of the view has its peer in the view.
+/// `LocalExecution.lean` `LocalView.Closed(Λ)`: every endpoint of the view has its peer in the view.
 pub fn closed(view: &View) -> bool {
     view.incoming.keys().all(|p| view.owns(p.dual()))
 }
 
-/// D3 / `View.lean` `LExecN(n, Λ, ŵ)`: `LExec(Λ, ŵ, Λ')`, and if `term ∈ ŵ` then `n = 0` and
-/// `Closed(Λ)`. Returns `Λ'` (`None` for `⊥`), or the 1-based index of the failing step with
-/// the name of its premise. The walk checks steps in order; at the `term` step its `LExec`
-/// premise (`O = ∅`) comes first, then the two conditions of `LExec_n`; a step after `term`
-/// fails `LExec` (nothing follows `term`). `ŵ` is non-empty (the empty list is the empty
-/// commit, not an `LExec`).
+/// D3 / `LocalExecution.lean` `LocalExecutionAtCount(n, Λ, ŵ)`: `LExec(Λ, ŵ, Λ')`, and if
+/// `term ∈ ŵ` then `n = 0` and `Closed(Λ)`. Returns `Λ'` (`None` for `⊥`), or the 1-based
+/// index of the failing step with the name of its premise. The walk checks steps in order; at
+/// the `term` step its `LExec` premise (`O = ∅`) comes first, then the two conditions of
+/// `LExec_n`; a step after `term` fails `LExec` (nothing follows `term`). `ŵ` is non-empty (the
+/// empty list is the empty commit, not an `LExec`).
 pub fn lexec_n(n: u64, view: &View, steps: &[LStep]) -> Result<Option<View>, (usize, &'static str)> {
     assert!(!steps.is_empty(), "LExec needs a non-empty local execution");
     let mut current = Some(view.clone());
@@ -162,7 +162,7 @@ pub fn lexec_n(n: u64, view: &View, steps: &[LStep]) -> Result<Option<View>, (us
     Ok(current)
 }
 
-/// `Realize.lean` `writesTo(q, ε)`: the values written to resource `q` by the steps of `ε`.
+/// `Realization.lean` `writesTo(q, ε)`: the values written to resource `q` by the steps of `ε`.
 fn writes_to(q: Endpoint, steps: &[TStep]) -> Payload {
     steps.iter().fold(Payload::zero(), |sum, t| match t {
         TStep::Write { p, v, .. } if *p == q => sum.plus(v),
@@ -170,7 +170,7 @@ fn writes_to(q: Endpoint, steps: &[TStep]) -> Payload {
     })
 }
 
-/// `Realize.lean` `allocIndex`: the record index `i` of `at(g, i, n)`; `0` for genesis or an
+/// `Realization.lean` `allocIndex`: the record index `i` of `at(g, i, n)`; `0` for genesis or an
 /// unknown channel.
 fn alloc_index(r: Option<&Reference>) -> u64 {
     match r {
@@ -179,7 +179,7 @@ fn alloc_index(r: Option<&Reference>) -> u64 {
     }
 }
 
-/// D4 / `Realize.lean` `Arr`: `Arr_J(j, cre, p)`, the sum, over records numbered after
+/// D4 / `Realization.lean` `arrivals`: `Arr_J(j, cre, p)`, the sum, over records numbered after
 /// `max(j, i_J(p))` whose actor is not `cre`, of the values they wrote to `h(p̄)`. `i_J(p)` is
 /// read from `CId_J` of the current journal. Nothing is subtracted.
 pub fn arr(
@@ -198,7 +198,7 @@ pub fn arr(
         .fold(Payload::zero(), |sum, (_, j)| sum.plus(&writes_to(p.dual(), &j.steps)))
 }
 
-/// D4 / `Realize.lean` `Rel(Λ, j, k, cre)`: with `a` the executor of identity `cre`,
+/// D4 / `Realization.lean` `ViewRelated(Λ, j, k, cre)`: with `a` the executor of identity `cre`,
 /// `Γ(a) = d`; every `p ∈ O^Λ` is `a`'s; `h(p̄) = h^Λ(p) + Arr(p)`; and a channel known at both
 /// ends has no arrivals.
 pub fn rel(m0: &Machine, view: &View, obs: u64, m: &Machine, journal: &[Record], cre: Reference) -> bool {
@@ -214,8 +214,8 @@ pub fn rel(m0: &Machine, view: &View, obs: u64, m: &Machine, journal: &[Record],
     })
 }
 
-/// D5 / `Realize.lean` `TermSide(k, a, Λ, ŵ)`: if `term ∈ ŵ`, every endpoint `a` owns at `k`
-/// is in the view.
+/// D5 `TermCond` / `Realization.lean` `TerminationCondition(k, a, Λ, ŵ)`: if `term ∈ ŵ`, every
+/// endpoint `a` owns at `k` is in the view.
 pub fn term_side(m: &Machine, a: Label, view: &View, steps: &[LStep]) -> bool {
     !steps.contains(&LStep::Term) || m.owned_refs(a).iter().all(|p| view.owns(*p))
 }
@@ -281,7 +281,7 @@ pub struct Commit<'a> {
     pub obs: u64,
 }
 
-/// D5 / `Realize.lean` `RPath` and `Realize`: the walk of `ŵ` from `ρ = id` and
+/// D5 / `Realization.lean` `RealizationWalk` and `Realize`: the walk of `ŵ` from `ρ = id` and
 /// `α = Arr_J(j, cre, ·)`, giving one concrete step of actor `a` per local step:
 ///
 /// | local | concrete | maps after |
@@ -356,7 +356,7 @@ pub fn realize(commit: &Commit, steps: &[LStep]) -> (Vec<TStep>, Renaming) {
     (w, rho)
 }
 
-/// D5 / `Realize.lean` `UpdR(ρ, Λ', Λ'')`: `Λ''` keeps the data of `Λ'`, has the endpoints
+/// D5 / `Realization.lean` `ViewAfterCommit(ρ, Λ', Λ'')`: `Λ''` keeps the data of `Λ'`, has the endpoints
 /// `ρ(O^{Λ'})` and the local payloads `h''(ρp) = h'(p)`.
 pub fn upd(rho: &Renaming, after: &View) -> View {
     View {
@@ -365,8 +365,8 @@ pub fn upd(rho: &Renaming, after: &View) -> View {
     }
 }
 
-/// D2 / `View.lean` `observe(k, a)`: the executor's data, its own endpoints and their incoming
-/// payloads. It is the context `ctx(M, a)` of a live executor.
+/// D2 / `LocalExecution.lean` `observe(k, a)`: the executor's data, its own endpoints and their incoming
+/// payloads. It is the context `context(M, a)` of a live executor.
 pub fn observe(m: &Machine, a: Label) -> View {
     em::ctx(m, a).expect("observe: a live executor")
 }

@@ -11,7 +11,7 @@ environment, under one common execution contract (`entelia-formal` `overview.md`
 programming language, a workflow engine or an agent framework.
 
 The execution semantics are already specified and proved: **`adventibus/entelia-formal`
-`v0.1.0`** (`9d3b2d1961050fed9f38212e7747b9137a05636b`) — Foundations, EM, DEM, SEM, CEM and
+`v0.1.0`** (`c6e3dbb469df6ff81b680e645d848c56c096ff04`) — Foundations, EM, DEM, SEM, CEM and
 Entelia-Core. This project **implements** that contract. It does not redesign it, extend it or
 re-derive it. Where the formal specification decides something, the implementation follows it.
 Where it leaves a physical choice open (data representation, transport, storage, scheduling

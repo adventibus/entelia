@@ -1,11 +1,11 @@
 //! The independent test oracle of Milestone 1 (`docs/spec/verification.md` §4).
 //!
 //! A literal transcription of the formal execution model of `entelia-formal` `v0.1.0`
-//! (`9d3b2d1`): the EM (`spec/execution.md`), the DEM (`spec/distributed.md`) and the CEM
+//! (`c6e3dbb`): the EM (`spec/execution.md`), the DEM (`spec/distributed.md`) and the CEM
 //! instance (`spec/cem.md` K2.1, K3.1), with the Lean definitions under `lean/Entelia/` as the
 //! reference for every detail. It is written from the formal text, not from the Engine, and
 //! shares no code with it. It is used only by tests. Speed is irrelevant: everything derived
-//! from the journal (`Id_J`, `CId_J`, `ctx`, `lastDecl`, `Executable`) is recomputed from
+//! from the journal (`Id_J`, `CId_J`, `context`, `lastDeclaredContext`, `Executable`) is recomputed from
 //! scratch whenever it is read, and the state is checked against `Valid_E` after every
 //! transition.
 //!
@@ -188,7 +188,7 @@ impl Oracle {
             steps.as_array().expect("steps: an array").iter().map(LStep::from_json).collect();
 
         if local.is_empty() {
-            // E12.3 CommitEmpty: a live; only the journal changes. V is Λ (Rep, see `View`).
+            // E12.3 EmptyCommit: a live; only the journal changes. V is Λ (Rep, see `View`).
             self.journal.push(Record {
                 generation: self.eta,
                 cre,
@@ -204,7 +204,7 @@ impl Oracle {
             .map_err(|(index, premise)| Rejection::IllegalStep { index, premise: premise.to_string() })?;
         assert!(
             dem::term_side(&self.m, a, &right.view, &local),
-            "TermSide fails under a held right; D-I says this cannot happen"
+            "TermCond fails under a held right; D-I says this cannot happen"
         );
         let ids = em::ids(&self.m0, &self.journal);
         let commit = dem::Commit {

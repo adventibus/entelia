@@ -2,7 +2,7 @@
 
 **Status:** approved (2026-12-07); Phases 0–3 complete, implementation from Phase 4. **Goal:** a reliable, durable execution infrastructure on which
 arbitrary programs, written with the SDK, run on Workers connected to an unchanged Engine, with the
-semantics of `entelia-formal` `v0.1.0` (`9d3b2d1`). Scope and exclusions:
+semantics of `entelia-formal` `v0.1.0` (`c6e3dbb`). Scope and exclusions:
 [`../overview.md`](../overview.md) §6. Design: [`../architecture.md`](../architecture.md).
 
 ## Acceptance criteria
@@ -181,7 +181,7 @@ commit. Compatibility of legacy dependents with the archived Engine is not part 
 - **Specification first:** `spec/core-realization.md` — the semantic witnesses, their test-only
   message contracts, the scenarios below with their assertions, and the traceability matrix from
   Core C3–C7 and C9 (definitions, obligations, theorems, Lean runs at `v0.1.0`) to scenarios and
-  assertions. The Core Lean runs (Runs A–E, `AdminRun`) are reviewed and their realization
+  assertions. The Core Lean runs (Runs A–E, `BootstrapRun`) are reviewed and their realization
   scenarios brought into this phase.
 - **Tasks:** the reference programs (`architecture.md` §2.6); the semantic witnesses (User and
   Root-like bootstrap, Generic Registry, Generic Provider, leaf executors, shared and

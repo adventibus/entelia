@@ -203,7 +203,7 @@ fn defensive_checks_report_states_no_reachable_run_produces() {
     let err = realize(&mut s, at(0, 0), &view, &[Comp { data: p(&[]) }]).unwrap_err();
     assert!(matches!(err, RealizationError::Failed { step: 0, .. }), "{err:?}");
 
-    // TermSide: an endpoint the closed view does not show (D-I excludes it under a right).
+    // TermCond: an endpoint the closed view does not show (D-I excludes it under a right).
     let mut s = state([&[], &[], &[]], &[(0, A, &[], B, &[])]);
     let empty = View { data: p(&[]), endpoints: BTreeMap::new() };
     assert_eq!(check(&empty, 0, &[Term]), Ok(None));

@@ -1,4 +1,4 @@
-//! The Execution Machine (`execution.md` E1–E7, E12; Lean `Execution/Witness.lean`,
+//! The Execution Machine (`execution.md` E1–E7, E12; Lean `Execution/GlobalStep.lean`,
 //! `Execution.lean`, `History.lean`, `Commit.lean`, `Worker.lean`).
 //!
 //! Executor labels (the Foundation's `U`) are free choices (Definition 2.1). This oracle uses
@@ -44,7 +44,7 @@ impl Machine {
     }
 
     /// `addChannelOrient σ e a b`: a fresh channel `e` with `a` owning `e^σ` and `b` owning
-    /// `e^{−σ}`, both payloads `0` (Lean `M5_CapabilityMachine.addChannelOrient`).
+    /// `e^{−σ}`, both payloads `0` (Lean `CapabilityMachine.lean` `SharedState.addChannelOrient`).
     fn add_channel_orient(&mut self, sign: Sign, e: ChanName, a: Label, b: Label) {
         self.l.insert(e);
         self.o.insert(Endpoint::new(e, sign), a);
@@ -76,7 +76,7 @@ impl Machine {
     }
 }
 
-/// E1 / `Witness.lean` `TStep`: one concrete `M5` step with every choice fixed.
+/// E1 / `GlobalStep.lean` `GlobalStep`: one global `M5` step with every choice fixed.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum TStep {
     /// Rule 4.8: `comp(a, d')`.
@@ -121,7 +121,7 @@ impl TStep {
     }
 }
 
-/// `Witness.lean` `LegalStep(M, t)`: the premises of the corresponding `RawStep5` rule
+/// `GlobalStep.lean` `LegalStep(M, t)`: the premises of the corresponding `RawStep5` rule
 /// (E1 table). `ℓ` is unrestricted in the CEM (K2.2), so `comp` needs only a live `a`.
 pub fn legal_step(m: &Machine, t: &TStep) -> bool {
     match t {
@@ -164,7 +164,7 @@ pub fn legal_step(m: &Machine, t: &TStep) -> bool {
     }
 }
 
-/// `Witness.lean` `apply(M, t)`: the update a step performs. Only called on legal steps.
+/// `GlobalStep.lean` `apply(M, t)`: the update a step performs. Only called on legal steps.
 pub fn apply(m: &Machine, t: &TStep) -> Machine {
     let mut next = m.clone();
     match t {
@@ -244,14 +244,14 @@ pub struct Record {
     pub decl: Option<View>,
 }
 
-/// E4.2: the two partial maps `Id_J : A ⇀ Cre` and `CId_J : L ⇀ Ref_E`.
+/// E4.2: the two partial maps `Id_J : A ⇀ Cre` and `CId_J : L ⇀ Cre_E`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Ids {
     pub exec: BTreeMap<Label, Reference>,
     pub chan: BTreeMap<ChanName, Reference>,
 }
 
-/// E4.2 / `History.lean` `idStep`: the identity change of step `n` of record `i` of
+/// E4.2 / `History.lean` `identitiesStep`: the identity change of step `n` of record `i` of
 /// generation `g`.
 fn id_step(g: u64, i: u64, n: u64, ids: &mut Ids, t: &TStep) {
     match t {
@@ -272,8 +272,9 @@ fn id_step(g: u64, i: u64, n: u64, ids: &mut Ids, t: &TStep) {
     }
 }
 
-/// E4.2 / `History.lean` `ids`: `Id_J` and `CId_J` by replay from genesis (`ids0`: `gen` for
-/// every executor and channel of `M0`), records numbered from 1, steps from 1.
+/// E4.2 / `History.lean` `identities`: `Id_J` and `CId_J` by replay from genesis
+/// (`initialIdentities`: `gen` for every executor and channel of `M0`), records numbered from 1,
+/// steps from 1.
 pub fn ids(m0: &Machine, journal: &[Record]) -> Ids {
     let mut ids = Ids {
         exec: m0.gamma.keys().map(|a| (*a, genesis_ref_of_label(*a))).collect(),
@@ -305,7 +306,7 @@ pub fn replay(m0: &Machine, journal: &[Record]) -> Machine {
     journal.iter().fold(m0.clone(), |state, record| apply_path(&state, &record.steps))
 }
 
-/// E12 / `Worker.lean` `ctx`: `V_a(k) = (d_a, O_a, (h(p̄))_{p ∈ O_a})`; `None` if `a` is not
+/// E12 / `Worker.lean` `context`: `V_a(k) = (d_a, O_a, (h(p̄))_{p ∈ O_a})`; `None` if `a` is not
 /// live.
 pub fn ctx(m: &Machine, a: Label) -> Option<View> {
     let data = m.gamma.get(&a)?.clone();
@@ -313,14 +314,14 @@ pub fn ctx(m: &Machine, a: Label) -> Option<View> {
     Some(View { data, incoming })
 }
 
-/// E12.3 / `Worker.lean` `lastDecl`: the context carried by the last record of identity
+/// E12.3 / `Worker.lean` `lastDeclaredContext`: the context carried by the last record of identity
 /// `cre`; `None` if there is no such record or the last one is non-empty.
 pub fn last_decl(cre: Reference, journal: &[Record]) -> Option<View> {
     journal.iter().fold(None, |acc, j| if j.cre == cre { j.decl.clone() } else { acc })
 }
 
 /// E12.3 / `Worker.lean` `Executable`: the live executors `a` with `Id_J(a) = cre` whose
-/// `lastDecl(cre)` is absent or differs from `ctx(M, a)`. Returned as identities.
+/// `lastDeclaredContext(cre)` is absent or differs from `context(M, a)`. Returned as identities.
 pub fn executable_em(m0: &Machine, m: &Machine, journal: &[Record]) -> BTreeSet<Reference> {
     let ids = ids(m0, journal);
     let mut result = BTreeSet::new();

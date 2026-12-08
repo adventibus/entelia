@@ -4,11 +4,16 @@ The workspace rules in `../CLAUDE.md` also apply (branches, versions, releases).
 
 ## Formal baseline
 
-- The semantics are those of `adventibus/entelia-formal` **`v0.1.0`** (`main` at `9d3b2d1`). This
+- The semantics are those of `adventibus/entelia-formal` **`v0.1.0`** (`main` at `c6e3dbb`). This
   repository implements them and does not redesign them. No `formal/` directory, Lean or TLA+
   mirrors, or competing specifications here.
 - A semantic question is answered from the formal specification. If the implementation seems to
   need a semantic change, stop and report it; do not decide it in code.
+- `c6e3dbb` is the replacement `v0.1.0` release, which follows the formal naming refactor. It
+  replaces `9d3b2d1`, the first `v0.1.0`, which was withdrawn. The semantics did not change: the
+  semantic audit found 7,519 of 7,519 constants equal (`reports/naming/audit/` in
+  `entelia-formal`). Old → new Lean names are in `reports/naming/correspondence.tsv`. Citations
+  here use the `c6e3dbb` names, module paths and labels; the labels are unchanged.
 
 ## Architecture
 

@@ -14,7 +14,7 @@ CanonicalNames (K3.2). A RegistryRef (C6.0) is ``["self"]``, ``["endpoint", ref]
   the endpoints that may create, register and unregister; ``None``: any), ``Prov`` (``kinds``).
   ``Allow`` is evaluated at intake; a request it does not accept is queued only to be refused.
   The effect conditions are evaluated by the transition, one job per commit, as the Lean witness
-  (``Witness/Registry.lean`` ``T``). Root is the instance with ``admin = res = [e₀⁻]`` and ``Self``.
+  (``Witness/GenericRegistry.lean`` ``Transition``). Root is the instance with ``admin = res = [e₀⁻]`` and ``Self``.
 - ``Provider`` (C4.1): ``prov(k)`` through any owned endpoint, or as external input (``ρ = ext``);
   ``blocked`` kinds are not accepted at intake (read and dropped); a kind not in ``kinds``, or
   past its ``limit``, is refused by the transition with a written ``refused``.

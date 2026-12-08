@@ -1,4 +1,5 @@
-"""Level 2: the Standard Program Model (sdk.md §4, Core C9; Lean ``SProg``, ``Core/Program.lean``).
+"""Level 2: the Standard Program Model (sdk.md §4, Core C9; Lean
+``StandardProgram``, ``Core/StandardProgram.lean``).
 
 A program is written as its parts — states and their codec, control, initial states, typed input,
 ``admit``, ``handle``, ``transition``, ``rest``, the graphs ``Rh`` and ``Rt``, an optional invariant
@@ -124,7 +125,7 @@ class StandardProgram(Generic[X]):
     projection: ClassVar[Projection | None] = None
     schedule: ClassVar[Schedule] = DefaultSchedule()
 
-    # state, codec and control (C9.2; Lean get, enc, ctl). The defaults suit states that are
+    # state, codec and control (C9.2; Lean dec, enc, control). The defaults suit states that are
     # values of the codec's data model and have no separate control part.
     def encode(self, x: X) -> codec.Value:
         return x
@@ -194,7 +195,7 @@ class StandardProgram(Generic[X]):
         self._round_trip(x)
 
     def _round_trip(self, x: X) -> None:
-        """P-1: ``decode(encode(x)) == x`` (Lean ``Valid.get_enc``)."""
+        """P-1: ``decode(encode(x)) == x`` (Lean ``WellFormed.dec_enc``)."""
         try:
             back = self.decode(codec.decode(codec.encode(self.encode(x))))
         except codec.EncodingError as e:
@@ -242,7 +243,7 @@ def _state(program: StandardProgram, x: Any, checks: bool) -> None:
 
 
 def check_spawn(init: Payload, hosted: Mapping[str, StandardProgram]) -> None:
-    """C9.3 clause 4 (Lean ``Valid.children``, ``TypedInit``): a spawn copies exactly one typed
+    """C9.3 clause 4 (Lean ``WellFormed.spawns_typed``, ``TypedInitialData``): a spawn copies exactly one typed
     state; for a hosted type, one ``decode`` accepts that is initial and satisfies the invariant."""
     decoded = codec.decode_typed(init)
     if decoded is None:
@@ -347,7 +348,7 @@ def translate(
             raise ProgramError(f"transition state: {e}") from None
         fragment = ex.steps[start:]
         for step in fragment:
-            if isinstance(step, Read):  # Lean Valid.noRead: reads are intake only
+            if isinstance(step, Read):  # Lean WellFormed.no_read: reads are intake only
                 raise ProgramError("a read in a transition fragment")
             if isinstance(step, Spawn):
                 check_spawn(step.init, hosted)
@@ -361,7 +362,7 @@ def translate(
 
     # 4. The final state: x' when a transition is taken (even a falsy one), else x_k.
     final = x_t if t is not None else xi
-    if ex.view is not None:  # unless the fragment ended with term (Lean Fin)
+    if ex.view is not None:  # unless the fragment ended with term (Lean FinalFragment)
         ex.comp(program.typed_state(final))
 
     # 5. A step needs a handler step or a transition; otherwise the rest, or nothing.
