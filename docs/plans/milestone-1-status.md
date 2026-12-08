@@ -81,6 +81,33 @@ Phases 5–8 (durable runtime, server and API, SDK, system verification) follow 
 |---|---|---|---|---|
 | 22 | Developer documentation (criterion 11): getting started in `README.md` (build, install the SDK, `init`, `serve`, a reference Worker, the admin journal, `verify`, `backup`; configuration; the test suites) | #24 | merged | the steps followed literally in a fresh directory: a store from the counter's `M0`, a server, the counter Worker (33 records, ending in a rest), `verify` and `backup` (the copy verified) |
 
+## Corrective phase (audit, scope freeze)
+
+| PR | Change | Audit |
+|---|---|---|
+| #27 | formal baseline `c6e3dbb` | Q1 |
+| #28 | out-of-process recorder; linearizability check on every test server | A1, A4–A7 |
+| #29 | test policy `random` through the server configuration | C5, Q8 |
+| #30 | scenario 12 on the recorder; arbitrary-point kills | A2, A8, E2 |
+| #31, #34, #36, #41 | races; a concurrent workload with an admissible linearization | A9 |
+| #32 | SQ-1 kills checked against the oracle | A3 |
+| #35 | `limit_exceeded`, a representation limit apart from `illegal_step`; error classes | C1, C3, Q2 |
+| #37 | scope freeze; every finding classified | all |
+| #38 | Worker right lifecycle: time limit, partition, `ended`, stop paths, finite leases | B1, B6, B′3–B′6, Q5 revised, Q10 |
+| #39 | lease-expiry refusal and end in one transaction; guarded restore and revoke | B2–B5, Q6 |
+| #40 | SDK C9 state boundary; `None` as a state and an input; `StateAfter` | D1–D4, Q3 |
+| #42 | limitations documented where they apply | B′1, B′2, C3, E1, E2 |
+
+**Completion gate, local run on `develop` `f45c986` (2026-12-08):**
+- `cargo fmt --check`, `clippy -D warnings`, the Engine dependency check: pass.
+- `cargo test --workspace`: 223 passed.
+- SDK: 270 passed; 72 recorded histories conform.
+- Examples: 10 passed.
+- System: 13 passed in each of five runs, two of them under `random` seeds. One earlier run had one
+  failure, which was not captured and did not recur.
+
+CI is green on the same commit.
+
 ## Scope and gates (maintainer, 2026-12-08)
 
 - **Parallel tracks.** Entelia-SEL is formalized in parallel from the same `v0.1.0` Core; this
