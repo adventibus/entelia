@@ -203,6 +203,9 @@ class Chaos:
                             self.events.append(("revoke", r["executor"], r["worker"]))
                             break
                         time.sleep(0.005)
+                    else:  # no SDK Worker held a right meanwhile: the scripted revoke comes again
+                        if not self.scripted.is_set():
+                            script.append("revoke")
                 if not self.chaotic():
                     self.add()
                 self.done.wait(self.rng.uniform(0.1, 0.5))
