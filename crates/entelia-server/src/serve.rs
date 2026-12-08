@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use entelia_engine::clock::SystemClock;
 use entelia_engine::engine::{Engine, EngineConfig};
-use entelia_engine::scheduler::Fair;
+use entelia_engine::scheduler::{Candidate, Fair, OfferEvent, OfferMeta, Random, Scheduler};
 use entelia_store_sqlite::SqliteStore;
 use tokio::sync::Notify;
 
@@ -17,10 +17,43 @@ use crate::config::{Config, UnleasedOnStart};
 use crate::http::{App, ServerEngine, router};
 use crate::waiters::Waiters;
 
-pub fn scheduler(config: &Config) -> Fair {
-    Fair {
-        idle_offer_interval_ms: config.scheduler.idle_offer_interval_ms,
-        max_retry_delay_ms: config.scheduler.max_retry_delay_ms,
+/// The configured offer policy (`scheduler.md` §3): `fair`, or the test policy `random`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Policy {
+    Fair(Fair),
+    Random(Random),
+}
+
+impl Scheduler for Policy {
+    fn on_event(&self, event: &OfferEvent, meta: &mut OfferMeta, now: u64, seq: u64) {
+        match self {
+            Policy::Fair(p) => p.on_event(event, meta, now, seq),
+            Policy::Random(p) => p.on_event(event, meta, now, seq),
+        }
+    }
+
+    fn select(&self, candidates: &[Candidate<'_>], now: u64) -> Option<usize> {
+        match self {
+            Policy::Fair(p) => p.select(candidates, now),
+            Policy::Random(p) => p.select(candidates, now),
+        }
+    }
+
+    fn page_size(&self, exposed_count: u32) -> u32 {
+        match self {
+            Policy::Fair(p) => p.page_size(exposed_count),
+            Policy::Random(p) => p.page_size(exposed_count),
+        }
+    }
+}
+
+pub fn scheduler(config: &Config) -> Policy {
+    match config.scheduler.policy.as_str() {
+        "random" => Policy::Random(Random { seed: config.scheduler.seed }),
+        _ => Policy::Fair(Fair {
+            idle_offer_interval_ms: config.scheduler.idle_offer_interval_ms,
+            max_retry_delay_ms: config.scheduler.max_retry_delay_ms,
+        }),
     }
 }
 

@@ -453,7 +453,7 @@ allow_unleased = false
 unleased_on_start = "revoke"       # or "keep"
 
 [scheduler]
-policy = "fair"                    # Milestone 1: only "fair"
+policy = "fair"                    # or "random" (a test policy, with seed = <n>)
 idle_offer_interval_ms = 60000
 max_retry_delay_ms = 300000
 

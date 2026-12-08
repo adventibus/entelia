@@ -89,15 +89,18 @@ impl Default for LeaseConfig {
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields, default)]
 pub struct SchedulerConfig {
-    /// Milestone 1: only `"fair"`.
+    /// `"fair"`, or `"random"`: a test policy (`scheduler.md` §3), for checking that results do not
+    /// depend on the policy; it gives no fairness.
     pub policy: String,
+    /// The seed of `random`; ignored by `fair`.
+    pub seed: u64,
     pub idle_offer_interval_ms: u64,
     pub max_retry_delay_ms: u64,
 }
 
 impl Default for SchedulerConfig {
     fn default() -> Self {
-        Self { policy: "fair".into(), idle_offer_interval_ms: 60_000, max_retry_delay_ms: 300_000 }
+        Self { policy: "fair".into(), seed: 0, idle_offer_interval_ms: 60_000, max_retry_delay_ms: 300_000 }
     }
 }
 
@@ -179,9 +182,9 @@ impl Config {
                 self.store.backend
             ));
         }
-        if self.scheduler.policy != "fair" {
+        if !matches!(self.scheduler.policy.as_str(), "fair" | "random") {
             return fail(format!(
-                "scheduler.policy: unsupported value {:?} (supported: \"fair\")",
+                "scheduler.policy: unsupported value {:?} (supported: \"fair\", \"random\")",
                 self.scheduler.policy
             ));
         }
@@ -270,7 +273,7 @@ format = "json"
     fn unknown_keys_and_unsupported_values_are_errors() {
         for text in [
             "[store]\nbackend = \"postgres\"",
-            "[scheduler]\npolicy = \"random\"",
+            "[scheduler]\npolicy = \"adversarial\"",
             "[lease]\nmin_ms = 10",
             "[lease]\nmax_ms = 700000",
             "[lease]\nmin_ms = 5000\nmax_ms = 2000",

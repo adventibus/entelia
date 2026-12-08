@@ -20,7 +20,6 @@ use entelia_engine::engine::{
     AcquireRequest, Activation, CommitRequest, Engine, EngineError, HeartbeatRequest, InputStatus, Outcome,
     OutputRequest, ReleaseRequest,
 };
-use entelia_engine::scheduler::Fair;
 use entelia_engine::{Cre, Identity};
 use entelia_store_sqlite::SqliteStore;
 use serde::Deserialize;
@@ -29,10 +28,11 @@ use serde_json::{Value, json};
 use tokio::sync::Notify;
 
 use crate::config::Config;
+use crate::serve::Policy;
 use crate::waiters::Waiters;
 use crate::wire;
 
-pub type ServerEngine = Engine<SqliteStore, SystemClock, Waiters, Fair>;
+pub type ServerEngine = Engine<SqliteStore, SystemClock, Waiters, Policy>;
 
 /// What every handler shares.
 pub struct App {

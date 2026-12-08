@@ -5,6 +5,7 @@ Worker processes, any of which may run any witness."""
 
 from __future__ import annotations
 
+import os
 import sys
 from pathlib import Path
 
@@ -20,6 +21,24 @@ from tests.conftest import *  # noqa: E402, F403 — the fixtures and hooks of t
 from harness import System  # noqa: E402
 
 
+def policy() -> dict:
+    """The offer policy of every system test's server: ``fair``, or ``ENTELIA_SCHEDULER=random:<seed>``
+    (scheduler.md §6): the witnesses and the checks are the same under any admissible policy."""
+    chosen = os.environ.get("ENTELIA_SCHEDULER", "fair")
+    if chosen == "fair":
+        return {}
+    name, _, seed = chosen.partition(":")
+    assert name == "random" and seed.isdigit(), f"ENTELIA_SCHEDULER: fair or random:<seed>, not {chosen!r}"
+    return {"scheduler.policy": "random", "scheduler.seed": int(seed)}
+
+
+POLICY = policy()
+
+
+def pytest_report_header() -> str:
+    return f"offer policy: {os.environ.get('ENTELIA_SCHEDULER', 'fair')}"
+
+
 @pytest.fixture
 def system(start_server, tmp_path: Path):
     """``system(m0, workers=3, config=None)``: a server on the oracle and Worker processes. Its
@@ -28,7 +47,7 @@ def system(start_server, tmp_path: Path):
     systems: list[System] = []
 
     def make(m0: dict, workers: int = 3, config: dict | None = None) -> System:
-        server = start_server(m0, {"lease.reaper_interval_ms": 200, **(config or {})})
+        server = start_server(m0, {"lease.reaper_interval_ms": 200, **POLICY, **(config or {})})
         s = System(server, tmp_path / f"system{len(systems)}")
         systems.append(s)
         for _ in range(workers):
