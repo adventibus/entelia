@@ -1,7 +1,7 @@
 """The Core realization's system tests (``docs/spec/core-realization.md``): a real ``entelia-server``
-per test, every response checked against ``api/openapi.yaml``, every transition replayed on the
-oracle (the SDK's fixtures, ``sdk/python/tests/conftest.py``), and the witnesses run by several
-Worker processes, any of which may run any witness."""
+per test behind the recorder, every response checked against ``api/openapi.yaml``, the recorded
+history checked on the oracle (the SDK's fixtures, ``sdk/python/tests/conftest.py``; verification.md
+§8b), and the witnesses run by several Worker processes, any of which may run any witness."""
 
 from __future__ import annotations
 
@@ -28,7 +28,8 @@ def policy() -> dict:
     if chosen == "fair":
         return {}
     name, _, seed = chosen.partition(":")
-    assert name == "random" and seed.isdigit(), f"ENTELIA_SCHEDULER: fair or random:<seed>, not {chosen!r}"
+    assert name == "random" and seed.isdigit() and int(seed) < 2**63, \
+        f"ENTELIA_SCHEDULER: fair or random:<seed below 2^63>, not {chosen!r}"
     return {"scheduler.policy": "random", "scheduler.seed": int(seed)}
 
 

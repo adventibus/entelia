@@ -270,6 +270,18 @@ format = "json"
     }
 
     #[test]
+    fn the_test_policy_random_is_configured_with_its_seed() {
+        let config = Config::parse("[scheduler]\npolicy = \"random\"\nseed = 42").unwrap();
+        assert_eq!((config.scheduler.policy.as_str(), config.scheduler.seed), ("random", 42));
+        assert_eq!(
+            crate::serve::scheduler(&config),
+            crate::serve::Policy::Random(entelia_engine::scheduler::Random { seed: 42 })
+        );
+        let fair = Config::parse("[scheduler]\nseed = 42").unwrap();
+        assert!(matches!(crate::serve::scheduler(&fair), crate::serve::Policy::Fair(_)));
+    }
+
+    #[test]
     fn unknown_keys_and_unsupported_values_are_errors() {
         for text in [
             "[store]\nbackend = \"postgres\"",

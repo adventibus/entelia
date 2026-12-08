@@ -158,7 +158,7 @@ Scheduler may trade fairness for something else, and safety is unaffected.
 | Test | What it shows |
 |---|---|
 | **Policy independence** | the differential and property suites ([`verification.md`](verification.md) §4–5) run with `fair` and with two test schedulers — `random` (uniform among listed candidates, may return none) and `adversarial` (always the last listed, ignores hints, sets huge `not_before`) — and every transition's legality, every result and every safety property is identical in kind: only which executor is acquired differs |
-| **Through the server** | the system tests ([`verification.md`](verification.md) §9) run once more with `policy = "random"` (CI; locally `ENTELIA_SCHEDULER=random:<seed>`): the same Core checks and the same history check pass under a different admissible policy, the witnesses unchanged |
+| **Through the server** | the system tests ([`verification.md`](verification.md) §9) run once more with `policy = "random"` (CI; locally `ENTELIA_SCHEDULER=random:<seed>`): the same Core checks and the same history check pass under a different admissible policy, the witnesses unchanged. They check results, not pacing: `random` ignores release hints and the idle interval, so the tests of those (`fair` retry, `fair` idle) stay with `fair` |
 | **No logical effect** | for the same sequence of named acquires, commits, releases with and without hints, and restores, the logical snapshots are equal whatever the policy |
 | `fair` order | FIFO by entry into `Executable_DEM`; returns go to the back |
 | `fair` starvation, small | with continuous acquires, an executor that stays offerable is acquired within the bound of §5 |
