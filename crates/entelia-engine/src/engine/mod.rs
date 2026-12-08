@@ -212,6 +212,7 @@ impl<S: Store, C: Clock, N: Notifier, P: Scheduler> Engine<S, C, N, P> {
                 return Err(EngineError::StaleRight);
             }
             if expired(&right, now) {
+                end_expired(&self.scheduler, tx, &r.executor, now)?;
                 return Ok(Committed::Expired);
             }
             let mut meta = meta(tx)?;
@@ -360,7 +361,7 @@ impl<S: Store, C: Clock, N: Notifier, P: Scheduler> Engine<S, C, N, P> {
                 Ok(result)
             }
             Committed::Expired => {
-                self.expire(&r.executor, r.x)?;
+                self.notifier.notify(Notice::Offerable);
                 Err(EngineError::StaleRight)
             }
         }
@@ -384,9 +385,17 @@ impl<S: Store, C: Clock, N: Notifier, P: Scheduler> Engine<S, C, N, P> {
 
     /// D6 revoke (§3.5): ends the executor's right, if any. Returns whether one ended.
     pub fn revoke(&self, executor: &Cre) -> Result<bool, EngineError> {
+        self.revoke_if(executor, None)
+    }
+
+    /// Revoke guarded by the right's identity: with `Some(x)`, ends the executor's right only if it
+    /// is `x`, so a repeated request never ends a newer right (api.md §2.1). Returns whether one
+    /// ended.
+    pub fn revoke_if(&self, executor: &Cre, x: Option<u64>) -> Result<bool, EngineError> {
         let ended = self.write(|tx| {
-            if tx.right(executor)?.is_none() {
-                return Ok(false);
+            match tx.right(executor)? {
+                Some(right) if x.is_none_or(|x| right.x == x) => {}
+                _ => return Ok(false),
             }
             let now = self.clock.now_ms();
             let mut meta = meta(tx)?;
@@ -410,10 +419,7 @@ impl<S: Store, C: Clock, N: Notifier, P: Scheduler> Engine<S, C, N, P> {
                 Some(right) if right.x == x && expired(&right, now) => {}
                 _ => return Ok(false),
             }
-            let mut meta = meta(tx)?;
-            tx.delete_right(executor)?;
-            offerable(&self.scheduler, tx, &mut meta, executor, OfferCause::LeaseExpired, now)?;
-            tx.put_meta(&meta)?;
+            end_expired(&self.scheduler, tx, executor, now)?;
             Ok(true)
         })?;
         if ended {
@@ -438,15 +444,16 @@ impl<S: Store, C: Clock, N: Notifier, P: Scheduler> Engine<S, C, N, P> {
 
     /// Renews the listed rights held by `worker` with unexpired leases (§3.5); physical only.
     pub fn heartbeat(&self, r: &HeartbeatRequest) -> Result<HeartbeatResult, EngineError> {
-        let (result, to_expire) = self.write(|tx| {
+        let (result, expired_any) = self.write(|tx| {
             let now = self.clock.now_ms();
             let mut result = HeartbeatResult::default();
-            let mut to_expire = Vec::new();
+            let mut expired_any = false;
             for (cre, x) in &r.rights {
                 match tx.right(cre)? {
                     Some(right) if right.worker == r.worker && right.x == *x => {
                         if expired(&right, now) {
-                            to_expire.push((*cre, *x));
+                            end_expired(&self.scheduler, tx, cre, now)?;
+                            expired_any = true;
                             result.ended.push((*cre, *x));
                         } else if right.lease_expires.is_some() {
                             let lease_expires = Some(lease_end(now, r.lease_ms));
@@ -459,10 +466,10 @@ impl<S: Store, C: Clock, N: Notifier, P: Scheduler> Engine<S, C, N, P> {
                     _ => result.ended.push((*cre, *x)),
                 }
             }
-            Ok((result, to_expire))
+            Ok((result, expired_any))
         })?;
-        for (cre, x) in to_expire {
-            self.expire(&cre, x)?;
+        if expired_any {
+            self.notifier.notify(Notice::Offerable);
         }
         Ok(result)
     }
@@ -470,9 +477,23 @@ impl<S: Store, C: Clock, N: Notifier, P: Scheduler> Engine<S, C, N, P> {
     /// D6 restore (§3.6, E6): the state replayed from `M0` with the first `prefix` records, the
     /// generation incremented, every right ended, `Issued` kept.
     pub fn restore(&self, prefix: u64) -> Result<RestoreResult, EngineError> {
+        self.restore_if(prefix, None)
+    }
+
+    /// Restore guarded by the generation: with `Some(g)`, applied only if the generation is still
+    /// `g`, checked in the restore's own transaction, so a repeated request applies at most once
+    /// (api.md §2.1). Otherwise `GenerationChanged` with the current generation; nothing happened.
+    pub fn restore_if(
+        &self,
+        prefix: u64,
+        expected_generation: Option<u64>,
+    ) -> Result<RestoreResult, EngineError> {
         let result = self.write(|tx| {
             let now = self.clock.now_ms();
             let mut meta = meta(tx)?;
+            if expected_generation.is_some_and(|g| g != meta.generation) {
+                return Err(EngineError::GenerationChanged { generation: meta.generation });
+            }
             if prefix > meta.journal_length {
                 return Err(EngineError::BadPrefix);
             }
@@ -589,8 +610,8 @@ impl<S: Store, C: Clock, N: Notifier, P: Scheduler> Engine<S, C, N, P> {
     }
 
     /// The pending inputs of an executor, oldest first, for the holder of its right.
-    /// The lease rule of §3.5 applies: on an expired lease nothing is read, the right is expired,
-    /// and the result is `stale_right`.
+    /// The lease rule of §3.5 applies: on an expired lease nothing is read; a write transaction
+    /// checks again and, if it is still expired, ends the right and answers `stale_right`.
     pub fn pending_inputs(&self, executor: &Cre, worker: &str, x: u64) -> Result<Vec<Input>, EngineError> {
         let inputs = self.read(|tx| {
             let right = held(tx, executor, worker, x)?;
@@ -607,8 +628,36 @@ impl<S: Store, C: Clock, N: Notifier, P: Scheduler> Engine<S, C, N, P> {
         })?;
         match inputs {
             Some(inputs) => Ok(inputs),
+            // Expired when read: refused and ended in one write transaction, which checks again.
+            None => self.pending_inputs_expired(executor, worker, x),
+        }
+    }
+
+    fn pending_inputs_expired(
+        &self,
+        executor: &Cre,
+        worker: &str,
+        x: u64,
+    ) -> Result<Vec<Input>, EngineError> {
+        let inputs = self.write(|tx| {
+            let now = self.clock.now_ms();
+            let right = held(tx, executor, worker, x)?;
+            if expired(&right, now) {
+                end_expired(&self.scheduler, tx, executor, now)?;
+                return Ok(None);
+            }
+            let inputs = tx.pending_inputs(executor)?;
+            Ok(Some(
+                inputs
+                    .into_iter()
+                    .map(|i| Input { id: i.id, body: i.body, submitted: i.submitted })
+                    .collect(),
+            ))
+        })?;
+        match inputs {
+            Some(inputs) => Ok(inputs),
             None => {
-                self.expire(executor, x)?;
+                self.notifier.notify(Notice::Offerable);
                 Err(EngineError::StaleRight)
             }
         }
@@ -628,13 +677,14 @@ impl<S: Store, C: Clock, N: Notifier, P: Scheduler> Engine<S, C, N, P> {
     }
 
     /// Records an output of an executor for the holder of its right; keeps the first per key.
-    /// The lease rule of §3.5 applies: on an expired lease nothing is written, the right is
-    /// expired, and the result is `stale_right`.
+    /// The lease rule of §3.5 applies: on an expired lease the right is ended in the same
+    /// transaction and nothing else is written; the result is `stale_right`.
     pub fn post_output(&self, r: &OutputRequest) -> Result<bool, EngineError> {
         let stored = self.write(|tx| {
             let now = self.clock.now_ms();
             let right = held(tx, &r.executor, &r.worker, r.x)?;
             if expired(&right, now) {
+                end_expired(&self.scheduler, tx, &r.executor, now)?;
                 return Ok(None);
             }
             let output = NewOutput { cre: r.executor, key: r.key.clone(), body: r.body.clone(), posted: now };
@@ -643,7 +693,7 @@ impl<S: Store, C: Clock, N: Notifier, P: Scheduler> Engine<S, C, N, P> {
         match stored {
             Some(stored) => Ok(stored),
             None => {
-                self.expire(&r.executor, r.x)?;
+                self.notifier.notify(Notice::Offerable);
                 Err(EngineError::StaleRight)
             }
         }
@@ -908,6 +958,22 @@ fn held<T: ReadTx + ?Sized>(tx: &T, executor: &Cre, worker: &str, x: u64) -> Res
 /// `now + lease_ms`, below `2^63` like every stored integer.
 fn lease_end(now: u64, lease_ms: u64) -> u64 {
     now.saturating_add(lease_ms).min(COUNTER_BOUND)
+}
+
+/// `expire(cre, x)`'s effect (§3.5), inside the caller's transaction: the right, whose lease has
+/// passed, ends and the executor is offered. Refusing a request and ending its right are therefore
+/// one transaction: never the refusal with the right still held.
+fn end_expired<P: Scheduler + ?Sized, W: WriteTx + ?Sized>(
+    scheduler: &P,
+    tx: &mut W,
+    executor: &Cre,
+    now: u64,
+) -> Result<(), EngineError> {
+    let mut meta = meta(tx)?;
+    tx.delete_right(executor)?;
+    offerable(scheduler, tx, &mut meta, executor, OfferCause::LeaseExpired, now)?;
+    tx.put_meta(&meta)?;
+    Ok(())
 }
 
 fn expired(right: &RightRow, now: u64) -> bool {

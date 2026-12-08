@@ -474,3 +474,34 @@ async fn a_count_beyond_the_representation_is_limit_exceeded() {
     let (status, c) = s.commit(&a, "w", 1, json!([{"op": "comp", "data": []}])).await;
     assert_eq!(status, StatusCode::OK, "{c}");
 }
+
+/// The admin guards (api.md §2.1, audit B2, B3): a restore applied only at the generation named,
+/// so a repeated one answers `409 generation_changed` and does nothing; a revoke naming a right
+/// ends no other.
+#[tokio::test(flavor = "multi_thread")]
+async fn guarded_restores_and_revokes_apply_at_most_once() {
+    let s = Server::start(&ring(2, 0), |_| {});
+    let admin = |path: &'static str, body: Value| {
+        let s = &s;
+        async move { s.call(Method::POST, path, path, Some(ADMIN_TOKEN), Some(&body)).await }
+    };
+    let r = "/v1/admin/restore";
+    let (status, body) = admin(r, json!({"prefix": 0, "expected_generation": 0})).await;
+    assert_eq!((status, body), (StatusCode::OK, json!({"generation": 1, "journal_length": 0})));
+    let (status, e) = admin(r, json!({"prefix": 0, "expected_generation": 0})).await;
+    assert_eq!(
+        (status, e["error"].as_str(), e["generation"].as_u64()),
+        (StatusCode::CONFLICT, Some("generation_changed"), Some(1))
+    );
+    assert_eq!(s.snapshot().await["generation"].as_u64(), Some(1), "the repeat did nothing");
+
+    let (_, old) = s.acquire("w", Some("gen:0"), Some(60_000)).await;
+    let revoke = "/v1/admin/revoke";
+    let (status, _) = admin(revoke, json!({"executor": "gen:0", "right": old["right"]})).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let (_, new) = s.acquire("w", Some("gen:0"), Some(60_000)).await;
+    let (status, _) = admin(revoke, json!({"executor": "gen:0", "right": old["right"]})).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let held = s.admin_get("rights").await;
+    assert_eq!(held["rights"][0]["right"], new["right"], "the newer right is held: {held}");
+}

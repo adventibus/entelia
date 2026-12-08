@@ -167,3 +167,21 @@ def test_failures_map_to_certainly_not_applied_or_unknown(answer, expected):
     with pytest.raises(expected) as e:
         engine.outcome(1, 0)
     assert type(e.value) is expected
+
+
+def test_guarded_admin_requests_apply_at_most_once(start_server):
+    """api.md §2.1: a restore repeated with its ``expected_generation`` does nothing the second
+    time; a revoke naming a right ends no newer one."""
+    server = start_server(ring(2))
+    admin, engine = server.admin(), server.engine()
+    g = admin.journal(limit=1)["generation"]
+    assert admin.restore(0, expected_generation=g) == (g + 1, 0)
+    with pytest.raises(errors.GenerationChanged) as e:
+        admin.restore(0, expected_generation=g)
+    assert e.value.generation == g + 1
+    assert admin.journal(limit=1)["generation"] == g + 1
+    old = engine.acquire("w", executor="gen:0", lease_ms=60_000)
+    admin.revoke("gen:0", right=old.x)
+    new = engine.acquire("w", executor="gen:0", lease_ms=60_000)
+    admin.revoke("gen:0", right=old.x)
+    assert [r["right"] for r in admin.rights()] == [new.x]
