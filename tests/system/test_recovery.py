@@ -131,7 +131,11 @@ def test_12_failures_at_registration_provisioning_handover_delivery(system, how)
     assert "prov" not in dict(s.states()[ROOT][1]["D"]) and not s.of_type(w.PROVIDER), "no partial registration"
     resume(s, ROOT, how, body)
     assert s.await_answers(["create", "prov", "provider"])[0][0] == "ok"
-    s.submit(["send", ["create", "svc", "leaf"]], ["send", ["lookup", "svc"]])
+    # One request after the other: messages pending on a channel are a multiset, and a commit that
+    # reads both may take the lookup first (the canonical order), before svc exists.
+    s.submit(["send", ["create", "svc", "leaf"]])
+    s.await_answers(["create", "svc", "leaf"])
+    s.submit(["send", ["lookup", "svc"]])
     (a,) = s.await_answers(["lookup", "svc"])
     until(s.quiet, 30, "quiet")
     (P,) = s.of_type(w.PROVIDER)

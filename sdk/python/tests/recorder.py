@@ -87,6 +87,9 @@ def handler(upstream: str, log: Log):
         def handle_one(self, method: str) -> None:
             length = int(self.headers.get("Content-Length") or 0)
             body = self.rfile.read(length) if length else b""
+            if len(body) < length:  # the client went away before its request was whole
+                self.close_connection = True  # nothing of it is forwarded, as no server would act on it
+                return
             url = urlsplit(self.path)
             self.close_connection = True
             id = next(log.ids)
