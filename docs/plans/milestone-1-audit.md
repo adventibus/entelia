@@ -747,3 +747,99 @@ No assertion was found removed or weakened in a later commit. The narrowing is i
    - #23 is redone on the new recorder, with its spec wording settled by Q11.
 
 Each step goes through a pull request with its regression tests and an independent review. A defect counts as resolved only after the related paths listed above are checked.
+
+## Maintainer decisions (2026-12-08)
+
+The audit is accepted as the basis for corrective work. Milestone 1 remains incomplete.
+
+- **Q1, formal baseline: approved.**
+  - Move every normative reference to `c6e3dbb`: theorem names, module paths, terminology, vectors and traceability.
+  - Keep the record of semantic equivalence with `9d3b2d1`.
+  - Do not change the formal semantics.
+- **Q2, representation limits: approved.**
+  - Separate, throughout the Engine, API, SDK and Worker: logical illegality, representation limits, resource exhaustion, invalid rights, implementation defects and uncertain outcomes.
+  - Review every related error path.
+  - Correct the claims about D-T without weakening the theorem.
+- **Q3, Standard Program Model: approved, with clarification.**
+  - Decoding failure is out of band; `None` is a valid state and input.
+  - State values and state-producing functions are told apart explicitly.
+  - One coherent encode and decode boundary for every persisted state.
+  - A developer-defined state or transition must not be silently replaced by a semantically different canonical representative. C9's `decode(encode(x)) = x` holds with respect to the program's state space.
+  - Developer obligations are kept apart from what runtime checks can establish. Byte idempotence and Python equality alone do not establish a semantic round trip for arbitrary custom states.
+  - Check the actual decoded persisted state, the invariants, control, projection, graphs and the behaviour of later handlers.
+  - Review callback mutation and aliasing comprehensively.
+  - Add property-based and recovery-equivalence tests under their hypotheses.
+- **Q4, verification architecture: approved, with conditions.**
+  - The out-of-process recording proxy comes first. No production Store state or durable transition log only for testing, at this stage.
+  - The recorder survives Worker failure, records requests before forwarding them, and accounts for successful, refused and uncertain operations.
+  - Arbitrary-point Worker and server kills come back beside the boundary tests.
+  - No synthesized revokes. A `stale_right` answer is not proof that a legitimate revoke occurred.
+  - For concurrent histories, check whether an admissible formal linearization exists, respecting real-time precedence and independently established observations.
+  - Keep observed facts, inferred possibilities and oracle-computed expectations apart.
+  - Where observations are insufficient, the verdict is **inconclusive**, not pass.
+  - If the proxy cannot give enough evidence for full DEM transition conformance, report the remaining observation problem before adding instrumentation.
+  - Never claim complete coverage from a partial replay.
+- **Q5, uncertain acquire: the general solution is approved.**
+  - Request identity, and an explicit acquire cancellation and outcome contract.
+  - A cancellation either ends the exact right issued by that request, or keeps a delayed request from issuing one.
+  - Review duplicate requests, concurrent cancellation, delayed application, restart, restore and metadata retention.
+  - Periodic reconciliation may support this; it is not the solution.
+  - Leased rights are the normal operational contract; review the scope of explicitly permitted unleased rights.
+- **Q6, restore and revoke: conditional control is approved.**
+  - Generation and right guards keep stale administrative requests from affecting newer state or activations.
+  - Conditional execution is kept apart from request identity and outcome resolution: a changed generation alone cannot identify which restore succeeded.
+  - Define coherent uncertain-outcome and retry contracts for administrative mutations.
+- **Q7, backup recovery: further design required.**
+  - Logical prefix restore and physical disaster recovery are different operations.
+  - A historical backup must not resurrect ended rights or let issued identities be reused.
+  - Do not assume a backup contains the maximum values issued after it.
+  - Fencing needs an authority or identity boundary that is not rolled back with the backup.
+  - Reproduce first; propose the simplest reliable recovery contract; no speculative distributed infrastructure.
+  - Exclude unsupported guarantees explicitly. Raw database replacement is never advertised as a formal restore.
+- **Q8, scheduling verification: approved.**
+  - The seeded random scheduler is available to system tests through the real server composition.
+  - Core composition is verified under different admissible policies.
+  - Executability does not change; no program-specific scheduling.
+- **Q9, wire representation: investigate first.**
+  - Reproduce the request-size problem. If it is confirmed, review the minimal unambiguous wire form of local operations, keeping their exact formal meaning.
+  - Review every other state and payload transfer path for the same class.
+  - Present the general API correction before implementing it.
+- **Q10, right lifecycle: approved.**
+  - Heartbeat, leases, progress supervision, cancellation, revoke and restore are one Engine–Worker control contract. The Engine is authoritative over rights.
+  - A Worker abandons an invalid activation and discards its uncommitted computation. A successful heartbeat does not establish progress.
+  - Configurable physical supervision policies, with per-right validity tracking.
+  - Fix partition behaviour, lost-right state, stop paths and lease-expiry atomicity.
+  - No new formal legality conditions. Safety never depends on cancellation or process termination.
+  - A restore invalidates every right, even when the context is unchanged. Surviving Workers are reused through fresh activations.
+- **Q11, Core realization: strengthen the verification.**
+  - Do not reduce the approved goals to match the tests. Keep comprehensive tests of:
+    - Registry and Provider;
+    - environments and composition;
+    - Worker independence;
+    - arbitrary-point failures;
+    - system-wide restore.
+  - Keep logical response preservation apart from external output delivery.
+  - Correct overstated claims while closing the gaps.
+  - No production SEL programs, no external exactly-once.
+- **Q12, language-independent vectors: approved.**
+  - Vectors for execution and C9 translation, describing the approved contracts, not Python behaviour.
+  - No further production SDKs in this milestone.
+
+**Correction sequence:**
+1. Decisions and formal baseline.
+2. Verification instruments and their own validation.
+3. Failure, race and concurrent conformance tests.
+4. Engine and API error and representation contracts.
+5. The C9 SDK state boundary and translation.
+6. The Worker and right lifecycle.
+7. Uncertain administrative operations and backup recovery.
+8. Core realization verification.
+9. A new independent semantic audit and the final milestone review.
+
+**Other decisions:**
+- PR #25 is closed as a replacement for arbitrary-point failure tests; only its independently valid harness corrections are kept.
+- PR #23 is reworked on the corrected verification.
+- The audit's reproduction tests are committed with the corrective increments.
+- Routine approved corrections proceed autonomously through reviewed PRs. Approval is needed before an unresolved material architectural decision or an incompatible API change beyond those approved here.
+- Each correction names the original contract, the root cause, every affected path and the general regression strategy.
+- Milestone 1 is not complete because CI passes. Stop at the final gate with evidence for every acceptance criterion, every audit finding and every remaining limitation.

@@ -11,12 +11,11 @@ approval is required only for the stop conditions of the goal (formal or specifi
 architecture or scope change, breaking API change, unresolvable correctness issue, no progress,
 destructive repository operation, release).
 
-**Paused (2026-12-08) for a semantic integrity and root-cause audit**
-([`milestone-1-audit.md`](milestone-1-audit.md)):
-- No increment is merged until the maintainer decides on the audit's questions Q1–Q12.
-- PRs #23 and #25 are held as drafts.
-- `v0.1.0` of `entelia-formal` is now the replacement release `c6e3dbb`: renames only, every
-  constant equal to `9d3b2d1`. Moving this document's citations to it is Q1.
+**Corrective phase (since 2026-12-08).** The maintainer accepted the semantic integrity and
+root-cause audit ([`milestone-1-audit.md`](milestone-1-audit.md)) and decided Q1–Q12, recorded
+there with the correction sequence. Corrections go through reviewed PRs, each naming the original
+contract, the root cause, the affected paths and the regression strategy. PR #25 is closed apart
+from its harness fix; PR #23 is reworked on the corrected verification.
 
 ## Phase 4 — Reference runtime
 
