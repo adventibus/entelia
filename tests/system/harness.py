@@ -154,7 +154,10 @@ class System:
     count: int = 0
     logs: list = field(default_factory=list)
     submitted: list = field(default_factory=list)  # the external inputs to u
-    expected_warnings: list = field(default_factory=list)  # what a Worker may log (a server outage)
+    # What a Worker may log that is not a program failure. A heartbeat whose answer takes longer
+    # than its period (a third of the lease) is retried. Its consequence, a right that may expire,
+    # is part of the recorded history and checked there. A server outage adds "no connection:".
+    expected_warnings: list = field(default_factory=lambda: ["heartbeat: no answer"])
     disturbed: bool = False
 
     def __post_init__(self) -> None:
