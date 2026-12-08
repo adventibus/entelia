@@ -402,6 +402,7 @@ class Worker:
                  token: str | None = None, worker_id: str | None = None,
                  max_activations: int = 8, lease_ms: int = 30_000, wait_ms: int = 30_000,
                  heartbeat_ms: int | None = None,   # default lease_ms / 3
+                 activation_limit_ms: int | None = 600_000,  # without a commit; None: no limit
                  ...)                               # retry hints, backoff, checks: worker.md defaults
     def run(self) -> None                 # until stop(); handles SIGINT/SIGTERM gracefully
     def stop(self) -> None                # finish running activations, then return
@@ -413,6 +414,13 @@ class Worker:
   runtime releases when a commit would be neither a step nor a rest, with the `retry_after_ms`
   hint `idle_retry_ms` (default 1 000) when the activation committed nothing at all
   ([`worker.md`](worker.md) §4.6).
+- **Right lifecycle** ([`worker.md`](worker.md) §3, §4.6):
+  - `lease_ms` must be a positive number, and `heartbeat_ms` shorter: the Worker never
+    acquires unleased.
+  - An activation is lost, and its `ended` becomes true, when a heartbeat reports its right ended,
+    or when a renewal has failed and none has succeeded for a whole lease.
+  - Past `activation_limit_ms` without a commit, the right is also released.
+  - Nothing more is sent under a lost activation. A Level 2 activation stops between commits.
 - **Failure handling** is [`worker.md`](worker.md) §4: heartbeats every `lease_ms / 3`; lost
   responses settled by `outcome`; resubmission of the same `(x, n)` only on `possible: true`;
   backoff on unavailability; `outcome_unknown` settled before any retry; release with a

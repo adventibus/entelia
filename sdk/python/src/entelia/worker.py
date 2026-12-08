@@ -3,10 +3,13 @@
 A ``Worker`` runs up to ``max_activations`` activations at once, one thread each. Each slot asks
 for work with a long-poll acquire, decodes the executor's type from its data, runs the program for
 that type on an ``Activation`` and releases. A heartbeat thread renews the leases of every running
-activation every ``lease_ms / 3``. Failures are handled as worker.md §4 says: a lost or uncertain
+activation every ``lease_ms / 3``; an activation whose leases could not be renewed for ``lease_ms``,
+or that commits nothing for ``activation_limit_ms``, is abandoned and its right given up (worker.md
+§3, §4.6). Failures are handled as worker.md §4 says: a lost or uncertain
 commit response is settled by the outcome query before anything is resent; unavailability is
 retried with backoff; a program that fails is released with a ``retry_after_ms`` hint; an
-uncertain acquire is settled by releasing every right the Worker does not know of.
+uncertain acquire is settled by releasing every right the Worker does not know of; a right it
+never learns of is never renewed, so it ends by its lease (the Worker always acquires with one).
 
 Nothing a Worker keeps between activations is program state: every activation starts from the
 view the Engine gives it (P-7).
@@ -20,6 +23,7 @@ import random
 import signal
 import socket
 import threading
+import time
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, replace
 from typing import Any, Protocol
@@ -72,11 +76,25 @@ class Backoff:
 class Activation:
     """One right, as a program sees it (sdk.md §6)."""
 
-    def __init__(self, worker: Worker, right: Right) -> None:
+    def __init__(self, worker: Worker, right: Right, since: float) -> None:
         self._worker = worker
         self.right = right
-        self.ended = False
-        self.lost = threading.Event()  # set by the heartbeat when the Engine reports the right ended
+        self._ended = False
+        # Set when the right is lost: reported ended by a heartbeat, not renewed for a whole lease,
+        # or given up after the activation's time limit. Nothing is sent under it afterwards.
+        self.lost = threading.Event()
+        self.renewed = since  # monotonic send time of the last acquire or renewal that succeeded
+        self.unrenewed = False  # a renewal including this activation has failed since ``renewed``
+        self.progress = since  # monotonic time of the activation's start or its last commit
+
+    @property
+    def ended(self) -> bool:
+        """The activation is over: its term was committed, or its right was lost (sdk.md §6)."""
+        return self._ended or self.lost.is_set()
+
+    @ended.setter
+    def ended(self, value: bool) -> None:
+        self._ended = value
 
     @property
     def view(self) -> View:
@@ -104,7 +122,7 @@ class Activation:
         if isinstance(steps, Execution):
             steps = steps.steps
         steps = list(steps)
-        if self.ended or self.lost.is_set():
+        if self.ended:
             raise ActivationOver("the right has ended")
         if steps and self._worker.checks:
             try:
@@ -129,10 +147,13 @@ class Activation:
 
     def _held(self, f: Callable[[], Any]) -> Any:
         """``f`` under the right, which must still be held: nothing is sent under an ended right."""
-        if self.ended or self.lost.is_set():
-            raise ActivationOver("the right has ended")
+        def under_the_right() -> Any:  # checked before each attempt: nothing sent once lost
+            if self.ended:
+                raise ActivationOver("the right has ended")
+            return f()
+
         try:
-            return self._worker._retry(f, idempotent=True)
+            return self._worker._retry(under_the_right, idempotent=True)
         except errors.StaleRight:
             self.ended = True
             raise ActivationOver("stale right") from None
@@ -158,6 +179,7 @@ class Worker:
         backoff: Backoff | None = None,
         checks: bool = True,
         heartbeat_ms: int | None = None,
+        activation_limit_ms: int | None = 600_000,
         client: EngineClient | None = None,
     ) -> None:
         self.programs: dict[str, Any] = {}
@@ -171,7 +193,12 @@ class Worker:
         self.worker_id = worker_id or f"{socket.gethostname()}/{os.getpid()}/{random.getrandbits(32):08x}"
         self.client = client or EngineClient(engine, token, timeout=max(60.0, wait_ms / 1000 + 10))
         self.max_activations = max_activations
+        if type(lease_ms) is not int or lease_ms <= 0:
+            raise ValueError("lease_ms: the Worker always acquires with a finite lease (worker.md §3)")
+        if activation_limit_ms is not None and activation_limit_ms <= 0:
+            raise ValueError("activation_limit_ms: a positive time, or None for no limit")
         self.lease_ms = lease_ms
+        self.activation_limit_ms = activation_limit_ms
         self.wait_ms = wait_ms
         self.unknown_type_retry_ms = unknown_type_retry_ms
         self.error_retry_ms = error_retry_ms
@@ -180,6 +207,8 @@ class Worker:
         self.backoff = backoff or Backoff()
         self.checks = checks
         self.heartbeat_ms = heartbeat_ms or max(1, lease_ms // 3)
+        if self.heartbeat_ms <= 0 or self.heartbeat_ms >= lease_ms:
+            raise ValueError("heartbeat_ms must be shorter than lease_ms (worker.md §3: every lease_ms / 3)")
         self._stopping = threading.Event()
         self._done = threading.Event()  # every slot has returned
         self._lock = threading.Condition()
@@ -244,6 +273,7 @@ class Worker:
             self._acquiring += 1
         right = None
         self._slot_state.answered = False
+        self._slot_state.sent = time.monotonic()
         try:
             right = self.client.acquire(self.worker_id, lease_ms=self.lease_ms, wait_ms=self.wait_ms)
             self._slot_state.answered = True
@@ -315,7 +345,7 @@ class Worker:
                 self._release(unknown)
 
     def _activate(self, right: Right) -> None:
-        act = Activation(self, right)
+        act = Activation(self, right, getattr(self._slot_state, "sent", time.monotonic()))
         with self._lock:
             self._active[right.x] = act
             self.running += 1
@@ -334,12 +364,15 @@ class Worker:
                             hint = self.idle_retry_ms  # nothing to do: a waiting executor
                     else:
                         program.run(act)
-                    self._failures.pop(right.executor, None)
+                    if not act.lost.is_set():  # a given-up activation keeps its failure count
+                        with self._lock:
+                            self._failures.pop(right.executor, None)
                 except ActivationOver as e:  # whoever raised it marked the right ended if it is
                     log.info("activation of %s over: %s", right.executor, e)
                 except Exception as e:  # noqa: BLE001 — every failure releases with a growing hint
-                    failures = self._failures.get(right.executor, 0) + 1
-                    self._failures[right.executor] = failures
+                    with self._lock:
+                        failures = self._failures.get(right.executor, 0) + 1
+                        self._failures[right.executor] = failures
                     hint = min(self.error_retry_ms * 2 ** (failures - 1), self.max_error_retry_ms)
                     if isinstance(e, RepresentationLimit | errors.RightsExhausted):
                         # The program is right; the implementation cannot hold the result (or has
@@ -353,7 +386,7 @@ class Worker:
             with self._lock:
                 self._active.pop(right.x, None)
                 self.running -= 1
-            if not act.ended and not act.lost.is_set():
+            if not act.ended:
                 self._release(act.right, hint)
             self._forget(right.x)
 
@@ -407,6 +440,7 @@ class Worker:
                     continue
                 self._settled(act, steps, outcome)
                 return
+            act.progress = time.monotonic()
             if result.ended:
                 act.ended = True
             else:
@@ -420,6 +454,8 @@ class Worker:
         right = act.right
         if outcome == "resend":  # a 409 after a lost answer, yet not applied: give the right back
             raise ActivationOver("commit refused after a lost answer, not applied")
+        if outcome == "unknown":  # stopping before the outcome was known: release (safe to repeat)
+            raise ActivationOver("stopping with the commit's outcome unknown")
         if outcome != "applied":
             act.ended = True
             raise ActivationOver(f"commit outcome: {outcome}")
@@ -427,6 +463,7 @@ class Worker:
                         for i, s in enumerate(steps, start=1) if isinstance(s, (Spawn, Dup)))
         if canonical:
             after = check(right.view, right.n, steps) if steps else right.view
+            act.progress = time.monotonic()
             if after is None:
                 act.ended = True  # the commit ended the executor
             else:
@@ -438,13 +475,14 @@ class Worker:
 
     def _settle_commit(self, right: Right) -> str:
         """Asks the outcome of ``(x, n)`` until it is known: ``applied``, ``rolled_back``, ``over``
-        (never applied, never will be) or ``resend`` (not applied, the right still held)."""
+        (never applied, never will be) or ``resend`` (not applied, the right still held); or
+        ``unknown`` when the Worker stops first."""
         for delay in self.backoff.delays():
             try:
                 o = self.client.outcome(right.x, right.n)
             except (errors.Unavailable, errors.OutcomeUnknown):
                 if self._sleep(delay):
-                    return "over"
+                    return "unknown"
                 continue
             if o.status == "not_applied":
                 return "resend" if o.possible else "over"
@@ -466,20 +504,28 @@ class Worker:
 
     def _heartbeats(self) -> None:
         """Renews every running activation's lease each ``heartbeat_ms``; a failed renewal is
-        tried again sooner, and no renewal waits longer than one period."""
+        tried again sooner, and no renewal waits longer than one period. An activation is lost
+        (worker.md §3, §4.6) when the Engine reports its right ended; when its lease may have run
+        out, no renewal having succeeded for ``lease_ms`` (a partition); or when it has committed
+        nothing for ``activation_limit_ms`` (a hung program: its right is released, and the
+        program, which cannot be stopped, can send nothing more)."""
         period = self.heartbeat_ms / 1000
         wait = period
         while not self._done.wait(wait):
             wait = period
+            self._supervise()
             with self._lock:
-                acts = list(self._active.values())
+                acts = [a for a in self._active.values() if not a.lost.is_set()]
             if not acts:
                 continue
+            sent = time.monotonic()
             try:
                 ended = self.client.heartbeat(self.worker_id, [a.right for a in acts], self.lease_ms,
                                               timeout=period)
             except errors.EnteliaError as e:
                 log.warning("heartbeat: %s", e)
+                for a in acts:
+                    a.unrenewed = True
                 wait = min(period, 1.0) / 2
                 continue
             gone = {r.x for r in ended}
@@ -487,6 +533,38 @@ class Worker:
                 if a.right.x in gone:
                     log.info("right %s of %s ended", a.right.x, a.right.executor)
                     a.lost.set()
+                else:
+                    a.renewed = max(a.renewed, sent)
+                    a.unrenewed = False
+
+    def _supervise(self) -> None:
+        """Gives up the activations whose right may have expired or whose program makes no progress.
+        A right counts as possibly expired only once a renewal including it has failed: a right
+        from a long-poll acquire is judged after its first renewal is tried, never before."""
+        now = time.monotonic()
+        with self._lock:
+            acts = [a for a in self._active.values() if not a.lost.is_set()]
+        for a in acts:
+            if a.unrenewed and now - a.renewed >= self.lease_ms / 1000:
+                log.warning("right %s of %s not renewed for a whole lease: assumed lost", a.right.x, a.right.executor)
+                a.lost.set()
+            elif self.activation_limit_ms is not None and now - a.progress >= self.activation_limit_ms / 1000:
+                with self._lock:
+                    failures = self._failures.get(a.right.executor, 0) + 1
+                    self._failures[a.right.executor] = failures
+                hint = min(self.error_retry_ms * 2 ** (failures - 1), self.max_error_retry_ms)
+                log.warning("activation of %s committed nothing for %d ms: right released", a.right.executor,
+                            self.activation_limit_ms)
+                a.lost.set()
+                # Once, from its own thread: the renewals of the others must not wait for it; if it
+                # fails, the right, no longer renewed, ends by its lease.
+                threading.Thread(target=self._give_up, args=(a.right, hint), daemon=True).start()
+
+    def _give_up(self, right: Right, hint: int) -> None:
+        try:
+            self.client.release(right, retry_after_ms=hint, timeout=self.heartbeat_ms / 1000)
+        except errors.EnteliaError as e:
+            log.info("release of %s: %s; it ends by its lease", right.executor, e)
 
     def _sleep(self, seconds: float) -> bool:
         """Sleeps unless stopping; ``True`` if the Worker is stopping."""

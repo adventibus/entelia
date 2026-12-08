@@ -601,3 +601,173 @@ def test_a_garbled_acquire_answer_does_not_stall_settling(start_server):
     joined(t)
     assert admin.rights() == []
     assert garbler.count >= 2 and lossy.lost["after /v1/engine/acquire"] == 1
+
+
+# ---- the right lifecycle (worker.md §3, §4.6; audit B1, B6, B′3–B′6) ----------------------------
+
+
+def test_a_hung_program_is_given_up_and_the_executor_continues(start_server):
+    """B′3: a program that commits nothing for ``activation_limit_ms`` loses its right, though
+    heartbeats would renew it; another Worker continues; the hung program sends nothing later."""
+    server = start_server(m0([("test.sleeper", {"count": 0})]))
+    admin = server.admin()
+    sent: list[str] = []
+    hung = worker(server, [Sleeper(5.0)], lease_ms=60_000, heartbeat_ms=200, activation_limit_ms=1_000,
+                  max_activations=1, hooks=[lambda r: sent.append(r.request.url.path)])
+    t = hung.start()
+    until(lambda: admin.rights(), what="the hung activation")
+    started = time.monotonic()
+    until(lambda: not admin.rights(), timeout=5, what="the hung activation's right released")
+    assert time.monotonic() - started < 3, "released at the limit, not at the 60 s lease"
+    hung.stop()
+    other = worker(server, [Sleeper(0.0)], worker_id="other")
+    t2 = other.start()
+    until(lambda: states(admin)["gen:0"] == {"count": 1}, what="another Worker counts")
+    joined(t)  # the hung program woke; its commit was refused locally
+    other.stop()
+    joined(t2)
+    assert "/v1/engine/commit" not in sent, "nothing sent under the given-up right"
+
+
+def test_a_worker_cut_off_from_the_engine_assumes_its_rights_lost(start_server):
+    """B′5, B′4: heartbeats fail for a whole lease, so the activation is lost (``ended``): its
+    commit is not sent, though the program finishes after the lease."""
+    server = start_server(m0([("test.sleeper", {"count": 0})]), {"lease.reaper_interval_ms": 50})
+    admin = server.admin()
+    seen: list[bool] = []
+
+    class Watch(Sleeper):
+        def run(self, act):
+            try:
+                super().run(act)
+            finally:
+                seen.append(act.ended)
+
+    lossy = Lossy(every(1, "/v1/engine/heartbeat", "before"))
+    w = worker(server, [Watch(2.5)], lease_ms=1_000, max_activations=1, transport=lossy)
+    t = w.start()
+    until(lambda: seen, timeout=10, what="the activation returns")
+    w.stop()
+    joined(t)
+    assert seen[0] is True, "ended reflects the lost right"
+    assert lossy.sent["/v1/engine/commit"] == 0, "no commit sent after the lease could have run out"
+    assert admin.rights() == [] and states(admin)["gen:0"] == {"count": 0}
+
+
+def test_stopping_with_a_commit_outcome_unknown_releases_the_right(start_server):
+    """B6: the Worker stops before it learns a commit's outcome; it releases the right rather than
+    leaving it held until its lease (here a minute) runs out."""
+    server = start_server(m0([("test.counter", {"count": 0})]))
+    admin = server.admin()
+
+    def rule(request):
+        path = request.url.path
+        return "after" if path == "/v1/engine/commit" else "before" if path.startswith("/v1/engine/commits/") else None
+
+    lossy = Lossy(rule)
+    w = worker(server, [Counter(1)], lease_ms=60_000, max_activations=1, transport=lossy)
+    t = w.start()
+    until(lambda: lossy.sent["/v1/engine/commit"] and any(k.startswith("before /v1/engine/commits/") for k in lossy.lost),
+          what="the outcome query failing")
+    w.stop()
+    joined(t)
+    assert admin.rights() == [], "released at stop"
+
+
+class DelayedAcquire(httpx.BaseTransport):
+    """The first acquire answers nothing and is applied only after the Worker's listing of its
+    rights (a delayed apply, audit B1); the right it issues is recorded."""
+
+    def __init__(self) -> None:
+        self.inner = httpx.HTTPTransport()
+        self.held: httpx.Request | None = None
+        self.issued: list[int] = []
+        self.renewed: list[int] = []
+        self.done = False
+
+    def handle_request(self, request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        if path == "/v1/engine/acquire" and not self.done and self.held is None:
+            request.read()
+            self.held = request
+            raise httpx.ReadTimeout("response lost")
+        if path == "/v1/engine/heartbeat":
+            request.read()
+            self.renewed += [r["right"] for r in json.loads(request.content)["rights"]]
+        response = self.inner.handle_request(request)
+        if path == "/v1/engine/rights" and self.held is not None and not self.done:
+            response.read()
+            late = self.inner.handle_request(self.held)
+            late.read()
+            self.issued.append(json.loads(late.content)["right"])
+            self.done = True
+        return response
+
+
+def test_a_delayed_acquire_after_settling_ends_by_its_lease(start_server):
+    """B1 under finite leases (Q5 revised): a right issued after the Worker's listing is never
+    known to the Worker, so never renewed; it ends by expiry and its executor runs later."""
+    server = start_server(m0([("test.counter", {"count": 0})] * 2), {"lease.reaper_interval_ms": 50})
+    admin = server.admin()
+    delayed = DelayedAcquire()
+    w = worker(server, [Counter(3)], lease_ms=1_000, max_activations=1, transport=delayed)
+    t = w.start()
+    until(lambda: delayed.done and quiet(admin), what="both executors counted")
+    w.stop()
+    joined(t)
+    [x] = delayed.issued
+    assert x not in delayed.renewed, "the unknown right was never renewed"
+    outcome = server.engine().outcome(x, 0)
+    assert (outcome.status, outcome.possible) == ("not_applied", False), "it ended unused"
+    assert states(admin) == {"gen:0": {"count": 3}, "gen:1": {"count": 3}}
+
+
+def test_workers_keep_running_through_a_restore(start_server):
+    """B′6: a restore while Workers run ends every right; the same Workers acquire again and
+    finish; each increment is in the kept history once."""
+    server = start_server(m0([("test.counter", {"count": 0})] * 3), {"lease.reaper_interval_ms": 50})
+    admin = server.admin()
+    workers = [worker(server, [Counter(60, pause=0.005)], worker_id=f"w{i}", lease_ms=1_000) for i in range(2)]
+    threads = [w.start() for w in workers]
+    until(lambda: admin.journal(limit=1)["journal_length"] >= 60, what="work in progress")
+    _, length = admin.restore(30)
+    assert length == 30
+    until(lambda: quiet(admin), timeout=60, what="all counters done after the restore")
+    for w in workers:
+        w.stop()
+    for t in threads:
+        joined(t)
+    assert [states(admin)[f"gen:{k}"]["count"] for k in range(3)] == [60, 60, 60]
+    assert [commits_per_actor(admin)[f"gen:{k}"] for k in range(3)] == [60, 60, 60], "each increment once"
+
+
+def test_a_long_polled_right_is_not_assumed_lost(start_server):
+    """worker.md §3: the lease is counted from the acquire's sending, but a right is judged lost
+    only after a renewal including it fails: a right granted late in a long poll, on a healthy
+    Engine, keeps its activation (review of B′5)."""
+    server = start_server(m0([("test.sleeper", {"count": 0})]))
+    admin, engine = server.admin(), server.engine()
+    first = engine.acquire("a", lease_ms=10_000, wait_ms=0)
+    engine.release(first, retry_after_ms=1_300)  # offered again late in the next long poll
+    seen: list[bool] = []
+
+    class Watch(Sleeper):
+        def run(self, act):
+            try:
+                super().run(act)
+            finally:
+                seen.append(act.ended)
+
+    w = worker(server, [Watch(1.0)], lease_ms=1_500, wait_ms=1_450, max_activations=1)
+    t = w.start()
+    until(lambda: seen, timeout=10, what="the activation returns")
+    w.stop()
+    joined(t)
+    assert seen[0] is False and states(admin)["gen:0"] == {"count": 1}
+
+
+def test_lifecycle_settings_are_checked():
+    for kw in [{"lease_ms": 0}, {"lease_ms": True}, {"lease_ms": 1_000, "heartbeat_ms": 1_000},
+               {"activation_limit_ms": 0}, {"heartbeat_ms": -1}]:
+        with pytest.raises(ValueError):
+            Worker("http://127.0.0.1:1", [Counter()], **kw)

@@ -118,11 +118,11 @@ class EngineClient:
             after = Right(right.executor, right.worker, right.x, c["n"], View.from_json(c["view"]), right.observed_at)
         return CommitResult(c["record"], c["generation"], after, tuple(c["inputs_ignored"]))
 
-    def release(self, right: Right, retry_after_ms: int | None = None) -> None:
+    def release(self, right: Right, retry_after_ms: int | None = None, timeout: float | None = None) -> None:
         body: dict[str, Any] = {"executor": right.executor, "worker": right.worker, "right": right.x}
         if retry_after_ms is not None:
             body["retry_after_ms"] = retry_after_ms
-        self.http.request("POST", "/v1/engine/release", body=body)
+        self.http.request("POST", "/v1/engine/release", body=body, timeout=timeout)
 
     def heartbeat(self, worker: str, rights: Sequence[Right], lease_ms: int,
                   timeout: float | None = None) -> list[Right]:
