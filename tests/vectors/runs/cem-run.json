@@ -1,7 +1,7 @@
 {
   "source": {
     "repository": "adventibus/entelia-formal",
-    "commit": "9d3b2d1961050fed9f38212e7747b9137a05636b",
+    "commit": "c6e3dbb469df6ff81b680e645d848c56c096ff04",
     "file": "lean/Entelia/CEM/Run.lean"
   },
   "description": "A concrete typed CEM run (stage K-L4, spec/cem.md K10): the actual CEM instance (K2) with four types, user, root (the registry program of K9), prov (the provider program of K9) and dev (a developer program); data and payloads are finite multisets of messages, and a state of a type is the singleton of its message. M0 = {u, r}: u = gen:0 with {user}, Root r = gen:1 with {root []}, one channel e0 with e0+ owned by u and e0- by r. The run: u asks Root to create a provider; Root creates and registers the provider P in one commit and answers; u releases, acquires a new right, reads the answer and asks for a lookup; Root connects u to P (discovery); u asks P for two executors; P provisions a and b, each with an end for u and an access channel to Root; a asks Root to register it, Root records it and unregisters P; P hands its endpoints back over its registry connection and ends in a new activation from a closed view; a writes to u while b violates its program by overwriting its data with a message no type decodes; Root creates a provider for create(8), Root's Worker fails (revoke), and a restore to the journal prefix of length 9, after both provisioning commits. Every allocation at step i of commit n under right x is the channel (x, n, i).",
@@ -16,13 +16,13 @@
     "make 1": "Msg.make 1",
     "make 2": "Msg.make 2",
     "ok": "Msg.ok",
-    "prov alloc 1 0 3 -": "Msg.prov ⟨.alloc 1 0 3, .neg⟩",
-    "prov alloc 8 2 3 -": "Msg.prov ⟨.alloc 8 2 3, .neg⟩",
+    "prov alloc 1 0 3 -": "Msg.prov ⟨.allocated 1 0 3, .neg⟩",
+    "prov alloc 8 2 3 -": "Msg.prov ⟨.allocated 8 2 3, .neg⟩",
     "register 9": "Msg.register 9",
-    "root [(7, alloc 1 0 3 +)]": "Msg.root [(7, ⟨.alloc 1 0 3, .pos⟩)]",
-    "root [(8, alloc 8 2 3 +), (9, alloc 5 0 3 -)]": "Msg.root [(8, ⟨.alloc 8 2 3, .pos⟩), (9, ⟨.alloc 5 0 3, .neg⟩)]",
-    "root [(9, alloc 5 0 3 -), (7, alloc 1 0 3 +)]": "Msg.root [(9, ⟨.alloc 5 0 3, .neg⟩), (7, ⟨.alloc 1 0 3, .pos⟩)]",
-    "root [(9, alloc 5 0 3 -)]": "Msg.root [(9, ⟨.alloc 5 0 3, .neg⟩)]",
+    "root [(7, alloc 1 0 3 +)]": "Msg.root [(7, ⟨.allocated 1 0 3, .pos⟩)]",
+    "root [(8, alloc 8 2 3 +), (9, alloc 5 0 3 -)]": "Msg.root [(8, ⟨.allocated 8 2 3, .pos⟩), (9, ⟨.allocated 5 0 3, .neg⟩)]",
+    "root [(9, alloc 5 0 3 -), (7, alloc 1 0 3 +)]": "Msg.root [(9, ⟨.allocated 5 0 3, .neg⟩), (7, ⟨.allocated 1 0 3, .pos⟩)]",
+    "root [(9, alloc 5 0 3 -)]": "Msg.root [(9, ⟨.allocated 5 0 3, .neg⟩)]",
     "root []": "Msg.root []",
     "user": "Msg.user"
   },
@@ -254,7 +254,7 @@
       },
       "lean": "step3 / ΛR0",
       "checks": [
-        "interaction_req: ΛR0.inc e0n = mU1 (= mk [.create 7, .data 0])"
+        "interaction_request: ΛR0.incoming e0n = mU1 (= mk [.create 7, .data 0])"
       ]
     },
     {
@@ -435,9 +435,9 @@
           ]
         }
       },
-      "lean": "step4 / lwR1 / tR1 / ΛR1 / regR1 (RegStep.create)",
+      "lean": "step4 / lwR1 / tR1 / ΛR1 / regR1 (RegistryStep.create)",
       "checks": [
-        "created_P: (ids M0 k2.J).exec 2 = some creP (= .alloc 0 2 3), k2.M.2.lookup 2 = some (mk [.prov e1n]), ownerOf k2.M e1p = some 1, ownerOf k2.M e1n = some 2, k2.M.2.lookup 1 = some (encR [(7, e1p)])"
+        "created_P: (identities M0 k2.J).executor 2 = some creP (= .allocated 0 2 3), k2.M.2.lookup 2 = some (mk [.prov e1n]), ownerOf k2.M e1p = some 1, ownerOf k2.M e1n = some 2, k2.M.2.lookup 1 = some (encR [(7, e1p)])"
       ]
     },
     {
@@ -590,9 +590,9 @@
           ]
         }
       },
-      "lean": "step5 / lwR2 / tR2 / ΛR2 / regR2 (RegStep.reply)",
+      "lean": "step5 / lwR2 / tR2 / ΛR2 / regR2 (RegistryStep.reply)",
       "checks": [
-        "reply_hidden: payloadOf k3.M e0n = some (mk [.ok]) ∧ ΛU1.inc e0p = 0"
+        "reply_hidden: payloadOf k3.M e0n = some (mk [.ok]) ∧ ΛU1.incoming e0p = 0"
       ]
     },
     {
@@ -636,7 +636,7 @@
       },
       "lean": "step7 / ΛU2",
       "checks": [
-        "interaction_resp: ΛU2.inc e0p = mk [.ok]"
+        "interaction_response: ΛU2.incoming e0p = mk [.ok]"
       ]
     },
     {
@@ -1107,7 +1107,7 @@
           ]
         }
       },
-      "lean": "step12 / lwR3 (connectSteps) / tR3 / ΛR4 / regR3 (RegStep.connect)",
+      "lean": "step12 / lwR3 (connectSteps) / tR3 / ΛR4 / regR3 (RegistryStep.connect)",
       "checks": [
         "discovered_u_P: ownerOf k6.M fp = some 0 ∧ ownerOf k6.M fn = some 2"
       ]
@@ -1748,9 +1748,9 @@
           ]
         }
       },
-      "lean": "step17 / lwPa (provisionSteps) / tPa / Λa8 / provPa (ProvStep.provision)",
+      "lean": "step17 / lwPa (provisionSteps) / tPa / Λa8 / provPa (ProviderStep.provision)",
       "checks": [
-        "provisioned_a: (ids M0 k8.J).exec 3 = some creA (= .alloc 0 8 4), k8.M.2.lookup 3 = some va, owner gA⁺ = 0, gA⁻ = 3, fA⁺ = 3, fA⁻ = 1, eA⁺ = 2, eA⁻ = 3"
+        "provisioned_a: (identities M0 k8.J).executor 3 = some creA (= .allocated 0 8 4), k8.M.2.lookup 3 = some va, owner gA⁺ = 0, gA⁻ = 3, fA⁺ = 3, fA⁻ = 1, eA⁺ = 2, eA⁻ = 3"
       ]
     },
     {
@@ -2207,9 +2207,9 @@
           ]
         }
       },
-      "lean": "step20 / lwPb (provisionSteps) / tPb / Λb8 / provPb (ProvStep.provision)",
+      "lean": "step20 / lwPb (provisionSteps) / tPb / Λb8 / provPb (ProviderStep.provision)",
       "checks": [
-        "provisioned_b: (ids M0 k9.J).exec 4 = some creB (= .alloc 0 9 4), k9.M.2.lookup 4 = some vb, owner gB⁺ = 0, gB⁻ = 4, fB⁺ = 4, fB⁻ = 1"
+        "provisioned_b: (identities M0 k9.J).executor 4 = some creB (= .allocated 0 9 4), k9.M.2.lookup 4 = some vb, owner gB⁺ = 0, gB⁻ = 4, fB⁺ = 4, fB⁻ = 1"
       ]
     },
     {
@@ -2640,7 +2640,7 @@
           ]
         }
       },
-      "lean": "step25 / lwR4 / tR4 / ΛR6 / regR4 (RegStep.register)"
+      "lean": "step25 / lwR4 / tR4 / ΛR6 / regR4 (RegistryStep.register)"
     },
     {
       "op": "commit",
@@ -2741,7 +2741,7 @@
           ]
         }
       },
-      "lean": "step26 / lwR5 / tR5 / ΛR7 / regR5 (RegStep.unregister)",
+      "lean": "step26 / lwR5 / tR5 / ΛR7 / regR5 (RegistryStep.unregister)",
       "checks": [
         "registered: k12.M.2.lookup 1 = some (encR [(9, fAn)]) ∧ ownerOf k12.M fAn = some 1 ∧ ownerOf k12.M e1p = some 1 ∧ ownerOf k12.M e1n = some 2"
       ]
@@ -3039,7 +3039,7 @@
           "endpoints": []
         }
       },
-      "lean": "step29 / lwP3 / tP3 / Λh4 / provP3 (ProvStep.handback)",
+      "lean": "step29 / lwP3 / tP3 / Λh4 / provP3 (ProviderStep.handBack)",
       "checks": [
         "handed_back: owner e1n = 1, fn = 1, eA⁺ = 1, eB⁺ = 1, eA⁻ = 3, eB⁻ = 4 in k13",
         "none_P: ∀ r, ownerOf k13.M r ≠ some 2"
@@ -3071,7 +3071,7 @@
       },
       "lean": "step31 / ΛP3",
       "checks": [
-        "closedP3: Closed ΛP3"
+        "closedP3: ΛP3.Closed"
       ]
     },
     {
@@ -3099,10 +3099,10 @@
         },
         "view": null
       },
-      "lean": "step32 / lwP4 / tP4 / provP4 (ProvStep.stop)",
+      "lean": "step32 / lwP4 / tP4 / provP4 (ProviderStep.terminate)",
       "checks": [
         "P_ended: k14.M.2.lookup 2 = none ∧ s32.right creP = none ∧ k14.M.2.lookup 3 = some va ∧ k14.M.2.lookup 4 = some vb",
-        "stale_P_refused: ∀ w x n lw s', ¬ CStepL ℓ M0 s32 (.commit creP w x n lw) s' (no right of P is held)",
+        "stale_P_refused: ∀ w x n lw s', ¬ CEMStep ℓ M0 s32 (.commit creP w x n lw) s' (no right of P is held)",
         "access_kept: ownerOf k14.M fAp = some 3 ∧ ownerOf k14.M fAn = some 1"
       ]
     },
@@ -3400,8 +3400,8 @@
       },
       "lean": "step35 / lwB / tB / ΛB1 (b violates its program: b_violates)",
       "checks": [
-        "b_violates: typeOf I ΛB0.priv = some .dev ∧ ¬ ConfCommit I s34 creB lwB",
-        "typed_despite_b: k16.M.2.lookup 4 = some (mk [.ok]) ∧ typeOf I (mk [.ok]) = none"
+        "b_violates: typeOf I ΛB0.data = some .dev ∧ ¬ ConformingCommit I s34 creB lwB",
+        "type_stability_despite_b: k16.M.2.lookup 4 = some (mk [.ok]) ∧ typeOf I (mk [.ok]) = none"
       ]
     },
     {
@@ -3606,9 +3606,9 @@
           ]
         }
       },
-      "lean": "step36 / lwR6 / tR6 / ΛR8 / regR6 (RegStep.create)",
+      "lean": "step36 / lwR6 / tR6 / ΛR8 / regR6 (RegistryStep.create)",
       "checks": [
-        "created_P2: (ids M0 k17.J).exec 5 = some creP2 (= .alloc 0 17 3), k17.M.2.lookup 5 = some (mk [.prov e2n]), ownerOf k17.M e2p = some 1, k17.M.2.lookup 1 = some (encR [(8, e2p), (9, fAn)])"
+        "created_P2: (identities M0 k17.J).executor 5 = some creP2 (= .allocated 0 17 3), k17.M.2.lookup 5 = some (mk [.prov e2n]), ownerOf k17.M e2p = some 1, k17.M.2.lookup 1 = some (encR [(8, e2p), (9, fAn)])"
       ]
     },
     {

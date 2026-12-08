@@ -252,9 +252,10 @@ def test_13_observed_return_and_dismantling(system):
     registry_invariants(h, R)
     retention(h, R, [c for c in h.of(R) if c not in gives and c is not term
                      and not any(isinstance(x, Close) for x in c.steps)])
-    # A term in the same commit as the returns is refused (Lean's term_refused; the API names the
-    # failed premise term_view_not_closed), shown on the leaf X rather than on R: a deliberately
-    # non-conforming commit through the API, by the never-resting X; nothing of it is applied.
+    # A term in the same commit as the returns is refused (Lean's terminate_refused_open_view; the
+    # API names the failed premise term_view_not_closed), shown on the leaf X rather than on R: a
+    # deliberately non-conforming commit through the API, by the never-resting X; nothing of it is
+    # applied.
     s.stop_workers()
     engine = s.server.engine()
     right = engine.acquire("test", executor=X, lease_ms=10_000, wait_ms=5000)

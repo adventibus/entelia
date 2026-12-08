@@ -8,7 +8,7 @@ needs review.
 | `encoding/cbor.json` | values of the program data model with their exact deterministic CBOR bytes | `docs/architecture.md` §3.7, `docs/spec/sdk.md` §2 |
 | `encoding/invalid.json` | byte strings a conforming decoder rejects | same |
 | `engine/values.json` | Engine values (payloads, names, identities, contexts, steps, records) with their exact bytes; two constructions of one context with equal bytes | `docs/spec/engine.md` §1.2–1.3, §6.1 |
-| `runs/cem-run.json` | `entelia-formal` `9d3b2d1` `lean/Entelia/CEM/Run.lean`, transcribed as data | `docs/spec/verification.md` §3 |
+| `runs/cem-run.json` | `entelia-formal` `c6e3dbb` `lean/Entelia/CEM/Run.lean`, transcribed as data | `docs/spec/verification.md` §3 |
 
 **Encoding vectors** were generated with `cbor2` (`canonical=True`) and checked byte for byte
 against an independent reference encoder written from RFC 8949 §4.2.1; the strict decoder of

@@ -1,7 +1,7 @@
 {
  "source": {
   "repository": "adventibus/entelia-formal",
-  "commit": "9d3b2d1",
+  "commit": "c6e3dbb",
   "file": "lean/Entelia/Execution/Run.lean"
  },
  "description": "A CEM scenario re-expressing the EM run E10 under the DEM, written by us (verification.md §3), not a transcription: the Lean instance has ℕ payloads and ℓ = increment; here payloads are free multisets and ℓ is unrestricted. Every execution runs under its own right; the Lean step 6 (transfer and rede in one execution) becomes two activations, since term needs a closed view at n = 0 (D3).",
@@ -1120,7 +1120,7 @@
      ]
     }
    },
-   "lean": "k7 / empty7: the empty execution on its context (E12.3)"
+   "lean": "k7 / emptyCommit7: the empty execution on its context (E12.3)"
   },
   {
    "op": "release",

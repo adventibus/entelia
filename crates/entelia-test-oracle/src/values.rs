@@ -1,7 +1,7 @@
 //! Values of the CEM instance and their JSON forms.
 //!
 //! Formal sources: `cem.md` K2.1 (payloads), K3.1 (channel names); `foundations.md` 4.3
-//! (references `e^σ`); `execution.md` E4.1 (`Cre`, `Ref_E`). JSON forms: `api.md` §2.2.
+//! (references `e^σ`); `execution.md` E4.1 (`Cre`, `Cre_E`). JSON forms: `api.md` §2.2.
 //! Canonical orders (`engine.md` §1.2) are the derived `Ord` of each type, as noted on it.
 
 use std::collections::BTreeMap;
@@ -162,7 +162,7 @@ impl Endpoint {
     }
 }
 
-/// E4.1: `Cre ::= gen(a) | at(η, i, n)` and `Ref_E ::= gen(e) | at(η, i, n)`. The two formal
+/// E4.1: `Cre ::= gen(a) | at(η, i, n)` and `Cre_E ::= gen(e) | at(η, i, n)`. The two formal
 /// types have the same shape; they are kept apart by being values of two different maps,
 /// `Id_J` and `CId_J`. In this instance `gen(k)` stands for executor `k` of `M0` or for the
 /// channel `init(k)`. The derived order is the canonical identity order: every `gen` before

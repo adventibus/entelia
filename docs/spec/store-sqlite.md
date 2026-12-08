@@ -178,7 +178,7 @@ CREATE INDEX output_by_executor ON output (cre, seq);
 
 The foreign keys from channel and right to executor are deferred because a transition may delete
 an executor (`term`) and its right in either order; the executor's channels are gone by then
-(`TermSide`). Inputs and outputs keep the identity as text without a foreign key: they outlive
+(`TermCond`). Inputs and outputs keep the identity as text without a foreign key: they outlive
 their executor.
 
 **Access paths** (contract §2.3): `channels_of(cre)` is the union of the two owner indexes;

@@ -9,7 +9,7 @@ interoperates with the Engine; nothing here depends on the Engine's language, th
 framework or the Store.
 
 Labels: **[F]** formal, **[I]** implementation decision. Formal baseline: `entelia-formal`
-`v0.1.0` (`9d3b2d1`); the interfaces are CEM K4's.
+`v0.1.0` (`c6e3dbb`); the interfaces are CEM K4's.
 
 ## 1. Interfaces
 
@@ -260,16 +260,16 @@ bootstrap `{u, Root}` is one such `M0`, built after the integration gate
 
 | API | Formal | Lean |
 |---|---|---|
-| acquire | D6 acquire, D12 | `DStepL.acquire` |
-| commit (non-empty) | D6 commit, D5, K3.1 | `DStepL.commit`, `CStepL`, `PNames` |
-| commit `[]` | D6 empty commit, D12, E12.3 | `DStepL.commitEmpty` |
-| release | D6 release | `DStepL.release` |
-| revoke, lease expiry | D6 revoke | `DStepL.revoke` |
-| restore | D6 restore, E6 | `DStepL.restore` |
-| local steps | D3 | `LStep`, `LExec`, `LExecN` |
-| view | D2 | `LView` |
-| identities | E4.1 | `Cre` |
-| allocation and canonical names | K3.1, K3.2 | `PNames`, `Canonical` |
+| acquire | D6 acquire, D12 | `DEMStep.acquire` |
+| commit (non-empty) | D6 commit, D5, K3.1 | `DEMStep.commit`, `CEMStep`, `PrescribedNames` |
+| commit `[]` | D6 empty commit, D12, E12.3 | `DEMStep.commitEmpty` |
+| release | D6 release | `DEMStep.release` |
+| revoke, lease expiry | D6 revoke | `DEMStep.revoke` |
+| restore | D6 restore, E6 | `DEMStep.restore` |
+| local steps | D3 | `LocalStep`, `LocalExecution`, `LocalExecutionAtCount` |
+| view | D2 | `LocalView` |
+| identities | E4.1 | `ExecutorIdentity` |
+| allocation and canonical names | K3.1, K3.2 | `PrescribedNames`, `CanonicalNames` |
 | offers, executable listing | E12.3, E12.5, D12 | `Executable` |
 | outcome, heartbeat, inputs, outputs, exposure | outside the model (K4; `architecture.md` §3) | — |
 

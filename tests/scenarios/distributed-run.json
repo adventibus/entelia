@@ -1,7 +1,7 @@
 {
  "source": {
   "repository": "adventibus/entelia-formal",
-  "commit": "9d3b2d1",
+  "commit": "c6e3dbb",
   "file": "lean/Entelia/Distributed/Run.lean"
  },
  "description": "A CEM scenario re-expressing the DEM run D10, written by us (verification.md §3), not a transcription: the Lean instance has (ℕ, max, 0) payloads and ℓ = increment; here payloads are free multisets, so the kept arrival is the message 3 itself. Specialized/Run.lean reads the same DEM run under an SEM instance; its Engine-level transitions are these, and its typing is a program property (SDK tests).",

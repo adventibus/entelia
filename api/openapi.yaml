@@ -5,7 +5,7 @@ info:
   description: |
     Phase 3 draft for review (2026-12-07). Representation of the API; meaning, guarantees and errors
     are in docs/spec/api.md, which is authoritative where the two differ. Formal baseline:
-    entelia-formal v0.1.0 (9d3b2d1). Every Engine operation is a DEM transition (distributed.md D6)
+    entelia-formal v0.1.0 (c6e3dbb). Every Engine operation is a DEM transition (distributed.md D6)
     or physical metadata outside the model (docs/architecture.md §3); the Engine never interprets
     messages or types. Any request may be answered 401 `unauthorized`, 413 `too_large` (body over the
     configured limit) or 503 `store_unavailable` / `outcome_unknown`; they are listed per operation
