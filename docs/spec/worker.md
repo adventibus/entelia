@@ -57,12 +57,16 @@ activations concurrently, up to its own capacity (§5).
 | `200` with `ended: true` | applied; the executor terminated, the right ended | the activation is over |
 | `409 stale_right` | the right is not `(worker, right, n)` now: revoked, expired, released, ended by a restore — **or** this same commit was applied and its reply was lost | do not resubmit blindly; if the reply to an earlier attempt of this `(right, n)` was lost, use §4.2; otherwise the activation is over |
 | `422 illegal_step` | the execution is not legal on the right's view | a Worker or program defect: release with `retry_after_ms` (§4.6) and report |
+| `422 limit_exceeded` | legal, but a count of its result would exceed `2^64 − 1`; not applied | not a program defect: release with `retry_after_ms` (§4.6) and report it as a limit; it can only go away when the state changes (the reader of the channel takes messages) |
+| `500 realization_failed` | an Engine defect; not applied | settle as §4.2 first (the SDK does); then release with `retry_after_ms` (§4.6) and report it as an Engine defect |
+| `503 rights_exhausted` | the Engine's event counter is at its bound; not applied | release with `retry_after_ms` (§4.6) and report it as an exhausted resource |
 | `503 store_unavailable` | not applied | retry the same commit (after backoff) |
 | `503 outcome_unknown`, other `5xx`, timeout, connection lost | unknown | §4.2 — never resubmit before settling |
 
 A Worker never changes a rejected execution to make it fit actual state: there is nothing to fit.
-A legal `LExec_n` under a held right is always applied (D-T at the DEM), so the only rejections are
-a lost right or an illegal proposal.
+A legal `LExec_n` under a held right is applied (D-T at the DEM) unless a limit of the
+implementation refuses it ([`engine.md`](engine.md) §17). So the only rejections are a lost right,
+an illegal proposal, or a listed limit; none of them is a conflict with other executors' commits.
 
 ### 4.2 Lost or uncertain commit response [I, `architecture.md` §3.8]
 
@@ -118,7 +122,7 @@ moment of the failure is settled by §4.2. A long-poll acquire ends; the Worker 
 | Situation | Worker action |
 |---|---|
 | no program for the decoded type, or no decodable type | release with `retry_after_ms` (default 60 000): another Worker may host it; the executor stays executable |
-| the program raises, or exceeds the Worker's own time limit | release with `retry_after_ms` (default 5 000, doubling per consecutive failure of the same executor in this Worker, cap 300 000) |
+| the program raises, or exceeds the Worker's own time limit; or its commit is refused by a limit (`limit_exceeded`, `rights_exhausted`) or an Engine defect (`realization_failed`) | release with `retry_after_ms` (default 5 000, doubling per consecutive failure of the same executor in this Worker, cap 300 000). Each is logged as what it is: a program failure, a limit of the implementation, or an Engine defect |
 | `422 illegal_step` | as above, and log the step index and premise |
 | a Level 2 activation that commits nothing (no step, no rest: the program waits, for example for an input it does not yet take) | release with `retry_after_ms` (default 1 000): the executor may still be eligible (a pending body the program does not take, an occurrence it declines), and without a hint the Worker would acquire it again at once |
 

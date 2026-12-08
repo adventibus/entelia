@@ -11,6 +11,7 @@ from __future__ import annotations
 from collections.abc import Sequence
 from typing import Any
 
+from .errors import RepresentationLimit
 from .wire import (
     Alloc,
     ChannelName,
@@ -32,6 +33,10 @@ from .wire import (
 )
 
 
+class _Limit(Exception):
+    """A step whose result exceeds a limit of the representation (its argument is the limit)."""
+
+
 class IllegalStep(Exception):
     """A local step whose premise fails: ``index`` is 1-based, ``premise`` one of engine.md §4."""
 
@@ -47,10 +52,13 @@ def _sum_is(a: Payload, b: Payload, total: Payload) -> bool:
 
 def _apply(view: View, step: Step) -> View:
     """One step other than ``term`` on the view reached so far: its premise, then its effect.
-    Raises ``ValueError(premise)`` when the premise fails."""
+    Raises ``ValueError(premise)`` when the premise fails, ``_Limit`` when the result cannot be
+    represented. Counts are unbounded here, as in D3; only the representation bounds them."""
     endpoints = dict(view.endpoints)
     match step:
         case Comp(data):
+            if not data.fits():
+                raise _Limit("count")
             return View(data, endpoints)
         case Write(p, rest, value):
             if p not in endpoints:
@@ -60,7 +68,7 @@ def _apply(view: View, step: Step) -> View:
             if p.dual in endpoints:
                 incoming = endpoints[p.dual] + value
                 if not incoming.fits():
-                    raise ValueError("count_limit")
+                    raise _Limit("count")
                 endpoints[p.dual] = incoming
             return View(rest, endpoints)
         case Read(p, rest, value):
@@ -70,7 +78,7 @@ def _apply(view: View, step: Step) -> View:
                 raise ValueError("payload_mismatch")
             data = view.data + value
             if not data.fits():
-                raise ValueError("count_limit")
+                raise _Limit("count")
             endpoints[p] = rest
             return View(data, endpoints)
         case Spawn(init, chan, sign):
@@ -123,10 +131,14 @@ def _step(observed: View, n: int, local: View | None, step: Step, index: int) ->
         return _apply(local, step)
     except ValueError as e:
         raise IllegalStep(index, str(e)) from None
+    except _Limit as e:
+        raise RepresentationLimit(index, str(e)) from None
 
 
 def check(view: View, n: int, steps: Sequence[Step]) -> View | None:
-    """``LExec_n``: the view after the steps, or ``None`` after ``term``; raises ``IllegalStep``.
+    """``LExec_n``: the view after the steps, or ``None`` after ``term``; raises ``IllegalStep``,
+    or ``RepresentationLimit`` for a legal execution whose result has a count above ``2^64 − 1``
+    (every payload a step carries is part of its result or of the view, so this covers them all).
     At least one step (D3, ``m ≥ 1``): ``[]`` is the empty commit, not an execution."""
     if not steps:
         raise IllegalStep(0, "empty_execution")

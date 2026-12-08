@@ -1,7 +1,7 @@
 //! Local legality (formal D3, `LExec_n`; engine.md §4): each rule's premise and effect, each
 //! failure, and steps checked against the view reached so far.
 
-use entelia_engine::legality::{IllegalStep, Premise, check, is_closed};
+use entelia_engine::legality::{IllegalStep, Limit, LimitExceeded, Premise, Refused, check, is_closed};
 use entelia_engine::{ChannelName, Context, Endpoint, LocalStep, Payload, Sign, View};
 
 use LocalStep::*;
@@ -28,8 +28,17 @@ fn legal(view: &View, steps: &[LocalStep]) -> View {
 }
 
 fn refused(view: &View, n: u64, steps: &[LocalStep]) -> (usize, Premise) {
-    let IllegalStep { index, premise } = check(view, n, steps).unwrap_err();
-    (index, premise)
+    match check(view, n, steps).unwrap_err() {
+        Refused::Illegal(IllegalStep { index, premise }) => (index, premise),
+        Refused::Limit(limit) => panic!("a limit, not a premise: {limit}"),
+    }
+}
+
+fn beyond_a_limit(view: &View, steps: &[LocalStep]) -> LimitExceeded {
+    match check(view, 0, steps).unwrap_err() {
+        Refused::Limit(limit) => limit,
+        Refused::Illegal(illegal) => panic!("illegal, not a limit: {illegal}"),
+    }
 }
 
 #[test]
@@ -235,13 +244,14 @@ fn each_step_is_checked_on_the_view_reached_so_far() {
 }
 
 #[test]
-fn counts_beyond_the_representable_range_are_refused_not_wrapped() {
+fn legal_steps_beyond_the_count_range_are_a_limit_not_illegal() {
+    // Both steps are legal in D3 (counts are unbounded there); their results exceed 2^64 − 1.
     let max = u64::MAX;
     let v = view(&[("m", max)], &[(ep(0, Plus), &[("m", 1)]), (ep(0, Minus), &[("m", max)])]);
     let read = Read { p: ep(0, Plus), u: p(&[]), v: p(&[("m", 1)]) };
-    assert_eq!(refused(&v, 0, &[read]), (1, Premise::CountLimit));
+    assert_eq!(beyond_a_limit(&v, &[read]), LimitExceeded { index: 1, limit: Limit::Count });
     let write = Write { p: ep(0, Plus), d0: p(&[("m", max - 1)]), v: p(&[("m", 1)]) };
-    assert_eq!(refused(&v, 0, &[write]), (1, Premise::CountLimit));
+    assert_eq!(beyond_a_limit(&v, &[write]), LimitExceeded { index: 1, limit: Limit::Count });
     // A split whose sum is unrepresentable cannot equal the data: an ordinary mismatch.
     let split = Write { p: ep(0, Plus), d0: p(&[("m", max)]), v: p(&[("m", 1)]) };
     assert_eq!(refused(&v, 0, &[split]), (1, Premise::DataMismatch));
@@ -260,7 +270,6 @@ fn premise_codes_are_the_api_codes() {
         Premise::TermNotFirstCommit,
         Premise::TermViewNotClosed,
         Premise::StepAfterTerm,
-        Premise::CountLimit,
     ]
     .iter()
     .map(|premise| premise.code())

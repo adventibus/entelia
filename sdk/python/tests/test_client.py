@@ -11,7 +11,7 @@ import pytest
 from entelia import errors
 from entelia.client import EngineClient
 from entelia.execution import Execution
-from entelia.wire import Comp, Init, Payload, minus, plus
+from entelia.wire import Comp, Init, Payload, Write, minus, plus
 
 from .conftest import CHECKED, conforms, ring
 
@@ -52,6 +52,22 @@ def test_engine_operations(start_server):
     with pytest.raises(errors.StaleRight):
         engine.release(result.right)
     assert CHECKED[0] - before >= 14
+
+
+def test_a_legal_commit_beyond_the_count_range_is_limit_exceeded(start_server):
+    """``422 limit_exceeded`` (engine.md §4): the first commit fills ``init(0)+``, whose dual is
+    outside the view; the next legal write there cannot be represented. Nothing is applied and
+    the right is kept."""
+    engine = start_server(ring(3)).engine()
+    right = engine.acquire("w", executor="gen:0", lease_ms=60_000)
+    many, data = Payload({b"f": 2**64 - 1}), right.view.data
+    right = engine.commit(right, [Comp(data + many), Write(plus(Init(0)), data, many)]).right
+    one = Payload.of("f")
+    with pytest.raises(errors.LimitExceeded) as e:
+        engine.commit(right, [Comp(data + one), Write(plus(Init(0)), data, one)])
+    assert (e.value.index, e.value.limit, e.value.status) == (2, "count", 422)
+    assert engine.outcome(right.x, right.n).status == "not_applied"
+    engine.commit(right, [Comp(data)])
 
 
 def test_external_and_outputs(start_server):

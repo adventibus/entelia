@@ -20,7 +20,7 @@ import pytest
 from entelia import codec
 from entelia.worker import Backoff, Worker
 
-from .programs import Counter, Echo, Faulty, PingPong, Sleeper, m0
+from .programs import Counter, Echo, Faulty, Flood, PingPong, Sleeper, m0
 
 FAST = {"wait_ms": 500, "backoff": Backoff(0.02, 0.2)}
 
@@ -233,6 +233,31 @@ def test_program_failures_release_with_doubling_hints(start_server):
     assert set(hints["gen:2"]) == {777}, hints
     # The illegal step was refused locally: no commit reached the Engine.
     assert not [b for b in bodies if b["path"].endswith("commit")]
+
+
+def test_a_representation_limit_is_not_a_program_failure(start_server, caplog):
+    """A legal commit beyond the count range (``limit_exceeded``, engine.md §4) is released with a
+    growing hint and logged as a limit of the implementation, not as a failed program."""
+    server = start_server(m0([("test.flood", {}), ("test.unknown", {})], [(0, 1)]))
+    releases: list[dict] = []
+
+    def record(response: httpx.Response) -> None:
+        if response.request.url.path == "/v1/engine/release":
+            releases.append(json.loads(response.request.content))
+
+    w = worker(server, [Flood()], hooks=[record], error_retry_ms=50, max_error_retry_ms=200, max_activations=1)
+    caplog.set_level("WARNING", logger="entelia.worker")
+    t = w.start()
+    until(lambda: len([r for r in list(releases) if r["executor"] == "gen:0"]) >= 3, what="two refused floods")
+    before = list(releases)  # a right acquired while stopping is released with no hint
+    w.stop()
+    joined(t)
+    hints = [r.get("retry_after_ms") for r in before if r["executor"] == "gen:0"]
+    assert hints[:3] == [None, 50, 100], hints  # the first flood is applied, the next ones refused
+    messages = [r.getMessage() for r in caplog.records]
+    assert any("a limit of the implementation" in m and "step 2: the count limit" in m for m in messages), messages
+    assert not any("failed" in m for m in messages), messages
+    assert server.engine().outcome(0, 0).status == "applied"  # the first flood
 
 
 def test_without_local_checks_the_engine_refuses(start_server):

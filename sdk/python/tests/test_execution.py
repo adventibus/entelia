@@ -11,6 +11,7 @@ from collections import Counter
 import pytest
 
 from entelia import errors
+from entelia.errors import RepresentationLimit
 from entelia.execution import Execution, IllegalStep, check
 from entelia.wire import (
     Alloc,
@@ -275,11 +276,20 @@ def test_term_rules():
     assert (e.value.index, e.value.premise) == (3, "step_after_term")
 
 
-def test_count_limit():
+def test_a_legal_read_beyond_the_count_range_is_a_limit_not_illegal():
     big = Payload({b"m": 2**64 - 1})
-    with pytest.raises(IllegalStep) as e:
+    with pytest.raises(RepresentationLimit) as e:
         check(View(big, {plus(E): Payload.of("m")}), 0, [Read(plus(E), Payload.zero, Payload.of("m"))])
-    assert e.value.premise == "count_limit"
+    assert (e.value.index, e.value.limit) == (1, "count")
+
+
+def test_a_computation_beyond_the_count_range_is_a_limit_not_illegal():
+    """Every payload a step carries is in its result or the view: a too large ``comp`` is caught
+    here, not answered ``400 malformed`` by the server."""
+    with pytest.raises(RepresentationLimit) as e:
+        check(VIEW, 0, [Comp(Payload.zero), Comp(Payload({b"m": 2**64}))])
+    assert (e.value.index, e.value.limit) == (2, "count")
+    assert check(VIEW, 0, [Comp(Payload({b"m": 2**64 - 1}))]) is not None
 
 
 def test_term_premises_in_order():
@@ -290,14 +300,13 @@ def test_term_premises_in_order():
     assert (e.value.index, e.value.premise) == (2, "term_not_first_commit")
 
 
-def test_count_limit_on_write():
+def test_a_legal_write_beyond_the_count_range_is_a_limit_not_illegal():
     full = View(Payload.of("m"), {plus(E): Payload.zero, minus(E): Payload({b"m": 2**64 - 1})})
-    with pytest.raises(IllegalStep) as e:
+    with pytest.raises(RepresentationLimit) as e:
         check(full, 0, [Write(plus(E), Payload.zero, Payload.of("m"))])
-    assert e.value.premise == "count_limit"
-    with pytest.raises(IllegalStep) as e:
+    assert (e.value.index, e.value.limit) == (1, "count")
+    with pytest.raises(RepresentationLimit):
         Execution(full, 0, 0).write(plus(E), Payload.of("m"))
-    assert e.value.premise == "count_limit"
 
 
 def test_builder_premise_order_and_atomic_helpers():

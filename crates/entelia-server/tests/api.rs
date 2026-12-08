@@ -444,3 +444,33 @@ async fn an_undecodable_alias_is_a_json_error() {
         s.call(Method::POST, t, "/v1/external/%FF/inputs", Some("x"), Some(&json!({"input": "AA=="}))).await;
     assert_eq!((status, e["error"].as_str()), (StatusCode::BAD_REQUEST, Some("malformed")));
 }
+
+/// A legal commit whose effect exceeds the count range is `422 limit_exceeded`, not
+/// `illegal_step`, and changes nothing (engine.md §4, §17; audit C1). The executor's own earlier
+/// write fills `h(init(0)+)`; its dual is outside the view, so the view cannot show the limit.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_count_beyond_the_representation_is_limit_exceeded() {
+    let s = Server::start(&ring(3, 0), |_| {});
+    let (_, a) = s.acquire("w", Some("gen:0"), Some(60_000)).await;
+    let many = |count: u64| json!([{"msg": b64(b"m"), "count": count}]);
+    let send = |count: u64| {
+        json!([
+            {"op": "comp", "data": many(count)},
+            {"op": "write", "ep": ep(0, "+"), "rest": [], "value": many(count)},
+        ])
+    };
+    let (status, c) = s.commit(&a, "w", 0, send(u64::MAX)).await;
+    assert_eq!(status, StatusCode::OK, "{c}");
+    let before = s.admin_get("snapshot").await;
+    let (status, e) = s.commit(&a, "w", 1, send(1)).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(
+        (e["error"].as_str(), e["index"].as_u64(), e["limit"].as_str()),
+        (Some("limit_exceeded"), Some(2), Some("count"))
+    );
+    let after = s.admin_get("snapshot").await;
+    assert_eq!(before, after, "nothing applied");
+    // The right is still held at n = 1: a smaller commit goes through.
+    let (status, c) = s.commit(&a, "w", 1, json!([{"op": "comp", "data": []}])).await;
+    assert_eq!(status, StatusCode::OK, "{c}");
+}

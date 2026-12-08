@@ -994,3 +994,53 @@ fn term_and_restore_of_an_exposed_executor() {
     assert_eq!(pending, [second]);
     engine.verify().unwrap();
 }
+
+/// Audit C1: a commit legal on the right's view whose realization would exceed the count range is
+/// `LimitExceeded`, a representation limit, never `IllegalStep`; nothing changes, and the right is
+/// kept. `h(init(0)+)` was filled by the executor's own earlier write: `init(0)−` is outside its view,
+/// so the view cannot show it, and no other executor's commit can make it larger (only the owner of
+/// `+` writes there).
+#[test]
+fn a_legal_commit_beyond_the_count_range_is_a_limit_not_illegal() {
+    use entelia_engine::engine::ErrorClass;
+    use entelia_engine::legality::{Limit, LimitExceeded, check};
+
+    let (clock, notifier) = (ManualClock::new(0), RecordingNotifier::default());
+    let m0 = InitialConfig {
+        executors: vec![(0, Payload::default()), (1, Payload::default())],
+        channels: vec![InitialChannel {
+            k: 0,
+            plus: (0, Payload::default()),
+            minus: (1, Payload::default()),
+        }],
+        exposure: vec![],
+    };
+    let store = SqliteStore::memory().unwrap();
+    Engine::<SqliteStore, &ManualClock, &RecordingNotifier, Fifo>::init(&store, &Fifo, &&clock, &m0).unwrap();
+    let engine = Engine::open(store, &clock, &notifier, Fifo).unwrap();
+    let plus = Endpoint::new(ChannelName::Init(0), Sign::Plus);
+    let many = |n: u64| Payload::from_pairs([(b"m".to_vec(), n)]).unwrap();
+    let send = |v: Payload| {
+        vec![LocalStep::Comp { data: v.clone() }, LocalStep::Write { p: plus, d0: Payload::default(), v }]
+    };
+    let request = AcquireRequest { worker: "w".into(), executor: Some(Identity::Gen(0)), lease_ms: None };
+    let a = engine.acquire(&request).unwrap().unwrap();
+    let commit = |n: u64, steps: Vec<LocalStep>| {
+        engine.commit(&CommitRequest {
+            executor: Identity::Gen(0),
+            worker: "w".into(),
+            x: a.x,
+            n,
+            steps,
+            inputs: vec![],
+        })
+    };
+    let (n, view) = commit(0, send(many(u64::MAX))).unwrap().next.unwrap();
+    assert!(check(&view, n, &send(many(1))).is_ok(), "legal on the right's view");
+    let before = engine.snapshot().unwrap();
+    let refused = commit(n, send(many(1))).unwrap_err();
+    assert_eq!(refused, EngineError::LimitExceeded(LimitExceeded { index: 2, limit: Limit::Count }));
+    assert_eq!(refused.class(), ErrorClass::RepresentationLimit);
+    assert_eq!(engine.snapshot().unwrap(), before, "nothing applied; the right is kept");
+    commit(n, vec![LocalStep::Comp { data: many(1) }]).unwrap();
+}

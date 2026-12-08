@@ -34,9 +34,6 @@ pub enum Premise {
     TermViewNotClosed,
     /// A step after `term`.
     StepAfterTerm,
-    /// Not a premise of D3: a count would exceed `2^64 − 1`, which the Engine cannot represent
-    /// (engine.md §4). Like `rights_exhausted`, a representation limit, refused before any effect.
-    CountLimit,
 }
 
 impl Premise {
@@ -54,7 +51,6 @@ impl Premise {
             Premise::TermNotFirstCommit => "term_not_first_commit",
             Premise::TermViewNotClosed => "term_view_not_closed",
             Premise::StepAfterTerm => "step_after_term",
-            Premise::CountLimit => "count_limit",
         }
     }
 }
@@ -75,6 +71,87 @@ impl fmt::Display for IllegalStep {
 
 impl std::error::Error for IllegalStep {}
 
+/// A limit of the representation, not of the formal model (engine.md §4, §17).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Limit {
+    /// A count would exceed `2^64 − 1`.
+    Count,
+}
+
+impl Limit {
+    /// The code used by the API (`api.md` §3.2, `limit_exceeded`).
+    pub fn code(self) -> &'static str {
+        match self {
+            Limit::Count => "count",
+        }
+    }
+}
+
+/// A legal execution whose step `index` (1-based) would exceed `limit`: refused before any
+/// effect. Not a D3 premise; D-T at the DEM holds up to the representation's limits.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LimitExceeded {
+    pub index: usize,
+    pub limit: Limit,
+}
+
+impl fmt::Display for LimitExceeded {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "step {}: the {} limit", self.index, self.limit.code())
+    }
+}
+
+impl std::error::Error for LimitExceeded {}
+
+/// Why [`check`] refused an execution: it is not an `LExec_n` (D3), or it is, but its local
+/// result cannot be represented.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Refused {
+    Illegal(IllegalStep),
+    Limit(LimitExceeded),
+}
+
+impl Refused {
+    /// The 1-based position of the refused step.
+    pub fn index(&self) -> usize {
+        match self {
+            Refused::Illegal(e) => e.index,
+            Refused::Limit(e) => e.index,
+        }
+    }
+
+    /// The same refusal with its step `by` positions later (for a suffix checked alone).
+    pub fn shifted(self, by: usize) -> Refused {
+        match self {
+            Refused::Illegal(e) => Refused::Illegal(IllegalStep { index: e.index + by, ..e }),
+            Refused::Limit(e) => Refused::Limit(LimitExceeded { index: e.index + by, ..e }),
+        }
+    }
+}
+
+impl fmt::Display for Refused {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Refused::Illegal(e) => e.fmt(f),
+            Refused::Limit(e) => e.fmt(f),
+        }
+    }
+}
+
+impl std::error::Error for Refused {}
+
+/// Why one step was refused on the view.
+enum StepError {
+    Premise(Premise),
+    Limit(Limit),
+}
+
+impl From<Premise> for StepError {
+    fn from(premise: Premise) -> Self {
+        StepError::Premise(premise)
+    }
+}
+
 /// A view is closed if it owns the dual of every endpoint it owns (D3).
 pub fn is_closed(view: &View) -> bool {
     view.endpoints.keys().all(|p| view.endpoints.contains_key(&p.dual()))
@@ -87,15 +164,19 @@ pub fn is_closed(view: &View) -> bool {
 /// D3 requires `m ≥ 1`; an empty `steps` is refused with [`Premise::EmptyExecution`]. A commit
 /// never calls this with no steps: it routes `[]` to the empty commit (engine.md §3.3), so that
 /// premise never reaches the API.
-pub fn check(view: &View, n: u64, steps: &[LocalStep]) -> Result<Option<View>, IllegalStep> {
+///
+/// A legal execution whose local result has a count beyond `2^64 − 1` is refused with
+/// [`Refused::Limit`], never as illegal.
+pub fn check(view: &View, n: u64, steps: &[LocalStep]) -> Result<Option<View>, Refused> {
     if steps.is_empty() {
-        return Err(IllegalStep { index: 0, premise: Premise::EmptyExecution });
+        return Err(Refused::Illegal(IllegalStep { index: 0, premise: Premise::EmptyExecution }));
     }
     let closed_at_observation = is_closed(view);
     let mut local = view.clone();
     let mut ended = false;
     for (position, step) in steps.iter().enumerate() {
-        let fail = |premise| IllegalStep { index: position + 1, premise };
+        let index = position + 1;
+        let fail = |premise| Refused::Illegal(IllegalStep { index, premise });
         if ended {
             return Err(fail(Premise::StepAfterTerm));
         }
@@ -112,14 +193,17 @@ pub fn check(view: &View, n: u64, steps: &[LocalStep]) -> Result<Option<View>, I
                 }
                 ended = true;
             }
-            step => apply(&mut local, step).map_err(fail)?,
+            step => apply(&mut local, step).map_err(|e| match e {
+                StepError::Premise(premise) => fail(premise),
+                StepError::Limit(limit) => Refused::Limit(LimitExceeded { index, limit }),
+            })?,
         }
     }
     Ok(if ended { None } else { Some(local) })
 }
 
 /// One step other than `term` on the local view: its D3 premise, then its effect.
-fn apply(view: &mut View, step: &LocalStep) -> Result<(), Premise> {
+fn apply(view: &mut View, step: &LocalStep) -> Result<(), StepError> {
     match step {
         LocalStep::Comp { data } => {
             // ℓ is unrestricted in the CEM (K2.2): every computation is legal.
@@ -128,12 +212,12 @@ fn apply(view: &mut View, step: &LocalStep) -> Result<(), Premise> {
         LocalStep::Write { p, d0, v } => {
             owned(view, *p)?;
             if !sum_is(d0, v, &view.data) {
-                return Err(Premise::DataMismatch);
+                return Err(Premise::DataMismatch.into());
             }
             // The write adds to h(p), which is the incoming payload of p̄: meaningful only if
             // p̄ is in the view.
             let incoming = match view.endpoints.get(&p.dual()) {
-                Some(incoming) => Some(incoming.checked_add(v).map_err(limit)?),
+                Some(incoming) => Some(incoming.checked_add(v).map_err(count_limit)?),
                 None => None,
             };
             view.data = d0.clone();
@@ -144,15 +228,15 @@ fn apply(view: &mut View, step: &LocalStep) -> Result<(), Premise> {
         LocalStep::Read { p, u, v } => {
             let incoming = owned(view, *p)?;
             if !sum_is(u, v, incoming) {
-                return Err(Premise::PayloadMismatch);
+                return Err(Premise::PayloadMismatch.into());
             }
-            let data = view.data.checked_add(v).map_err(limit)?;
+            let data = view.data.checked_add(v).map_err(count_limit)?;
             view.endpoints.insert(*p, u.clone());
             view.data = data;
         }
         LocalStep::Spawn { v, e, sigma } => {
             if !view.data.contains(v) {
-                return Err(Premise::NotContained);
+                return Err(Premise::NotContained.into());
             }
             fresh(view, *e)?;
             // The parent keeps its data (Rule 5.4); the child's end is not in the view.
@@ -180,7 +264,7 @@ fn apply(view: &mut View, step: &LocalStep) -> Result<(), Premise> {
             let minus = Endpoint::new(*e, Sign::Minus);
             let (plus_incoming, minus_incoming) = (owned(view, plus)?, owned(view, minus)?);
             if !plus_incoming.is_empty() || !minus_incoming.is_empty() {
-                return Err(Premise::CloseNonempty);
+                return Err(Premise::CloseNonempty.into());
             }
             view.endpoints.remove(&plus);
             view.endpoints.remove(&minus);
@@ -207,6 +291,6 @@ fn sum_is(a: &Payload, b: &Payload, total: &Payload) -> bool {
     a.checked_add(b).is_ok_and(|sum| &sum == total)
 }
 
-fn limit(_: PayloadError) -> Premise {
-    Premise::CountLimit
+fn count_limit(_: PayloadError) -> StepError {
+    StepError::Limit(Limit::Count)
 }

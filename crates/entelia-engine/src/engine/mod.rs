@@ -12,7 +12,7 @@ pub use types::*;
 
 use crate::clock::Clock;
 use crate::encoding::EngineValue;
-use crate::legality::{IllegalStep, Premise, check};
+use crate::legality::{Limit, LimitExceeded, Refused, check};
 use crate::notify::{Notice, Notifier};
 use crate::realization::{Position, RealizationError, realize, replay_record, updated_view};
 use crate::resources::{Channel, End, MemoryResources, context, infallible};
@@ -249,15 +249,21 @@ impl<S: Store, C: Clock, N: Notifier, P: Scheduler> Engine<S, C, N, P> {
                 ));
             }
 
-            let local = check(&view, r.n, &r.steps).map_err(EngineError::IllegalStep)?;
+            let local = check(&view, r.n, &r.steps).map_err(|refused| match refused {
+                Refused::Illegal(illegal) => EngineError::IllegalStep(illegal),
+                Refused::Limit(limit) => EngineError::LimitExceeded(limit),
+            })?;
             let at = Position { actor, x: r.x, n: r.n, generation, record: index };
             let realized =
                 realize(&mut StoreResources(&mut *tx), at, &view, &r.steps).map_err(|e| match e {
                     RealizationError::Failed { step, check } => {
                         EngineError::RealizationFailed { step, check }
                     }
+                    // A legal execution whose effect on the actual state cannot be represented: a
+                    // write to an end whose dual is outside the view, onto what was written
+                    // before the observation (engine.md §4).
                     RealizationError::CountLimit { step } => {
-                        EngineError::IllegalStep(IllegalStep { index: step, premise: Premise::CountLimit })
+                        EngineError::LimitExceeded(LimitExceeded { index: step, limit: Limit::Count })
                     }
                     RealizationError::Resources(fault) => fault.into(),
                 })?;

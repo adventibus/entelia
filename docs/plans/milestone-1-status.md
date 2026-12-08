@@ -132,8 +132,12 @@ Phases 5–8 (durable runtime, server and API, SDK, system verification) follow 
 - **Scheduler values are clamped** (increment 6): `key` and `not_before` are stored below `2^63`
   like every Store integer; the Engine clamps a policy's larger values, so no policy can make a
   transition fail (`scheduler.md` §2 rule 2, clarified). Found by the policy-independence test.
-- **`count_limit`** (PR #2): counts are `u64`; an effect beyond `2^64 − 1` is refused before any
-  effect, as a representation limit, not a D3 premise. engine.md §4, api.md §3.2, OpenAPI.
+- **`count_limit`** (PR #2), **replaced by `limit_exceeded`** (audit C1, decision Q2): counts are
+  `u64`. A legal execution with a count beyond `2^64 − 1` is refused before any effect, as a
+  representation limit: `422 limit_exceeded {index, limit: count}`, never `illegal_step`. Every
+  Engine error has one class (`ErrorClass`, engine.md §17), and D-T at the DEM is stated with its
+  listed limits. The SDK raises `RepresentationLimit`, and the Worker logs it as a limit, not as a
+  program failure. engine.md §4, §17; api.md §2.1, §3.2; worker.md §4.1, §4.6; sdk.md; OpenAPI.
 - **`empty_execution`** (PR #2): D3's `m ≥ 1`; internal only, a commit routes `[]` to §3.3.
 - **Dependency boundary** (PR #1): CI forbids storage drivers, network/HTTP stacks, async
   runtimes, frameworks and cloud SDKs in `entelia-engine`; general-purpose crates are allowed
