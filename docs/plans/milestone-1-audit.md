@@ -264,6 +264,11 @@ What is not masked:
 - Explicit race tests.
 - A threaded or HTTP concurrent workload replayed on the oracle, through a linearization consistent with receipts, the journal, right numbers and real-time order.
 
+**Done:**
+- Race tests: `test_races.py` (#31).
+- The concurrent HTTP workload: `test_concurrent.py`, checked through the recorder (§8b). A server that keeps rights across a restore is caught.
+- The §6 claim of Rust thread workloads is corrected.
+
 ## B. Rights, uncertain outcomes and the right lifecycle
 
 **Baseline, confirmed by reading:**

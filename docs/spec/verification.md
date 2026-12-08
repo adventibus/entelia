@@ -159,10 +159,23 @@ Checked after every transition of the generated histories, on the Engine alone:
 
 ## 6. Concurrency tests
 
-- **Concurrent Workers, one Engine.** `W` threads (Rust) and `W` processes (Python over HTTP), each
-  running acquire/commit/release loops over shared channels; afterwards `verify`, and the journal
-  replayed through the oracle transition by transition. No commit of a held right with a legal
-  execution is rejected (D-T at the DEM); every rejected commit is stale or illegal.
+- **A concurrent workload, one Engine** (`sdk/python/tests/test_concurrent.py`, through the server
+  and the recorder). Four Worker threads and an administrator run at once with no coordination,
+  over three seeds. The Workers do:
+  - named and offered acquires, with a 1 s lease, a 60 s lease or none;
+  - commits computed from the view: empty, computation only, or every incoming message read and a
+    message written on every owned endpoint;
+  - deliberately stale commits;
+  - heartbeats, and outliving their leases;
+  - releases, and abandoning short-leased rights.
+
+  The administrator revokes, and restores to recent prefixes. Each caller checks only what it can
+  know. A legal commit under a held right is never refused (D-T at the DEM): only `stale_right` is
+  accepted, never `illegal_step`. The whole history is checked (§8b): some order respecting real
+  time must exist under which the oracle gives every recorded answer, the final snapshot included,
+  with lease expiries inferred only where they are admissible. A server that keeps rights across a
+  restore fails this check. The Rust differential suites are sequential: they compare every
+  transition's result and snapshot in lockstep with the oracle.
 - **Races on one executor** (`sdk/python/tests/test_races.py`, through the server and the
   recorder). Simultaneous named acquires: exactly one succeeds; simultaneous offered acquires: one
   right per executable executor. Commit vs revoke, commit vs lease expiry, commit vs restore: either
