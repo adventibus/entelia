@@ -98,6 +98,7 @@ class ApiLeafWorker(InteropWorker):
         self.error: Exception | None = None
         self.on_abandon = None  # called with (self, body) as it dies
         self.on_commit = None  # called with (self, executor) after each commit it made
+        self.on_steps = None  # called with (view, executor, steps or None) for each computation
         self.commits: list[tuple[str, int]] = []  # (executor, record) of every commit it made
 
     def hosted(self) -> dict:
@@ -155,6 +156,12 @@ class ApiLeafWorker(InteropWorker):
         return t
 
     def leaf(self, right, view, x):
+        out = self._leaf(view, x)
+        if self.on_steps:
+            self.on_steps(view, right["executor"], None if out is None else out[0])
+        return out
+
+    def _leaf(self, view, x):
         if x["plan"] or x["wait"] is not None:
             return None  # not run here
         endpoints = sorted(view["endpoints"], key=lambda e: ep_key(e["ep"]))

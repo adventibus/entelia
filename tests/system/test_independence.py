@@ -12,7 +12,8 @@ import threading
 import time
 
 from entelia import codec
-from entelia.wire import Comp, Payload, Spawn, Write
+from entelia.program import translate
+from entelia.wire import Comp, Payload, Spawn, View, Write
 
 import witnesses as w
 from api_leaf import ApiLeafWorker
@@ -37,9 +38,22 @@ def committed_states(s, x: str) -> list:
     return [initial] + [c.state_after for c in h.of(x)]
 
 
+CALLS = 3  # each requester calls its leaf three times, each call after the previous answer
+
+
 class Chaos:
-    """Kills, restarts and adds Workers, and revokes rights, until stopped. Each kill is followed
-    by P (iv) for the executors the killed Worker held."""
+    """Kills, restarts and adds Workers, and revokes rights, until stopped; P (iv) after each
+    kill. Alongside, the alternation on one leaf ``L``, phase by phase (``phase``):
+
+    - ``api``: SDK Workers host every type but the Leaf (and release leaves at once); API-only
+      Workers run the leaves. The first API-only leaf commit after the two set to die holding a
+      right have died picks ``L`` (a leaf with calls left) and kills every API-only Worker, so
+      ``L`` waits with no Worker hosting it;
+    - ``sdk``: a Worker hosting only the Leaf takes ``L``'s next activation and exits once that
+      commit is recorded (an ``after`` trigger), so ``L`` waits again;
+    - ``api-again``: a new API-only Worker takes ``L``'s next activation, from the state the SDK
+      Worker committed;
+    - ``all``: Workers hosting every type are added (the scripted ``leaf`` action)."""
 
     def __init__(self, s, seed: int) -> None:
         self.s, self.rng = s, random.Random(seed)
@@ -47,97 +61,130 @@ class Chaos:
         self.names: set[str] = set(s.workers)
         self.done = threading.Event()
         self.scripted = threading.Event()  # every scripted failure has happened
-        self.switched = threading.Event()  # the API-only Workers have run leaves and were killed
+        self.phase, self.L, self.leaf_worker = "api", None, None
         self.events: list[tuple] = []
         self.failures: list[str] = []
         self.thread = threading.Thread(target=self.run, daemon=True)
 
+    # ---- the API-only Workers --
+
     def api(self, name: str, *, abandon: bool = False, on_abandon=None) -> ApiLeafWorker:
         a = ApiLeafWorker(self.s.server.url, self.s.server.token("worker.token"), name,
                           observe=observer(self.s.server), lease_ms=LEASE_MS)
-        a.abandon, a.on_abandon, a.on_commit = abandon, on_abandon, self.committed
+        a.abandon, a.on_abandon, a.on_commit, a.on_steps = abandon, on_abandon, self.committed, self.compare
         self.apis.append(a)
         self.names.add(name)
         a.serve(self.leaves)
         return a
 
-    def committed(self, worker: ApiLeafWorker, x: str) -> None:
-        """After an API-only Worker's leaf commit, once the two set to die holding a right have
-        died so: every API-only Worker is killed, and the leaves' later activations go to SDK
-        Workers (each requester calls its leaf twice, the second call after the first answer)."""
-        if not self.switched.is_set() and all(a.abandoned for a in self.apis if a.worker_id in ("api-0", "api-1")):
-            self.switched.set()
-            for a in self.apis:
-                a.kill()
-            self.events.append(("api-kill-all", worker.worker_id, x))
+    def compare(self, view: dict, x: str, steps) -> None:
+        """Each API-only computation equals the SDK's translation of the Leaf witness on the same
+        view (C9.3): the same steps, the same rest, or nothing to commit."""
+        commit = translate(w.Leaf(), View.from_json(view), x, 0)
+        expected = {"rest": [], "none": None}.get(commit.kind, [st.to_json() for st in commit.steps])
+        if steps != expected:
+            self.failures.append(f"the API-only Leaf on {x}: {steps!r} != {expected!r}")
 
-    def api_done(self) -> bool:
-        return self.switched.is_set()
+    def committed(self, worker: ApiLeafWorker, x: str) -> None:
+        if self.phase == "api" and all(a.abandoned for a in self.apis if a.worker_id in ("api-0", "api-1")):
+            if self.s.states()[x][1]["served"] < CALLS:  # L has activations left
+                self.L, self.phase = x, "to-sdk"
+                for a in self.apis:
+                    a.kill()
+                self.events.append(("api-kill-all", worker.worker_id, x))
+        elif self.phase == "api-again" and x == self.L:
+            self.phase = "all"
+            self.events.append(("api-again", worker.worker_id, x))
 
     def leaves(self) -> list[str]:
         """The executable leaves, for the API-only Workers."""
         leaves = self.s.of_type(w.LEAF)
         return [e["executor"] for e in self.s.admin.executable() if e["executor"] in leaves]
 
+    def alternate(self) -> None:
+        if self.phase == "to-sdk":
+            self.s.arm(self.L, "after")
+            self.leaf_worker = self.s.start_worker(LEASE_MS, types="leaf")
+            self.names.add(self.leaf_worker)
+            self.phase = "sdk"
+        elif self.phase == "sdk" and self.s.workers[self.leaf_worker].poll() is not None:
+            self.s.triggered(self.L, "after")
+            self.events.append(("sdk-leaf", self.leaf_worker, self.L))
+            self.phase = "api-again"
+            self.api(f"api-{len(self.apis)}")
+
+    # ---- the SDK Workers --
+
+    def chaotic(self) -> list[str]:
+        return sorted(n for n in self.s.workers if n != self.leaf_worker)
+
     def add(self) -> str:
-        # until the API-only Workers have run leaves, the SDK Workers added host every type but the
-        # Leaf (and release leaves at once); then every type
-        name = self.s.start_worker(LEASE_MS, leaf=self.api_done())
+        name = self.s.start_worker(LEASE_MS, types="all" if self.phase == "all" else "no-leaf")
         self.names.add(name)
         self.events.append(("add", name))
         return name
 
     def crash(self, name: str) -> None:
+        before = {r["executor"] for r in self.s.admin.rights(worker=name)}
         self.s.crash_worker(name)
-        held = [r["executor"] for r in self.s.admin.rights(worker=name)]
-        self.events.append(("crash", name, held))
-        # P (iv): after the kill, each executor it held shows a committed state of its program
+        held = before | {r["executor"] for r in self.s.admin.rights(worker=name)}
+        self.events.append(("crash", name, sorted(held)))
+        self.held_committed(name, held)
+
+    def held_committed(self, name: str, held) -> None:
+        """P (iv): after the kill, each executor it held shows a committed state of its program."""
         for x in held:
-            state = self.s.states()[x]
-            if state not in committed_states(self.s, x):
+            state = self.s.states().get(x)
+            if state is not None and state not in committed_states(self.s, x):
                 self.failures.append(f"{x} after the kill of {name}: {state!r} is not a committed state")
 
-    def crash_root_holder(self, timeout: float = 5.0) -> bool:
-        deadline = time.monotonic() + timeout
-        while time.monotonic() < deadline and not self.done.is_set():
-            holders = [r["worker"] for r in self.s.admin.rights() if r["executor"] == ROOT]
-            if holders and holders[0] in self.s.workers:
-                name = holders[0]
-                self.crash(name)
-                if ROOT in self.events[-1][2]:  # it died holding Root's right
-                    self.events.append(("root", name))
-                    return True
-            time.sleep(0.005)
-        return False
+    def crash_root(self) -> None:
+        """Root's Worker dies at Root's next commit, holding Root's right; then replaced."""
+        self.s.arm(ROOT)
+        by, deadline = self.s.server.transcript.path.parent / "die" / f"by@{ROOT}", time.monotonic() + 120
+        while not by.exists():  # the alternation goes on meanwhile
+            assert time.monotonic() < deadline, "Root committed nothing"
+            self.alternate()
+            time.sleep(0.02)
+        body = self.s.triggered(ROOT)
+        held = {r["executor"] for r in self.s.admin.rights(worker=body["worker"])}
+        assert ROOT in held, "it died holding Root's right"
+        self.events.append(("root", body["worker"]))
+        self.held_committed(body["worker"], held)
 
     def run(self) -> None:
-        script = ["root", "add", "api", "solo", "crash", "api", "revoke", "leaf", "add"]
+        script = ["api", "api", "root", "add", "solo", "crash", "revoke", "leaf", "add"]
         try:
             while not self.done.is_set():
+                self.alternate()
                 if not script:
                     self.scripted.set()
-                action = script.pop(0) if script else self.rng.choice(["crash", "add", "api", "revoke", "root"])
+                action = script.pop(0) if script else self.rng.choice(["crash", "add", "api", "revoke"])
                 if action == "root":
-                    self.crash_root_holder()
+                    self.crash_root()
                     self.add()
-                elif action == "leaf":  # once the API-only Workers have run leaves: SDK Workers too
-                    until(lambda: self.api_done() or self.done.is_set(), 60, "the API-only Workers on leaves")
-                    for name in sorted(self.s.workers):
+                elif action == "leaf":  # once L has alternated: Workers hosting every type
+                    deadline = time.monotonic() + 120
+                    while self.phase != "all" and not self.done.is_set():
+                        assert time.monotonic() < deadline, f"the alternation on L stopped in {self.phase}"
+                        self.alternate()
+                        time.sleep(0.05)
+                    for name in self.chaotic():
                         self.add()
                         self.crash(name)
                     self.events.append(("leaf",))
-                elif action == "add" and len(self.s.workers) < 4:
+                elif action == "add" and len(self.chaotic()) < 4:
                     self.add()
-                elif action == "crash" and len(self.s.workers) > 1:
-                    self.crash(self.rng.choice(sorted(self.s.workers)))
+                elif action == "crash" and len(self.chaotic()) > 1:
+                    self.crash(self.rng.choice(self.chaotic()))
                 elif action == "solo":  # no SDK Worker for a while
-                    for name in sorted(self.s.workers):
+                    for name in self.chaotic():
                         self.crash(name)
                     self.events.append(("solo",))
                     self.done.wait(1.5)
                     self.add()
                     self.add()
-                elif action == "api" and not self.switched.is_set():
+                elif action == "api" and self.phase == "api":
                     live = [a for a in self.apis if not a.dead.is_set() and not a.abandon]
                     if live:
                         victim = self.rng.choice(live)
@@ -147,21 +194,22 @@ class Chaos:
                 elif action == "revoke":  # an operator revokes a right an SDK Worker holds
                     deadline = time.monotonic() + 3
                     while time.monotonic() < deadline and not self.done.is_set():
-                        held = [r for r in self.s.admin.rights() if r["worker"] in self.s.workers]
+                        held = [r for r in self.s.admin.rights() if r["worker"] in self.chaotic()]
                         if held:
                             r = self.rng.choice(held)
+                            self.s.disturb()
                             self.s.admin.revoke(r["executor"])
                             self.events.append(("revoke", r["executor"], r["worker"]))
                             break
                         time.sleep(0.005)
-                if not self.s.workers:
+                if not self.chaotic():
                     self.add()
                 self.done.wait(self.rng.uniform(0.1, 0.5))
         except Exception as e:  # noqa: BLE001 — reported by the test
             self.failures.append(f"chaos: {e!r}")
 
     def stop(self) -> None:
-        self.scripted.wait(60)
+        self.scripted.wait(120)
         self.done.set()
         self.thread.join(30)
         for a in self.apis:
@@ -178,6 +226,7 @@ def test_11_worker_independence(system):
     def revoke_now(worker: ApiLeafWorker, body: dict) -> None:
         # it died holding the right: an operator revokes it before its lease expires
         assert body["executor"] in [r["executor"] for r in s.admin.rights(worker=worker.worker_id)]
+        s.disturb()
         s.admin.revoke(body["executor"])
         revoked["body"] = body
 
@@ -197,9 +246,9 @@ def test_11_worker_independence(system):
 
     # The failures happened: Root's Worker killed holding Root's right and replaced, Workers
     # killed, added and left with no SDK Worker, API-only Workers killed and added, rights revoked.
-    kinds = {"api-kill" if e[0] == "api-kill-all" else e[0] for e in chaos.events}
-    assert {"root", "crash", "add", "solo", "api-kill", "revoke", "leaf"} <= kinds, chaos.events
-    assert len(chaos.apis) > 2, "an API-only Worker added"
+    kinds = {e[0] for e in chaos.events}
+    assert {"root", "crash", "add", "solo", "api-kill", "api-kill-all", "sdk-leaf", "api-again", "revoke",
+            "leaf"} <= kinds, chaos.events
 
     # (iii) A killed Worker's execution leaves no record: the commit it had computed is refused
     # under the right it held, once revoked by the operator or expired; the Engine applies nothing
@@ -207,21 +256,23 @@ def test_11_worker_independence(system):
     assert expiring.abandoned and revoked.get("body") == revoking.abandoned
     raw = InteropWorker(s.server.url, s.server.token("worker.token"), "late", observe=observer(s.server))
     until(lambda: not s.admin.rights(worker="api-0"), 10, "the abandoned right expires")
+    before = len(s.records())
     for body in (expiring.abandoned, revoking.abandoned):
         status, answer = raw.call("POST", "/v1/engine/commit", body)
         assert (status, answer["error"]) == (409, "stale_right"), (status, answer)
+        chaos.held_committed(body["worker"], [body["executor"]])  # P (iv) for the API-only Workers
+    assert len(s.records()) == before and not chaos.failures, chaos.failures
 
     h = s.history()
     # (i) every structural assertion of scenario 7 (and 8) holds after the failures
     check_7_8(s, h)
 
-    # The API-only Workers ran leaves, alternating with SDK Workers on the same leaf executors.
-    api_records = {(x, r) for a in chaos.apis for x, r in a.commits}
-    leaves = set(s.of_type(w.LEAF))
-    assert {x for x, _ in api_records} & leaves
-    shared = [x for x in leaves if {c.index for c in h.of(x)} - {r for y, r in api_records if y == x}
-              and any(y == x for y, _ in api_records)]
-    assert shared, "a leaf committed both by an API-only and by an SDK Worker"
+    # The API-only and SDK Workers alternated on L, each continuing from the state the other
+    # committed: API-only, then SDK, then API-only, consecutively among L's commits.
+    api_records = {r for a in chaos.apis for _, r in a.commits}
+    by = ["api" if c.index in api_records else "sdk" for c in h.of(chaos.L)]
+    assert "api,sdk,api" in ",".join(by), by
+    assert s.states()[chaos.L][1]["served"] == CALLS
 
     # (ii) No Worker identity appears in logical or program state: not in the journal (records and
     # every value they carry), the program states, or the channels.
@@ -238,7 +289,8 @@ def test_11_worker_independence(system):
     # is committed, taken by a commit of u (an input a killed Worker had read but not committed
     # stayed pending and a later commit took it in; no restore, so none is rolled back).
     assert s.states() == {x: st for x, st in h.states.items() if st is not None}
-    # u's reports are among its committed reads (some may be lost with a right, K4: not repeated)
+    # u's reports are among its committed reads (some may be lost with a right, K4: not repeated:
+    # the User witness keeps no outbox in its state — a limit of the witness, not of the Engine)
     answers, reports = Counter(map(codec.encode, s.answers())), Counter(map(codec.encode, s.reported()))
     assert not reports - answers
     for i in s.submitted:

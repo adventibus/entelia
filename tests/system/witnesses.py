@@ -308,6 +308,11 @@ class Witness(StandardProgram[dict]):
                     or view.endpoints[e] or view.endpoints[e.dual]:
                 return None
             return Transition({**x, "plan": rest}, lambda ex: ex.close(e.chan))
+        if kind == "keep":  # ["keep", name, slot]: a registry names an entry's endpoint (to close it later)
+            q = dict(self.entries(x)).get(a[1])
+            if q is None:
+                return None
+            return Transition({**x, "plan": rest, "slots": {**x["slots"], a[2]: q}})
         if kind == "drop":  # ["drop"]: a registry drops its entries and Res (before giving them away)
             return Transition({**x, "plan": rest, "D": [], "res": []})
         if kind == "term":  # from a closed view owning nothing, at an activation's first commit (K7, D-I)

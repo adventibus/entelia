@@ -19,6 +19,12 @@ class HypothesisFailed(AssertionError):
     violation of it."""
 
 
+def hypothesis(holds: bool, what: str) -> None:
+    """A statement's hypothesis, reported apart from a failed conclusion (core-realization §5)."""
+    if not holds:
+        raise HypothesisFailed(what)
+
+
 def decoded(p: Payload) -> list[Any]:
     out = []
     for m, c in p.items():

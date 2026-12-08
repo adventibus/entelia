@@ -3,6 +3,7 @@ admin operations, Worker processes started and killed; program state decoded on 
 
 from __future__ import annotations
 
+import json
 import signal
 import subprocess
 import sys
@@ -20,7 +21,7 @@ import witnesses as w
 HERE = Path(__file__).resolve().parent
 SDK = HERE.parents[1] / "sdk" / "python"
 WORKER = textwrap.dedent(f"""\
-    import logging, os, sys, threading, time
+    import json, logging, os, sys, threading, time
     from pathlib import Path
     sys.path[:0] = [{str(HERE)!r}, {str(SDK)!r}]
     import httpx
@@ -29,7 +30,8 @@ WORKER = textwrap.dedent(f"""\
     from tests.conftest import Transcript
     import witnesses
     url, token, transcript, name, lease_ms, types = sys.argv[1:7]
-    programs = [p for p in witnesses.PROGRAMS if types == "all" or p.type != witnesses.LEAF]
+    programs = [p for p in witnesses.PROGRAMS
+                if types == "all" or (p.type == witnesses.LEAF) == (types == "leaf")]
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s %(message)s")
 
     # The test's kill (System.crash_worker): the process exits at once, releasing nothing, but at a
@@ -41,6 +43,47 @@ WORKER = textwrap.dedent(f"""\
             busy[0] -= 1
             gate.notify_all()
 
+    die = Path(transcript).parent / "die"
+
+    def exit_now(own=0):
+        # no new request; the others in flight are answered and recorded first (``own``: the
+        # calling thread's own request, which is not waited for)
+        with gate:
+            dying[0] = True
+            gate.wait_for(lambda: busy[0] <= own, timeout=10)  # a request whose answer failed never ends
+            os._exit(137)
+
+    # A trigger the test armed for the next commit of an executor, taken by one Worker only (rename
+    # is atomic): ``die`` exits before sending it, its body saved; ``pause`` waits for the test's
+    # ``go`` first; ``after`` exits once its answer is recorded (``exit_after``).
+    def armed(request):
+        if request.url.path != "/v1/engine/commit":
+            return
+        x = json.loads(request.content)["executor"]
+        for mode in ("die", "pause"):
+            try:
+                os.rename(die / f"{{mode}}@{{x}}", die / f"taken-{{mode}}@{{x}}")
+            except FileNotFoundError:
+                continue
+            (die / f"body@{{x}}").write_bytes(request.content)
+            (die / f"by@{{x}}").write_text(name)
+            if mode == "die":
+                exit_now(own=1)
+            (die / f"paused@{{x}}").touch()
+            while not (die / f"go@{{x}}").exists():
+                time.sleep(0.01)
+
+    def exit_after(response):
+        request = response.request
+        if request.url.path == "/v1/engine/commit" and response.status_code == 200:
+            x = json.loads(request.content)["executor"]
+            try:
+                os.rename(die / f"after@{{x}}", die / f"taken-after@{{x}}")
+            except FileNotFoundError:
+                return
+            (die / f"by@{{x}}").write_text(name)
+            exit_now(own=1)  # after the transcript hook: the commit is recorded
+
     class Gate(httpx.HTTPTransport):
         def handle_request(self, request):
             with gate:
@@ -48,22 +91,19 @@ WORKER = textwrap.dedent(f"""\
                     gate.wait()
                 busy[0] += 1
             try:
+                armed(request)
                 return super().handle_request(request)
             except BaseException:
                 done()
                 raise
 
-    def watch(path=Path(transcript).parent / "die" / name):
+    def watch(path=die / name):
         while not path.exists():
             time.sleep(0.01)
-        with gate:
-            dying[0] = True
-            while busy[0]:
-                gate.wait()
-            os._exit(137)
+        exit_now()
 
     threading.Thread(target=watch, daemon=True).start()
-    client = EngineClient(url, token, hooks=[Transcript(Path(transcript)), done], transport=Gate())
+    client = EngineClient(url, token, hooks=[Transcript(Path(transcript)), exit_after, done], transport=Gate())
     Worker(url, programs, client=client, worker_id=name, lease_ms=int(lease_ms), wait_ms=500,
            backoff=Backoff(0.02, 0.2), error_retry_ms=100, idle_retry_ms=200, unknown_type_retry_ms=200,
            max_activations=4).run()
@@ -85,6 +125,8 @@ class System:
     count: int = 0
     logs: list = field(default_factory=list)
     submitted: list = field(default_factory=list)  # the external inputs to u
+    expected_warnings: list = field(default_factory=list)  # what a Worker may log (a server outage)
+    disturbed: bool = False
 
     def __post_init__(self) -> None:
         self.dir.mkdir(parents=True, exist_ok=True)
@@ -94,16 +136,17 @@ class System:
 
     # ---- Workers ----------------------------------------------------------------------------------
 
-    def start_worker(self, lease_ms: int = 2000, *, leaf: bool = True) -> str:
-        """A Worker process running every witness, or every witness but the Leaf (``leaf=False``:
-        it releases leaf executors at once)."""
+    def start_worker(self, lease_ms: int = 2000, *, types: str = "all") -> str:
+        """A Worker process running every witness (``all``), every witness but the Leaf
+        (``no-leaf``), or only the Leaf (``leaf``); it releases the executors of other types at
+        once."""
         name = f"worker-{self.count}"
         self.count += 1
         log = open(self.dir / f"{name}.log", "ab")  # noqa: SIM115 — closed at shutdown
         self.logs.append(log)
         self.workers[name] = subprocess.Popen(
             [sys.executable, str(self.dir / "worker.py"), self.server.url, self.server.token("worker.token"),
-             str(self.server.transcript.path), name, str(lease_ms), "all" if leaf else "no-leaf"],
+             str(self.server.transcript.path), name, str(lease_ms), types],
             stdout=log, stderr=log)
         return name
 
@@ -112,15 +155,48 @@ class System:
         p.send_signal(signal.SIGKILL)
         p.wait()
 
+    def disturb(self) -> None:
+        """A failure was injected (a kill, a revoke, a restore): ``u``'s reports may lack answers."""
+        self.disturbed = True
+
     def crash_worker(self, name: str) -> None:
         """Kills a Worker between two of its requests (it exits releasing nothing; its rights end by
         expiry): a SIGKILL during a request could lose an applied commit from the transcript."""
         die = self.server.transcript.path.parent / "die"
         die.mkdir(exist_ok=True)
         (die / name).touch()
+        self.disturb()
         p = self.workers.pop(name)
         p.wait(20)
         assert p.returncode == 137, (name, p.returncode)
+
+    def arm(self, x: str, mode: str = "die") -> None:
+        """The next commit of ``x`` by any Worker: ``die`` — that Worker exits before sending it
+        (after acquire, before commit; it releases nothing); ``pause`` — it waits for ``go(x)``;
+        ``after`` — it exits once the commit is applied and recorded."""
+        die = self.server.transcript.path.parent / "die"
+        die.mkdir(exist_ok=True)
+        (die / f"{mode}@{x}").touch()
+        self.disturb()
+
+    def triggered(self, x: str, mode: str = "die", timeout: float = 60.0) -> dict:
+        """Waits for the armed trigger of ``x``; returns the commit body that was not sent (with
+        ``worker``). A Worker that exited is removed (its exit status checked)."""
+        die = self.server.transcript.path.parent / "die"
+        if mode in ("die", "after"):
+            until(lambda: (die / f"by@{x}").exists(), timeout, f"a Worker exits at {x}")
+            name = (die / f"by@{x}").read_text()
+            self.workers[name].wait(20)
+            assert self.workers.pop(name).returncode == 137
+            (die / f"by@{x}").unlink()
+        else:
+            until(lambda: (die / f"paused@{x}").exists(), timeout, f"a Worker paused at {x}")
+        if mode == "after":
+            return {"worker": name}
+        return json.loads((die / f"body@{x}").read_text())
+
+    def go(self, x: str) -> None:
+        (self.server.transcript.path.parent / "die" / f"go@{x}").touch()
 
     def stop_workers(self) -> None:
         """Stops every Worker gracefully (SIGTERM) and waits for it."""
@@ -143,11 +219,17 @@ class System:
                 p.wait()
                 problems.append(f"{name} did not stop")
         self.workers.clear()
+        if not self.disturbed and self.server.process is not None:
+            # with no failure, u reported exactly what it read (K4 outputs, C11.1)
+            from collections import Counter
+            reported, read = Counter(map(codec.encode, self.reported())), Counter(map(codec.encode, self.answers()))
+            if reported != read:
+                problems.append(f"u's reports differ from its reads: {reported - read} / {read - reported}")
         for f in self.logs:
             f.close()
         for log in sorted(self.dir.glob("worker-*.log")):
             for line in log.read_text(errors="replace").splitlines():
-                if " WARNING " in line or " ERROR " in line:
+                if (" WARNING " in line or " ERROR " in line) and not any(e in line for e in self.expected_warnings):
                     problems.append(f"{log.stem}: {line}")
         return problems
 

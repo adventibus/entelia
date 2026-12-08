@@ -9,7 +9,7 @@ from entelia import codec, errors
 from entelia.wire import Comp, Write
 
 import witnesses as w
-from core_checks import (allowed_at_read, answers_grounded, deliveries, delivered_to, lookup_connects, persistent_access,
+from core_checks import (allowed_at_read, hypothesis, answers_grounded, deliveries, delivered_to, lookup_connects, persistent_access,
                          registry_invariants, retention)
 from harness import ROOT, bootstrap, kind, until
 
@@ -18,7 +18,8 @@ def requester(service: str) -> dict:
     """A requester created in an environment: the composition unit through its own registry."""
     return kind(w.REQUESTER, w.Requester.initial(plan=[
         ["ask", "env", ["lookup", service], "p"], ["ask", "p", ["prov", "leaf"], "g"],
-        ["deliver", "g", "inherit", "env"], ["call", "g", "hi"], ["call", "g", "again"]]), "E1")
+        ["deliver", "g", "inherit", "env"], ["call", "g", "hi"], ["call", "g", "again"],
+        ["call", "g", "more"]]), "E1")
 
 
 ENV_KINDS = {"requester": requester("service"), "requester-shared": requester("shared")}
@@ -78,7 +79,13 @@ def build(s, scale: float = 1.0) -> None:
     s.await_answers(*reqs, timeout=60 * scale)
     s.submit(["send", ["create", "conf", "configurator"]])
     s.await_answers(["create", "conf", "configurator"], timeout=60 * scale)
-    until(lambda: settled(s), 90 * scale, "Env-A configured")
+    # Env-B is made as soon as Env-A has its entries, so the two environments' requesters run
+    # interleaved (scenario 8)
+    def configured() -> bool:
+        D = dict(s.states()[ROOT][1]["D"])
+        env_a = s.history(at_quiet=False).creation_of_entry(D["env-A"])
+        return {"service", "shared"} <= set(dict(s.states()[env_a][1]["D"]))
+    until(configured, 90 * scale, "Env-A configured")
     s.submit(["send", ["create", "framer", "framer"]])
     s.await_answers(["create", "framer", "framer"], timeout=60 * scale)
     until(lambda: settled(s) and s.quiet(), 120 * scale, "every plan done")
@@ -123,7 +130,8 @@ def check_7_8(s, h) -> dict:
         c = next(c for c in h.of(env_registry) for _, v in c.writes() if v == ["ok", ["lookup", "service"], [p]])
         # PeerRetained first: the provider holds the entry's far end from the registration on
         reg = next(c for c in h.of(env_registry) if "service" in dict(c.state_after[1]["D"]))
-        assert all(k.after[w.ep(entry).dual] == provider for k in h.commits if reg.index <= k.index <= c.index)
+        hypothesis(all(k.after[w.ep(entry).dual] == provider for k in h.commits if reg.index <= k.index <= c.index),
+                   "R-5′: PeerRetained")
         lookup_connects(h, env_registry, c, p, entry)
         assert h.owners[w.ep(p).dual] == provider, "R-5′: the lookup reaches this environment's provider"
         child = child_of(req)

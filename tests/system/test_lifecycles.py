@@ -5,11 +5,12 @@ only on the commits that follow them, and dismantling as safety only (C6.5)."""
 
 from __future__ import annotations
 
-from entelia import errors
+from entelia import codec, errors
 from entelia.wire import Close, Term, Xfer
 
 import witnesses as w
-from core_checks import allowed_at_read, answers_grounded, lookup_connects, registry_invariants, retention
+from core_checks import (allowed_at_read, answers_grounded, hypothesis, lookup_connects, registry_invariants,
+                         retention)
 from harness import ROOT, bootstrap, kind, until
 
 
@@ -71,7 +72,9 @@ def test_3_delegated_lookup(system):
 # ---- scenario 10 -----------------------------------------------------------------------------------
 
 
-PROVIDER = kind(w.PROVIDER, {**w.Provider.initial(kinds={"leaf": kind(w.LEAF, w.Leaf.initial(), "E3")}),
+PROVIDER = kind(w.PROVIDER, {**w.Provider.initial(kinds={
+    "leaf": kind(w.LEAF, w.Leaf.initial(), "E3"),
+    "ender": kind(w.LEAF, w.Leaf.initial(plan=[["return_all"], ["term"]]), "E3")}),  # Run E
                              "on_stop": [["return_all"], ["term"]]}, "E1")
 C1 = [["ask", "env", ["lookup", "service"], "s1"], ["ask", "s1", ["prov", "leaf"], "g"],
       ["deliver", "g", "inherit", "env"], ["call", "g", "a"],
@@ -80,12 +83,16 @@ C1 = [["ask", "env", ["lookup", "service"], "s1"], ["ask", "s1", ["prov", "leaf"
       ["send", "s1", ["stop"]], ["call", "g", "after-stop"]]
 C2 = [["ask", "env", ["lookup", "service"], "s"], ["ask", "s", ["prov", "leaf"], "g"],
       ["deliver", "g", "inherit", "env"], ["call", "g", "b"],
-      ["ask", "env", ["lookup", "c1"], "toC1"], ["share", "s", "toC1", "go"]]
+      ["ask", "env", ["lookup", "c1"], "toC1"], ["share", "s", "toC1", "go"],
+      ["ask", "env", ["lookup", "service"], "s2"],  # s was shared away: a new connection
+      ["ask", "s2", ["prov", "ender"], "ge"], ["close", "ge"]]  # Run E: once the child returned its end
+C3 = [["ask", "env", ["lookup", "service"], "s"], ["ask", "s", ["prov", "leaf"], "g"]]  # provisioned again
 
 
 def test_10_reconfiguration_and_lifecycles(system):
     s = system(bootstrap({"prov": PROVIDER, "c1": kind(w.REQUESTER, w.Requester.initial(plan=C1), "E1"),
-                          "c2": kind(w.REQUESTER, w.Requester.initial(plan=C2), "E1")}))
+                          "c2": kind(w.REQUESTER, w.Requester.initial(plan=C2), "E1"),
+                          "c3": kind(w.REQUESTER, w.Requester.initial(plan=C3), "E1")}))
     s.submit(["send", ["create", "prov1", "prov"]], ["send", ["create", "prov2", "prov"]])
     s.await_answers(["create", "prov1", "prov"], ["create", "prov2", "prov"])
     s.submit(["send", ["lookup", "prov1"]], ["send", ["lookup", "prov2"]])
@@ -112,6 +119,11 @@ def test_10_reconfiguration_and_lifecycles(system):
     s.submit(["send", ["create", "c2", "c2"]])
     s.await_answers(["create", "c2", "c2"])
     until(lambda: settled(s) and s.quiet() and P1 not in s.states(), 90, "c1 and c2 done, prov1 ended")
+    # Run E: settled, c2 has closed the channel its "ender" child returned, and the child (whose
+    # plan ends in term) has ended; then its provider provisions again
+    s.submit(["send", ["create", "c3", "c3"]])
+    s.await_answers(["create", "c3", "c3"])
+    until(lambda: settled(s) and s.quiet(), 60, "c3 served")
     h = s.history()
     st = {x: v[1] for x, v in s.states().items()}
     D = dict(st[ROOT]["D"])
@@ -129,11 +141,12 @@ def test_10_reconfiguration_and_lifecycles(system):
     s_ = st[CL1]["slots"]["go"]  # c2's end, shared with c1 afterwards
     lk = next(c for c in h.of(ROOT) for _, v in c.writes() if v == ["ok", ["lookup", "service"], [s_]])
     q2 = dict(lk.state_before[1]["D"])["service"]
-    assert all(c.after[w.ep(q2).dual] == P2 for c in h.commits if reg2.index <= c.index <= lk.index)
+    hypothesis(all(c.after[w.ep(q2).dual] == P2 for c in h.commits if reg2.index <= c.index <= lk.index),
+               "R-5′: PeerRetained")
     lookup_connects(h, ROOT, lk, s_, q2)
     assert h.owners[w.ep(s_).dual] == P2
-    # No executor's identity changes: the entries designate the same executors as at creation.
-    assert h.creation_of_entry(D["prov2"]) == P2 and P2 in st
+    # The entries still designate the executors they designated at registration (R-6).
+    assert h.owners[w.ep(D["prov2"]).dual] == P2 and P2 in st
     # Stop: delivered to prov1, whose policy ends it; nothing else ends; no witness treats it as a
     # request or an answer (X2).
     stop_read = [c for c in h.of(P1) if (s1.dual, ["stop"]) in c.reads()]
@@ -148,6 +161,18 @@ def test_10_reconfiguration_and_lifecycles(system):
     kids = [x for c in h.of(P1) for x in c.spawned.values()]
     assert len(kids) == 2 and all(k in st for k in kids)
     assert [v[:2] for v in st[CL1]["log"] if v[0] == "re"] == [["re", "a"], ["re", "after-stop"]]
+    # Run E: the ender child returned every endpoint (xfer e e) and ended by term from a closed
+    # view owning nothing; its provider provisioned again after that (ended, provisioned2).
+    (E,) = [x for c in h.of(P2) for i, x in c.spawned.items() if codec.decode_typed(c.steps[i - 1].init)[1]["plan"]]
+    assert E not in st
+    (back,) = [c for c in h.of(E) if any(isinstance(x, Xfer) for x in c.steps)]
+    end = h.of(E)[-1]
+    assert end.steps == [Term()] and end.owned(E, "before") == set()
+    assert [x for x in back.steps if isinstance(x, Xfer)] and all(x.ep == x.via for x in back.steps if isinstance(x, Xfer))
+    again = [c for c in h.of(P2) if c.spawned and c.index > end.index]
+    assert again, "provisioned2: the provider provisions again after its child ended"
+    CL3 = h.creation_of_entry(D["c3"])
+    assert h.owners[w.ep(st[CL3]["slots"]["g"]).dual] == again[0].spawned[next(iter(again[0].spawned))]
     # R-2 / V-0 on the commits that follow the Generic programs, not on the extension commits.
     generic = [c for c in h.of(P1) if c not in returns and c is not term]
     retention(h, P1, generic)
@@ -164,16 +189,20 @@ R_PLAN = [["ask", "env", ["lookup", "lprov"], "p"],
           ["ask", "p", ["prov", "leafret"], "g2"], ["deliver", "g2", "frame", None],
           ["return", "d:g1"],  # (a) R returns d̄₁ to B1 (xfer d̄ d̄)
           ["close", "d:g2"],  # (b) once B2 returned d₂ and the channel is drained
+          ["keep", "svc", "q"],  # the entry B2 had R create
           ["drop"],  # entries and Res dropped before their endpoints are given away
+          ["close", "q"],  # the entry's channel, once the service returned its end
           ["return", "g1"], ["return", "g2"], ["return", "p"], ["return", "env"], ["term"]]
 
 
 def test_13_observed_return_and_dismantling(system):
     s = system(bootstrap({
-        "R": kind(w.REGISTRY, w.Registry.initial(plan=R_PLAN), "E1"),
+        "R": kind(w.REGISTRY, w.Registry.initial(plan=R_PLAN, kinds={
+            "svc": kind(w.LEAF, w.Leaf.initial(plan=[["return", "env"]]), "E1")}), "E1"),
         "lprov": kind(w.PROVIDER, w.Provider.initial(kinds={
             "leaf": kind(w.LEAF, w.Leaf.initial(), "E3"),
-            "leafret": kind(w.LEAF, w.Leaf.initial(plan=[["return", "env"]]), "E3")}), "E1"),
+            "leafret": kind(w.LEAF, w.Leaf.initial(plan=[["ask", "env", ["create", "svc", "svc"], None],
+                                                          ["return", "env"]]), "E3")}), "E1"),
         "ender": kind(w.LEAF, {**w.Leaf.initial(), "rests": False}, "E1"),
     }))
     s.submit(["send", ["create", "lprov", "lprov"]], ["send", ["create", "x", "ender"]])
@@ -186,7 +215,8 @@ def test_13_observed_return_and_dismantling(system):
     until(lambda: R not in s.states() and settled(s) and s.quiet(), 90, "R dismantled")
     h = s.history()
     st = {x: v[1] for x, v in s.states().items()}
-    leaves = {x for c in h.commits for x in c.spawned.values() if h.states[x] and h.states[x][0] == w.LEAF} - {X}
+    LP = h.creation_of_entry(D["lprov"])
+    leaves = {x for c in h.of(LP) for x in c.spawned.values()}
     (B1,) = [x for x in leaves if any(v[0] == "observed-return" for v in st[x]["log"])]
     (B2,) = leaves - {B1}
     # (a) X4.3: when B1's view shows d̄, d̄ ∈ O_B1 and persistent access has failed; B1 reports it
@@ -210,11 +240,20 @@ def test_13_observed_return_and_dismantling(system):
     env_return = next(c for c in gives if any(x.ep == w.ep(drop.state_before[1]["res"][0]) for x in c.steps
                                               if isinstance(x, Xfer)))
     assert drop.index < env_return.index
+    # the entry: dropped before its channel is closed, closed after the service returned its end
+    svc_entry = next(q for c in h.of(R) if c.state_after for n, q in c.state_after[1]["D"] if n == "svc")
+    q, SVC = w.ep(svc_entry), h.creation_of_entry(svc_entry)
+    q_back = next(c for c in h.commits if Xfer(q.dual, q.dual) in c.steps)
+    q_close = next(c for c in h.of(R) if Close(q.chan) in c.steps)
+    assert "svc" in dict(drop.state_before[1]["D"]) and drop.index < q_close.index and q_back.index < q_close.index
+    assert q_close.before[q] == q_close.before[q.dual] == R and SVC in st
     term = h.of(R)[-1]
     assert term.steps == [Term()] and term.owned(R, "before") == set()
     registry_invariants(h, R)
-    retention(h, R, [c for c in h.of(R) if c not in gives and c is not term and Close(d2.chan) not in c.steps])
-    # A term in the same commit as the returns is refused (term_refused): a deliberately
+    retention(h, R, [c for c in h.of(R) if c not in gives and c is not term
+                     and not any(isinstance(x, Close) for x in c.steps)])
+    # A term in the same commit as the returns is refused (Lean's term_refused; the API names the
+    # failed premise term_view_not_closed), shown on the leaf X rather than on R: a deliberately
     # non-conforming commit through the API, by the never-resting X; nothing of it is applied.
     s.stop_workers()
     engine = s.server.engine()

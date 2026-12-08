@@ -5,8 +5,8 @@ resting while pending, a raced second ``env``, and the composition unit (C6.4) a
 from __future__ import annotations
 
 import witnesses as w
-from core_checks import (allowed_at_read, acceptance_clause, answers_grounded, child_typed, deliveries, delivered_to,
-                         persistent_access, provisioning, registry_invariants, retention)
+from core_checks import (acceptance_clause, allowed_at_read, answers_grounded, child_typed, deliveries,
+                         delivered_to, hypothesis, persistent_access, provisioning, registry_invariants, retention)
 from harness import ROOT, bootstrap, kind, until
 
 # What the provider P makes (C4.1 Prov with C6.1's clause).
@@ -177,11 +177,12 @@ def test_5_and_6_environments_delivery_acceptance(system):
     # hypotheses: the order jR < jL ≤ j₂ < jP ≤ j4 ≤ j5; A keeps gL to jP; LookupConditions
     # (A holds its end, P holds the entry's far end at jR); ProvisioningConditions (E3, no env on g
     # in the provisioning commit, nothing else moved)
-    assert jR.index < jL.index <= j2.index < jP.index <= dl.commit.index <= acc.index
-    assert all(c.after[gL] == A for c in h.commits if jR.index <= c.index <= jP.index)
-    assert jR.before[w.ep(st[A]["env"][1])] == A and jR.before[w.ep(D["prov"]).dual] == P
-    assert s0["env"] == ["pending", w.ref(ends["h"])]
-    assert not [v for e, v in j2.writes() if e == g and v[0] == "env"]
+    hypothesis(jR.index < jL.index <= j2.index < jP.index <= dl.commit.index <= acc.index, "C6.4: the order")
+    hypothesis(all(c.after[gL] == A for c in h.commits if jR.index <= c.index <= jP.index), "C6.4: A keeps g_L")
+    hypothesis(jR.before[w.ep(st[A]["env"][1])] == A and jR.before[w.ep(D["prov"]).dual] == P,
+               "C6.4: LookupConditions")
+    hypothesis(s0["env"] == ["pending", w.ref(ends["h"])]
+               and not [v for e, v in j2.writes() if e == g and v[0] == "env"], "C6.4: ProvisioningConditions")
     # conclusion at the end: B created by the provisioning commit with typed data allowed by Prov,
     # A holds g, B holds ḡ, B has persistent access to Root through d
     assert h.creation(inh) is j2 and child_typed(h, inh, PROV["leafE3"])
