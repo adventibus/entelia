@@ -67,7 +67,7 @@ Phases 5–8 (durable runtime, server and API, SDK, system verification) follow 
 
 | # | Item | PR | State | Verification |
 |---|---|---|---|---|
-| 22 | Developer documentation (criterion 11): getting started in `README.md` (build, install the SDK, `init`, `serve`, a reference Worker, the admin journal, `verify`, `backup`; configuration; the test suites) | — | in review | the steps followed literally in a fresh directory: a store from the counter's `M0`, a server, the counter Worker (33 records, ending in a rest), `verify` and `backup` (the copy verified) |
+| 22 | Developer documentation (criterion 11): getting started in `README.md` (build, install the SDK, `init`, `serve`, a reference Worker, the admin journal, `verify`, `backup`; configuration; the test suites) | #24 | merged | the steps followed literally in a fresh directory: a store from the counter's `M0`, a server, the counter Worker (33 records, ending in a rest), `verify` and `backup` (the copy verified) |
 
 ## Scope and gates (maintainer, 2026-12-08)
 
