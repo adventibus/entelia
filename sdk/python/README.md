@@ -2,7 +2,8 @@
 
 The Python SDK of Entelia (`docs/spec/sdk.md`): wire values (`entelia.wire`), the program data
 codec (`entelia.codec`), API clients (`entelia.client`), local executions with local legality
-(`entelia.execution`), and the Worker runtime and Standard Program Model as they are added.
+(`entelia.execution`), the Standard Program Model (`entelia.program`, Core C9) and the Worker
+runtime (`entelia.worker`).
 
 Everything the SDK does can be done with the HTTP API alone; the Engine checks everything again.
 
