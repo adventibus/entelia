@@ -78,6 +78,16 @@ class BadPrefix(EnteliaError):
     code = "bad_prefix"
 
 
+class GenerationChanged(EnteliaError):
+    """A guarded restore found another generation (``generation``); nothing was done."""
+
+    code = "generation_changed"
+
+    @property
+    def generation(self) -> int | None:
+        return (self.details or {}).get("generation")
+
+
 class UnknownAlias(EnteliaError):
     code = "unknown_alias"
 
@@ -115,7 +125,7 @@ BY_CODE: dict[str, type[EnteliaError]] = {
     cls.code: cls
     for cls in [
         Malformed, Unauthorized, TooLarge, NotLive, RightHeld, NotExecutable, StaleRight,
-        IllegalStepError, LimitExceeded, BadPrefix, UnknownAlias, UnknownInput, AliasInUse, RealizationFailed,
+        IllegalStepError, LimitExceeded, BadPrefix, GenerationChanged, UnknownAlias, UnknownInput, AliasInUse, RealizationFailed,
         RightsExhausted, Unavailable, OutcomeUnknown,
     ]
 }

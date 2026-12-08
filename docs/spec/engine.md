@@ -176,8 +176,8 @@ Result: `(cre, x, n = 0, Λ, observed_at = j)`.
 advances to `(w, x, n + 1, Λ'', j)` with `Upd^ρ(Λ', Λ'')`, or ends if `Λ' = ⊥`.
 
 1. **Expired lease [I].** If the executor's right is `(worker, x, n)` and its lease has
-   `lease_expires ≤ now`, the commit's transaction writes nothing and ends; the Engine then runs
-   `expire(cre, x)` (§3.5) and returns `stale_right`. The lease is never a premise of commit; it
+   `lease_expires ≤ now`, the commit's transaction applies `expire(cre, x)`'s effect (§3.5) and
+   nothing else, and returns `stale_right`. The lease is never a premise of commit; it
    only decides that the right ends before the commit is considered.
 2. **Right.** The executor has a right equal to `(worker, x, n)` — else `stale_right`. Premise 2
    follows: a right exists only for a live executor (a `term` ends it). [F]
@@ -241,10 +241,12 @@ to its endpoints (`Rep(Λ, V)`); the right becomes `(w, x, n + 1, Λ, j)`, view 
 executor's right still has identity `x` and `lease_expires ≤ now`, it is the revoke above (event
 `LeaseExpired`); otherwise it changes nothing. So an expiry never ends a right issued after the
 expired one was seen. `expire_leases()` lists `expired_rights(now)` and runs `expire(cre, x)` for
-each; the server calls it every `lease.reaper_interval_ms` (the reaper). Commit and heartbeat apply
-the same rule to the right they touch: they read it in their own transaction, write nothing for an
-expired right, and after their transaction the Engine runs `expire(cre, x)` and reports the right
-as ended (`stale_right` for commit). The lease is never a premise of commit. A commit and an expiry
+each; the server calls it every `lease.reaper_interval_ms` (the reaper). Commit, heartbeat, output and
+pending inputs apply the same rule to the right they touch: in their own write transaction, an
+expired right is ended (the revoke above, event `LeaseExpired`) and nothing else is written, and
+the right is reported as ended (`stale_right`). Pending inputs read first; when the right looks
+expired, a write transaction decides again. The refusal and the end are therefore one
+transaction: never `stale_right` with the right still held, whatever the wall clock does. The lease is never a premise of commit. A commit and an expiry
 of one right are ordered by their transactions — the commit is applied and the right then ends, or
 the right ends and the commit is refused (D-2); never both, never part.
 
@@ -262,6 +264,8 @@ only release, `term`, revoke or restore ends them (and the start rule of §11).
 **D6 restore [F], E6:** premise `i ≤ |J|`. Effect: `k := (Replay(M0, J≤i), J≤i, η + 1)`; every
 right ends (D-5); `Issued` is unchanged.
 
+0. With `expected_generation`: the generation is that one — else `generation_changed`, with the
+   current generation; nothing happened. A repeated guarded restore therefore applies at most once.
 1. `i ≤ journal_length` — else `bad_prefix`.
 2. **Rebuild** [F, E5]. Start from `checkpoint_at_or_before(i)` at index `c`, or from `M0` with
    `c = 0`; apply records `c + 1 … i` with `apply` (§5.4). Track, per executor, its last record
@@ -783,10 +787,11 @@ Every error has one class; a caller acts on the class (`ErrorClass` in the code,
 | `not_live` | refused | named acquire, exposure | no live executor with that identity | D6 acquire |
 | `right_held` | refused | named acquire | the executor holds a right | D6 acquire |
 | `not_executable` | refused | named acquire | not in `Executable_EM` | D12 |
-| `stale_right` | invalid right | commit, release, pending inputs, output | no right `(worker, x[, n])` for the executor; or its lease has expired, and the right is then expired (§3.5): commit, pending inputs and output write and return nothing, then run `expire(cre, x)` | D6, D-2 |
+| `stale_right` | invalid right | commit, release, pending inputs, output | no right `(worker, x[, n])` for the executor; or its lease has expired, and the right is then expired (§3.5): commit, pending inputs and output end it in their own transaction and write nothing else | D6, D-2 |
 | `illegal_step {index, premise}` | refused | commit | not an `LExec_n` on the right's view | D3 |
 | `limit_exceeded {index, limit}` | representation limit | commit | a legal execution whose step `index` would make a count exceed `2^64 − 1` (`limit: count`, §4) | none: D3 counts are unbounded |
 | `bad_prefix` | refused | restore | `i > |J|` | E6 |
+| `generation_changed` | refused | restore with `expected_generation` | the generation is another; details `{generation}` | [I] guard |
 | `unknown_alias`, `unknown_input`, `alias_in_use` | refused | External API, exposure | — | K4 |
 | `realization_failed` | defect | commit | a defensive check failed: an Engine or Store defect | D-T at the DEM |
 | `rights_exhausted` | resource exhausted | acquire; any transition that reports an offer event (§7) | `next_right`, or the event counter `next_seq`, reached its bound (§2); nothing written | D6 `x ∉ Issued` for `next_right`; none for `next_seq` |
