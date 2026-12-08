@@ -623,7 +623,7 @@ def test_a_hung_program_is_given_up_and_the_executor_continues(start_server):
     other = worker(server, [Sleeper(0.0)], worker_id="other")
     t2 = other.start()
     until(lambda: states(admin)["gen:0"] == {"count": 1}, what="another Worker counts")
-    t.join(15)  # the hung program wakes; its commit is refused locally
+    joined(t)  # the hung program woke; its commit was refused locally
     other.stop()
     joined(t2)
     assert "/v1/engine/commit" not in sent, "nothing sent under the given-up right"
@@ -739,3 +739,35 @@ def test_workers_keep_running_through_a_restore(start_server):
         joined(t)
     assert [states(admin)[f"gen:{k}"]["count"] for k in range(3)] == [60, 60, 60]
     assert [commits_per_actor(admin)[f"gen:{k}"] for k in range(3)] == [60, 60, 60], "each increment once"
+
+
+def test_a_long_polled_right_is_not_assumed_lost(start_server):
+    """worker.md §3: the lease is counted from the acquire's sending, but a right is judged lost
+    only after a renewal including it fails: a right granted late in a long poll, on a healthy
+    Engine, keeps its activation (review of B′5)."""
+    server = start_server(m0([("test.sleeper", {"count": 0})]))
+    admin, engine = server.admin(), server.engine()
+    first = engine.acquire("a", lease_ms=10_000, wait_ms=0)
+    engine.release(first, retry_after_ms=1_300)  # offered again late in the next long poll
+    seen: list[bool] = []
+
+    class Watch(Sleeper):
+        def run(self, act):
+            try:
+                super().run(act)
+            finally:
+                seen.append(act.ended)
+
+    w = worker(server, [Watch(1.0)], lease_ms=1_500, wait_ms=1_450, max_activations=1)
+    t = w.start()
+    until(lambda: seen, timeout=10, what="the activation returns")
+    w.stop()
+    joined(t)
+    assert seen[0] is False and states(admin)["gen:0"] == {"count": 1}
+
+
+def test_lifecycle_settings_are_checked():
+    for kw in [{"lease_ms": 0}, {"lease_ms": True}, {"lease_ms": 1_000, "heartbeat_ms": 1_000},
+               {"activation_limit_ms": 0}]:
+        with pytest.raises(ValueError):
+            Worker("http://127.0.0.1:1", [Counter()], **kw)

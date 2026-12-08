@@ -412,9 +412,10 @@ class Worker:
   hint `idle_retry_ms` (default 1 000) when the activation committed nothing at all
   ([`worker.md`](worker.md) §4.6).
 - **Right lifecycle** ([`worker.md`](worker.md) §3, §4.6):
-  - `lease_ms` must be a positive number: the Worker never acquires unleased.
+  - `lease_ms` must be a positive number, and `heartbeat_ms` shorter: the Worker never
+    acquires unleased.
   - An activation is lost, and its `ended` becomes true, when a heartbeat reports its right ended,
-    or when no renewal has succeeded for a whole lease.
+    or when a renewal has failed and none has succeeded for a whole lease.
   - Past `activation_limit_ms` without a commit, the right is also released.
   - Nothing more is sent under a lost activation. A Level 2 activation stops between commits.
 - **Failure handling** is [`worker.md`](worker.md) §4: heartbeats every `lease_ms / 3`; lost
