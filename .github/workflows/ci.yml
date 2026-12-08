@@ -46,3 +46,8 @@ jobs:
       - name: Core semantic realization (tests/system, core-realization.md)
         working-directory: tests/system
         run: ../../sdk/python/.venv/bin/pytest -q
+      - name: The same under the test policy random (scheduler.md §6), seeded by the run
+        working-directory: tests/system
+        run: |
+          echo "ENTELIA_SCHEDULER=random:${{ github.run_number }}"
+          ENTELIA_SCHEDULER=random:${{ github.run_number }} ../../sdk/python/.venv/bin/pytest -q
