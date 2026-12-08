@@ -16,4 +16,4 @@ Read [`docs/overview.md`](docs/overview.md), [`docs/architecture.md`](docs/archi
 | `develop` | The working branch; every change arrives by pull request. |
 | `feature/*`, `fix/*`, `docs/*`, `chore/*` | Short-lived topic branches. |
 
-Version bumps update every component manifest in lockstep (`Cargo.toml`, `sdk/python/pyproject.toml`, `sdk/python/entelia/__init__.py`, and `docs/releases/X.Y.Z.md`, plus deployment manifests once they exist) and happen **only** when explicitly requested by the maintainer.
+Version bumps update every component manifest in lockstep (`Cargo.toml`, `sdk/python/pyproject.toml`, `sdk/python/src/entelia/__init__.py`, and `docs/releases/X.Y.Z.md`, plus deployment manifests once they exist) and happen **only** when explicitly requested by the maintainer.
