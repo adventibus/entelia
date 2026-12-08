@@ -207,7 +207,7 @@ class Worker:
         self.backoff = backoff or Backoff()
         self.checks = checks
         self.heartbeat_ms = heartbeat_ms or max(1, lease_ms // 3)
-        if self.heartbeat_ms >= lease_ms:
+        if self.heartbeat_ms <= 0 or self.heartbeat_ms >= lease_ms:
             raise ValueError("heartbeat_ms must be shorter than lease_ms (worker.md §3: every lease_ms / 3)")
         self._stopping = threading.Event()
         self._done = threading.Event()  # every slot has returned
@@ -364,12 +364,15 @@ class Worker:
                             hint = self.idle_retry_ms  # nothing to do: a waiting executor
                     else:
                         program.run(act)
-                    self._failures.pop(right.executor, None)
+                    if not act.lost.is_set():  # a given-up activation keeps its failure count
+                        with self._lock:
+                            self._failures.pop(right.executor, None)
                 except ActivationOver as e:  # whoever raised it marked the right ended if it is
                     log.info("activation of %s over: %s", right.executor, e)
                 except Exception as e:  # noqa: BLE001 — every failure releases with a growing hint
-                    failures = self._failures.get(right.executor, 0) + 1
-                    self._failures[right.executor] = failures
+                    with self._lock:
+                        failures = self._failures.get(right.executor, 0) + 1
+                        self._failures[right.executor] = failures
                     hint = min(self.error_retry_ms * 2 ** (failures - 1), self.max_error_retry_ms)
                     if isinstance(e, RepresentationLimit | errors.RightsExhausted):
                         # The program is right; the implementation cannot hold the result (or has
@@ -546,8 +549,9 @@ class Worker:
                 log.warning("right %s of %s not renewed for a whole lease: assumed lost", a.right.x, a.right.executor)
                 a.lost.set()
             elif self.activation_limit_ms is not None and now - a.progress >= self.activation_limit_ms / 1000:
-                failures = self._failures.get(a.right.executor, 0) + 1
-                self._failures[a.right.executor] = failures
+                with self._lock:
+                    failures = self._failures.get(a.right.executor, 0) + 1
+                    self._failures[a.right.executor] = failures
                 hint = min(self.error_retry_ms * 2 ** (failures - 1), self.max_error_retry_ms)
                 log.warning("activation of %s committed nothing for %d ms: right released", a.right.executor,
                             self.activation_limit_ms)

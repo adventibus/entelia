@@ -768,6 +768,6 @@ def test_a_long_polled_right_is_not_assumed_lost(start_server):
 
 def test_lifecycle_settings_are_checked():
     for kw in [{"lease_ms": 0}, {"lease_ms": True}, {"lease_ms": 1_000, "heartbeat_ms": 1_000},
-               {"activation_limit_ms": 0}]:
+               {"activation_limit_ms": 0}, {"heartbeat_ms": -1}]:
         with pytest.raises(ValueError):
             Worker("http://127.0.0.1:1", [Counter()], **kw)
