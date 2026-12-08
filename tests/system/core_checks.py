@@ -19,6 +19,12 @@ class HypothesisFailed(AssertionError):
     violation of it."""
 
 
+def hypothesis(holds: bool, what: str) -> None:
+    """A statement's hypothesis, reported apart from a failed conclusion (core-realization §5)."""
+    if not holds:
+        raise HypothesisFailed(what)
+
+
 def decoded(p: Payload) -> list[Any]:
     out = []
     for m, c in p.items():
@@ -310,3 +316,96 @@ def child_typed(h: History, child: str, spec: dict) -> Any:
     assert {k: v for k, v in s0.items() if k not in ("env", "res", "D")} == \
         {k: v for k, v in spec["init"].items() if k not in ("env", "res", "D")}, "s₀ is the policy's"
     return s0
+
+
+# ---- environments (C6.1, C6.2) ----------------------------------------------------------------------
+
+
+@dataclass
+class Delivery:
+    commit: Commit
+    row: str
+    g: Endpoint  # the requester's handover end
+    d: Endpoint  # the endpoint delivered (the child's)
+    via: Endpoint  # what the dup was across: r_A, r′, or g
+
+
+def deliveries(h: History, x: str) -> list[Delivery]:
+    """The delivery commits of requester ``x``: an ``env(d)`` written on ``g`` (C6.1 E3), with the
+    row read off the steps."""
+    out = []
+    for c in h.of(x):
+        for g, v in c.writes():
+            if isinstance(v, list) and len(v) == 2 and v[0] == "env":
+                d = w.ep(v[1])
+                if Xfer(d, g) in c.steps:
+                    (dup,) = [s for s in c.steps if isinstance(s, Dup) and Endpoint(s.chan, s.sign) == d]
+                    row = "inherit/subst"
+                    via = dup.via
+                else:
+                    (dup,) = [s for s in c.steps if isinstance(s, Dup) and Endpoint(s.chan, s.sign) == d.dual]
+                    assert dup.via == g, "Self/framing: dup across g"
+                    row, via = "self/frame", g
+                out.append(Delivery(c, row, g, d, via))
+    return out
+
+
+def delivered_to(h: History, dl: Delivery, registry: str) -> None:
+    """X4.1 (historical delivery correctness): right after the delivery commit ``o(d̄)`` is the
+    registry the row designates — ``o(r̄_A)`` (or ``o(r̄′)``) at that commit, or ``A`` itself for
+    Self and framing — and the child holds ``d``. Hypotheses first: DeliveryUndisturbed (nothing
+    else in the commit moves ``d`` or ``d̄``) and ``ḡ`` unmoved."""
+    c = dl.commit
+    moves = [s.ep for s in c.steps if isinstance(s, Xfer)]
+    if moves.count(dl.d) > (1 if dl.row == "inherit/subst" else 0) or dl.d.dual in moves or dl.g.dual in moves:
+        raise HypothesisFailed("X4.1: DeliveryUndisturbed / ḡ unmoved")
+    expected = c.before[dl.via.dual] if dl.row == "inherit/subst" else c.actor
+    assert c.after[dl.d.dual] == expected == registry, f"X4.1 at {c.index}: o(d̄) = {c.after[dl.d.dual]}"
+    assert c.after[dl.d] == c.before[dl.g.dual], "the child holds d after delivery (EnvironmentAccess 1)"
+
+
+def persistent_access(h: History, child: str, registry: str, since: int) -> Endpoint:
+    """X4.2: ``env = Endpoint(d)``, ``d ∈ O_child``, ``o(d̄) = registry`` now; under retention of
+    ``d`` and ``d̄`` from the delivery (or creating) commit ``since`` on, checked first."""
+    env = h.states[child][1]["env"]
+    assert env[0] == "endpoint", f"{child} is not ready: {env}"
+    d = w.ep(env[1])
+    if h.moved_after(d, since) or h.moved_after(d.dual, since):
+        raise HypothesisFailed("X4.2: d or d̄ moved after the delivery")
+    assert h.owners[d] == child and h.owners[d.dual] == registry, "X4.2: persistent access"
+    return d
+
+
+def acceptance_clause(h: History, child: str) -> None:
+    """C6.1's acceptance clause on every commit of ``child``: from ``Pending(h)`` it ends in
+    ``Pending(h)`` or in ``Endpoint(d)`` for an ``env(d)`` it read through ``h``, ``d`` owned at
+    its end and not an entry (and in ``Res`` for a registry); from ``Endpoint(d)`` a commit reading
+    an ``env`` message ends in ``Endpoint(d)``."""
+    for c in h.of(child):
+        if c.state_before is None or c.state_after is None:
+            continue
+        before, after = c.state_before[1]["env"], c.state_after[1]["env"]
+        envs_read = [(e, v[1]) for e, v in c.reads() if isinstance(v, list) and len(v) == 2 and v[0] == "env"]
+        if before and before[0] == "pending" and after != before:
+            assert after[0] == "endpoint", f"acceptance at {c.index}: {after}"
+            d = after[1]
+            assert (w.ep(before[1]), d) in envs_read, f"acceptance at {c.index}: d read through h"
+            assert c.after.get(w.ep(d)) == child, f"acceptance at {c.index}: d owned at the end"
+            s = c.state_after[1]
+            assert d not in [q for _, q in s.get("D", [])], "d is not an entry"
+            if "res" in s:
+                assert d in s["res"], "a registry child reserves d"
+        if before and before[0] == "endpoint" and envs_read:
+            assert after == before, f"from Endpoint(d), reading env keeps Endpoint(d) ({c.index})"
+
+
+def allowed_at_read(request: list, via: Endpoint, c: Commit) -> bool:
+    """The witnesses' acceptance policies on the state before the reading commit: a registry's
+    ``Allow`` (lookup and prov through any endpoint; create, register, unregister through its
+    administrative endpoints, if it names any), a provider's (prov of a kind not blocked)."""
+    s = c.state_before[1]
+    if request[0] in ("create", "register", "unregister"):
+        return "admin" in s and (s["admin"] is None or w.ref(via) in s["admin"])
+    if request[0] == "prov":
+        return request[1] not in s.get("blocked", [])
+    return request[0] == "lookup" and "D" in s

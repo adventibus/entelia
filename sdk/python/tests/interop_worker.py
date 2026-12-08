@@ -161,7 +161,8 @@ def ep_key(ep: dict) -> tuple:
 
 
 class InteropWorker:
-    def __init__(self, url: str, token: str, worker_id: str, observe=None, idle_retry_ms: int = 200) -> None:
+    def __init__(self, url: str, token: str, worker_id: str, observe=None, idle_retry_ms: int = 200,
+                 lease_ms: int = 30_000) -> None:
         u = urlparse(url)
         self.host, self.port = u.hostname, u.port
         self.token = token
@@ -169,6 +170,7 @@ class InteropWorker:
         self.observe = observe
         self.committed = 0
         self.idle_retry_ms = idle_retry_ms
+        self.lease_ms = lease_ms
         self.releases: list[dict] = []  # every release body sent, with "committed": whether its activation committed
         self.deadline = float("inf")
 
@@ -195,7 +197,7 @@ class InteropWorker:
         while not until():
             self.in_time()
             status, a = self.call("POST", "/v1/engine/acquire",
-                                  {"worker": self.worker_id, "lease_ms": 30_000, "wait_ms": wait_ms})
+                                  {"worker": self.worker_id, "lease_ms": self.lease_ms, "wait_ms": wait_ms})
             if status == 204:
                 continue
             assert status == 200, (status, a)
@@ -208,8 +210,7 @@ class InteropWorker:
 
     def activation(self, right: dict, n: int, view: dict) -> None:
         decoded = state_of(view["data"])
-        program = {"test.counter": self.counter, "test.pingpong": self.pingpong,
-                   "sp.relay": self.relay, "sp.idle": self.idle}.get(decoded[0]) if decoded else None
+        program = self.hosted().get(decoded[0]) if decoded else None
         before = self.committed
         while program is not None:
             self.in_time()
@@ -237,6 +238,11 @@ class InteropWorker:
         body = {**right, "retry_after_ms": self.idle_retry_ms} if idle else right
         self.releases.append({**body, "committed": not idle})
         self.call("POST", "/v1/engine/release", body)
+
+    def hosted(self) -> dict:
+        """The programs this Worker runs, by type; any other type is released at once."""
+        return {"test.counter": self.counter, "test.pingpong": self.pingpong, "sp.relay": self.relay,
+                "sp.idle": self.idle}
 
     # sp.idle (standard_programs.Idle): declines every event and rests
     def idle(self, right, view, x):

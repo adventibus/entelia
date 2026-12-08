@@ -3,6 +3,7 @@ admin operations, Worker processes started and killed; program state decoded on 
 
 from __future__ import annotations
 
+import json
 import signal
 import subprocess
 import sys
@@ -13,25 +14,102 @@ from pathlib import Path
 from typing import Any
 
 from entelia import codec
-from entelia.wire import Endpoint, Payload, Step, step_from_json
+from entelia.wire import Endpoint, Payload, Read, Step, step_from_json
 
 import witnesses as w
 
 HERE = Path(__file__).resolve().parent
 SDK = HERE.parents[1] / "sdk" / "python"
 WORKER = textwrap.dedent(f"""\
-    import logging, sys
+    import json, logging, os, sys, threading, time
     from pathlib import Path
     sys.path[:0] = [{str(HERE)!r}, {str(SDK)!r}]
+    import httpx
     from entelia.client import EngineClient
     from entelia.worker import Backoff, Worker
     from tests.conftest import Transcript
     import witnesses
-    url, token, transcript, name, lease_ms = sys.argv[1:6]
+    url, token, transcript, name, lease_ms, types = sys.argv[1:7]
+    programs = [p for p in witnesses.PROGRAMS
+                if types == "all" or (p.type == witnesses.LEAF) == (types == "leaf")]
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s %(message)s")
-    client = EngineClient(url, token, hooks=[Transcript(Path(transcript))])
-    Worker(url, witnesses.PROGRAMS, client=client, worker_id=name, lease_ms=int(lease_ms), wait_ms=500,
-           backoff=Backoff(0.02, 0.2), error_retry_ms=100, idle_retry_ms=200, max_activations=4).run()
+
+    # The test's kill (System.crash_worker): the process exits at once, releasing nothing, but at a
+    # request boundary, so that every commit the server applied is in the oracle's transcript.
+    gate, busy, dying, parked = threading.Condition(), [0], [False], [0]
+
+    def done(_response=None):
+        with gate:
+            busy[0] -= 1
+            gate.notify_all()
+
+    die = Path(transcript).parent / "die"
+
+    def exit_now(own=0):
+        # no new request; the others in flight are answered and recorded first (``own``: the
+        # calling thread's own request, which is not waited for; ``parked``: those of every
+        # thread exiting so)
+        with gate:
+            dying[0] = True
+            parked[0] += own
+            gate.notify_all()
+            gate.wait_for(lambda: busy[0] <= parked[0], timeout=10)  # a failed answer never ends
+            os._exit(137)
+
+    # A trigger the test armed for the next commit of an executor, taken by one Worker only (rename
+    # is atomic): ``die`` exits before sending it, its body saved; ``pause`` waits for the test's
+    # ``go`` first; ``after`` exits once its answer is recorded (``exit_after``).
+    def armed(request):
+        if request.url.path != "/v1/engine/commit":
+            return
+        x = json.loads(request.content)["executor"]
+        for mode in ("die", "pause"):
+            try:
+                os.rename(die / f"{{mode}}@{{x}}", die / f"taken-{{mode}}@{{x}}")
+            except FileNotFoundError:
+                continue
+            (die / f"body@{{x}}").write_bytes(request.content)
+            (die / f"by@{{x}}").write_text(name)
+            if mode == "die":
+                exit_now(own=1)
+            (die / f"paused@{{x}}").touch()
+            while not (die / f"go@{{x}}").exists():
+                time.sleep(0.01)
+
+    def exit_after(response):
+        request = response.request
+        if request.url.path == "/v1/engine/commit" and response.status_code == 200:
+            x = json.loads(request.content)["executor"]
+            try:
+                os.rename(die / f"after@{{x}}", die / f"taken-after@{{x}}")
+            except FileNotFoundError:
+                return
+            (die / f"by@{{x}}").write_text(name)
+            exit_now(own=1)  # after the transcript hook: the commit is recorded
+
+    class Gate(httpx.HTTPTransport):
+        def handle_request(self, request):
+            with gate:
+                while dying[0]:
+                    gate.wait()
+                busy[0] += 1
+            try:
+                armed(request)
+                return super().handle_request(request)
+            except BaseException:
+                done()
+                raise
+
+    def watch(path=die / name):
+        while not path.exists():
+            time.sleep(0.01)
+        exit_now()
+
+    threading.Thread(target=watch, daemon=True).start()
+    client = EngineClient(url, token, hooks=[Transcript(Path(transcript)), exit_after, done], transport=Gate())
+    Worker(url, programs, client=client, worker_id=name, lease_ms=int(lease_ms), wait_ms=500,
+           backoff=Backoff(0.02, 0.2), error_retry_ms=100, idle_retry_ms=200, unknown_type_retry_ms=200,
+           max_activations=4).run()
     """)
 
 
@@ -49,6 +127,9 @@ class System:
     workers: dict[str, subprocess.Popen] = field(default_factory=dict)
     count: int = 0
     logs: list = field(default_factory=list)
+    submitted: list = field(default_factory=list)  # the external inputs to u
+    expected_warnings: list = field(default_factory=list)  # what a Worker may log (a server outage)
+    disturbed: bool = False
 
     def __post_init__(self) -> None:
         self.dir.mkdir(parents=True, exist_ok=True)
@@ -58,20 +139,76 @@ class System:
 
     # ---- Workers ----------------------------------------------------------------------------------
 
-    def start_worker(self, lease_ms: int = 2000) -> str:
+    def start_worker(self, lease_ms: int = 2000, *, types: str = "all") -> str:
+        """A Worker process running every witness (``all``), every witness but the Leaf
+        (``no-leaf``), or only the Leaf (``leaf``); it releases the executors of other types at
+        once."""
         name = f"worker-{self.count}"
         self.count += 1
         log = open(self.dir / f"{name}.log", "ab")  # noqa: SIM115 — closed at shutdown
         self.logs.append(log)
         self.workers[name] = subprocess.Popen(
             [sys.executable, str(self.dir / "worker.py"), self.server.url, self.server.token("worker.token"),
-             str(self.server.transcript.path), name, str(lease_ms)], stdout=log, stderr=log)
+             str(self.server.transcript.path), name, str(lease_ms), types],
+            stdout=log, stderr=log)
         return name
 
     def kill_worker(self, name: str) -> None:
+        self.disturb()
         p = self.workers.pop(name)
         p.send_signal(signal.SIGKILL)
         p.wait()
+
+    def disturb(self) -> None:
+        """A failure was injected (a kill, a revoke, a restore): ``u``'s reports may lack answers."""
+        self.disturbed = True
+
+    def crash_worker(self, name: str) -> None:
+        """Kills a Worker between two of its requests (it exits releasing nothing; its rights end by
+        expiry): a SIGKILL during a request could lose an applied commit from the transcript."""
+        die = self.server.transcript.path.parent / "die"
+        die.mkdir(exist_ok=True)
+        (die / name).touch()
+        self.disturb()
+        p = self.workers.pop(name)
+        p.wait(20)
+        assert p.returncode == 137, (name, p.returncode)
+
+    def arm(self, x: str, mode: str = "die") -> None:
+        """The next commit of ``x`` by any Worker: ``die`` — that Worker exits before sending it
+        (after acquire, before commit; it releases nothing); ``pause`` — it waits for ``go(x)``;
+        ``after`` — it exits once the commit is applied and recorded."""
+        die = self.server.transcript.path.parent / "die"
+        die.mkdir(exist_ok=True)
+        (die / f"{mode}@{x}").touch()
+        self.disturb()
+
+    def triggered(self, x: str, mode: str = "die", timeout: float = 60.0) -> dict:
+        """Waits for the armed trigger of ``x``; returns the commit body that was not sent (with
+        ``worker``). A Worker that exited is removed (its exit status checked)."""
+        die = self.server.transcript.path.parent / "die"
+        if mode in ("die", "after"):
+            until(lambda: (die / f"by@{x}").exists(), timeout, f"a Worker exits at {x}")
+            name = (die / f"by@{x}").read_text()
+            self.workers[name].wait(20)
+            assert self.workers.pop(name).returncode == 137
+            (die / f"by@{x}").unlink()
+        else:
+            until(lambda: (die / f"paused@{x}").exists(), timeout, f"a Worker paused at {x}")
+        if mode == "after":
+            return {"worker": name}
+        return json.loads((die / f"body@{x}").read_text())
+
+    def go(self, x: str) -> None:
+        (self.server.transcript.path.parent / "die" / f"go@{x}").touch()
+
+    def stop_workers(self) -> None:
+        """Stops every Worker gracefully (SIGTERM) and waits for it."""
+        for name, p in list(self.workers.items()):
+            p.send_signal(signal.SIGTERM)
+        for name, p in list(self.workers.items()):
+            p.wait(20)
+            del self.workers[name]
 
     def shutdown(self) -> list[str]:
         """Stops every Worker (SIGTERM: a graceful stop), and reports program failures they logged."""
@@ -86,11 +223,17 @@ class System:
                 p.wait()
                 problems.append(f"{name} did not stop")
         self.workers.clear()
+        if not self.disturbed and self.server.process is not None:
+            # with no failure, u reported exactly what it read (K4 outputs, C11.1)
+            from collections import Counter
+            reported, read = Counter(map(codec.encode, self.reported())), Counter(map(codec.encode, self.answers()))
+            if reported != read:
+                problems.append(f"u's reports differ from its reads: {reported - read} / {read - reported}")
         for f in self.logs:
             f.close()
         for log in sorted(self.dir.glob("worker-*.log")):
             for line in log.read_text(errors="replace").splitlines():
-                if " WARNING " in line or " ERROR " in line:
+                if (" WARNING " in line or " ERROR " in line) and not any(e in line for e in self.expected_warnings):
                     problems.append(f"{log.stem}: {line}")
         return problems
 
@@ -98,10 +241,21 @@ class System:
 
     def submit(self, *items: list) -> int:
         """External input to ``u``: a list of items ``["send", r]`` / ``["regVia", n, ref]``."""
-        return self.user.submit("user", codec.encode(list(items)))
+        id = self.user.submit("user", codec.encode(list(items)))
+        self.submitted.append(id)
+        return id
 
     def answers(self) -> list[Any]:
-        """What ``u`` read and reported (C11.1), in output order."""
+        """What ``u`` read, in journal order: the messages of its committed reads (admin
+        inspection). ``u`` also reports them as External API outputs (C11.1), but an output is
+        posted after its commit and is lost when the right ends in between (K4): its reads leave
+        its state unchanged, so no later activation can post it again."""
+        from core_checks import decoded
+        return [v for r in self.records() if r["actor"] == "gen:0"
+                for st in self.steps(r) if isinstance(st, Read) for v in decoded(st.value)]
+
+    def reported(self) -> list[Any]:
+        """What ``u`` reported as External API outputs, in output order."""
         return [codec.decode(o["output"]) for o in self.user.outputs("user")]
 
     def answer_to(self, request: list) -> Any:
@@ -156,7 +310,8 @@ class System:
     def _quiet(self, exposed: tuple[str, ...] = ()) -> bool:
         """Nothing executable but ``u`` (and the ``exposed`` executors, which an exposure keeps
         executable), no right held on the others, and ``u`` has no item left."""
-        users = {**self.of_type(w.USER), **{x: None for x in exposed}}
+        never = {x for x, (_, st) in self.states().items() if isinstance(st, dict) and st.get("rests") is False}
+        users = {**self.of_type(w.USER), **{x: None for x in (*exposed, *never)}}
         held = [r for r in self.admin.rights() if r["executor"] not in users]  # rights before executable
         return (not held and all(not s["items"] for s in self.of_type(w.USER).values())
                 and {e["executor"] for e in self.admin.executable()} <= set(users))
