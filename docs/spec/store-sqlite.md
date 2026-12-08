@@ -200,6 +200,16 @@ right; `put_executor` is `INSERT … ON CONFLICT (cre) DO UPDATE` of every colum
   transaction. The Engine then opens normally ([`engine.md`](engine.md) §11).
 - **Backup** while serving: SQLite's online backup API or `VACUUM INTO`, exposed as
   `entelia-server backup <file>`; the copy is a consistent snapshot.
+- **Putting a backup back is not supported, and it is not a restore.** Replacing the store with an
+  older copy also rolls back what the formal model never rolls back: issued right identities
+  (`next_right`, D6 `Issued`), the generation, receipts and the rights table. Right identities
+  could then be issued twice, and ended rights would be held again. The logical way back to an
+  earlier state is restore (E6), which keeps all of these. A backup serves disaster recovery only
+  if no Worker or client used the lost store after the copy was taken. Milestone 1 does not
+  check that, and a fenced recovery procedure is deferred (audit B′1, Q7).
+- **Restore trusts checkpoints.** A restore starts from the latest checkpoint at or before the
+  prefix, and does not check that checkpoint against the journal first. `verify` checks every
+  checkpoint; run it after any suspected storage fault (audit B′2).
 - WAL checkpoints (SQLite's merge of the WAL into the database file) are automatic and unrelated to
   Engine checkpoints ([`engine.md`](engine.md) §9).
 

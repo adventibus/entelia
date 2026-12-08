@@ -810,13 +810,16 @@ these limits refuses it before any effect:
 - `rights_exhausted`: the global event counter `next_seq` at its bound, when the commit reports
   an offer event. Unreachable in practice; it depends on every transition.
 - `too_large` (API): the request body above its bound (16 MiB by default). It depends on the view
-  at observation, not on later commits.
+  at observation, not on later commits. The wire forms of `read` and `write` restate the residual
+  of the endpoint's queue, so the bound can be reached on an endpoint whose queue holds more than
+  it. Every request to read there is then refused until the bound is raised. This is a documented
+  limitation; a wire form carrying only the moved value is deferred (an API change, audit C3, Q9).
 - Store integers are kept below `2^63`. A value beyond that is `Corrupt`, reported as
   `outcome_unknown`. Unreachable in practice.
 - The Store's own size limits. SQLite stores a value of at most 10^9 bytes by default, and an
   executor's data or a channel end's payload is one value. A commit that would make one larger is
-  answered `store_unavailable` today, and retrying it cannot succeed. Classifying it as a limit is
-  open (audit C3, step 4).
+  answered `store_unavailable`, and retrying it cannot succeed. This is a documented limitation:
+  it is not classified as a representation limit in Milestone 1.
 
 No refusal of a premise depends on other executors' commits since the observation. Of the limits,
 only `next_seq` can be caused by them; they can remove `limit_exceeded`.
