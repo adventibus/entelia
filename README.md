@@ -71,7 +71,8 @@ cd tests/system && ../../sdk/python/.venv/bin/pytest -q       # Core semantic re
 ```
 
 The Python tests start their own servers (`ENTELIA_SERVER_BIN`, `ENTELIA_ORACLE_BIN` name other
-binaries) and replay every transition on the independent oracle.
+binaries) behind a recording proxy, and check each server's recorded history against the
+independent oracle (`docs/spec/verification.md` §8b).
 
 ## Components
 

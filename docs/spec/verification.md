@@ -216,7 +216,8 @@ Each is a named test in at least one of the layers above; the Phase 8 gate requi
 ## 8. API and SDK tests
 
 - Every server response in every test is validated against `api/openapi.yaml` (status, schema).
-- Each accepted HTTP transition is fed to the oracle as well (the HTTP layer adds no semantics).
+- The history of a test's server, every request and answer, is checked against the oracle when the
+  test ends (§8b).
 - Python: `check` and `Execution` agree with the Engine on generated executions (accepted vs
   rejected and premise); the C9 translation produces the steps of C9.3 for sample programs;
   encoding vectors (`tests/vectors/encoding/`); the formal runs replayed by Python Workers over HTTP.
@@ -234,13 +235,8 @@ Each is a named test in at least one of the layers above; the Phase 8 gate requi
 Run against a real server, with the SDK's checks on, and each case also through the oracle. For
 each item, what is checked and what it corresponds to (`sdk.md` §4.5):
 
-*Through the oracle:* the test clients record every acquire, commit and restore the server
-answers; when the test ends, `oracle-replay` (a binary of `entelia-test-oracle`) puts them in the
-server's order (rights in issue order, records in journal order, an acquire observed at `j`
-between records `j` and `j + 1`, restores separating phases), replays them on the oracle and
-requires the same rights, views, records and final logical snapshot (rights and leases aside:
-releases and expiries are not recorded). Worker processes killed by a test record into the same
-transcript and are killed only while no request is in flight.
+*Through the oracle:* every server of these tests runs behind the recorder, and its history is
+checked when the test ends (§8b).
 
 | C9 | Test |
 |---|---|
@@ -262,12 +258,72 @@ transcript and are killed only while no request is in flight.
 | P-7 restore | after a restore, each executor's decoded state is the state its last kept record wrote (or its initial state), and the program continues from it |
 | schedule | a custom schedule (reverse order, external first, batches) changes the order of intake, never the meaning: each run's expansion still satisfies P-2, P-6 |
 
+### 8b. The recorded history and its check
+
+**What is observed.** The tests' clients reach the server through the *recorder*
+(`sdk/python/tests/recorder.py`), an HTTP proxy in a process of its own that no test kills. It
+logs each request before forwarding it, reads the server's whole answer even when the client has
+gone (a Worker killed in mid-request loses nothing), and logs the answer with its time. A request
+that could not reach the server is logged `not_sent`; one whose answer was cut off, `lost`. Around
+a server outage the tests post marks: `hold` (the recorder stops listening, so a client is refused
+exactly as by a stopped server), `down` once the server has stopped, `up` once it answers again.
+Before checking, the test takes a final snapshot through the recorder, and asks the server
+directly for the outcome of each commit whose answer was lost.
+
+**What is checked.** `oracle-check` (a binary of `entelia-test-oracle`, `src/check.rs`) asks
+whether the history is *linearizable* with the oracle as its sequential specification: is there one
+order of the operations, each placed between its request and its answer, in which the oracle
+accepts every operation and gives every recorded answer? The answers compared are the issued right,
+its view and observation point, each commit's record, generation and view, the refusal codes,
+release, revoke and restore effects, a heartbeat's ended rights, rights listings, commit outcomes
+and the final snapshot. Each restart of the server is an operation between its `down` and `up`
+marks (with the configured treatment of unleased rights).
+
+Three kinds of fact are kept apart:
+
+- *observed*: what the recorder logged and the outcomes the server gave;
+- *inferred*: events no answer shows but the history admits, reported with the verdict: a lease
+  expiry, placed only where the lease can have ended (the `lease_ms` the request asked for, from
+  when the acquire or last heartbeat was sent; no later than the answer that needs it); the effect,
+  or not, of a request whose answer is lost or still pending (an acquire tried both ways and on
+  every executable executor if none was named; a commit settled by its outcome when no other
+  request carried the same `(x, n)`, else tried both ways);
+- *computed*: what the oracle gives for the chosen order.
+
+A lease end the server states must lie within the request's window plus the `lease_ms` asked for;
+the check takes the earliest end from the request, never from the server's answer.
+
+No end of a right is invented: a `stale_right` refusal needs a release, revoke, restore or
+admissible expiry before it.
+
+**Verdicts.** *pass*: an order exists (the inferences are listed); *fail*: none exists (the longest
+accepted prefix and the first operation that does not fit are reported); *inconclusive*: the
+evidence is incomplete (an unreadable log, no final snapshot) or the search ran out of budget or
+time. A test fails on anything but a pass.
+
+**What is not checked.** Operations the oracle does not model are logged but not checked (and left
+out of the search, which changes no verdict): an acquire answered "none" (offering is the
+Scheduler's liveness, not a safety property), the admin listings of executors, channels and the
+journal, the pending inputs and outputs of the External API, and the External API itself. A
+lease's exact end and a release's exact moment are known only within their windows. A pass shows
+the recorded history conforms; it does not show that every reachable history does (§4 and §6 cover
+breadth).
+
+**The check's own validation.** `crates/entelia-test-oracle/tests/check.rs` gives conforming
+histories (passes, including overlapping and reordered ones) and non-conforming ones: a second
+right while one is held, an expiry before the lease can end, a commit after its release, a
+`stale_right` with no cause, a release that keeps the right, a wrong observation point; a lost
+commit settled or tried both ways; an exhausted budget (inconclusive). Against the real server and
+SDK, four faulty builds of the server were each detected through the recorder: a release that
+does nothing, a second right issued while one is held, a spurious `stale_right`, and an
+observation point off by one (this one passes every test assertion and is caught by the check
+alone).
+
 ## 9. System tests
 
 `tests/system/`: one server, several Python Worker processes running the reference Workers
 (`architecture.md` §2.6); killed Workers, a killed and restarted server, a restore; external inputs
-and outputs through the External API. Each test ends with `verify` and an oracle replay of the
-journal.
+and outputs through the External API. Each test ends with `verify` and the history check of §8b.
 
 ## 9a. Core semantic realization
 

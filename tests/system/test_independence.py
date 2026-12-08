@@ -142,7 +142,7 @@ class Chaos:
     def crash_root(self) -> None:
         """Root's Worker dies at Root's next commit, holding Root's right; then replaced."""
         self.s.arm(ROOT)
-        by, deadline = self.s.server.transcript.path.parent / "die" / f"by@{ROOT}", time.monotonic() + 120
+        by, deadline = self.s.server.dir / "die" / f"by@{ROOT}", time.monotonic() + 120
         while not by.exists():  # the alternation goes on meanwhile
             assert time.monotonic() < deadline, "Root committed nothing"
             self.alternate()
@@ -203,6 +203,9 @@ class Chaos:
                             self.events.append(("revoke", r["executor"], r["worker"]))
                             break
                         time.sleep(0.005)
+                    else:  # no SDK Worker held a right meanwhile: the scripted revoke comes again
+                        if not self.scripted.is_set():
+                            script.append("revoke")
                 if not self.chaotic():
                     self.add()
                 self.done.wait(self.rng.uniform(0.1, 0.5))
@@ -257,7 +260,7 @@ def test_11_worker_independence(system):
 
     # (iii) A killed Worker's execution leaves no record: the commit it had computed is refused
     # under the right it held, once revoked by the operator or expired; the Engine applies nothing
-    # (409: no record), and the oracle replays every transition at the end of the test.
+    # (409: no record), and the oracle checks the recorded history at the end of the test.
     assert expiring.abandoned and revoked.get("body") == revoking.abandoned
     raw = InteropWorker(s.server.url, s.server.token("worker.token"), "late", observe=observer(s.server))
     until(lambda: not s.admin.rights(worker="api-0"), 10, "the abandoned right expires")

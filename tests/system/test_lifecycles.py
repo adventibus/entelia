@@ -19,7 +19,7 @@ def settled(s) -> bool:
 
 
 def only_commits(s) -> None:
-    assert {next(iter(e)) for e in s.server.transcript.events()} <= {"acquire", "commit"}, "the Engine saw only commits"
+    assert {next(iter(e)) for e in s.server.recorder.events()} <= {"acquire", "commit"}, "the Engine saw only commits"
 
 
 # ---- scenario 3 ------------------------------------------------------------------------------------

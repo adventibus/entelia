@@ -27,23 +27,18 @@ WORKER = textwrap.dedent(f"""\
     import httpx
     from entelia.client import EngineClient
     from entelia.worker import Backoff, Worker
-    from tests.conftest import Transcript
     import witnesses
-    url, token, transcript, name, lease_ms, types = sys.argv[1:7]
+    url, token, home, name, lease_ms, types = sys.argv[1:7]
     programs = [p for p in witnesses.PROGRAMS
                 if types == "all" or (p.type == witnesses.LEAF) == (types == "leaf")]
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s %(message)s")
 
-    # The test's kill (System.crash_worker): the process exits at once, releasing nothing, but at a
-    # request boundary, so that every commit the server applied is in the oracle's transcript.
+    # The test's boundary kill (System.crash_worker): the process exits at once, releasing nothing,
+    # between two of its requests. (The recorder logs every request and answer whatever the Worker
+    # does; arbitrary-point kills are System.kill_worker.)
     gate, busy, dying, parked = threading.Condition(), [0], [False], [0]
 
-    def done(_response=None):
-        with gate:
-            busy[0] -= 1
-            gate.notify_all()
-
-    die = Path(transcript).parent / "die"
+    die = Path(home) / "die"
 
     def exit_now(own=0):
         # no new request; the others in flight are answered and recorded first (``own``: the
@@ -53,8 +48,8 @@ WORKER = textwrap.dedent(f"""\
             dying[0] = True
             parked[0] += own
             gate.notify_all()
-            gate.wait_for(lambda: busy[0] <= parked[0], timeout=10)  # a failed answer never ends
-            os._exit(137)
+            drained = gate.wait_for(lambda: busy[0] <= parked[0], timeout=10)
+            os._exit(137 if drained else 3)  # 3: not at a boundary, which the test reports
 
     # A trigger the test armed for the next commit of an executor, taken by one Worker only (rename
     # is atomic): ``die`` exits before sending it, its body saved; ``pause`` waits for the test's
@@ -85,20 +80,12 @@ WORKER = textwrap.dedent(f"""\
             except FileNotFoundError:
                 return
             (die / f"by@{{x}}").write_text(name)
-            exit_now(own=1)  # after the transcript hook: the commit is recorded
+            exit_now(own=1)  # the answer has come: the request is over
 
     class Gate(httpx.HTTPTransport):
         def handle_request(self, request):
-            with gate:
-                while dying[0]:
-                    gate.wait()
-                busy[0] += 1
-            try:
-                armed(request)
-                return super().handle_request(request)
-            except BaseException:
-                done()
-                raise
+            armed(request)
+            return super().handle_request(request)
 
     def watch(path=die / name):
         while not path.exists():
@@ -106,7 +93,23 @@ WORKER = textwrap.dedent(f"""\
         exit_now()
 
     threading.Thread(target=watch, daemon=True).start()
-    client = EngineClient(url, token, hooks=[Transcript(Path(transcript)), exit_after, done], transport=Gate())
+    client = EngineClient(url, token, hooks=[exit_after], transport=Gate())
+    send = client.http.request
+
+    def counted(*args, **kwargs):
+        # each request is counted over the whole call, whatever way it ends
+        with gate:
+            while dying[0]:
+                gate.wait()
+            busy[0] += 1
+        try:
+            return send(*args, **kwargs)
+        finally:
+            with gate:
+                busy[0] -= 1
+                gate.notify_all()
+
+    client.http.request = counted
     Worker(url, programs, client=client, worker_id=name, lease_ms=int(lease_ms), wait_ms=500,
            backoff=Backoff(0.02, 0.2), error_retry_ms=100, idle_retry_ms=200, unknown_type_retry_ms=200,
            max_activations=4).run()
@@ -149,7 +152,7 @@ class System:
         self.logs.append(log)
         self.workers[name] = subprocess.Popen(
             [sys.executable, str(self.dir / "worker.py"), self.server.url, self.server.token("worker.token"),
-             str(self.server.transcript.path), name, str(lease_ms), types],
+             str(self.server.dir), name, str(lease_ms), types],
             stdout=log, stderr=log)
         return name
 
@@ -165,8 +168,8 @@ class System:
 
     def crash_worker(self, name: str) -> None:
         """Kills a Worker between two of its requests (it exits releasing nothing; its rights end by
-        expiry): a SIGKILL during a request could lose an applied commit from the transcript."""
-        die = self.server.transcript.path.parent / "die"
+        expiry). ``kill_worker`` kills at any point."""
+        die = self.server.dir / "die"
         die.mkdir(exist_ok=True)
         (die / name).touch()
         self.disturb()
@@ -177,8 +180,8 @@ class System:
     def arm(self, x: str, mode: str = "die") -> None:
         """The next commit of ``x`` by any Worker: ``die`` — that Worker exits before sending it
         (after acquire, before commit; it releases nothing); ``pause`` — it waits for ``go(x)``;
-        ``after`` — it exits once the commit is applied and recorded."""
-        die = self.server.transcript.path.parent / "die"
+        ``after`` — it exits once the commit's answer has come."""
+        die = self.server.dir / "die"
         die.mkdir(exist_ok=True)
         (die / f"{mode}@{x}").touch()
         self.disturb()
@@ -186,7 +189,7 @@ class System:
     def triggered(self, x: str, mode: str = "die", timeout: float = 60.0) -> dict:
         """Waits for the armed trigger of ``x``; returns the commit body that was not sent (with
         ``worker``). A Worker that exited is removed (its exit status checked)."""
-        die = self.server.transcript.path.parent / "die"
+        die = self.server.dir / "die"
         if mode in ("die", "after"):
             until(lambda: (die / f"by@{x}").exists(), timeout, f"a Worker exits at {x}")
             name = (die / f"by@{x}").read_text()
@@ -200,7 +203,7 @@ class System:
         return json.loads((die / f"body@{x}").read_text())
 
     def go(self, x: str) -> None:
-        (self.server.transcript.path.parent / "die" / f"go@{x}").touch()
+        (self.server.dir / "die" / f"go@{x}").touch()
 
     def stop_workers(self) -> None:
         """Stops every Worker gracefully (SIGTERM) and waits for it."""

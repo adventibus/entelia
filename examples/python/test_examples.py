@@ -87,7 +87,7 @@ def ops(record) -> list[str]:
 
 
 def test_counter_rests_at_its_limit(start_server):
-    server = start_server(counter.initial(counters=3, limit=7), oracle=True)
+    server = start_server(counter.initial(counters=3, limit=7))
     admin = server.admin()
     run(server, counter.PROGRAMS)
     assert [s["count"] for s in of_type(admin, counter.TYPE)] == [7, 7, 7]
@@ -97,7 +97,7 @@ def test_counter_rests_at_its_limit(start_server):
 
 
 def test_ping_pong(start_server):
-    server = start_server(ping_pong.initial(rally=6), oracle=True)
+    server = start_server(ping_pong.initial(rally=6))
     admin = server.admin()
     run(server, ping_pong.PROGRAMS)
     a, b = of_type(admin, ping_pong.TYPE)
@@ -107,7 +107,7 @@ def test_ping_pong(start_server):
 
 
 def test_spawner_introduces_its_children_with_canonical_names(start_server):
-    server = start_server(spawner.initial(), oracle=True)
+    server = start_server(spawner.initial())
     admin = server.admin()
     run(server, spawner.PROGRAMS)
     [setup] = [r for r in records(admin) if r["actor"] == "gen:0" and r["steps"]]
@@ -124,7 +124,7 @@ def test_spawner_introduces_its_children_with_canonical_names(start_server):
 
 
 def test_router_connects_clients_to_the_service_directly(start_server):
-    server = start_server(router.initial(clients=2), oracle=True)
+    server = start_server(router.initial(clients=2))
     admin = server.admin()
     run(server, router.PROGRAMS)
     r, = of_type(admin, router.ROUTER)
@@ -142,7 +142,7 @@ def test_router_connects_clients_to_the_service_directly(start_server):
 
 
 def test_dispatcher_spawns_typed_jobs(start_server):
-    server = start_server(dispatcher.initial(orders=("a", "b", "c")), oracle=True)
+    server = start_server(dispatcher.initial(orders=("a", "b", "c")))
     admin = server.admin()
     run(server, dispatcher.PROGRAMS)
     d, = of_type(admin, dispatcher.DISPATCHER)
@@ -159,7 +159,7 @@ def test_dispatcher_spawns_typed_jobs(start_server):
 
 
 def test_ender_returns_its_endpoint_then_terms(start_server):
-    server = start_server(ender.initial(), oracle=True)
+    server = start_server(ender.initial())
     admin = server.admin()
     run(server, ender.PROGRAMS)
     assert list(states(admin)) == ["gen:1"], "the ender is gone"
@@ -169,7 +169,7 @@ def test_ender_returns_its_endpoint_then_terms(start_server):
 
 
 def test_echo_through_the_external_api(start_server):
-    server = start_server(echo.initial(), oracle=True)
+    server = start_server(echo.initial())
     admin, ext = server.admin(), server.external("echo")
     ids = [ext.submit("echo", body) for body in (b"one", b"two", b"three")]
     seen: list[tuple[str, object]] = []  # the Worker's commits and outputs, in the order answered
@@ -194,8 +194,7 @@ def test_echo_through_the_external_api(start_server):
 
 
 def worker_process(server, tmp_path: Path, name: str, body: str) -> subprocess.Popen:
-    """A Worker process running ``body`` (after the imports), recording its transitions in the
-    server's transcript for the oracle."""
+    """A Worker process running ``body`` (after the imports); the recorder logs its requests."""
     script = tmp_path / f"{name}.py"
     script.write_text(textwrap.dedent(f"""\
         import sys
@@ -204,17 +203,15 @@ def worker_process(server, tmp_path: Path, name: str, body: str) -> subprocess.P
         sys.path.insert(0, {str(HERE.parents[1] / "sdk" / "python")!r})
         from entelia.client import EngineClient
         from entelia.worker import Worker
-        from tests.conftest import Transcript
-        client = EngineClient(sys.argv[1], sys.argv[2], hooks=[Transcript(Path(sys.argv[3]))])
+        client = EngineClient(sys.argv[1], sys.argv[2])
         """) + textwrap.dedent(body))
-    return subprocess.Popen([sys.executable, str(script), server.url, server.token("worker.token"),
-                             str(server.transcript.path)])
+    return subprocess.Popen([sys.executable, str(script), server.url, server.token("worker.token")])
 
 
 def test_recoverable_across_a_worker_kill_and_a_restore(start_server, tmp_path: Path):
     # The SDK's Standard Program event order takes occurrences in canonical order: by bytes, "1" < "10" < "2".
     order = [int(m) for m in sorted(str(k) for k in range(1, 21))]
-    server = start_server(recoverable.initial(range(1, 21)), oracle=True)
+    server = start_server(recoverable.initial(range(1, 21)))
     admin = server.admin()
     mark = tmp_path / "mark"
     child = worker_process(server, tmp_path, "slow", f"""
@@ -249,7 +246,7 @@ def test_recoverable_across_a_worker_kill_and_a_restore(start_server, tmp_path: 
 
 
 def test_nonconforming_commits_are_refused_and_nothing_is_applied(start_server):
-    server = start_server(nonconforming.initial(), oracle=True)
+    server = start_server(nonconforming.initial())
     admin = server.admin()
     results = nonconforming.misbehave(server.engine())
     assert results["not owned"] == ("illegal_step", 1, "endpoint_not_owned")
@@ -263,7 +260,7 @@ def test_nonconforming_commits_are_refused_and_nothing_is_applied(start_server):
 
 
 def test_a_worker_crashing_mid_activation_loses_nothing_committed(start_server, tmp_path: Path):
-    server = start_server(crasher.initial(limit=6, crash_at=3), {"lease.reaper_interval_ms": 200}, oracle=True)
+    server = start_server(crasher.initial(limit=6, crash_at=3), {"lease.reaper_interval_ms": 200})
     admin = server.admin()
     marker = tmp_path / "crashed"
     child = worker_process(server, tmp_path, "crashing", f"""

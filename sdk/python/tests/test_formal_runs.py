@@ -3,7 +3,7 @@ transition of ``tests/vectors/runs/cem-run.json`` and of the scenario runs in ``
 is sent through the SDK's clients to a real server, and every expectation of the vector is
 checked: acquired views and observation points, appended records (index, generation, actor,
 realized steps), views after commits, refusals with their premise, restores' generations. The
-whole run is replayed on the oracle as well (``oracle=True``)."""
+recorded history is checked on the oracle as well (verification.md §8b)."""
 
 from __future__ import annotations
 
@@ -55,7 +55,7 @@ def refused(expect: dict, e: errors.EnteliaError, what: str) -> None:
 @pytest.mark.parametrize("path", RUNS, ids=[p.stem for p in RUNS])
 def test_formal_run_over_http(start_server, path):
     run = json.loads(path.read_text())
-    server = start_server(m0_of(run), oracle=True)
+    server = start_server(m0_of(run))
     engine, admin = server.engine(), server.admin()
     http = engine.http
     replayed = refusals = 0
