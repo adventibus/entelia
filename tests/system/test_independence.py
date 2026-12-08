@@ -142,7 +142,7 @@ class Chaos:
     def crash_root(self) -> None:
         """Root's Worker dies at Root's next commit, holding Root's right; then replaced."""
         self.s.arm(ROOT)
-        by, deadline = self.s.server.transcript.path.parent / "die" / f"by@{ROOT}", time.monotonic() + 120
+        by, deadline = self.s.server.dir / "die" / f"by@{ROOT}", time.monotonic() + 120
         while not by.exists():  # the alternation goes on meanwhile
             assert time.monotonic() < deadline, "Root committed nothing"
             self.alternate()

@@ -13,6 +13,7 @@
 //! local execution, arrivals, realization).
 
 mod base64;
+pub mod check;
 pub mod dem;
 pub mod em;
 pub mod values;
@@ -54,7 +55,9 @@ struct Right {
 }
 
 /// D1: the DEM state `e = (k, Right, Issued)` with `k = (M, J, η)` (E3), and the initial
-/// state `M0` that replay starts from.
+/// state `M0` that replay starts from. Cloned by the history checker to try one order of
+/// operations against another.
+#[derive(Clone)]
 pub struct Oracle {
     m0: Machine,
     m: Machine,
@@ -272,6 +275,33 @@ impl Oracle {
         self.rights.clear();
         self.check_valid_e();
         Ok(())
+    }
+
+    /// The right held for `cre`, as `(worker, x, n)`; `None` if it holds none.
+    pub fn right(&self, cre: &str) -> Option<(String, u64, u64)> {
+        let r = self.rights.get(&identity(cre)?)?;
+        Some((r.worker.clone(), r.x, r.n))
+    }
+
+    /// Every held right, as `(cre, worker, x, n)`, in canonical identity order.
+    pub fn rights(&self) -> Vec<(String, String, u64, u64)> {
+        self.rights.iter().map(|(c, r)| (c.text(), r.worker.clone(), r.x, r.n)).collect()
+    }
+
+    /// `|J|`.
+    pub fn journal_len(&self) -> u64 {
+        self.journal.len() as u64
+    }
+
+    /// `η`.
+    pub fn generation(&self) -> u64 {
+        self.eta
+    }
+
+    /// The generation of record `index` (1-based), if it is in `J`.
+    pub fn record_generation(&self, index: u64) -> Option<u64> {
+        let i = usize::try_from(index).ok()?.checked_sub(1)?;
+        self.journal.get(i).map(|r| r.generation)
     }
 
     /// E12.3 `Executable_EM(k)`, in canonical identity order.

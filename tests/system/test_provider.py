@@ -102,7 +102,7 @@ def test_4_provisioning(system):
             if request:
                 k = request[1]
             else:  # an external request: its kind is the input taken in by this commit
-                (commit,) = [e["commit"] for e in s.server.transcript.events()
+                (commit,) = [e["commit"] for e in s.server.recorder.events()
                              if "commit" in e and e["commit"]["record"] == c.index]
                 k = codec.decode(ext_inputs[commit["inputs"][0]])[1]
             spec = policy[k]

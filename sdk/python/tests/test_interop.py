@@ -62,7 +62,7 @@ def test_the_hand_written_cbor_refuses_values_outside_the_data_model():
 
 
 def observer(server):
-    """Checks each answer against the API document and records it for the oracle."""
+    """Checks each answer against the API document (the recorder logs it for the oracle)."""
     lock = threading.Lock()
 
     def observe(method, path, body, status, answer):
@@ -71,7 +71,6 @@ def observer(server):
                                   headers={"content-type": "application/json"} if answer else {})
         with lock:
             conforms(response)
-            server.transcript(response)
 
     return observe
 
@@ -80,9 +79,8 @@ def interop(server, worker_id: str = "api-only") -> raw.InteropWorker:
     return raw.InteropWorker(server.url, server.token("worker.token"), worker_id, observe=observer(server))
 
 
-def transcript_commits(server) -> list[dict]:
-    lines = server.transcript.path.read_text().splitlines()
-    return [json.loads(line)["commit"] for line in lines if line.startswith('{"commit"')]
+def recorded_commits(server) -> list[dict]:
+    return server.recorder.commits()
 
 
 def commits_per_actor(admin) -> Tally:
@@ -123,7 +121,7 @@ def test_counter_and_ping_pong_with_an_sdk_worker_alongside(start_server):
     assert [s[f"gen:{k}"]["count"] for k in range(3)] == [20, 20, 20]
     assert (s["gen:3"]["count"], s["gen:4"]["count"]) == (9, 10)
     assert [commits_per_actor(admin)[f"gen:{k}"] for k in range(3)] == [20, 20, 20], "each increment once"
-    by = Tally(c["worker"] for c in transcript_commits(server) if c["steps"])
+    by = Tally(c["worker"] for c in recorded_commits(server) if c["steps"])
     assert by["api-only"] > 0 and by["sdk"] > 0, f"both Workers committed: {by}"
 
 
@@ -146,20 +144,19 @@ def test_a_standard_program_translated_by_hand(start_server):
                                     and {e["executor"] for e in admin.executable()} <= {"gen:0"})
     got2 = lambda: states(admin)["gen:2"][1]["got"]
     api_only.run(relayed(3))
-    first, second = [c for c in transcript_commits(server) if c["executor"] == "gen:0" and c["steps"]][:2]
+    first, second = [c for c in recorded_commits(server) if c["executor"] == "gen:0" and c["steps"]][:2]
     ops = [s["op"] for s in first["steps"]]
     assert ops == ["read", "comp", "comp", "comp", "write", "comp"], ops
     assert first["inputs"] == [x_id]
     assert any(s["op"] == "read" and Payload.from_json(s["value"]) == Payload.of("late") for s in second["steps"])
     assert states(admin)["gen:0"][1]["got"] == ["a", "x", "late"]
     assert ext.status("r", junk)["status"] == "pending"
-    assert any(c["executor"] == "gen:2" and c["steps"] == [] for c in transcript_commits(server)), "a rest"
+    assert any(c["executor"] == "gen:2" and c["steps"] == [] for c in recorded_commits(server)), "a rest"
     # gen:2 is a Relay too: the forwarded ``late`` waits in its h(p) while it holds fewer than two.
     assert got2() == ["a|x"]
     assert [Payload.from_json(c["plus"]["h"]) for c in admin.channels() if c["name"] == {"init": 1}] == [Payload.of("late")]
     # The same view through the SDK's translation gives the same steps.
-    acquire = next(a for a in (json.loads(line).get("acquire") for line in server.transcript.path.read_text().splitlines())
-                   if a and a["executor"] == "gen:0")
+    acquire = next(a for a in server.recorder.acquires() if a["executor"] == "gen:0")
     sdk = translate(Relay(), View.from_json(acquire["view"]), acquire["right"], 0,
                     [(x_id, b"v:x"), (junk, b"junk")])
     assert [s.to_json() for s in sdk.steps] == [step_from_json(s).to_json() for s in first["steps"]]
@@ -188,7 +185,7 @@ def test_a_standard_program_translated_by_hand(start_server):
                for r in api_only.releases), api_only.releases
     # Every API-only Relay commit equals the SDK's translation of its pre-commit view.
     bodies = {x_id: b"v:x", junk: b"junk", y: b"v:y", z: b"v:z"}
-    events = [json.loads(line) for line in server.transcript.path.read_text().splitlines()]
+    events = server.recorder.events()
     views = {}  # (executor, right, n) -> the view that commit n is made on
     for e in events:
         if "acquire" in e:

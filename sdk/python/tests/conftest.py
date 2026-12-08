@@ -10,6 +10,7 @@ import re
 import signal
 import socket
 import subprocess
+import sys
 import threading
 import time
 from dataclasses import dataclass, field
@@ -83,7 +84,7 @@ class OpenApi:
 
 OPENAPI = OpenApi()
 CHECKED: list[int] = [0]
-ORACLE_REPLAYS: list[str] = []
+ORACLE_CHECKS: list[dict[str, Any]] = []
 
 
 NONCONFORMING: list[str] = []  # also failures a Worker thread caught: each test's teardown asserts none
@@ -98,69 +99,66 @@ def conforms(response: httpx.Response) -> None:
     CHECKED[0] += 1
 
 
-# ---- a transcript for the oracle -------------------------------------------------------------------
+# ---- the recorded history -------------------------------------------------------------------------
 
 
-class Transcript:
-    """Records every successful acquire, commit and restore a client sees, as a response hook
-    (also from other processes: ``path`` is a JSON-lines file appended to). ``replay`` puts them in
-    the server's order and replays them on the oracle (``oracle-replay``, verification.md §8a)."""
+class Recorded:
+    """The history the recorder (``recorder.py``) logged for one server, read back. Tests use it
+    to see what the Workers sent; ``oracle-check`` checks all of it at the end of the test."""
 
     def __init__(self, path: Path) -> None:
         self.path = path
-        self.lock = threading.Lock()
 
-    def __call__(self, response: httpx.Response) -> None:
-        if not response.is_success or response.status_code == 204:
-            return
-        path, request = response.request.url.path, response.request
-        sent = json.loads(request.content) if request.content else {}
-        if path == "/v1/engine/acquire":
-            a = response.json()
-            event = {"acquire": {"executor": a["executor"], "worker": sent["worker"], "right": a["right"],
-                                 "view": a["view"], "observed_at": a["observed_at"]}}
-        elif path == "/v1/engine/commit":
-            c = response.json()
-            event = {"commit": {**{k: sent[k] for k in ("executor", "worker", "right", "n", "steps")},
-                                "inputs": sent.get("inputs", []), "record": c["record"], "generation": c["generation"],
-                                "view": None if c.get("ended") else c["view"]}}
-        elif path == "/v1/admin/restore":
-            event = {"restore": {"prefix": sent["prefix"], "generation": response.json()["generation"]}}
-        else:
-            return
-        with self.lock, open(self.path, "a") as f:
-            f.write(json.dumps(event) + "\n")
+    def entries(self) -> list[dict[str, Any]]:
+        """Requests joined with their answers, in the order they were sent."""
+        lines = [json.loads(line) for line in self.path.read_text().splitlines()] if self.path.exists() else []
+        sent = {e["id"]: e for e in lines if "send" in e}
+        for e in lines:
+            if "id" in e and "send" not in e:
+                sent[e["id"]]["end"] = e
+        return [sent[k] for k in sorted(sent)]
 
     def events(self) -> list[dict[str, Any]]:
-        """The server's order. Restores split the run into phases (the tests restore with no
-        Worker running); within one, rights are issued in acquire order and records in commit
-        order, and an acquire observed at ``j`` comes after record ``j`` and before ``j + 1``."""
-        lines = [json.loads(line) for line in self.path.read_text().splitlines()] if self.path.exists() else []
-        phases: list[list[dict[str, Any]]] = [[]]
-        ordered: list[dict[str, Any]] = []
-        for e in lines:
-            if "restore" in e:
-                phases.append([e])
-            else:
-                phases[-1].append(e)
-        for phase in phases:
-            ordered += [e for e in phase if "restore" in e]
-            acquires = sorted((e for e in phase if "acquire" in e), key=lambda e: e["acquire"]["right"])
-            commits = sorted((e for e in phase if "commit" in e), key=lambda e: e["commit"]["record"])
-            for a in acquires:
-                while commits and commits[0]["commit"]["record"] <= a["acquire"]["observed_at"]:
-                    ordered.append(commits.pop(0))
-                ordered.append(a)
-            ordered += commits
-        return ordered
+        """Every acquire, commit and restore the server answered with success, in the order they
+        were sent: ``{"acquire": …}``, ``{"commit": …}``, ``{"restore": …}``."""
+        out = []
+        for e in self.entries():
+            req, end = e["send"], e.get("end", {})
+            if end.get("status") != 200:
+                continue
+            body, answer = req["body"] or {}, end.get("answer") or {}
+            if req["path"] == "/v1/engine/acquire":
+                out.append({"acquire": {"executor": answer["executor"], "worker": body["worker"],
+                                        "right": answer["right"], "view": answer["view"],
+                                        "observed_at": answer["observed_at"]}})
+            elif req["path"] == "/v1/engine/commit":
+                out.append({"commit": {**{k: body[k] for k in ("executor", "worker", "right", "n", "steps")},
+                                       "inputs": body.get("inputs", []), "record": answer["record"],
+                                       "generation": answer["generation"],
+                                       "view": None if answer.get("ended") else answer["view"]}})
+            elif req["path"] == "/v1/admin/restore":
+                out.append({"restore": {"prefix": body["prefix"], "generation": answer["generation"]}})
+        return out
+
+    def commits(self) -> list[dict[str, Any]]:
+        return [e["commit"] for e in self.events() if "commit" in e]
+
+    def acquires(self) -> list[dict[str, Any]]:
+        return [e["acquire"] for e in self.events() if "acquire" in e]
+
+    def lost(self) -> list[dict[str, Any]]:
+        """Requests sent whose answer was lost or a 5xx: their outcome is settled afterwards."""
+        return [e for e in self.entries()
+                if "end" not in e or "error" in e["end"] and e["end"]["error"] != "not_sent"
+                or e["end"].get("status", 0) >= 500]
 
 
 @pytest.fixture(scope="session")
 def oracle_bin() -> Path:
     if "ENTELIA_ORACLE_BIN" in os.environ:
         return Path(os.environ["ENTELIA_ORACLE_BIN"])
-    subprocess.run(["cargo", "build", "-q", "-p", "entelia-test-oracle", "--bin", "oracle-replay"], cwd=REPO, check=True)
-    return REPO / "target" / "debug" / "oracle-replay"
+    subprocess.run(["cargo", "build", "-q", "-p", "entelia-test-oracle", "--bin", "oracle-check"], cwd=REPO, check=True)
+    return REPO / "target" / "debug" / "oracle-check"
 
 
 # ---- the server binary --------------------------------------------------------------------------------
@@ -206,15 +204,51 @@ class Server:
     process: subprocess.Popen[bytes] | None = None
     clients: list[Any] = field(default_factory=list)
     m0: dict[str, Any] = field(default_factory=dict)
-    transcript: Transcript | None = None  # set: every client records, and the oracle replays at the end
+    # With the oracle: every client goes through the recorder, which logs the whole history
+    # (recorder.py), and ``oracle-check`` checks it when the test ends.
+    recorder: Recorded | None = None
+    recorder_port: int = 0
+    recorder_control: int = 0
+    recorder_process: subprocess.Popen[bytes] | None = None
+    unleased_on_start: str = "revoke"
 
     @property
     def hooks(self) -> list[Any]:
-        return [conforms] + ([self.transcript] if self.transcript else [])
+        return [conforms]
 
     @property
     def url(self) -> str:
+        """Where clients connect: the recorder when there is one."""
+        return f"http://127.0.0.1:{self.recorder_port or self.port}"
+
+    @property
+    def direct_url(self) -> str:
+        """The server itself: for readiness and for settling facts after the run, never recorded."""
         return f"http://127.0.0.1:{self.port}"
+
+    def mark(self, what: str) -> None:
+        """A server outage boundary for the recorder (``hold`` / ``down`` / ``up``, recorder.py)."""
+        if self.recorder is not None and self.recorder_process is not None and self.recorder_process.poll() is None:
+            httpx.post(f"http://127.0.0.1:{self.recorder_control}/", json={"mark": what},
+                       timeout=30).raise_for_status()
+
+    def start_recorder(self) -> None:
+        self.recorder_port, self.recorder_control = free_port(), free_port()
+        ready = Path(f"{self.recorder.path}.ready")
+        with open(self.dir / "recorder.err", "ab") as err:
+            self.recorder_process = subprocess.Popen(
+                [sys.executable, str(Path(__file__).with_name("recorder.py")), str(self.recorder_port),
+                 str(self.recorder_control), self.direct_url, str(self.recorder.path)], stderr=err, stdout=err)
+        deadline = time.monotonic() + 20
+        while not ready.exists():
+            assert self.recorder_process.poll() is None, (self.dir / "recorder.err").read_text()
+            assert time.monotonic() < deadline, "the recorder did not start"
+            time.sleep(0.02)
+
+    def stop_recorder(self) -> None:
+        if self.recorder_process is not None and self.recorder_process.poll() is None:
+            self.recorder_process.terminate()
+            self.recorder_process.wait(timeout=20)
 
     def token(self, name: str) -> str:
         return (self.dir / name).read_text().strip()
@@ -231,7 +265,8 @@ class Server:
             while True:
                 try:
                     headers = {"Authorization": f"Bearer {self.token('admin.token')}"}
-                    if httpx.get(f"{self.url}/v1/admin/snapshot", headers=headers, timeout=1).status_code == 200:
+                    if httpx.get(f"{self.direct_url}/v1/admin/snapshot", headers=headers, timeout=1).status_code == 200:
+                        self.mark("up")
                         return
                 except (httpx.TransportError, FileNotFoundError):
                     pass
@@ -244,6 +279,7 @@ class Server:
 
     def stop(self, sig: int = signal.SIGTERM) -> None:
         if self.process is not None and self.process.poll() is None:
+            self.mark("hold")
             self.process.send_signal(sig)
             try:
                 self.process.wait(timeout=20)
@@ -251,6 +287,7 @@ class Server:
                 self.process.kill()
                 self.process.wait()
                 raise AssertionError("the server did not stop within 20 s") from None
+            self.mark("down")
         self.process = None
 
     def restart(self) -> None:
@@ -304,31 +341,19 @@ def start_server(server_bin: Path, oracle_bin: Path, tmp_path: Path):
         (d / "m0.json").write_text(json.dumps(m0))
         subprocess.run([str(server_bin), "init", "--initial", "m0.json", "--config", "server.toml"],
                        cwd=d, check=True, capture_output=True)
-        server = Server(server_bin, d, port, m0=m0, transcript=Transcript(d / "transcript.jsonl") if oracle else None)
+        server = Server(server_bin, d, port, m0=m0, recorder=Recorded(d / "recorded.jsonl") if oracle else None,
+                        unleased_on_start=str(sections.get("lease", {}).get("unleased_on_start", "revoke")))
         servers.append(server)
+        if oracle:
+            server.start_recorder()
         server.start()
         return server
 
     yield start
     failures = []
     for server in servers:
-        if server.transcript is not None and server.process is not None:
-            try:
-                snapshot = server.admin().snapshot()
-                # Bounded: a runaway test (thousands of commits) fails here instead of stalling.
-                replay = subprocess.run([str(oracle_bin)], input=json.dumps(
-                    {"m0": server.m0, "events": server.transcript.events(), "snapshot": snapshot}),
-                    capture_output=True, text=True, check=False, timeout=ORACLE_TIMEOUT_S)
-            except (EnteliaError, httpx.HTTPError) as e:  # the server stays to be stopped and verified below
-                failures.append(f"{server.dir.name}: snapshot: {e}")
-            except subprocess.TimeoutExpired:
-                failures.append(f"{server.dir.name}: oracle: no answer within {ORACLE_TIMEOUT_S} s "
-                                f"({len(server.transcript.events())} events)")
-            else:
-                if replay.returncode != 0:
-                    failures.append(f"{server.dir.name}: oracle: {replay.stderr[-4000:]}")
-                else:
-                    ORACLE_REPLAYS.append(replay.stdout.strip())
+        if server.recorder is not None:
+            failures += check_history(server, oracle_bin)
         for c in server.clients:
             c.close()
         try:
@@ -336,6 +361,8 @@ def start_server(server_bin: Path, oracle_bin: Path, tmp_path: Path):
         except AssertionError as e:
             failures.append(f"{server.dir.name}: {e}")
             continue
+        finally:
+            server.stop_recorder()
         # Every server this test started still verifies.
         out = subprocess.run([str(server_bin), "verify", "--config", "server.toml"], cwd=server.dir,
                              capture_output=True, text=True, check=False)
@@ -345,7 +372,48 @@ def start_server(server_bin: Path, oracle_bin: Path, tmp_path: Path):
     assert not failures, failures
 
 
+def check_history(server: Server, oracle_bin: Path) -> list[str]:
+    """``oracle-check`` on the recorded history (verification.md §8). The final snapshot is taken
+    through the recorder, so it is part of the history. Commits whose answer was lost are settled
+    by their outcome, asked of the server directly. A failure and an inconclusive check both fail
+    the test."""
+    name = server.dir.name
+    if server.process is None:
+        return [f"{name}: oracle: the server is not running at the end of the test, so there is no final state"]
+    try:
+        server.admin().snapshot()
+        headers = {"Authorization": f"Bearer {server.token('worker.token')}"}
+        outcomes = {}
+        for e in server.recorder.lost():
+            body = e["send"]["body"] or {}
+            if e["send"]["path"] == "/v1/engine/commit":
+                key = f"{body['right']}/{body['n']}"
+                answer = httpx.get(f"{server.direct_url}/v1/engine/commits/{key}", headers=headers, timeout=10)
+                answer.raise_for_status()
+                outcomes[key] = answer.json()
+    except (EnteliaError, httpx.HTTPError) as e:
+        return [f"{name}: oracle: the final state could not be read: {e}"]
+    (server.dir / "facts.json").write_text(json.dumps({"outcomes": outcomes, "unleased_on_start": server.unleased_on_start}))
+    (server.dir / "m0.check.json").write_text(json.dumps(server.m0))
+    try:
+        out = subprocess.run([str(oracle_bin), str(server.dir / "m0.check.json"), str(server.recorder.path),
+                              str(server.dir / "facts.json")], capture_output=True, text=True, check=False,
+                             timeout=ORACLE_TIMEOUT_S)
+    except subprocess.TimeoutExpired:
+        return [f"{name}: oracle: inconclusive, no verdict within {ORACLE_TIMEOUT_S} s"]
+    try:
+        report = json.loads(out.stdout)
+    except ValueError:
+        return [f"{name}: oracle: no report: {out.stderr[-4000:]}"]
+    if report["verdict"] != "pass":
+        return [f"{name}: oracle: {report['verdict']}: {report['detail'][-4000:]}"]
+    ORACLE_CHECKS.append(report)
+    return []
+
+
 def pytest_terminal_summary(terminalreporter) -> None:
-    if ORACLE_REPLAYS:
-        events = sum(int(line.split()[0]) for line in ORACLE_REPLAYS)
-        terminalreporter.write_line(f"oracle: {len(ORACLE_REPLAYS)} runs replayed, {events} events agree")
+    if ORACLE_CHECKS:
+        ops = sum(sum(r["operations"].values()) for r in ORACLE_CHECKS)
+        inferred = sum(len(r["inferred"]) for r in ORACLE_CHECKS)
+        terminalreporter.write_line(f"oracle: {len(ORACLE_CHECKS)} histories conform ({ops} operations, "
+                                    f"{inferred} inferred: lease expiries and lost answers)")

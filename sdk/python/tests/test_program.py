@@ -106,10 +106,9 @@ def run(server, programs, done=None, *, timeout: float = 30.0, **kw) -> Worker:
 
 
 def commits(server, executor: str) -> list[dict]:
-    """This executor's commits as the Worker sent them (from the transcript), in record order;
+    """This executor's commits as the Worker sent them (from the recorder), in record order;
     ``steps`` parsed."""
-    events = [json.loads(line)["commit"] for line in server.transcript.path.read_text().splitlines()
-              if "commit" in line]
+    events = server.recorder.commits()
     mine = sorted((c for c in events if c["executor"] == executor), key=lambda c: (c["generation"], c["record"]))
     for c in mine:
         c["parsed"] = [step_from_json(s) for s in c["steps"]]
@@ -415,15 +414,13 @@ def test_deferred_admission_survives_a_restore(start_server):
 def kill_in_handler(server, tmp_path: Path, programs: str, until_spied: str,
                     setup: str = "sp.Worklist.pause = 30.0"):
     """A Worker process whose handler sleeps (``setup``); killed (``SIGKILL``) while it is in the
-    handler (once the spy saw ``until_spied``). It records its transitions in the server's
-    transcript."""
+    handler (once the spy saw ``until_spied``)."""
     script = tmp_path / "doomed.py"
     script.write_text(
         "import sys\n"
         f"sys.path.insert(0, {str(HERE.parent)!r})\n"
         "from entelia.client import EngineClient\n"
         "from entelia.worker import Worker\n"
-        "from tests.conftest import Transcript\n"
         "from tests import standard_programs as sp\n"
         "from pathlib import Path\n"
         f"{setup}\n"
@@ -431,12 +428,11 @@ def kill_in_handler(server, tmp_path: Path, programs: str, until_spied: str,
         "    def __call__(self, what, program, x, event, view):\n"
         "        Path(sys.argv[3]).write_text(what)\n"
         "sp.SPY.__class__ = Mark\n"
-        "client = EngineClient(sys.argv[1], sys.argv[2], hooks=[Transcript(Path(sys.argv[4]))])\n"
+        "client = EngineClient(sys.argv[1], sys.argv[2])\n"
         f"Worker(sys.argv[1], [{programs}], client=client, lease_ms=1000, wait_ms=500, worker_id='doomed').run()\n"
     )
     mark = tmp_path / "mark"
-    child = subprocess.Popen([sys.executable, str(script), server.url, server.token("worker.token"), str(mark),
-                              str(server.transcript.path)])
+    child = subprocess.Popen([sys.executable, str(script), server.url, server.token("worker.token"), str(mark)])
     try:
         until(lambda: mark.exists() and mark.read_text() == until_spied, 30, "the doomed Worker is in its handler")
     finally:
@@ -506,17 +502,15 @@ def test_worker_replacement_and_restore(start_server, tmp_path: Path):
             "from pathlib import Path\n"
             "from entelia.client import EngineClient\n"
             "from entelia.worker import Worker\n"
-            "from tests.conftest import Transcript\n"
             "from tests import standard_programs as sp\n"
             "class Slow(sp.Ticker):\n"
             f"    limit, mark, pause = 40, {str(mark)!r}, 0.1\n"
-            "client = EngineClient(sys.argv[1], sys.argv[2], hooks=[Transcript(Path(sys.argv[3]))])\n"
+            "client = EngineClient(sys.argv[1], sys.argv[2])\n"
             "Worker(sys.argv[1], [Slow], client=client, lease_ms=1000, wait_ms=500).run()\n"
         )
-        child = subprocess.Popen([sys.executable, str(script), server.url, server.token("worker.token"),
-                                  str(server.transcript.path)])
+        child = subprocess.Popen([sys.executable, str(script), server.url, server.token("worker.token")])
         calls = rng.randint(3, 12)
-        # Killed while a transition sleeps: no request is in flight, so the transcript is whole.
+        # Killed while a transition sleeps (the recorder keeps the history whatever the moment).
         until(lambda mark=mark, calls=calls: mark.exists() and mark.read_text().isdigit()
               and int(mark.read_text()) >= calls, 30,
               "the Worker made progress")
@@ -747,8 +741,7 @@ def test_a_rest_with_a_pending_input_is_refused():
 
 
 def acquires(server, executor: str) -> int:
-    return sum(1 for line in server.transcript.path.read_text().splitlines()
-               if "acquire" in line and json.loads(line)["acquire"]["executor"] == executor)
+    return sum(1 for a in server.recorder.acquires() if a["executor"] == executor)
 
 
 def test_an_input_the_program_does_not_take_does_not_spin(start_server):
