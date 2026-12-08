@@ -226,7 +226,12 @@ class System:
             (die / f"by@{x}").unlink()
         if mode == "after":
             return {"worker": name}
-        return json.loads((die / f"body@{x}").read_text())
+        body = json.loads((die / f"body@{x}").read_text())
+        (die / f"body@{x}").unlink()
+        if mode == "midway":  # when the Worker was killed, by its own clock (the recorder's too)
+            body["killed_at"] = float((die / f"killed@{x}").read_text())
+            (die / f"killed@{x}").unlink()
+        return body
 
     def go(self, x: str) -> None:
         (self.server.dir / "die" / f"go@{x}").touch()

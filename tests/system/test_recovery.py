@@ -309,9 +309,10 @@ def now_ms() -> float:
     return time.time() * 1000  # the recorder's clock
 
 
-def in_flight(s, t: float, worker: str | None = None) -> list[str]:
-    """The requests the recorder had forwarded and the server had not answered at ``t``: of one
-    Worker (by the ``worker`` of its requests), or of any client."""
+def in_flight(s, signal_at: float, reaped_at: float, worker: str | None = None) -> list[str]:
+    """The requests a kill struck: forwarded by the recorder before the signal, and answered by the
+    server only after the victim was gone, or never (``lost``); of one Worker (by the ``worker`` of
+    its requests) or of any client. A request still on the wire, not yet logged, is not counted."""
     out = []
     for e in s.server.recorder.entries():
         end, body = e.get("end"), e["send"]["body"] or {}
@@ -319,26 +320,48 @@ def in_flight(s, t: float, worker: str | None = None) -> list[str]:
             continue
         if end is not None and end.get("error") == "not_sent":
             continue
-        if e["t"] < t and (end is None or end["t"] > t):
+        if e["t"] < signal_at and (end is None or end.get("error") == "lost" or end.get("t", 0) > reaped_at):
             out.append(e["send"]["path"])
     return out
 
 
+def done_once(s, rounds: int) -> None:
+    """Each request created its executor once and each requester's plan ran once: one provider,
+    a leaf for ``svc`` and one child per requester, one delivery each."""
+    h = s.history()
+    registry_invariants(h, ROOT)
+    names = sorted(dict(s.states()[ROOT][1]["D"]))
+    assert names == sorted(["prov", "svc"] + [f"req{k}" for k in range(rounds)]), names
+    assert len(s.of_type(w.PROVIDER)) == 1
+    assert len(s.of_type(w.REQUESTER)) == rounds, "one requester per create"
+    assert len(s.of_type(w.LEAF)) == rounds + 1, "svc and one child per requester"
+    for R in s.of_type(w.REQUESTER):
+        assert [v for v in s.states()[R][1]["log"] if v[0] == "re"] == [["re", "hi", 1]]
+        (dl,) = deliveries(h, R)
+        delivered_to(h, dl, ROOT)
+
+
 def test_12_kills_and_a_restore_at_arbitrary_points(system):
-    """P under failures at no chosen point: Workers killed (``SIGKILL``) and the server killed and
-    started again at moments a seeded schedule picks, and a Worker killed in the middle of sending
-    a commit (``midway``), until each kind of kill has struck with requests in flight and a Worker
-    kill with a commit in flight; then a restore while Workers run. (A server killed inside a
-    commit is the Store's SQ-1, verification.md §7; here it is counted when it happens.) Each piece of work completes once in the
-    retained history; after each round the Engine's state is the replay of its journal; and the
-    recorded history conforms (the fixture's check, verification.md §8b)."""
+    """P under failures at no chosen point.
+
+    - Workers killed (``SIGKILL``) and the server killed and started again at moments a seeded
+      schedule picks, and a Worker killed 0–3 ms into sending Root's commit (``midway``), until
+      every kind of kill has struck with requests in flight and a Worker kill with a commit in
+      flight (counted from the recorder's log). A server kill nearly always strikes a Worker's
+      long-poll acquire; one striking a commit is counted when it happens, not required: a server
+      killed inside a commit is the Store's SQ-1 (verification.md §7).
+    - A restore while a request is being worked on: to the record where ``u`` took it, once later
+      work has been committed and while the Workers go on.
+
+    Each request's work is done exactly once in the retained history, after each round the
+    Engine's state is the replay of its journal, and the recorded history conforms (the fixture's
+    check, verification.md §8b)."""
     rng = random.Random(SEED)
     s = system(bootstrap(ROOT_KINDS), workers=3)
     s.submit(["send", ["create", "prov", "provider"]], ["send", ["create", "svc", "leaf"]])
     s.await_answers(["create", "prov", "provider"], ["create", "svc", "leaf"])
-    struck: Counter = Counter()  # kills by kind, and those that struck with requests in flight
+    struck: Counter = Counter()  # kills by kind, and those that struck requests in flight
     rounds = 0
-    # A long-poll acquire is nearly always open; a commit in flight is the case that loses answers.
     wanted = ("worker in flight", "server in flight", "worker commit in flight")
     while rounds < 2 or not all(struck[k] for k in wanted):
         assert rounds < 20, f"not every kind of kill struck with requests in flight: {struck}"
@@ -347,54 +370,52 @@ def test_12_kills_and_a_restore_at_arbitrary_points(system):
         s.arm(ROOT, "midway")  # Root's commit that handles this create
         s.submit(["send", ["create", name, "requester"]])
         body = s.triggered(ROOT, "midway")
-        kills = [("worker", body["worker"], float((s.server.dir / "die" / f"killed@{ROOT}").read_text()))]
+        kills = [("worker", body["worker"], body["killed_at"], body["killed_at"])]  # it dies at once
         s.start_worker()
         for _ in range(3):
             time.sleep(rng.uniform(0.05, 0.6))
-            t = now_ms()
+            signal_at = now_ms()
             if rng.random() < 0.7:
                 victim = rng.choice(sorted(s.workers))
                 s.kill_worker(victim)
-                kills.append(("worker", victim, t))
+                kills.append(("worker", victim, signal_at, now_ms()))
                 s.start_worker()
             else:
                 s.disturb()
                 s.expected_warnings.append("no connection:")  # a Worker's request during the outage
                 s.server.stop(signal.SIGKILL)
-                kills.append(("server", None, t))
+                kills.append(("server", None, signal_at, now_ms()))  # reaped by stop
                 s.server.start()
         s.await_answers(["create", name, "requester"], timeout=120)
         until(lambda: len(set(s.of_type(w.REQUESTER)) - before) == 1, 60, "the requester created")
         (R,) = set(s.of_type(w.REQUESTER)) - before
         until(lambda: s.plan_done(R) and s.quiet(), 120, f"{name}'s plan")
         replayed(s)
-        for kind_, victim, t in kills:
+        for kind_, victim, signal_at, reaped_at in kills:
             struck[kind_] += 1
-            paths = in_flight(s, t, victim)
+            paths = in_flight(s, signal_at, reaped_at, victim)
             if paths:
                 struck[f"{kind_} in flight"] += 1
             if "/v1/engine/commit" in paths:
                 struck[f"{kind_} commit in flight"] += 1
         rounds += 1
     print(f"kills: {dict(struck)} over {rounds} rounds")
+    done_once(s, rounds)
 
-    # Each request was created once, and each requester's plan ran to its end once.
-    h = s.history()
-    registry_invariants(h, ROOT)
-    names = sorted(dict(s.states()[ROOT][1]["D"]))
-    assert names == sorted(["prov", "svc"] + [f"req{k}" for k in range(rounds)]), names
-    for R in s.of_type(w.REQUESTER):
-        assert [v for v in s.states()[R][1]["log"] if v[0] == "re"] == [["re", "hi", 1]]
-        (dl,) = deliveries(h, R)
-        delivered_to(h, dl, ROOT)
-
-    # A restore while the Workers run: to just before the last requester was created.
-    last = f"req{rounds - 1}"
-    (c,) = [c for c in h.of(ROOT) if any(v[0] == "ok" and v[1] == ["create", last, "requester"]
-                                         for _, v in c.writes())]
+    # A restore while a request is being worked on, to the record where u took it: the work after
+    # it is dropped (rights ended, records gone) and done again, once.
+    name = f"req{rounds}"
+    id = s.submit(["send", ["create", name, "requester"]])
+    until(lambda: s.user.status("user", id)["status"] == "committed", 60, "u took the request")
+    taken = s.user.status("user", id)["record"]
+    until(lambda: len(s.records()) >= taken + 3, 60, "work on the request committed after it")
     s.disturb()
-    s.admin.restore(c.index - 1)
-    until(lambda: last in dict(s.states()[ROOT][1]["D"]) and s.quiet()
-          and all(s.plan_done(R) for R in s.of_type(w.REQUESTER)), 120, "the work again")
+    generation, length = s.admin.restore(taken)
+    assert length == taken, "the journal is the prefix"
+    kept = s.user.status("user", id)
+    assert (kept["status"], kept["record"]) == ("committed", taken), "u's taking of the request is kept"
+    s.await_answers(["create", name, "requester"], timeout=120)
+    until(lambda: s.quiet() and all(s.plan_done(R) for R in s.of_type(w.REQUESTER)), 120, "the work again")
     replayed(s)
-    registry_invariants(s.history(), ROOT)
+    assert all(r["generation"] == generation for r in s.records()[taken:]), "the work again, after the restore"
+    done_once(s, rounds + 1)
