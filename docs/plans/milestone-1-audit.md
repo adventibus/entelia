@@ -933,7 +933,7 @@ Acquire ids and cancellation are a separate, stronger requirement. They are defe
 | D1, D2 `None` as a state or an input | Blocking | Decoding failure out of band (Q3) |
 | D3 checks on the handler's object, a different representative committed | Blocking | One encode/decode boundary; checks on the decoded state (Q3) |
 | D4 callable state taken for a state function | Blocking | Explicit forms in `Transition` (Q3) |
-| D4 pending inputs compared with `!=` | Blocking (minor) | Inputs identified by position, not by value |
+| D4 pending inputs compared with `!=` | Blocking (minor) | Inputs identified by id, not compared by value |
 | D4 copies for the other callbacks | Gap | Covered by D3's boundary |
 | D4 property tests | Gap | Targeted generated-value tests for D1 and D3, without a new framework |
 | D4 SDK-added conditions | Limitation | Documented in `sdk.md` |
