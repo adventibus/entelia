@@ -163,6 +163,10 @@ What exists:
 - Widen the SQ-1 workload: named acquire, revoke, expiry.
 - A random server kill at HTTP level under the A1 recorder.
 
+**Done:**
+- SQ-1 against the oracle, with the wider workload (named and unleased acquires, heartbeat, revoke, lease expiry), and the kill position checked: inside a transition's first write transaction it is not applied, after it it is. Two mutants are caught: a lease renewed 1 ms long, and a "kill inside" that lets the transaction commit.
+- Random server kills under the recorder: scenario 12 (#30).
+
 ### A4. `oracle-replay` synthesizes a revoke before every acquire
 
 **Contract:**
