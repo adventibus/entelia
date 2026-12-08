@@ -56,12 +56,12 @@ WORKER = textwrap.dedent(f"""\
             gate.wait_for(lambda: busy[0] <= parked[0], timeout=10)  # a failed answer never ends
             os._exit(137)
 
-    # A trigger the test armed for the next commit of an executor, taken by one Worker only (rename
+    # A trigger the test armed for the next commit (not a rest) of an executor, taken by one Worker only (rename
     # is atomic): ``die`` exits before sending it, its body saved; ``pause`` waits for the test's
     # ``go`` first; ``after`` exits once its answer is recorded (``exit_after``).
     def armed(request):
-        if request.url.path != "/v1/engine/commit":
-            return
+        if request.url.path != "/v1/engine/commit" or not json.loads(request.content)["steps"]:
+            return  # a rest is not the commit a trigger waits for
         x = json.loads(request.content)["executor"]
         for mode in ("die", "pause"):
             try:
@@ -75,10 +75,12 @@ WORKER = textwrap.dedent(f"""\
             (die / f"paused@{{x}}").touch()
             while not (die / f"go@{{x}}").exists():
                 time.sleep(0.01)
+            (die / f"go@{{x}}").unlink()
 
     def exit_after(response):
         request = response.request
-        if request.url.path == "/v1/engine/commit" and response.status_code == 200:
+        if request.url.path == "/v1/engine/commit" and response.status_code == 200 \\
+                and json.loads(request.content)["steps"]:
             x = json.loads(request.content)["executor"]
             try:
                 os.rename(die / f"after@{{x}}", die / f"taken-after@{{x}}")
@@ -195,6 +197,7 @@ class System:
             (die / f"by@{x}").unlink()
         else:
             until(lambda: (die / f"paused@{x}").exists(), timeout, f"a Worker paused at {x}")
+            (die / f"paused@{x}").unlink()
         if mode == "after":
             return {"worker": name}
         return json.loads((die / f"body@{x}").read_text())
