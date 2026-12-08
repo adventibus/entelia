@@ -320,7 +320,8 @@ consuming it); the final `comp` of §4.3 then replaces the data by the parent's 
 `WellFormed.spawns_typed`) requires every spawn in `ô` to copy a typed initial state of some type. The SDK
 checks, for every `spawn` in a fragment (also raw `Spawn` steps): its payload is exactly one typed
 state `⟨τ', s⟩`; when `τ'` is a type the Worker hosts, `decode` of that type accepts `s` and
-`is_initial` (and `invariant`) holds, i.e. the payload is in `Init_τ'` (Lean `TypedInitialData`); for a
+`is_initial` (and `invariant`) holds, i.e. the payload is in `Init_τ'` (Lean `TypedInitialData`),
+and the decoded state encodes back to exactly that payload (the child's first commit checks it); for a
 type it does not host, only the typed form is checked and initiality is the author's obligation. After the spawn the child's data is that payload (Foundation 4.9), so the
 child starts in a state of its program (type preservation across the spawn).
 
@@ -341,7 +342,8 @@ initial state, each handler state `x_i` and a transition's `x'` (unless the frag
 `term`) — passes one boundary: `b = {⟨τ, enc(x)⟩}` and `x̂ = decode(b)`, which must not be
 `NOT_DECODED`; with checks on, `enc(x̂)` must give `b` again (byte idempotence) and `x̂ == x`. The
 edge, invariant, control and projection checks run on `x̂`, `b` is committed, and `x̂` is the
-state every later handler, transition and the schedule see. So the SDK never accepts before a
+state every later handler, transition and the schedule see; the final `comp` of a commit
+without a transition writes the last handler's `b`, never a re-encoding. So the SDK never accepts before a
 commit a state it would refuse after it, and one commit taking `k` events writes what `k`
 commits write, each from the decoded committed state (P-7). `x0` is the decoded committed
 state; with checks on, `enc(x0)` must give the committed data again. Byte idempotence and Python
@@ -350,9 +352,10 @@ a different state that compares equal passes them. That round trip is the author
 a property that depends on what the codec does not keep (the order of a map's keys, a subclass)
 is not a property of `X`.
 
-Each of `admit`, `handle`, `transition` and the schedule receives its own copy of `x_{i−1}`
-(`copy.deepcopy`): changing it in place changes nothing, and every edge is checked between the
-state before and the state returned. **The SDK adds two conditions** to C9: states must survive
+Every callback — `admit`, `handle`, `transition`, `rest`, the schedule, `invariant`,
+`is_initial`, `control` and `π` — receives its own copy of the state (`copy.deepcopy`), and the
+schedule, `admit` and `handle` their own copies of the events: changing them in place changes
+nothing, and every edge is checked between the state before and the state returned. **The SDK adds two conditions** to C9: states must survive
 `copy.deepcopy`, and a schedule must not offer again, in the same commit, an event `admit`
 declined (a program error). An external event the schedule returns must be one of the pending
 inputs it was given, identified by its id. A Level 2 activation never rests while a pending

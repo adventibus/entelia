@@ -1139,3 +1139,109 @@ def test_a_nan_input_is_identified_by_its_id():
     p = Floats()
     c = translate(p, view(p, 0), x=1, n=0, inputs=[(5, b"nan"), (6, b"1.5")])
     assert c.inputs == [5, 6] and c.states == [0, 1, 2]
+
+
+def test_callbacks_that_change_their_argument_change_nothing_written():
+    """Review B1: ``invariant`` and ``control`` get copies; the bytes committed for every state are
+    the bytes checked at the boundary, never a later re-encoding of the carried state."""
+
+    class Memo(StandardProgram):
+        type = "sp.memo"
+        handler_graph = frozenset()
+
+        def decode_input(self, body):
+            return body.decode()
+
+        def handle(self, view, x, event):
+            return {"log": x["log"] + [event.value]}
+
+        def invariant(self, x):
+            x.setdefault("cache", len(x["log"]))  # memoising in place
+            return True
+
+        def control(self, x):
+            x["seen"] = True
+            return 0
+
+    p = Memo()
+    c = translate(p, view(p, {"log": []}), x=1, n=0, inputs=[(1, b"a"), (2, b"b")])
+    assert [codec.decode_typed(s.data)[1] for s in c.steps] == [{"log": ["a"]}, {"log": ["a", "b"]}, {"log": ["a", "b"]}]
+    assert c.states == [{"log": []}, {"log": ["a"]}, {"log": ["a", "b"]}]
+
+
+def test_the_boundary_applies_to_transition_and_initial_states():
+    """Review S2: a transition's ``x'``, a constructed initial state and a spawned one are checked
+    as written (the D3 invariant of ``Queue`` holds on the object, not on the decoded state)."""
+    unordered = {"head": "y", "q": {"y": 1, "x": 1}}
+
+    class Jump(Queue):
+        type = "sp.queue.jump"
+
+        def initial(self, **params):
+            return {"head": "y", "q": {"y": 1, "x": 1}}
+
+        def transition(self, view, x):
+            return Transition({"head": "y", "q": {"y": 1, **x["q"]}}) if x["head"] == "x" else None
+
+    p = Jump()
+    assert p.invariant({"head": "y", "q": {"y": 1, "x": 1}})
+    with pytest.raises(ProgramError, match="invariant"):
+        translate(p, view(p, {"head": "x", "q": {"x": 1}}), x=1, n=0)
+    with pytest.raises(ProgramError, match="invariant"):
+        p.make_initial()
+    with pytest.raises(ProgramError, match="invariant"):
+        Execution(view(p, {"head": "x", "q": {"x": 1}}), 1, 0).spawn_typed(p, unordered)
+
+
+def test_a_spawned_state_must_encode_back_to_its_data():
+    """Review S1: a raw spawn of a hosted type whose codec would not give the spawned bytes again
+    (a set encoded as a sorted list) is refused; the child's first commit would refuse it."""
+
+    class Bag(StandardProgram):
+        type = "sp.bag"
+
+        def encode(self, x):
+            return sorted(x)
+
+        def decode(self, v):
+            return frozenset(v) if isinstance(v, list) else NOT_DECODED
+
+    class Spawner(StandardProgram):
+        type = "sp.bag.spawner"
+
+        def transition(self, view, x):
+            init = codec.typed("sp.bag", [2, 1])
+            return None if x else Transition(1, lambda ex: (ex.comp(ex.view.data + init), ex.spawn(init)))
+
+    p = Spawner()
+    with pytest.raises(ProgramError, match="does not encode back"):
+        translate(p, view(p, 0), x=1, n=0, hosted={"sp.bag": Bag()})
+    with pytest.raises(ProgramError, match=r"enc\(dec\(b\)\) != b"):
+        translate(Bag(), View(codec.typed("sp.bag", [2, 1]), {}), x=2, n=0)
+
+
+def test_the_schedule_and_admit_cannot_change_an_input_value():
+    """Review S3: the schedule, ``admit`` and ``handle`` each get their own copy of an input."""
+
+    class Meddling(DefaultSchedule):
+        def next_event(self, view, x, external, declined):
+            if external:
+                external[0].value.append("schedule")
+            return super().next_event(view, x, external, declined)
+
+    class Values(StandardProgram):
+        type = "sp.values"
+        schedule = Meddling()
+
+        def decode_input(self, body):
+            return codec.decode(body)
+
+        def admit(self, view, x, event):
+            event.value.append("admit")
+            return True
+
+        def handle(self, view, x, event):
+            return event.value
+
+    p = Values()
+    assert translate(p, view(p, []), x=1, n=0, inputs=[(1, codec.encode(["real"]))]).states == [[], ["real"]]
