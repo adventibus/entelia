@@ -199,8 +199,9 @@ revoke (D6); renewal changes no DEM state.
 `200 {rights: [{executor, right, n, lease_expires_ms?}]}`: every right currently held under that
 worker string. It returns no view and observes nothing (it is not a refresh, K4). Its use is
 recovery: after an acquire whose result is unknown, the Worker lists its rights and releases any it
-does not know of. This works with and without leases; it is the only way to recover an unleased
-right short of an admin revoke.
+does not know of. It does not wait for an acquire still being applied, so it can miss a right a
+delayed acquire issues later. Such a right is never renewed and ends by its lease. An unleased
+one stays held until an admin revoke, a restore or the start rule (`worker.md` §4.2a).
 
 ### 3.5 `GET /v1/engine/commits/{right}/{n}` — commit outcome [I, `architecture.md` §3.8]
 

@@ -255,7 +255,8 @@ reported held and stays unleased. The others are returned as ended (expired ones
 
 **Unleased rights** (no `lease_ms`) are accepted only if the server allows them
 (`lease.allow_unleased`, for tests and trusted setups). They have no automatic failure recovery:
-only release, `term`, revoke or restore ends them (and the start rule of §11).
+only release, `term`, revoke or restore ends them (and the start rule of §11). That includes an
+unleased right issued by an acquire whose answer was lost (`worker.md` §4.2a).
 
 ### 3.6 Restore — `restore(i)`
 

@@ -37,15 +37,19 @@ activations concurrently, up to its own capacity (§5).
 
 ## 3. Leases [I, `architecture.md` §3.4]
 
-- `lease_ms` is given at acquire (recommended 30 000; the server bounds it).
+- `lease_ms` is given at acquire (recommended 30 000; the server bounds it). An operational
+  Worker always gives one: finite leases are what recovers its rights when it fails, or when an
+  acquire's answer is lost (§4.2a). The SDK Worker refuses to run without one.
 - The Worker sends `POST /v1/engine/heartbeat` `{worker, lease_ms, rights: [{executor, right}]}`
   for all its activations every `lease_ms / 3`. Rights reported back as `ended` are abandoned at
   once: their work is discarded and nothing more is sent under them.
-- A Worker that cannot reach the Engine for longer than its lease must assume its rights are
-  revoked. It may still try to commit; the Engine refuses a revoked or expired right
-  (`409 stale_right`, D-2).
+- A Worker that cannot renew a right for a whole lease, counted from the sending of the last
+  acquire or renewal that succeeded, must assume the right is lost. It abandons the activation
+  and sends nothing more under it. Safety does not depend on this: the Engine refuses a revoked
+  or expired right (`409 stale_right`, D-2).
 - A computation that may take longer than the lease is fine as long as heartbeats continue; the
-  lease is not a time limit on computation.
+  lease is not a time limit on computation. A successful heartbeat does not show progress,
+  though. A Worker also has its own time limit on an activation that commits nothing (§4.6).
 
 ## 4. Outcomes and failures
 
@@ -91,10 +95,15 @@ needs no knowledge of the renaming `ρ`. A Worker that used canonical names may 
 An acquire that times out or returns `503 outcome_unknown` may have issued a right the Worker never
 saw. Once its other outstanding acquires have returned (their rights would otherwise look
 unknown), the Worker calls `GET /v1/engine/rights?worker=<its id>` and releases every right it does
-not know of. This needs no lease, so it is also the recovery for unleased rights; with leases, an
-unseen right would also end by expiry. A Worker that crashed cannot do this: its leased rights
-expire; its unleased rights wait for an operator (`GET /v1/admin/rights`, admin revoke) or for the
-Engine's start rule.
+not know of. The listing does not wait for an acquire the server has not applied yet. An acquire
+delayed past the listing can still issue a right the Worker never learns of. The Worker never
+renews such a right, so with a lease it ends by expiry and its executor is offered again. This is
+the guarantee: recovery is bounded by the lease. The listing only makes it faster.
+
+**Limitation:** an unleased right issued that way, or held by a Worker that crashed, stays held
+until an admin revoke, a restore or the Engine's start rule. Unleased rights are for tests and
+trusted setups only (`lease.allow_unleased`). Request ids and cancellation of an acquire, which
+would end such a right at once, are not part of Milestone 1.
 
 ### 4.3 Worker crash
 
@@ -122,8 +131,9 @@ moment of the failure is settled by §4.2. A long-poll acquire ends; the Worker 
 | Situation | Worker action |
 |---|---|
 | no program for the decoded type, or no decodable type | release with `retry_after_ms` (default 60 000): another Worker may host it; the executor stays executable |
-| the program raises, or exceeds the Worker's own time limit; or its commit is refused by a limit (`limit_exceeded`, `rights_exhausted`) or an Engine defect (`realization_failed`) | release with `retry_after_ms` (default 5 000, doubling per consecutive failure of the same executor in this Worker, cap 300 000). Each is logged as what it is: a program failure, a limit of the implementation, or an Engine defect |
+| the program raises; or its commit is refused by a limit (`limit_exceeded`, `rights_exhausted`) or an Engine defect (`realization_failed`) | release with `retry_after_ms` (default 5 000, doubling per consecutive failure of the same executor in this Worker, cap 300 000). Each is logged as what it is: a program failure, a limit of the implementation, or an Engine defect |
 | `422 illegal_step` | as above, and log the step index and premise |
+| the activation commits nothing for the Worker's time limit (`activation_limit_ms`, default 600 000; none for no limit) | the Worker stops renewing the right and releases it once, without waiting (if that fails, the right ends by its lease). The program itself cannot always be stopped; nothing it does later is sent, since its activation is over. Its slot stays taken until the program returns |
 | a Level 2 activation that commits nothing (no step, no rest: the program waits, for example for an input it does not yet take) | release with `retry_after_ms` (default 1 000): the executor may still be eligible (a pending body the program does not take, an occurrence it declines), and without a hint the Worker would acquire it again at once |
 
 `retry_after_ms` is a hint to the Engine's scheduling policy, which may honour, bound or ignore it
