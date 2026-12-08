@@ -119,6 +119,30 @@ def test_admin_operations(start_server):
     assert admin.snapshot()["generation"] == 1
 
 
+def test_admin_exposure_and_snapshot_at_a_prefix(start_server):
+    server = start_server(ring(3, exposed=1))
+    engine, admin = server.engine(), server.admin()
+    at_m0 = admin.snapshot()
+    right = engine.acquire("w", executor="gen:2", lease_ms=60_000)
+    engine.commit(right, [Comp(Payload.of("x"))])
+    now = admin.snapshot()
+    for prefix, expected in [(0, at_m0), (1, now)]:
+        state = admin.snapshot(prefix=prefix)
+        assert (state["executors"], state["channels"]) == (expected["executors"], expected["channels"])
+        assert (state["generation"], state["journal_length"], state["prefix"]) == (0, 1, prefix)
+        assert not {"journal", "rights", "issued", "executable"} & state.keys()
+    with pytest.raises(errors.BadPrefix):
+        admin.snapshot(prefix=2)
+    assert admin.snapshot() == now
+    admin.set_exposure("a1", "gen:2")
+    listed = [{"alias": "a1", "executor": "gen:2"}, {"alias": "x0", "executor": "gen:0"}]
+    assert admin.exposure() == {"generation": 0, "exposure": listed}
+    admin.restore(0)
+    assert admin.exposure() == {"generation": 1, "exposure": listed}
+    admin.delete_exposure("a1")
+    assert admin.exposure()["exposure"] == listed[1:]
+
+
 def test_authentication_and_unreachable_servers(start_server):
     server = start_server(ring(1))
     with pytest.raises(errors.Unauthorized):

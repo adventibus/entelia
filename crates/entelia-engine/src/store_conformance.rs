@@ -155,6 +155,7 @@ struct Snapshot {
     receipts: Vec<Option<Receipt>>,
     checkpoints: Vec<Option<CheckpointRow>>,
     exposures: Vec<Option<Exposure>>,
+    all_exposures: Vec<Exposure>,
     exposed: u32,
     inputs: Vec<Option<InputRow>>,
     outputs: Vec<OutputRow>,
@@ -187,6 +188,7 @@ fn snapshot<S: Store>(store: &S) -> Snapshot {
                 .collect::<Result<_, _>>()?,
             checkpoints: (0..12).map(|i| tx.checkpoint_at_or_before(i)).collect::<Result<_, _>>()?,
             exposures: ["a", "b", "c"].iter().map(|a| tx.exposure(a)).collect::<Result<_, _>>()?,
+            all_exposures: tx.exposures()?,
             exposed: tx.exposed_count()?,
             inputs: (0..12).map(|i| tx.input(i)).collect::<Result<_, _>>()?,
             outputs,
@@ -727,7 +729,7 @@ pub fn sc11_offer_candidates<H: Harness>(h: &H) {
 }
 
 /// SC-12: `channels_of` returns channels owned at either end, both ends at once included;
-/// `right_by_x`; `rights_of_worker`; `expired_rights`.
+/// `right_by_x`; `rights_of_worker`; `expired_rights`; `exposures` ascending by alias.
 pub fn sc12_lookups<H: Harness>(h: &H) {
     let store = h.fresh();
     write(&store, |tx| {
@@ -740,9 +742,15 @@ pub fn sc12_lookups<H: Harness>(h: &H) {
         tx.put_channel(&channel(ChannelName::Alloc { x: 0, n: 0, i: 1 }, g(2), g(1)))?;
         tx.put_right(&right(g(0), 4, "w1", Some(10)))?;
         tx.put_right(&right(g(1), 5, "w2", Some(20)))?;
-        tx.put_right(&right(g(2), 6, "w1", None))
+        tx.put_right(&right(g(2), 6, "w1", None))?;
+        for (alias, k) in [("c", 0), ("a", 1), ("b", 2)] {
+            tx.put_exposure(&Exposure { alias: alias.into(), cre: g(k) })?;
+        }
+        Ok(())
     });
     read(&store, |tx| {
+        let listed: Vec<(String, Cre)> = tx.exposures()?.into_iter().map(|e| (e.alias, e.cre)).collect();
+        assert_eq!(listed, [("a".into(), g(1)), ("b".into(), g(2)), ("c".into(), g(0))]);
         let names = |cre| -> Result<Vec<ChannelName>, StoreFault> {
             Ok(tx.channels_of(&cre)?.into_iter().map(|c| c.name).collect())
         };

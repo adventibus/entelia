@@ -500,6 +500,28 @@ fn exposure_inputs_and_outputs() {
     assert_eq!(engine.submit_input("root", b"x"), Err(EngineError::UnknownAlias));
 }
 
+/// The exposure listing: ascending by alias, with the generation; it follows bind and unbind, and
+/// a restore keeps it (§3.6, §13).
+#[test]
+fn exposure_listing_follows_bind_unbind_and_restore() {
+    let (clock, notifier) = (ManualClock::new(0), RecordingNotifier::default());
+    let engine = start(&bootstrap(), &clock, &notifier);
+    let listed = |generation: u64, pairs: &[(&str, Cre)]| engine::ExposureListing {
+        generation,
+        exposures: pairs.iter().map(|(a, c)| (a.to_string(), *c)).collect(),
+    };
+    assert_eq!(engine.exposures().unwrap(), listed(0, &[("user", g(0))]));
+    engine.set_exposure("root", Some(&g(1))).unwrap();
+    assert_eq!(engine.exposures().unwrap(), listed(0, &[("root", g(1)), ("user", g(0))]));
+    let a = engine.acquire(&acquire("w", Some(g(0)))).unwrap().unwrap();
+    engine.commit(&commit(g(0), "w", a.x, 0, vec![])).unwrap();
+    engine.restore(0).unwrap();
+    assert_eq!(engine.exposures().unwrap(), listed(1, &[("root", g(1)), ("user", g(0))]));
+    engine.set_exposure("root", None).unwrap();
+    assert_eq!(engine.exposures().unwrap(), listed(1, &[("user", g(0))]));
+    assert_eq!(engine.position().unwrap(), (1, 0), "listing writes nothing");
+}
+
 // ---- random histories -----------------------------------------------------------------------
 
 #[derive(Clone, Debug)]

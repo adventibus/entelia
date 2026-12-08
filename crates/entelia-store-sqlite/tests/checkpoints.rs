@@ -233,6 +233,45 @@ fn a_checkpoint_beyond_the_journal_is_found() {
     assert!(matches!(engine.verify(), Err(EngineError::VerifyFailed(m)) if m.contains("checkpoint at 7")));
 }
 
+/// The state at every prefix (`Engine::state_at`) is the one a restore to that prefix produces,
+/// with checkpoints every record, every third record, and none; prefix 0 is `M0`; a prefix beyond
+/// the journal is `BadPrefix`. Nothing is written: the snapshot and the checkpoints are unchanged.
+#[test]
+fn the_state_at_every_prefix_is_what_restore_produces() {
+    const RECORDS: u64 = 12;
+    let (clock, notifier) = (ManualClock::new(0), RecordingNotifier::default());
+    let fresh = start(&clock, &notifier, 0).snapshot().unwrap();
+    for interval in [0, 1, 3] {
+        let engine = start(&clock, &notifier, interval);
+        history(&engine, RECORDS);
+        let (before, checkpoints) = (engine.snapshot().unwrap(), checkpoint_indices(&engine));
+        for prefix in 0..=RECORDS {
+            let state = engine.state_at(prefix).unwrap();
+            assert_eq!((state.generation, state.journal_length, state.prefix), (0, RECORDS, prefix));
+            let restored = start(&clock, &notifier, interval);
+            history(&restored, RECORDS);
+            restored.restore(prefix).unwrap();
+            let expected = restored.snapshot().unwrap();
+            assert_eq!(
+                (&state.executors, &state.channels),
+                (&expected.executors, &expected.channels),
+                "interval {interval}, prefix {prefix}"
+            );
+            if prefix == 0 {
+                assert_eq!((&state.executors, &state.channels), (&fresh.executors, &fresh.channels));
+            }
+            if prefix == RECORDS {
+                assert_eq!((&state.executors, &state.channels), (&before.executors, &before.channels));
+            }
+        }
+        assert_eq!(engine.state_at(RECORDS + 1), Err(EngineError::BadPrefix));
+        assert_eq!(engine.state_at(u64::MAX), Err(EngineError::BadPrefix));
+        assert_eq!(engine.snapshot().unwrap(), before, "interval {interval}: nothing written");
+        assert_eq!(checkpoint_indices(&engine), checkpoints);
+        engine.verify().unwrap();
+    }
+}
+
 /// A Store that fails one chosen write transaction (by its index among all writes) with a chosen
 /// fault, without running it.
 struct Failing {

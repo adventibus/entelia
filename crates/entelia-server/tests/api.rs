@@ -236,6 +236,70 @@ async fn admin_operations() {
     assert_eq!((snapshot["generation"].as_u64(), snapshot["issued"].as_u64()), (Some(1), Some(1)));
 }
 
+/// The exposure listing and the state after a journal prefix: both read only; the prefix state is
+/// the snapshot's executors and channels at that length, and nothing else.
+#[tokio::test(flavor = "multi_thread")]
+async fn exposure_listing_and_snapshot_at_a_prefix() {
+    let s = Server::start(&ring(3, 1), |_| {});
+    let at_m0 = s.snapshot().await;
+    let (_, a) = s.acquire("w", Some("gen:2"), Some(60_000)).await;
+    let steps = json!([{"op": "comp", "data": payload(&["e2", "x"])}]);
+    assert_eq!(s.commit(&a, "w", 0, steps).await.0, StatusCode::OK);
+    let at_one = s.snapshot().await;
+    assert_ne!(at_m0["executors"], at_one["executors"]);
+
+    let logical = |v: &Value| (v["executors"].clone(), v["channels"].clone());
+    for (prefix, expected) in [(0, &at_m0), (1, &at_one)] {
+        let state = s.admin_get(&format!("snapshot?prefix={prefix}")).await;
+        assert_eq!(logical(&state), logical(expected), "prefix {prefix}");
+        assert_eq!(
+            (&state["generation"], &state["journal_length"], &state["prefix"]),
+            (&json!(0), &json!(1), &json!(prefix))
+        );
+        for absent in ["journal", "rights", "issued", "executable"] {
+            assert!(state.get(absent).is_none(), "{absent}");
+        }
+    }
+    let t = "/v1/admin/snapshot";
+    let (status, e) = s.call(Method::GET, t, &format!("{t}?prefix=2"), Some(ADMIN_TOKEN), None).await;
+    assert_eq!((status, e["error"].as_str()), (StatusCode::UNPROCESSABLE_ENTITY, Some("bad_prefix")));
+    let (status, e) = s.call(Method::GET, t, &format!("{t}?prefix=one"), Some(ADMIN_TOKEN), None).await;
+    assert_eq!((status, e["error"].as_str()), (StatusCode::BAD_REQUEST, Some("malformed")));
+    assert_eq!(s.snapshot().await, at_one, "nothing written");
+
+    // Exposure: listed by alias, after bind and unbind, and kept by a restore.
+    assert_eq!(
+        s.admin_get("exposure").await,
+        json!({"generation": 0, "exposure": [{"alias": "x0", "executor": "gen:0"}]})
+    );
+    let bind = "/v1/admin/exposure/{alias}";
+    let (status, _) = s
+        .call(
+            Method::PUT,
+            bind,
+            "/v1/admin/exposure/a1",
+            Some(ADMIN_TOKEN),
+            Some(&json!({"executor": "gen:2"})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let both = json!([{"alias": "a1", "executor": "gen:2"}, {"alias": "x0", "executor": "gen:0"}]);
+    assert_eq!(s.admin_get("exposure").await, json!({"generation": 0, "exposure": both}));
+    let r = "/v1/admin/restore";
+    let (status, _) = s.call(Method::POST, r, r, Some(ADMIN_TOKEN), Some(&json!({"prefix": 0}))).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(s.admin_get("exposure").await, json!({"generation": 1, "exposure": both}));
+    let state = s.admin_get("snapshot?prefix=0").await;
+    assert_eq!(logical(&state), logical(&at_m0));
+    assert_eq!((&state["generation"], &state["journal_length"]), (&json!(1), &json!(0)));
+    let (status, _) = s.call(Method::DELETE, bind, "/v1/admin/exposure/a1", Some(ADMIN_TOKEN), None).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    assert_eq!(
+        s.admin_get("exposure").await,
+        json!({"generation": 1, "exposure": [{"alias": "x0", "executor": "gen:0"}]})
+    );
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn requests_are_authenticated_parsed_and_bounded() {
     let s = Server::start(&ring(2, 0), |c| c.server.max_request_bytes = 4096);
@@ -315,7 +379,7 @@ async fn authentication_comes_before_anything_else() {
     // Every operation, without a token: 401, whatever the body or the path parameters.
     let bad_body = json!({"bogus": 1});
     let big = json!({"pad": "x".repeat(10_000)});
-    let routes: [(Method, &str, &str); 20] = [
+    let routes: [(Method, &str, &str); 22] = [
         (Method::POST, "/v1/engine/acquire", "/v1/engine/acquire"),
         (Method::POST, "/v1/engine/commit", "/v1/engine/commit"),
         (Method::POST, "/v1/engine/release", "/v1/engine/release"),
@@ -329,6 +393,7 @@ async fn authentication_comes_before_anything_else() {
         (Method::GET, "/v1/external/{alias}/outputs", "/v1/external/x0/outputs?after=q"),
         (Method::POST, "/v1/admin/revoke", "/v1/admin/revoke"),
         (Method::POST, "/v1/admin/restore", "/v1/admin/restore"),
+        (Method::GET, "/v1/admin/exposure", "/v1/admin/exposure"),
         (Method::PUT, "/v1/admin/exposure/{alias}", "/v1/admin/exposure/x0"),
         (Method::GET, "/v1/admin/executable", "/v1/admin/executable"),
         (Method::GET, "/v1/admin/journal", "/v1/admin/journal?from=zero"),
@@ -336,6 +401,7 @@ async fn authentication_comes_before_anything_else() {
         (Method::GET, "/v1/admin/channels", "/v1/admin/channels"),
         (Method::GET, "/v1/admin/rights", "/v1/admin/rights"),
         (Method::GET, "/v1/admin/snapshot", "/v1/admin/snapshot"),
+        (Method::GET, "/v1/admin/snapshot", "/v1/admin/snapshot?prefix=zero"),
     ];
     for (method, template, path) in routes {
         let body = (method != Method::GET).then_some(&bad_body);
