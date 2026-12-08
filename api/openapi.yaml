@@ -307,7 +307,7 @@ paths:
     post:
       tags: [admin]
       operationId: revoke
-      summary: DEM revoke; ends the executor's right if any
+      summary: DEM revoke; ends the executor's right if any (only right `right` when given)
       requestBody:
         required: true
         content:
@@ -318,8 +318,9 @@ paths:
               required: [executor]
               properties:
                 executor: {$ref: '#/components/schemas/ExecutorId'}
+                right: {type: integer, minimum: 0, description: 'Guard: end the right only if it is this one; a repeated request never ends a newer right.'}
       responses:
-        '204': {description: Revoked (or there was no right).}
+        '204': {description: Revoked (or there was no right, or another one than `right`).}
         '400': {$ref: '#/components/responses/Malformed'}
         '401': {$ref: '#/components/responses/Unauthorized'}
         '503': {$ref: '#/components/responses/Unavailable'}
@@ -339,6 +340,7 @@ paths:
               required: [prefix]
               properties:
                 prefix: {type: integer, minimum: 0}
+                expected_generation: {type: integer, minimum: 0, description: 'Guard: restore only if the generation is still this one; otherwise 409 generation_changed, nothing done.'}
       responses:
         '200':
           description: Restored.
@@ -353,6 +355,11 @@ paths:
                   journal_length: {type: integer, minimum: 0}
         '400': {$ref: '#/components/responses/Malformed'}
         '401': {$ref: '#/components/responses/Unauthorized'}
+        '409':
+          description: '`generation_changed`: the generation is not `expected_generation`; nothing done.'
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/GenerationChanged'}
         '422': {$ref: '#/components/responses/Error'}
         '503': {$ref: '#/components/responses/Unavailable'}
 
@@ -842,9 +849,17 @@ components:
         error:
           type: string
           enum: [malformed, unauthorized, too_large, not_live, right_held, not_executable, stale_right,
-                 illegal_step, limit_exceeded, bad_prefix, unknown_alias, unknown_input, alias_in_use,
+                 illegal_step, limit_exceeded, bad_prefix, generation_changed, unknown_alias, unknown_input, alias_in_use,
                  rights_exhausted, realization_failed, store_unavailable, outcome_unknown]
         message: {type: string}
+    GenerationChanged:
+      allOf:
+        - $ref: '#/components/schemas/Error'
+        - type: object
+          required: [error, generation]
+          properties:
+            error: {const: generation_changed}
+            generation: {type: integer, minimum: 0}
     IllegalStep:
       allOf:
         - $ref: '#/components/schemas/Error'

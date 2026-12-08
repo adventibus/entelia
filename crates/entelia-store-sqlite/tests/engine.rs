@@ -1044,3 +1044,104 @@ fn a_legal_commit_beyond_the_count_range_is_a_limit_not_illegal() {
     assert_eq!(engine.snapshot().unwrap(), before, "nothing applied; the right is kept");
     commit(n, vec![LocalStep::Comp { data: many(1) }]).unwrap();
 }
+
+/// A guarded restore (api.md §2.1, audit B2): applied only at the generation the caller names, so
+/// repeating an uncertain one never restores twice.
+#[test]
+fn a_guarded_restore_applies_at_most_once() {
+    let (clock, notifier) = (ManualClock::new(1_000), RecordingNotifier::default());
+    let engine = start(&bootstrap(), &clock, &notifier);
+    let a = engine.acquire(&acquire("w", Some(g(0)))).unwrap().unwrap();
+    engine.commit(&commit(g(0), "w", a.x, 0, send(&a.view, e0(Sign::Plus), &["m"]))).unwrap();
+    let g0 = engine.journal_page(1, 1).unwrap().generation;
+    let first = engine.restore_if(0, Some(g0)).unwrap();
+    assert_eq!((first.generation, first.journal_length), (g0 + 1, 0));
+    let before = engine.snapshot().unwrap();
+    let again = engine.restore_if(0, Some(g0)).unwrap_err();
+    assert_eq!(again, EngineError::GenerationChanged { generation: g0 + 1 });
+    assert_eq!(again.class(), entelia_engine::engine::ErrorClass::Refused);
+    assert_eq!(engine.snapshot().unwrap(), before, "nothing done");
+    assert_eq!(engine.restore_if(0, None).unwrap().generation, g0 + 2, "unguarded as before");
+    engine.verify().unwrap();
+}
+
+/// A guarded revoke (audit B3): ends the executor's right only if it is the one named, so a
+/// repeated request never ends a newer right.
+#[test]
+fn a_guarded_revoke_never_ends_a_newer_right() {
+    let (clock, notifier) = (ManualClock::new(1_000), RecordingNotifier::default());
+    let engine = start(&bootstrap(), &clock, &notifier);
+    let old = engine.acquire(&acquire("w", Some(g(0)))).unwrap().unwrap();
+    assert!(engine.revoke_if(&g(0), Some(old.x)).unwrap());
+    let new = engine.acquire(&acquire("w", Some(g(0)))).unwrap().unwrap();
+    assert!(!engine.revoke_if(&g(0), Some(old.x)).unwrap(), "the repeated revoke ends nothing");
+    assert_eq!(engine.rights().unwrap().len(), 1, "the newer right is held");
+    assert!(engine.revoke_if(&g(0), Some(new.x)).unwrap());
+    assert!(!engine.revoke_if(&g(0), Some(new.x)).unwrap());
+    engine.verify().unwrap();
+}
+
+/// A clock that answers the times it is given, in order, then its last one: a wall clock that
+/// steps back between two reads.
+struct Steps(std::sync::Mutex<Vec<u64>>);
+
+impl entelia_engine::clock::Clock for Steps {
+    fn now_ms(&self) -> u64 {
+        let mut times = self.0.lock().unwrap();
+        if times.len() > 1 { times.remove(0) } else { times[0] }
+    }
+}
+
+/// engine.md §3.5 (audit B4): a request refused because its lease has passed ends the right in the
+/// same transaction. With the clock stepping back after the refusal, the right is still ended:
+/// never `stale_right` with the right held.
+#[test]
+fn a_lease_expiry_refusal_and_its_end_are_one_transaction() {
+    type StepEngine<'a> = Engine<SqliteStore, &'a Steps, &'a RecordingNotifier, Policy>;
+    for request in ["commit", "heartbeat", "inputs", "output"] {
+        let (clock, notifier) = (Steps(std::sync::Mutex::new(vec![1_000])), RecordingNotifier::default());
+        let mut m0 = bootstrap();
+        m0.exposure = vec![("svc".into(), 1)];
+        let store = SqliteStore::memory().unwrap();
+        StepEngine::init(&store, &Policy::Fifo, &&clock, &m0).unwrap();
+        let engine = Engine::open(store, &clock, &notifier, Policy::Fifo).unwrap();
+        let leased = AcquireRequest { worker: "w".into(), executor: Some(g(1)), lease_ms: Some(100) };
+        let a = engine.acquire(&leased).unwrap().unwrap();
+        // The first read sees the lease passed; every later read is back before its end.
+        *clock.0.lock().unwrap() = vec![1_200, 1_050];
+        let refused = match request {
+            "commit" => engine.commit(&commit(g(1), "w", a.x, 0, vec![])).map(|_| ()),
+            "heartbeat" => {
+                let beat = engine
+                    .heartbeat(&HeartbeatRequest {
+                        worker: "w".into(),
+                        rights: vec![(g(1), a.x)],
+                        lease_ms: 100,
+                    })
+                    .unwrap();
+                assert_eq!(beat.ended, vec![(g(1), a.x)]);
+                Err(EngineError::StaleRight)
+            }
+            "inputs" => engine.pending_inputs(&g(1), "w", a.x).map(|_| ()),
+            _ => engine
+                .post_output(&OutputRequest {
+                    executor: g(1),
+                    worker: "w".into(),
+                    x: a.x,
+                    key: "k".into(),
+                    body: vec![],
+                })
+                .map(|_| ()),
+        };
+        // Refused exactly when the right ended. `inputs` reads first and decides in a write
+        // transaction, which sees the clock back: it answers and the right stays held.
+        let ended = engine.rights().unwrap().is_empty();
+        assert_eq!(refused.is_err(), ended, "{request}: {refused:?}, ended {ended}");
+        if request == "inputs" {
+            assert_eq!(refused, Ok(()));
+        } else {
+            assert_eq!(refused, Err(EngineError::StaleRight), "{request}");
+        }
+        engine.verify().unwrap();
+    }
+}

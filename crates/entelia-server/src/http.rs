@@ -125,6 +125,7 @@ impl From<EngineError> for ApiError {
             EngineError::RightHeld
             | EngineError::NotExecutable
             | EngineError::StaleRight
+            | EngineError::GenerationChanged { .. }
             | EngineError::AliasInUse => S::CONFLICT,
             EngineError::IllegalStep(_) | EngineError::LimitExceeded(_) | EngineError::BadPrefix => {
                 S::UNPROCESSABLE_ENTITY
@@ -149,6 +150,9 @@ impl From<EngineError> for ApiError {
             }
             EngineError::LimitExceeded(limit) => {
                 error.details = Some(json!({"index": limit.index, "limit": limit.limit.code()}));
+            }
+            EngineError::GenerationChanged { generation } => {
+                error.details = Some(json!({"generation": generation}));
             }
             _ => {}
         }
@@ -675,9 +679,16 @@ struct ExecutorBody {
     executor: String,
 }
 
-async fn revoke(State(app): State<Arc<App>>, Body(b): Body<ExecutorBody>) -> Result<StatusCode> {
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RevokeBody {
+    executor: String,
+    right: Option<u64>,
+}
+
+async fn revoke(State(app): State<Arc<App>>, Body(b): Body<RevokeBody>) -> Result<StatusCode> {
     let cre = executor(&b.executor)?;
-    app.call(move |e| e.revoke(&cre)).await?;
+    app.call(move |e| e.revoke_if(&cre, b.right)).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -685,10 +696,11 @@ async fn revoke(State(app): State<Arc<App>>, Body(b): Body<ExecutorBody>) -> Res
 #[serde(deny_unknown_fields)]
 struct RestoreBody {
     prefix: u64,
+    expected_generation: Option<u64>,
 }
 
 async fn restore(State(app): State<Arc<App>>, Body(b): Body<RestoreBody>) -> Result<Json<Value>> {
-    let r = app.call(move |e| e.restore(b.prefix)).await?;
+    let r = app.call(move |e| e.restore_if(b.prefix, b.expected_generation)).await?;
     tracing::info!(prefix = b.prefix, generation = r.generation, "restored");
     Ok(Json(json!({"generation": r.generation, "journal_length": r.journal_length})))
 }

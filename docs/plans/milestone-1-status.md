@@ -17,6 +17,11 @@ there with the correction sequence. Corrections go through reviewed PRs, each na
 contract, the root cause, the affected paths and the regression strategy. PR #25 is closed apart
 from its harness fix; PR #23 is reworked on the corrected verification.
 
+**Scope freeze (since 2026-12-08).** The maintainer froze the corrective scope. What remains is the
+Engine and Store, the Engine–Worker protocol (first), the SDK's C9 defects and the final
+system verification on the existing tests, with every audit finding classified. Q5 is revised to
+bounded recovery by finite leases. See "Scope freeze" in the audit.
+
 ## Phase 4 — Reference runtime
 
 | # | Increment | PR | State | Verification |

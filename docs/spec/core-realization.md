@@ -44,6 +44,14 @@ registries and providers, not SEL Sessions. Delegated lookup through a parent re
 No scenario uses a program-specific Engine endpoint, a privileged executor or cross-executor state
 access; the Engine sees only acquire, commit, release, heartbeat, outcome, revoke and restore,
 and the External API's generic bookkeeping (exposure, input submission, outputs, `engine.md` §13).
+This is established by review of the witnesses and the API they use, not by a test.
+
+**Two objectives kept apart.** The Core semantics of an answer is logical: `u` has read it in a
+committed record, and the tests check it there. Delivering it to the outside as an External API
+output is a separate objective. K4 allows an output to be lost when a right ends between its commit
+and the post, and C11.1's User has no outbox. Output delivery is checked only where the tests say
+so: multiset equality in runs without failures, and, in scenario 11, no output without a committed
+read. It is not claimed under failures, and re-delivery is a program's concern (after SEL).
 
 ## 2. Set-up
 

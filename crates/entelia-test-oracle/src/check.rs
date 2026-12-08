@@ -115,13 +115,19 @@ pub enum Kind {
     Snapshot {
         snapshot: Value,
     },
+    /// With `right`, the guarded revoke: it ends the right only if it is that one.
     Revoke {
         executor: String,
+        right: Option<u64>,
         answer: Answer<()>,
     },
+    /// With `expected`, the guarded restore: applied only at that generation. A known `None`
+    /// answer is a refusal: `bad_prefix`, or `generation_changed` with the generation it saw.
     Restore {
         prefix: u64,
+        expected: Option<u64>,
         answer: Answer<Option<(u64, u64)>>,
+        changed: Option<u64>,
     },
     Outcome {
         x: u64,
@@ -516,9 +522,11 @@ impl Checker {
                 }
             })
             .map(|s| vec![s]),
-            Kind::Revoke { executor, answer } => {
+            Kind::Revoke { executor, right, answer } => {
                 let mut yes = s.clone();
-                yes.oracle.revoke(executor);
+                if right.is_none_or(|x| yes.oracle.right(executor).is_some_and(|r| r.1 == x)) {
+                    yes.oracle.revoke(executor);
+                }
                 match answer {
                     Answer::Known(()) => Ok(vec![yes]),
                     Answer::Unknown => {
@@ -529,7 +537,23 @@ impl Checker {
                     }
                 }
             }
-            Kind::Restore { prefix, answer } => match answer {
+            Kind::Restore { prefix, expected, answer, changed } => match answer {
+                _ if expected.is_some_and(|g| g != s.oracle.generation()) => match (answer, changed) {
+                    // The guard fails at this point: the restore does nothing here.
+                    (Answer::Unknown, _) => {
+                        let mut s = s;
+                        s.inferred.push(Inference::Lost { op: op.id, happened: false });
+                        Ok(vec![s])
+                    }
+                    (Answer::Known(None), Some(g)) if *g == s.oracle.generation() => Ok(vec![s]),
+                    _ => Err(format!(
+                        "the guarded restore (expected generation {expected:?}) at generation {} answered {answer:?}",
+                        s.oracle.generation()
+                    )),
+                },
+                Answer::Known(None) if changed.is_some() => {
+                    Err(format!("generation_changed at the expected generation {}", s.oracle.generation()))
+                }
                 Answer::Known(Some((generation, length))) => s
                     .oracle
                     .restore(*prefix)
@@ -1103,12 +1127,22 @@ fn classify(
             Kind::Snapshot { snapshot: reply.cloned().unwrap_or_default() }
         }
         ("POST", "/v1/admin/revoke") => match (lost, status) {
-            (true, _) => Kind::Revoke { executor: s(&body["executor"]), answer: Answer::Unknown },
-            (_, Some(204)) => Kind::Revoke { executor: s(&body["executor"]), answer: Answer::Known(()) },
+            (true, _) => Kind::Revoke {
+                executor: s(&body["executor"]),
+                right: body["right"].as_u64(),
+                answer: Answer::Unknown,
+            },
+            (_, Some(204)) => Kind::Revoke {
+                executor: s(&body["executor"]),
+                right: body["right"].as_u64(),
+                answer: Answer::Known(()),
+            },
             _ => other(&format!("refused: {code:?}")),
         },
         ("POST", "/v1/admin/restore") => {
             let prefix = body["prefix"].as_u64().unwrap_or(u64::MAX);
+            let expected = body["expected_generation"].as_u64();
+            let mut changed = None;
             let answer = match (lost, status, reply) {
                 (true, _, _) => Answer::Unknown,
                 (_, Some(200), Some(r)) => Answer::Known(Some((
@@ -1116,9 +1150,13 @@ fn classify(
                     r["journal_length"].as_u64().unwrap_or(u64::MAX),
                 ))),
                 _ if code.as_deref() == Some("bad_prefix") => Answer::Known(None),
+                (_, _, Some(r)) if code.as_deref() == Some("generation_changed") => {
+                    changed = Some(r["generation"].as_u64().unwrap_or(u64::MAX));
+                    Answer::Known(None)
+                }
                 _ => return other(&format!("refused: {code:?}")),
             };
-            Kind::Restore { prefix, answer }
+            Kind::Restore { prefix, expected, answer, changed }
         }
         ("GET", p) if p.starts_with("/v1/engine/commits/") && status == Some(200) => {
             let parts: Vec<&str> = p.trim_start_matches("/v1/engine/commits/").split('/').collect();

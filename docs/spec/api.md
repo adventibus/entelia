@@ -63,8 +63,8 @@ long-lived special right (K4).
 | pending inputs, outcome, inspection | reads; repeat them |
 | post output | repeat it: the first output per key is kept |
 | submit input (external) | the input may exist without its id; resubmitting may add a second input, a logical duplicate the program handles (K4) |
-| admin revoke | repeat it (revoking without a right succeeds) |
-| admin restore | **never repeat blindly** — a second restore would add another generation. Before restoring, the operator reads the generation `g`; afterwards it was applied iff the generation is now `≥ g + 1`, provided no other restore was issued meanwhile |
+| admin revoke | send it with the `right` it means to end, and repeat it: a repeat ends no newer right (revoking without a right succeeds). Without `right`, a repeat may end a right issued in between |
+| admin restore | send it with `expected_generation: g`, the generation read before, and repeat the same request until answered: `200` is this request applied; `409 generation_changed {generation}` means a restore since `g` was applied and this one did nothing. The generation does not tell which request applied it; with one operator, it was the earlier attempt. Without `expected_generation`, **never repeat blindly**: a restore still running when its answer was lost can apply after a repeat, adding a second generation |
 | admin exposure set / delete | repeat it (same result) |
 - **Limits [I]:** request body ≤ 16 MiB (`413 too_large`, configurable); `wait_ms ≤ 30000`;
   `1000 ≤ lease_ms ≤ 600000`.
@@ -142,7 +142,7 @@ server's start rule for unleased rights (`architecture.md` §3.4).
 Request `{executor, worker, right, n, steps, inputs?}`.
 
 Premises: the executor holds the right `(worker, right, n)` exactly (`409 stale_right`); a right
-whose lease has expired is revoked first, by a separate revoke, so its commit fails this premise; `steps` is an `LExec_n` on the right's view (`422 illegal_step`, details
+whose lease has expired is revoked by the commit's own transaction, which writes nothing else, so its commit fails this premise; `steps` is an `LExec_n` on the right's view (`422 illegal_step`, details
 `{index, premise}`). Premises: `endpoint_not_owned` (an endpoint of `write`, `read`, `dup`, `xfer`,
 `close` not in `O`), `data_mismatch` (`write`: `d ≠ rest + value`), `payload_mismatch` (`read`:
 `incoming ≠ rest + value`), `not_contained` (`spawn`: `init ⊄ d`), `name_in_use` (`spawn`, `dup`:
@@ -210,8 +210,9 @@ one stays held until an admin revoke, a restore or the start rule (`worker.md` �
 - `{"status": "applied", "record", "generation"}` — in the retained journal;
 - `{"status": "rolled_back", "record", "generation"}` — applied, then removed by a restore;
 - `{"status": "not_applied", "possible": bool}` — `possible` is true iff the right is held at a
-  number `≤ n` now. `possible: false` is final: `(right, n)` can never be applied (the right is not
-  held and is never reissued, D-2, D-3).
+  number `≤ n` now. For an issued right, `possible: false` is final: `(right, n)` can never be
+  applied (the right is not held and is never reissued, D-2, D-3). A right not yet issued is also
+  answered `possible: false`; a conforming Worker never asks about one.
 
 ### 3.6 `GET /v1/engine/inputs?executor=&worker=&right=` — pending inputs [I, K4]
 
@@ -250,8 +251,8 @@ alias (`/v1/admin/exposure`).
 
 | Operation | Meaning | Formal |
 |---|---|---|
-| `POST /v1/admin/revoke` `{executor}` → `204` | ends the executor's right, if any | D6 revoke |
-| `POST /v1/admin/restore` `{prefix}` → `200 {generation, journal_length}` | `0 ≤ prefix ≤ |J|` (`422 bad_prefix`); replays `M0` with the first `prefix` records, generation + 1, ends every right, keeps issued rights | D6 restore, E6 |
+| `POST /v1/admin/revoke` `{executor, right?}` → `204` | ends the executor's right, if any; with `right`, only if it is that one | D6 revoke |
+| `POST /v1/admin/restore` `{prefix, expected_generation?}` → `200 {generation, journal_length}` | with `expected_generation`, the generation is that one (`409 generation_changed {generation}`, checked in the restore's transaction); `0 ≤ prefix ≤ |J|` (`422 bad_prefix`); replays `M0` with the first `prefix` records, generation + 1, ends every right, keeps issued rights | D6 restore, E6 |
 | `PUT /v1/admin/exposure/{alias}` `{executor}` / `DELETE` | bind / unbind an alias | K4 exposure (configuration) |
 | `GET /v1/admin/executable` | `Executable_DEM` and executors executable with a right held | E12.3, D12 |
 | `GET /v1/admin/journal?from=&limit=` | records: index, generation, actor, realized steps, declared context | E3 |
