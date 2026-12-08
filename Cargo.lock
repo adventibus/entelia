@@ -211,8 +211,10 @@ version = "0.1.0"
 dependencies = [
  "entelia-engine",
  "entelia-store-sqlite",
+ "entelia-test-oracle",
  "libc",
  "rusqlite",
+ "serde_json",
  "tempfile",
 ]
 

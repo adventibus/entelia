@@ -9,17 +9,27 @@
 //!
 //! or by `SIGKILL` from the parent at random times while it runs an unbounded workload.
 //!
-//! The workload acquires with leases, commits (some empty), releases, and restores. Each
-//! transition is acknowledged in a file once it has returned. The parent then reopens the store:
-//! `open` succeeds, `verify` passes (nothing partial: the materialized state is the replay of the
-//! journal, every checkpoint agrees), every acknowledged commit has the outcome it was told (or
-//! rolled back by an acknowledged restore, or by the one restore that may have committed unseen),
-//! every acknowledged release left no right, the right of an unreleased acquire is there with its
-//! lease, and a new Worker continues from the committed state.
+//! The workload acquires (named and offered, with and without a lease), commits (some empty),
+//! heartbeats, releases, revokes, lets a lease expire, and restores. Each transition's intent is
+//! written to a file before it runs, and its result once it has returned. The parent then reopens
+//! the store: `open` succeeds, `verify` passes (nothing partial: the materialized state is the
+//! replay of the journal, every checkpoint agrees), and the store is the state the oracle
+//! (`entelia-test-oracle`) reaches by replaying every acknowledged transition, with the last
+//! unacknowledged one either applied or not: the full logical snapshot, rights included, and every
+//! right's lease are equal. Every commit of that history has its outcome (applied, or rolled back
+//! by a later restore; an unapplied pending one has none), and a new Worker continues from the
+//! committed state. A transaction killed before its commit never took effect; one killed after it
+//! always did.
 //!
 //! Power loss (the OS losing written pages) is not simulated: it is SQLite's guarantee under
 //! `synchronous = FULL` (`store-sqlite.md` §2), not the Engine's.
 
+// The JSON forms the differential suite shares with the oracle (one definition, not a copy).
+#[path = "../../entelia-store-sqlite/tests/differential/json.rs"]
+#[allow(dead_code)]
+mod json;
+
+use std::collections::BTreeMap;
 use std::io::Write as _;
 use std::os::unix::process::ExitStatusExt as _;
 use std::path::Path;
@@ -27,10 +37,10 @@ use std::process::{Command, ExitStatus};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
-use entelia_engine::clock::ManualClock;
+use entelia_engine::clock::{Clock as _, ManualClock};
 use entelia_engine::engine::{
-    AcquireRequest, CommitRequest, Engine, EngineConfig, InitialChannel, InitialConfig, Outcome,
-    ReleaseRequest,
+    AcquireRequest, CommitRequest, Engine, EngineConfig, HeartbeatRequest, InitialChannel, InitialConfig,
+    Outcome, ReleaseRequest,
 };
 use entelia_engine::notify::RecordingNotifier;
 use entelia_engine::scheduler::Fifo;
@@ -38,6 +48,8 @@ use entelia_engine::store::{Store, StoreFault, TxError};
 use entelia_engine::{ChannelName, Endpoint, LocalStep, Payload, Sign};
 use entelia_sqlite_faults::{Op, arm_kill, calls, kill_self, register, reset_calls};
 use entelia_store_sqlite::{SqliteStore, SqliteTx};
+use entelia_test_oracle::Oracle;
+use serde_json::{Value, json};
 
 const SIGKILL: i32 = 9;
 
@@ -127,32 +139,77 @@ fn m0() -> InitialConfig {
     }
 }
 
-const ROUNDS: u64 = 12;
+const ROUNDS: u64 = 16;
 const CONFIG: EngineConfig = EngineConfig { checkpoint_interval_records: 4 };
 const LEASE_MS: u64 = 60_000;
 
 type ChildEngine<'a> = Engine<Killing, &'a ManualClock, &'a RecordingNotifier, Fifo>;
 
-/// The child's workload, `rounds` rounds: offered acquires with a lease; commits that read
-/// everything incoming, write a new message on every owned endpoint, or are empty; releases; every
-/// seventh round a restore that drops the last two records. Each transition, once returned, is
-/// acknowledged as a line of the acknowledgement file:
-/// `acquire x` / `commit x n record generation` / `release x` / `restore prefix generation`.
-fn workload(engine: &ChildEngine<'_>, acks: &Path, rounds: u64) {
-    let mut file = std::fs::OpenOptions::new().create(true).append(true).open(acks).unwrap();
-    let mut ack = |line: String| writeln!(file, "{line}").unwrap();
+/// The acknowledgement file: before each transition its intent, one JSON line
+/// `{"intent": {"op", …}}` with the arguments in the oracle's forms (`now` is the clock's time),
+/// and once it has returned its result, `{"done": {…}}`. A kill leaves at most the last intent
+/// without its result. In this workload a transition takes effect in its first write transaction
+/// (a commit may then write a checkpoint in a second). That is not true of the Engine in general:
+/// a commit or heartbeat on an expired lease writes nothing, then expires the right in a second
+/// transaction. The workload never does that.
+struct Acks<'a>(std::fs::File, &'a AtomicU64);
+
+impl Acks<'_> {
+    /// The intent, with `write`: the number of the transition's first write transaction.
+    fn intent(&mut self, mut intent: Value) {
+        intent["write"] = self.1.load(Ordering::SeqCst).into();
+        self.line(json!({ "intent": intent }));
+    }
+    fn done(&mut self, done: Value) {
+        self.line(json!({ "done": done }));
+    }
+    /// One `write` call per line: a kill leaves no line half written.
+    fn line(&mut self, line: Value) {
+        self.0.write_all(format!("{line}\n").as_bytes()).unwrap();
+    }
+}
+
+/// The child's workload, `rounds` rounds. Every seventh round a restore drops the last two
+/// records. Otherwise: an acquire, named every third round (of an executable executor) and offered
+/// otherwise, with a lease except in revoke rounds; a commit that reads everything incoming and
+/// writes a new message on every owned endpoint (empty every fifth round); then by turns a release,
+/// a heartbeat with a second (empty) commit and a release, a revoke, or the lease's expiry (the
+/// clock advanced to its end, then the reaper).
+fn workload(engine: &ChildEngine<'_>, clock: &ManualClock, acks: &Path, rounds: u64) {
+    let file = std::fs::OpenOptions::new().create(true).append(true).open(acks).unwrap();
+    let mut acks = Acks(file, &engine.store().writes);
     let mut last_record = 0u64;
+    let worker = "child";
     for round in 0..rounds {
         if round % 7 == 6 {
             let prefix = last_record.saturating_sub(2);
+            acks.intent(json!({"op": "restore", "prefix": prefix}));
             let r = engine.restore(prefix).unwrap();
-            ack(format!("restore {prefix} {}", r.generation));
+            acks.done(json!({"generation": r.generation, "journal_length": r.journal_length}));
             last_record = prefix;
             continue;
         }
-        let request = AcquireRequest { worker: "child".into(), executor: None, lease_ms: Some(LEASE_MS) };
-        let Some(a) = engine.acquire(&request).unwrap() else { continue };
-        ack(format!("acquire {}", a.x));
+        let ending = round % 4;
+        let lease_ms = (ending != 2).then_some(LEASE_MS);
+        let named = if round % 3 == 2 {
+            let executable = engine.snapshot().unwrap().executable;
+            executable.get(round as usize % executable.len().max(1)).copied()
+        } else {
+            None
+        };
+        let now = clock.now_ms();
+        acks.intent(json!({
+            "op": "acquire", "cre": named.as_ref().map(json::identity), "worker": worker,
+            "lease_ms": lease_ms, "now": now
+        }));
+        let request = AcquireRequest { worker: worker.into(), executor: named, lease_ms };
+        let Some(a) = engine.acquire(&request).unwrap() else {
+            acks.done(json!({"none": true}));
+            continue;
+        };
+        acks.done(json!({"cre": json::identity(&a.executor), "x": a.x}));
+        let cre = json::identity(&a.executor);
+
         let mut steps: Vec<LocalStep> = a
             .view
             .endpoints
@@ -160,12 +217,8 @@ fn workload(engine: &ChildEngine<'_>, acks: &Path, rounds: u64) {
             .filter(|(_, incoming)| !incoming.is_empty())
             .map(|(p, incoming)| LocalStep::Read { p: *p, u: Payload::default(), v: incoming.clone() })
             .collect();
-        let mut data = a.view.data.clone();
-        for incoming in a.view.endpoints.values() {
-            data = data.checked_add(incoming).unwrap();
-        }
         // Keep the data small in long runs: the read messages are dropped by a computation.
-        data = p(&[&format!("d{round}")]);
+        let data = p(&[&format!("d{round}")]);
         steps.push(LocalStep::Comp { data: data.clone() });
         for (k, p) in a.view.endpoints.keys().enumerate() {
             let v = message(p, round, k);
@@ -175,21 +228,61 @@ fn workload(engine: &ChildEngine<'_>, acks: &Path, rounds: u64) {
         if round % 5 == 4 {
             steps.clear(); // an empty commit
         }
-        let request = CommitRequest {
-            executor: a.executor,
-            worker: "child".into(),
-            x: a.x,
-            n: 0,
-            steps,
-            inputs: vec![],
+        let commit = |n: u64, steps: Vec<LocalStep>, acks: &mut Acks| {
+            acks.intent(json!({
+                "op": "commit", "cre": cre, "worker": worker, "x": a.x, "n": n,
+                "steps": json::local_steps(&steps)
+            }));
+            let request = CommitRequest {
+                executor: a.executor,
+                worker: worker.into(),
+                x: a.x,
+                n,
+                steps,
+                inputs: vec![],
+            };
+            let result = engine.commit(&request).unwrap();
+            acks.done(json!({"record": result.record, "generation": result.generation}));
+            result.record
         };
-        let result = engine.commit(&request).unwrap();
-        ack(format!("commit {} 0 {} {}", a.x, result.record, result.generation));
-        last_record = result.record;
+        last_record = commit(0, steps, &mut acks);
+
+        match ending {
+            1 => {
+                clock.advance(1_000);
+                let lease_ms = 2 * LEASE_MS;
+                acks.intent(json!({
+                    "op": "heartbeat", "cre": cre, "worker": worker, "x": a.x, "lease_ms": lease_ms,
+                    "now": clock.now_ms()
+                }));
+                let request =
+                    HeartbeatRequest { worker: worker.into(), rights: vec![(a.executor, a.x)], lease_ms };
+                let r = engine.heartbeat(&request).unwrap();
+                assert_eq!(r.held.len(), 1, "{r:?}");
+                acks.done(json!({"held": true}));
+                last_record = commit(1, vec![], &mut acks);
+            }
+            2 => {
+                acks.intent(json!({"op": "revoke", "cre": cre}));
+                let ended = engine.revoke(&a.executor).unwrap();
+                acks.done(json!({"ended": ended}));
+                continue;
+            }
+            3 => {
+                clock.advance(LEASE_MS);
+                acks.intent(json!({"op": "expire", "cre": cre, "now": clock.now_ms()}));
+                let ended = engine.expire_leases().unwrap();
+                assert_eq!(ended, vec![a.executor]);
+                acks.done(json!({"ended": true}));
+                continue;
+            }
+            _ => {}
+        }
+        acks.intent(json!({"op": "release", "cre": cre, "worker": worker, "x": a.x}));
         let request =
-            ReleaseRequest { executor: a.executor, worker: "child".into(), x: a.x, retry_after_ms: None };
+            ReleaseRequest { executor: a.executor, worker: worker.into(), x: a.x, retry_after_ms: None };
         engine.release(&request).unwrap();
-        ack(format!("release {}", a.x));
+        acks.done(json!({}));
     }
 }
 
@@ -227,7 +320,7 @@ fn crash_child() {
     }
     std::fs::write(dir.join("ready"), b"").unwrap();
     let rounds = if kill == Kill::Forever { u64::MAX } else { ROUNDS };
-    workload(&engine, &dir.join("acks"), rounds);
+    workload(&engine, &clock, &dir.join("acks"), rounds);
     let io = calls(Op::Write) + calls(Op::Sync);
     std::fs::write(dir.join("counts"), format!("{} {io}", engine.store().writes.load(Ordering::SeqCst)))
         .unwrap();
@@ -237,6 +330,8 @@ fn crash_child() {
 struct Run {
     status: ExitStatus,
     acks: usize,
+    /// Whether an unacknowledged last transition took effect; `None` if every one was acknowledged.
+    resolved: Option<bool>,
     /// For a free run: its write transactions and its `write` and `sync` calls.
     counts: Option<(u64, u64)>,
 }
@@ -270,8 +365,11 @@ fn crash(dir: &Path, kill: &str, sigkill: Option<(usize, Duration)>) -> Run {
         // Waiting for acknowledgements, not for time, keeps the kill inside the workload
         // whatever the speed of the disk.
         let start = Instant::now();
-        while std::fs::read_to_string(&acks).map_or(0, |t| t.lines().count()) < n {
+        while std::fs::read_to_string(&acks).map_or(0, |t| t.matches(r#"{"done""#).count()) < n {
             assert!(start.elapsed() < Duration::from_secs(60), "{kill}: fewer than {n} acknowledgements");
+            if let Some(status) = child.try_wait().unwrap() {
+                panic!("{kill}: the child ended before {n} acknowledgements: {status:?}");
+            }
             std::thread::sleep(Duration::from_micros(200));
         }
         std::thread::sleep(delay);
@@ -289,55 +387,68 @@ fn crash(dir: &Path, kill: &str, sigkill: Option<(usize, Duration)>) -> Run {
         .unwrap_or_else(|e| panic!("{kill}: open after the kill: {e:?}"));
     engine.verify().unwrap_or_else(|e| panic!("{kill}: verify after the kill: {e:?}"));
 
-    // Every acknowledged transition is there.
+    // The store is the oracle's state after every acknowledged transition and, for the last
+    // intent if unacknowledged, either before it or after it: the full logical snapshot, rights
+    // included, and every right's lease.
     let text = std::fs::read_to_string(&acks).unwrap_or_default();
-    let lines: Vec<Vec<&str>> = text.lines().map(|l| l.split(' ').collect()).collect();
-    let n = |s: &str| -> u64 { s.parse().unwrap() };
-    let snapshot = engine.snapshot().unwrap();
-    let acked_generation =
-        lines.iter().filter(|l| l[0] == "restore").map(|l| n(l[2])).next_back().unwrap_or(0);
-    // At most the last transition, unacknowledged, may have committed: a restore among them.
-    assert!(
-        snapshot.generation == acked_generation || snapshot.generation == acked_generation + 1,
-        "{kill}: generation {} after acknowledged {acked_generation}",
-        snapshot.generation
-    );
-    let unseen_restore = snapshot.generation == acked_generation + 1;
-    for (i, line) in lines.iter().enumerate() {
-        if line[0] != "commit" {
-            continue;
-        }
-        let (x, record, generation) = (n(line[1]), n(line[3]), n(line[4]));
-        let restored = lines[i..].iter().any(|l| l[0] == "restore" && n(l[1]) < record);
-        let outcome = engine.outcome(x, 0).unwrap();
-        let rolled_back = Outcome::RolledBack { record, generation };
-        if restored {
-            assert_eq!(outcome, rolled_back, "{kill}: acknowledged commit {line:?}, then restored");
-        } else if outcome != (Outcome::Applied { record, generation }) {
-            assert!(
-                unseen_restore && outcome == rolled_back,
-                "{kill}: acknowledged commit {line:?}: {outcome:?}"
-            );
+    let transitions = transitions(&text);
+    let mut replay =
+        Replay { oracle: Oracle::new(&json::m0(&m0())), leases: BTreeMap::new(), commits: vec![] };
+    let mut pending = None;
+    for t in &transitions {
+        match &t.done {
+            Some(done) => replay = step(&replay, &t.intent, Some(done)).pop().unwrap(),
+            None => pending = Some(&t.intent),
         }
     }
+    let snapshot = json::snapshot(&engine.snapshot().unwrap());
     let rights = engine.rights().unwrap();
-    let acquired: Vec<u64> = lines.iter().filter(|l| l[0] == "acquire").map(|l| n(l[1])).collect();
-    let released: Vec<u64> = lines.iter().filter(|l| l[0] == "release").map(|l| n(l[1])).collect();
-    let open: Vec<u64> = acquired.iter().copied().filter(|x| !released.contains(x)).collect();
-    assert!(open.len() <= 1, "{kill}: {open:?}");
-    for right in &rights {
-        assert!(!released.contains(&right.x), "{kill}: right {} survives its acknowledged release", right.x);
-        assert_eq!(right.lease_expires, Some(LEASE_MS), "{kill}: the lease of right {}", right.x);
+    let leases: BTreeMap<String, Option<u64>> =
+        rights.iter().map(|r| (json::identity(&r.executor), r.lease_expires)).collect();
+    let matches = |r: &Replay| r.oracle.snapshot() == snapshot && r.leases == leases;
+    let after = pending.map(|intent| step(&replay, intent, None)).unwrap_or_default();
+    let resolved = if matches(&replay) {
+        pending.map(|_| false)
+    } else if let Some(r) = after.into_iter().find(|r| matches(r)) {
+        replay = r;
+        Some(true)
+    } else {
+        panic!(
+            "{kill}: the store is no state the acknowledged transitions lead to (pending {pending:?})\n  \
+             store:  {snapshot} {leases:?}\n  oracle: {} {:?}",
+            replay.oracle.snapshot(),
+            replay.leases
+        );
+    };
+    // Killed inside the transition's first write transaction, it did not take effect; inside a
+    // later one or after any, it did.
+    if let Kill::Inside(_) | Kill::AfterCommit(_) = Kill::parse(kill) {
+        let intent =
+            pending.unwrap_or_else(|| panic!("{kill}: killed in a transaction outside every transition"));
+        let first = intent["write"].as_u64().unwrap();
+        match Kill::parse(kill) {
+            Kill::Inside(k) => assert_eq!(resolved, Some(k > first), "{kill}: {intent}"),
+            _ => assert_eq!(resolved, Some(true), "{kill}: {intent}"),
+        }
     }
-    // The open right, unless its release (or a restore) committed unseen, or it was never
-    // acknowledged at all: then a later unacknowledged acquire may hold one.
-    if let Some(x) = open.first() {
-        let last = lines.last().unwrap();
-        // Only a release or a restore ends a right; the transition after a commit is the release.
-        let unseen = last[0] == "commit";
-        assert!(unseen || rights.iter().any(|r| r.x == *x), "{kill}: acquired right {x} lost");
+    // Every commit of the resolved history has its outcome: applied, or rolled back by a restore.
+    for &(x, n, record, generation) in &replay.commits {
+        let expected = if replay.oracle.record_generation(record) == Some(generation) {
+            Outcome::Applied { record, generation }
+        } else {
+            Outcome::RolledBack { record, generation }
+        };
+        assert_eq!(engine.outcome(x, n).unwrap(), expected, "{kill}: commit ({x}, {n})");
     }
-    assert!(rights.len() <= 1, "{kill}: {rights:?}");
+    // An unapplied pending commit has no receipt; it is possible while its right is held.
+    if let (Some(intent), Some(false)) = (pending, resolved)
+        && intent["op"] == "commit"
+    {
+        let (x, n) = (intent["x"].as_u64().unwrap(), intent["n"].as_u64().unwrap());
+        let held = replay.oracle.right(intent["cre"].as_str().unwrap());
+        let possible = held.is_some_and(|(_, hx, hn)| hx == x && hn <= n);
+        assert_eq!(engine.outcome(x, n).unwrap(), Outcome::NotApplied { possible }, "{kill}: {intent}");
+    }
 
     // Another Worker continues: the dead child's right is revoked, and an offered acquire and a
     // commit succeed.
@@ -360,7 +471,125 @@ fn crash(dir: &Path, kill: &str, sigkill: Option<(usize, Duration)>) -> Run {
         })
         .unwrap();
     engine.verify().unwrap();
-    Run { status, acks: lines.len(), counts }
+    Run { status, acks: transitions.iter().filter(|t| t.done.is_some()).count(), counts, resolved }
+}
+
+/// One transition of the acknowledgement file: its intent and, once it returned, its result.
+struct Transition {
+    intent: Value,
+    done: Option<Value>,
+}
+
+fn transitions(text: &str) -> Vec<Transition> {
+    let mut list: Vec<Transition> = vec![];
+    // A parent's kill may cut the last line short (a write can stop at a page boundary): text after
+    // the last newline is dropped. A cut intent never started; a cut result leaves it pending.
+    let whole = &text[..text.rfind('\n').map_or(0, |i| i + 1)];
+    for line in whole.lines() {
+        let line: Value = serde_json::from_str(line).unwrap();
+        if let Some(done) = line.get("done") {
+            let last = list.last_mut().expect("a result after its intent");
+            assert!(last.done.is_none(), "one result per intent");
+            last.done = Some(done.clone());
+        } else {
+            assert!(list.last().is_none_or(|t| t.done.is_some()), "an intent after an unfinished one");
+            list.push(Transition { intent: line["intent"].clone(), done: None });
+        }
+    }
+    list
+}
+
+/// The oracle's state of the history so far, the expected end of every held right's lease, and
+/// every commit as `(x, n, record, generation)`.
+#[derive(Clone)]
+struct Replay {
+    oracle: Oracle,
+    leases: BTreeMap<String, Option<u64>>,
+    commits: Vec<(u64, u64, u64, u64)>,
+}
+
+/// The states one transition leads to from `state`. Acknowledged (`done` given): the one state, its
+/// result checked against the oracle's. Unacknowledged: every state it may have led to (an offered
+/// acquire, any executable executor).
+fn step(state: &Replay, intent: &Value, done: Option<&Value>) -> Vec<Replay> {
+    let text = |key: &str| intent[key].as_str().unwrap().to_string();
+    let number = |key: &str| intent[key].as_u64().unwrap();
+    let mut next = state.clone();
+    match intent["op"].as_str().unwrap() {
+        "acquire" => {
+            if done.is_some_and(|d| d.get("none").is_some()) {
+                assert!(intent["cre"].is_null() && next.oracle.executable_dem().is_empty(), "{intent}");
+                return vec![next];
+            }
+            let candidates = match (done, intent["cre"].as_str()) {
+                (Some(done), _) => vec![done["cre"].as_str().unwrap().to_string()],
+                (None, Some(cre)) => vec![cre.to_string()],
+                (None, None) => state.oracle.executable_dem(),
+            };
+            let lease = intent["lease_ms"].as_u64().map(|ms| number("now").saturating_add(ms));
+            candidates
+                .into_iter()
+                .map(|cre| {
+                    let mut next = state.clone();
+                    let (x, _, _) = next.oracle.acquire(&cre, &text("worker")).unwrap();
+                    if let Some(done) = done {
+                        assert_eq!(done["x"].as_u64(), Some(x), "{intent}");
+                    }
+                    next.leases.insert(cre, lease);
+                    next
+                })
+                .collect()
+        }
+        "commit" => {
+            let (x, n) = (number("x"), number("n"));
+            if next.oracle.commit(&text("cre"), &text("worker"), x, n, &intent["steps"]).unwrap().is_none() {
+                next.leases.remove(&text("cre")); // ended with `term`
+            }
+            let (record, generation) = (next.oracle.journal_len(), next.oracle.generation());
+            if let Some(done) = done {
+                assert_eq!(done["record"].as_u64(), Some(record), "{intent}");
+                assert_eq!(done["generation"].as_u64(), Some(generation), "{intent}");
+            }
+            next.commits.push((x, n, record, generation));
+            vec![next]
+        }
+        "heartbeat" => {
+            assert!(next.oracle.right(&text("cre")).is_some(), "{intent}");
+            let lease = next.leases.get_mut(&text("cre")).expect("a held right");
+            if lease.is_some() {
+                *lease = Some(number("now").saturating_add(number("lease_ms")));
+            }
+            vec![next]
+        }
+        "release" => {
+            next.oracle.release(&text("cre"), &text("worker"), number("x")).unwrap();
+            next.leases.remove(&text("cre"));
+            vec![next]
+        }
+        op @ ("revoke" | "expire") => {
+            let held = next.oracle.right(&text("cre")).is_some();
+            if op == "expire" {
+                let end = next.leases[&text("cre")].expect("a leased right");
+                assert!(end <= number("now"), "{intent}: the lease ends at {end}");
+            }
+            if let Some(done) = done {
+                assert_eq!(done["ended"].as_bool(), Some(held), "{intent}");
+            }
+            next.oracle.revoke(&text("cre"));
+            next.leases.remove(&text("cre"));
+            vec![next]
+        }
+        "restore" => {
+            next.oracle.restore(number("prefix")).unwrap();
+            next.leases.clear();
+            if let Some(done) = done {
+                assert_eq!(done["generation"].as_u64(), Some(next.oracle.generation()), "{intent}");
+                assert_eq!(done["journal_length"].as_u64(), Some(next.oracle.journal_len()), "{intent}");
+            }
+            vec![next]
+        }
+        op => panic!("unknown transition {op}"),
+    }
 }
 
 /// The free run's counts: write transactions, and `write` and `sync` calls.
@@ -390,10 +619,15 @@ fn the_workload_runs_free() {
 fn every_write_transaction_killed_before_its_commit() {
     let dir = tempfile::tempdir().unwrap();
     let (writes, _) = free_run(dir.path());
+    let mut seen = BTreeMap::new();
     for k in 0..writes {
         let kill = format!("inside:{k}");
-        assert_killed(&crash(dir.path(), &kill, None), &kill);
+        let run = crash(dir.path(), &kill, None);
+        assert_killed(&run, &kill);
+        *seen.entry(run.resolved).or_insert(0) += 1;
     }
+    eprintln!("unacknowledged last transition (none / not applied / applied): {seen:?}");
+    assert!(seen.contains_key(&Some(false)) && seen.contains_key(&Some(true)), "{seen:?}");
 }
 
 #[test]
@@ -402,7 +636,9 @@ fn every_write_transaction_killed_after_its_commit() {
     let (writes, _) = free_run(dir.path());
     for k in 0..writes {
         let kill = format!("after:{k}");
-        assert_killed(&crash(dir.path(), &kill, None), &kill);
+        let run = crash(dir.path(), &kill, None);
+        assert_killed(&run, &kill);
+        assert_eq!(run.resolved, Some(true), "{kill}: a committed transaction lost");
     }
 }
 
@@ -410,16 +646,21 @@ fn every_write_transaction_killed_after_its_commit() {
 fn killed_at_every_write_and_sync() {
     let dir = tempfile::tempdir().unwrap();
     let (_, io) = free_run(dir.path());
+    let mut seen = BTreeMap::new();
     for k in 1..=io {
         let kill = format!("io:{k}");
-        assert_killed(&crash(dir.path(), &kill, None), &kill);
+        let run = crash(dir.path(), &kill, None);
+        assert_killed(&run, &kill);
+        *seen.entry(run.resolved).or_insert(0) += 1;
     }
+    eprintln!("unacknowledged last transition (none / not applied / applied): {seen:?}");
 }
 
 #[test]
 fn killed_at_random_times() {
     let dir = tempfile::tempdir().unwrap();
     let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+    let mut seen = BTreeMap::new();
     for _ in 0..20 {
         seed ^= seed << 13;
         seed ^= seed >> 7;
@@ -429,5 +670,7 @@ fn killed_at_random_times() {
         let run = crash(dir.path(), "forever", Some((n, Duration::from_micros((seed >> 8) % 3_000))));
         assert_eq!(run.status.signal(), Some(SIGKILL), "{:?}", run.status);
         assert!(run.acks >= n, "{} acknowledgements, killed after {n}", run.acks);
+        *seen.entry(run.resolved).or_insert(0) += 1;
     }
+    eprintln!("unacknowledged last transition (none / not applied / applied): {seen:?}");
 }
