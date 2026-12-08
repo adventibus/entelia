@@ -21,7 +21,7 @@ import witnesses as w
 HERE = Path(__file__).resolve().parent
 SDK = HERE.parents[1] / "sdk" / "python"
 WORKER = textwrap.dedent(f"""\
-    import json, logging, os, sys, threading, time
+    import json, logging, os, random, sys, threading, time
     from pathlib import Path
     sys.path[:0] = [{str(HERE)!r}, {str(SDK)!r}]
     import httpx
@@ -40,6 +40,12 @@ WORKER = textwrap.dedent(f"""\
 
     die = Path(home) / "die"
 
+    def put(path, data):
+        # whole or absent: the test waits for the file and reads it at once
+        part = path.with_name(path.name + ".part")
+        part.write_bytes(data if isinstance(data, bytes) else data.encode())
+        os.replace(part, path)
+
     def exit_now(own=0):
         # no new request; the others in flight are answered and recorded first (``own``: the
         # calling thread's own request, which is not waited for; ``parked``: those of every
@@ -51,35 +57,52 @@ WORKER = textwrap.dedent(f"""\
             drained = gate.wait_for(lambda: busy[0] <= parked[0], timeout=10)
             os._exit(137 if drained else 3)  # 3: not at a boundary, which the test reports
 
-    # A trigger the test armed for the next commit of an executor, taken by one Worker only (rename
-    # is atomic): ``die`` exits before sending it, its body saved; ``pause`` waits for the test's
-    # ``go`` first; ``after`` exits once its answer is recorded (``exit_after``).
-    def armed(request):
+    # A trigger the test armed for the next commit of an executor that is not a rest, taken by one
+    # Worker only (rename is atomic): ``die`` exits before sending it, its body saved; ``pause``
+    # waits for the test's ``go`` first (the Worker's other threads go on); ``midway`` sends it and
+    # is killed 0–3 ms later, wherever the request then is (its time in ``killed@x``); ``after``
+    # exits once its answer has come (``exit_after``).
+    def step_commit(request):
         if request.url.path != "/v1/engine/commit":
+            return None
+        body = json.loads(request.content)
+        return body if body["steps"] else None  # a rest is not the commit a trigger waits for
+
+    def armed(request):
+        body = step_commit(request)
+        if body is None:
             return
-        x = json.loads(request.content)["executor"]
-        for mode in ("die", "pause"):
+        x = body["executor"]
+        for mode in ("die", "pause", "midway"):
             try:
                 os.rename(die / f"{{mode}}@{{x}}", die / f"taken-{{mode}}@{{x}}")
             except FileNotFoundError:
                 continue
-            (die / f"body@{{x}}").write_bytes(request.content)
-            (die / f"by@{{x}}").write_text(name)
+            put(die / f"body@{{x}}", request.content)
+            put(die / f"by@{{x}}", name)
             if mode == "die":
                 exit_now(own=1)
+            if mode == "midway":
+                def kill(at=random.uniform(0.0, 0.003)):
+                    time.sleep(at)
+                    put(die / f"killed@{{x}}", str(time.time() * 1000))
+                    os._exit(137)
+                threading.Thread(target=kill, daemon=True).start()
+                return
             (die / f"paused@{{x}}").touch()
             while not (die / f"go@{{x}}").exists():
                 time.sleep(0.01)
+            (die / f"go@{{x}}").unlink()  # the same executor may be paused again later
 
     def exit_after(response):
-        request = response.request
-        if request.url.path == "/v1/engine/commit" and response.status_code == 200:
-            x = json.loads(request.content)["executor"]
+        body = step_commit(response.request)
+        if body is not None and response.status_code == 200:
+            x = body["executor"]
             try:
                 os.rename(die / f"after@{{x}}", die / f"taken-after@{{x}}")
             except FileNotFoundError:
                 return
-            (die / f"by@{{x}}").write_text(name)
+            put(die / f"by@{{x}}", name)
             exit_now(own=1)  # the answer has come: the request is over
 
     class Gate(httpx.HTTPTransport):
@@ -180,7 +203,8 @@ class System:
     def arm(self, x: str, mode: str = "die") -> None:
         """The next commit of ``x`` by any Worker: ``die`` — that Worker exits before sending it
         (after acquire, before commit; it releases nothing); ``pause`` — it waits for ``go(x)``;
-        ``after`` — it exits once the commit's answer has come."""
+        ``midway`` — it is killed 0–3 ms after it starts sending it; ``after`` — it exits once the
+        commit's answer has come."""
         die = self.server.dir / "die"
         die.mkdir(exist_ok=True)
         (die / f"{mode}@{x}").touch()
@@ -190,7 +214,7 @@ class System:
         """Waits for the armed trigger of ``x``; returns the commit body that was not sent (with
         ``worker``). A Worker that exited is removed (its exit status checked)."""
         die = self.server.dir / "die"
-        if mode in ("die", "after"):
+        if mode in ("die", "after", "midway"):
             until(lambda: (die / f"by@{x}").exists(), timeout, f"a Worker exits at {x}")
             name = (die / f"by@{x}").read_text()
             self.workers[name].wait(20)
@@ -198,9 +222,16 @@ class System:
             (die / f"by@{x}").unlink()
         else:
             until(lambda: (die / f"paused@{x}").exists(), timeout, f"a Worker paused at {x}")
+            (die / f"paused@{x}").unlink()  # the same executor may be paused again later
+            (die / f"by@{x}").unlink()
         if mode == "after":
             return {"worker": name}
-        return json.loads((die / f"body@{x}").read_text())
+        body = json.loads((die / f"body@{x}").read_text())
+        (die / f"body@{x}").unlink()
+        if mode == "midway":  # when the Worker was killed, by its own clock (the recorder's too)
+            body["killed_at"] = float((die / f"killed@{x}").read_text())
+            (die / f"killed@{x}").unlink()
+        return body
 
     def go(self, x: str) -> None:
         (self.server.dir / "die" / f"go@{x}").touch()

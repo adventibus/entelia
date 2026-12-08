@@ -387,7 +387,7 @@ def check_history(server: Server, oracle_bin: Path) -> list[str]:
         outcomes = {}
         for e in server.recorder.lost():
             body = e["send"]["body"] or {}
-            if e["send"]["path"] == "/v1/engine/commit":
+            if e["send"]["path"] == "/v1/engine/commit" and "right" in body and "n" in body:
                 key = f"{body['right']}/{body['n']}"
                 answer = httpx.get(f"{server.direct_url}/v1/engine/commits/{key}", headers=headers, timeout=10)
                 answer.raise_for_status()
