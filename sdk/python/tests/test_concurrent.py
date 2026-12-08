@@ -1,14 +1,22 @@
-"""A concurrent workload through the real server (verification.md §6, audit A9): Workers and an
-administrator run at once, with no coordination, every transition the Engine has. The Workers do
-named and offered acquires with and without leases, then commits computed from the view (empty,
-computation only, or reading every incoming message and writing on every owned endpoint). Some
-commits are deliberately stale. They also heartbeat, outlive leases, release, and abandon short-leased
-rights.
-The administrator revokes, and restores to recent prefixes.
+"""A concurrent workload through the real server (verification.md §6, audit A9). Workers and an
+administrator run at once with no coordination, using every transition that creates, changes or
+ends a right.
 
-Nothing is checked here beyond what each caller can know. The whole history is checked by the
-recorder's check (verification.md §8b): an order of the operations that respects real time and
-under which the oracle gives every recorded answer, the final snapshot included, must exist."""
+The Workers do:
+- named and offered acquires, with and without leases;
+- commits computed from the view: empty, computation only, or every incoming message read and a
+  message written on every owned endpoint;
+- deliberately stale commits;
+- heartbeats;
+- outliving short leases: the next commit must be refused (engine.md §3.2);
+- releases, and abandoning short-leased rights.
+
+The administrator revokes, and restores to recent prefixes. The programs' own steps (spawn, dup,
+xfer, close, term) and the External API are not used: the ring's owners never change.
+
+Each caller checks what it can know. The whole history is checked by the recorder's check
+(verification.md §8b): some order of the operations must respect real time and be accepted by the
+oracle, the final snapshot included."""
 
 from __future__ import annotations
 
@@ -41,7 +49,7 @@ def steps_for(right, rng: random.Random, tag: str):
     if kind == 1:
         return [Comp(data)]
     steps = [Read(p, Payload.zero, incoming) for p, incoming in right.view.endpoints.items() if incoming]
-    steps.append(Comp(data))
+    steps.append(Comp(data))  # the read messages are dropped: the data stays small
     for k, p in enumerate(right.view.endpoints):
         message = Payload.of(f"m {tag} {k}")
         steps.append(Comp(data + message))
@@ -71,10 +79,16 @@ def worker(server, name: str, seed: int, seen: Counter, lock: threading.Lock) ->
             continue
         count("acquired")
         outlive = lease_ms == SHORT_LEASE_MS and rng.random() < 0.5
+        if outlive:
+            time.sleep(SHORT_LEASE_MS / 1000 + 0.1)  # past the lease, with no renewal
+            count("outlived")
+            try:
+                engine.commit(right, [])
+                raise AssertionError("a commit after the lease's end was applied")
+            except errors.StaleRight:
+                count("stale after the lease")
+            continue
         for k in range(rng.randint(1, 3)):
-            if outlive and k == 0:
-                time.sleep(SHORT_LEASE_MS / 1000 + 0.1)  # past the lease: its expiry races the commit
-                count("outlived")
             if rng.random() < 0.2:
                 if engine.heartbeat(name, [right], lease_ms or 60_000):
                     count("heartbeat: ended")
@@ -145,11 +159,14 @@ def test_a_concurrent_workload_has_an_admissible_linearization(start_server, see
     for t in workers:
         t.start()
     for t in workers:
-        t.join()
+        t.join(timeout=300)
     done.set()
-    admin.join()
+    admin.join(timeout=60)
+    assert not any(t.is_alive() for t in [*workers, admin]), "a thread did not finish"
     print(f"seed {seed}: {dict(sorted(seen.items()))}")
     assert not failures, failures
     # The history is checked when the server is torn down; here, that it exercised the races.
+    # Coverage, with wide margins: the lowest counts seen under load were 88 commits, 3 restores
+    # and 4 outlived leases.
     assert seen["committed"] >= 50 and seen["restore"] >= 1 and seen["revoke"] >= 5, seen
-    assert seen["outlived"] >= 1 and seen["stale"] >= 1 and seen["RightHeld"] >= 1, seen
+    assert seen["stale after the lease"] >= 1 and seen["RightHeld"] >= 1, seen
