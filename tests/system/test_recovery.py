@@ -4,10 +4,13 @@ commit, between handover and delivery, between delivery and acceptance); restore
 before a reconfiguration, before a child's creation, between delivery and acceptance, and before a
 lookup answer (Run B); a late commit of a pre-restore right.
 
-P: no partial registration, spawn or grant is ever visible (a commit is applied whole or not at
-all); after a failure or a restore the Engine's state is exactly the replay of its retained
-journal (the program states and every endpoint's owner); the late commit is refused
-(``stale_right``) and nothing of it applied."""
+P: nothing of a commit that was not sent (or not yet sent) is visible: no partial registration,
+spawn or grant (that a commit is applied whole even when the server is killed inside it is the
+Store's SQ-1); after a failure or a restore the Engine's state is exactly the replay of its
+retained journal (the program states and every endpoint's owner); a commit held across a server
+restart is applied under the right issued before it; the late commit is refused (``stale_right``)
+and nothing of it applied. The restores before a reconfiguration and before a lookup answer
+(Run B) are realized at Root, the registry the lookups and registrations go to."""
 
 from __future__ import annotations
 
@@ -19,8 +22,8 @@ from entelia import errors
 from entelia.wire import Comp, Endpoint, Payload
 
 import witnesses as w
-from core_checks import (decoded, deliveries, delivered_to, lookup_connects, persistent_access, provisioning,
-                         registry_invariants)
+from core_checks import (acceptance_clause, child_typed, decoded, deliveries, delivered_to, lookup_connects,
+                         persistent_access, provisioning, registry_invariants)
 from harness import ROOT, bootstrap, kind, until
 from tests.interop_worker import InteropWorker
 from tests.test_interop import observer
@@ -70,6 +73,13 @@ def late_commit(s, body: dict) -> None:
     assert len(s.records()) == before
 
 
+def applied(s, body: dict) -> None:
+    """The held commit ``(right, n)`` is applied: under the right issued before the restart."""
+    raw = InteropWorker(s.server.url, s.server.token("worker.token"), "check", observe=observer(s.server))
+    path = f"/v1/engine/commits/{body['right']}/{body['n']}"
+    until(lambda: raw.call("GET", path)[1]["status"] == "applied", 30, "the held commit applied")
+
+
 def entry_owner(s, name: str) -> str:
     return s.owner(w.ep(dict(s.states()[ROOT][1]["D"])[name]).dual)
 
@@ -96,20 +106,23 @@ def resume(s, x: str, how: str, body: dict) -> None:
         s.start_worker()
     else:
         s.go(x)
+        applied(s, body)
 
 
 @pytest.mark.parametrize("how", ["worker", "server"])
 def test_12_failures_at_registration_provisioning_handover_delivery(system, how):
-    s = system(bootstrap(ROOT_KINDS), workers=1)
-    if how == "server":  # a server outage makes a Worker log what it could not do; nothing else may
-        s.expected_warnings += ["heartbeat:", "acquire:", "release of", "outcome"]
+    s = system(bootstrap(ROOT_KINDS), workers=0)
+    if how == "worker":
+        s.start_worker()
+    else:  # the held right outlives the outage; the paused Worker sends nothing meanwhile
+        s.start_worker(lease_ms=30_000)
 
     # 1. A registration with a spawn (Root's Create).
     s.arm(ROOT, "die" if how == "worker" else "pause")
     s.submit(["send", ["create", "prov", "provider"]])
     body = fail(s, ROOT, how)
     assert "spawn" in ops(body)
-    h = replayed(s)
+    replayed(s)
     assert "prov" not in dict(s.states()[ROOT][1]["D"]) and not s.of_type(w.PROVIDER), "no partial registration"
     resume(s, ROOT, how, body)
     assert s.await_answers(["create", "prov", "provider"])[0][0] == "ok"
@@ -122,7 +135,7 @@ def test_12_failures_at_registration_provisioning_handover_delivery(system, how)
     s.arm(ROOT, "die" if how == "worker" else "pause")
     s.submit(["regVia", "alias", a[2][0]])
     body = fail(s, ROOT, how)
-    h = replayed(s)
+    replayed(s)
     assert "alias" not in dict(s.states()[ROOT][1]["D"]), "no partial registration"
     register = [v for v in incoming(s, w.E0_MINUS) if v[:2] == ["register", "alias"]]
     assert register, "the register request is still unread"
@@ -139,7 +152,7 @@ def test_12_failures_at_registration_provisioning_handover_delivery(system, how)
     s.submit(["send", ["create", "req", "requester"]])
     body = fail(s, P, how)
     assert "spawn" in ops(body)
-    h = replayed(s)
+    replayed(s)
     assert not s.of_type(w.LEAF).keys() - {entry_owner(s, "svc")}, "no child, no partial spawn"
     (R,) = s.of_type(w.REQUESTER)
     assert s.states()[R][1]["wait"][0] == ["prov", "leaf"]
@@ -147,7 +160,7 @@ def test_12_failures_at_registration_provisioning_handover_delivery(system, how)
     resume(s, P, how, body)
     body = fail(s, R, how)
     assert {"read", "dup", "xfer", "write"} <= set(ops(body))
-    h = replayed(s)
+    replayed(s)
     (child,) = s.of_type(w.LEAF).keys() - {entry_owner(s, "svc")}
     st = s.states()[child][1]
     assert st["env"][0] == "pending", "between handover and delivery: pending, without d"
@@ -156,7 +169,7 @@ def test_12_failures_at_registration_provisioning_handover_delivery(system, how)
     s.arm(child, mode)
     resume(s, R, how, body)
     body = fail(s, child, how)
-    h = replayed(s)
+    replayed(s)
     st = s.states()[child][1]
     assert st["env"][0] == "pending", "between delivery and acceptance: pending, with d"
     (env_msg,) = [v for v in incoming(s, hh) if v[0] == "env"]
@@ -174,6 +187,8 @@ def test_12_failures_at_registration_provisioning_handover_delivery(system, how)
     (dl,) = deliveries(h, R)
     delivered_to(h, dl, ROOT)
     persistent_access(h, child, ROOT, dl.commit.index)
+    child_typed(h, child, LEAF_KIND)
+    acceptance_clause(h, child)
     assert [v for v in s.states()[R][1]["log"] if v[0] == "re"] == [["re", "hi", 1]]
 
 
@@ -248,6 +263,7 @@ def test_12_restores_and_a_late_commit(system):
     h = restore(s, reg.index - 1)
     assert "alias" not in dict(s.states()[ROOT][1]["D"]), "the old configuration"
     assert any(v[:2] == ["register", "alias"] for v in incoming(s, w.E0_MINUS))
+    persistent_access(h, new_child, ROOT, dl.commit.index)  # the earlier delivery is in the prefix
     s.start_worker()
     until(lambda: "alias" in dict(s.states()[ROOT][1]["D"]) and s.quiet(), 60, "alias registered again")
     registry_invariants(s.history(), ROOT)
@@ -261,11 +277,13 @@ def test_12_restores_and_a_late_commit(system):
     h = restore(s, answer.index - 1)
     assert ["lookup", "svc"] in incoming(s, w.E0_MINUS), "the lookup unread again"
     assert h1 not in s.owners() and h1.dual not in s.owners(), "the answer's channel h₁ absent"
-    s.start_worker()
+    persistent_access(h, new_child, ROOT, dl.commit.index)
+    s.start_worker()  # a Worker started after the restore: "another Worker", under a new right
     until(lambda: len([v for v in s.answers() if v[:2] == ["ok", ["lookup", "svc"]]]) == 2 and s.quiet(), 60, "again")
     h = s.history()
     again = [c for c in h.of(ROOT) for _, v in c.writes() if v[:2] == ["ok", ["lookup", "svc"]]][-1]
     h2 = w.ep([v for _, v in again.writes() if v[0] == "ok"][0][2][0])
+    assert h2.sign == "+"
     assert h2.chan != h1.chan and again.generation > answer.generation
     assert s.owner(h2) == "gen:0" and s.owner(h2.dual) == entry_owner(s, "svc"), "R-5 after re-execution"
     lookup_connects(h, ROOT, again, w.ref(h2), dict(s.states()[ROOT][1]["D"])["svc"])

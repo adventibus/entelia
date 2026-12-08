@@ -24,7 +24,6 @@ WORKER = textwrap.dedent(f"""\
     import json, logging, os, sys, threading, time
     from pathlib import Path
     sys.path[:0] = [{str(HERE)!r}, {str(SDK)!r}]
-    import httpx
     from entelia.client import EngineClient
     from entelia.worker import Backoff, Worker
     from tests.conftest import Transcript
@@ -36,12 +35,7 @@ WORKER = textwrap.dedent(f"""\
 
     # The test's kill (System.crash_worker): the process exits at once, releasing nothing, but at a
     # request boundary, so that every commit the server applied is in the oracle's transcript.
-    gate, busy, dying, parked = threading.Condition(), [0], [False], [0]
-
-    def done(_response=None):
-        with gate:
-            busy[0] -= 1
-            gate.notify_all()
+    gate, busy, dying, held, parked = threading.Condition(), [0], [False], [False], [0]
 
     die = Path(transcript).parent / "die"
 
@@ -53,29 +47,38 @@ WORKER = textwrap.dedent(f"""\
             dying[0] = True
             parked[0] += own
             gate.notify_all()
-            gate.wait_for(lambda: busy[0] <= parked[0], timeout=10)  # a failed answer never ends
-            os._exit(137)
+            drained = gate.wait_for(lambda: busy[0] <= parked[0], timeout=10)
+            os._exit(137 if drained else 3)  # 3: a request still in flight, so not a clean kill
 
     # A trigger the test armed for the next commit (not a rest) of an executor, taken by one Worker only (rename
     # is atomic): ``die`` exits before sending it, its body saved; ``pause`` waits for the test's
     # ``go`` first; ``after`` exits once its answer is recorded (``exit_after``).
-    def armed(request):
-        if request.url.path != "/v1/engine/commit" or not json.loads(request.content)["steps"]:
+    def armed(path, body):
+        if path != "/v1/engine/commit" or not body["steps"]:
             return  # a rest is not the commit a trigger waits for
-        x = json.loads(request.content)["executor"]
+        x = body["executor"]
         for mode in ("die", "pause"):
             try:
                 os.rename(die / f"{{mode}}@{{x}}", die / f"taken-{{mode}}@{{x}}")
             except FileNotFoundError:
                 continue
-            (die / f"body@{{x}}").write_bytes(request.content)
+            (die / f"body@{{x}}").write_text(json.dumps(body))
             (die / f"by@{{x}}").write_text(name)
             if mode == "die":
                 exit_now(own=1)
+            # the whole Worker pauses: no new request, those in flight answered and recorded first
+            # (a server killed meanwhile then loses none of this Worker's applied commits)
+            with gate:
+                held[0], parked[0] = True, parked[0] + 1
+                if not gate.wait_for(lambda: busy[0] <= parked[0], timeout=10):
+                    os._exit(3)  # a request still in flight: the pause would not be clean
             (die / f"paused@{{x}}").touch()
             while not (die / f"go@{{x}}").exists():
                 time.sleep(0.01)
             (die / f"go@{{x}}").unlink()
+            with gate:
+                held[0], parked[0] = False, parked[0] - 1
+                gate.notify_all()
 
     def exit_after(response):
         request = response.request
@@ -89,18 +92,23 @@ WORKER = textwrap.dedent(f"""\
             (die / f"by@{{x}}").write_text(name)
             exit_now(own=1)  # after the transcript hook: the commit is recorded
 
-    class Gate(httpx.HTTPTransport):
-        def handle_request(self, request):
+    client = EngineClient(url, token, hooks=[Transcript(Path(transcript)), exit_after])
+    send = client.http.request
+
+    def request(method, path, **kwargs):
+        with gate:
+            while dying[0] or held[0]:
+                gate.wait()
+            busy[0] += 1
+        try:  # the hooks, the transcript's among them, run inside the request
+            armed(path, kwargs.get("body"))
+            return send(method, path, **kwargs)
+        finally:
             with gate:
-                while dying[0]:
-                    gate.wait()
-                busy[0] += 1
-            try:
-                armed(request)
-                return super().handle_request(request)
-            except BaseException:
-                done()
-                raise
+                busy[0] -= 1
+                gate.notify_all()
+
+    client.http.request = request
 
     def watch(path=die / name):
         while not path.exists():
@@ -108,7 +116,6 @@ WORKER = textwrap.dedent(f"""\
         exit_now()
 
     threading.Thread(target=watch, daemon=True).start()
-    client = EngineClient(url, token, hooks=[Transcript(Path(transcript)), exit_after, done], transport=Gate())
     Worker(url, programs, client=client, worker_id=name, lease_ms=int(lease_ms), wait_ms=500,
            backoff=Backoff(0.02, 0.2), error_retry_ms=100, idle_retry_ms=200, unknown_type_retry_ms=200,
            max_activations=4).run()
@@ -130,7 +137,6 @@ class System:
     count: int = 0
     logs: list = field(default_factory=list)
     submitted: list = field(default_factory=list)  # the external inputs to u
-    expected_warnings: list = field(default_factory=list)  # what a Worker may log (a server outage)
     disturbed: bool = False
 
     def __post_init__(self) -> None:
@@ -198,6 +204,7 @@ class System:
         else:
             until(lambda: (die / f"paused@{x}").exists(), timeout, f"a Worker paused at {x}")
             (die / f"paused@{x}").unlink()
+            (die / f"by@{x}").unlink()
         if mode == "after":
             return {"worker": name}
         return json.loads((die / f"body@{x}").read_text())
@@ -236,7 +243,7 @@ class System:
             f.close()
         for log in sorted(self.dir.glob("worker-*.log")):
             for line in log.read_text(errors="replace").splitlines():
-                if (" WARNING " in line or " ERROR " in line) and not any(e in line for e in self.expected_warnings):
+                if (" WARNING " in line or " ERROR " in line):
                     problems.append(f"{log.stem}: {line}")
         return problems
 
