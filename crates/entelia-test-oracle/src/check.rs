@@ -250,7 +250,7 @@ impl Checker {
             inferred: vec![],
         };
         let placed = vec![false; self.ops.len()];
-        match self.search(&state, &placed, 0, 0) {
+        match self.search(state, &placed, 0, 0) {
             Ok(Some(inferred)) => Verdict::Pass { inferred },
             Ok(None) => {
                 let (depth, why) = &self.deepest;
@@ -274,7 +274,7 @@ impl Checker {
     /// Depth-first: the next operation is one that no unplaced operation precedes in real time.
     fn search(
         &mut self,
-        state: &State,
+        state: State,
         placed: &[bool],
         count: usize,
         key: u64,
@@ -286,7 +286,7 @@ impl Checker {
         if self.nodes > self.budget {
             return Err(());
         }
-        let memo = key ^ fingerprint(state);
+        let memo = key ^ fingerprint(&state);
         if self.failed.contains(&memo) {
             return Ok(None);
         }
@@ -297,12 +297,17 @@ impl Checker {
         let mut candidates: Vec<usize> =
             (0..self.ops.len()).filter(|&i| !placed[i] && self.ops[i].send <= first_answer).collect();
         candidates.sort_by(|&a, &b| self.ops[a].recv.total_cmp(&self.ops[b].recv));
-        for i in candidates {
+        // The state is cloned only where there is a choice; the last candidate takes it.
+        let mut state = Some(state);
+        let last = candidates.len().saturating_sub(1);
+        for (k, i) in candidates.into_iter().enumerate() {
             let op = self.ops[i].clone();
-            for next in self.apply(state, &op, count) {
+            let here = if k == last { state.take() } else { state.clone() };
+            let Some(here) = here else { break };
+            for next in self.apply(here, &op, count) {
                 let mut placed = placed.to_vec();
                 placed[i] = true;
-                if let Some(found) = self.search(&next, &placed, count + 1, key ^ self.keys[i])? {
+                if let Some(found) = self.search(next, &placed, count + 1, key ^ self.keys[i])? {
                     return Ok(Some(found));
                 }
             }
@@ -318,17 +323,19 @@ impl Checker {
     }
 
     /// Every state the operation can lead to at this point (none: it cannot be placed here).
-    fn apply(&mut self, state: &State, op: &Op, depth: usize) -> Vec<State> {
+    fn apply(&mut self, state: State, op: &Op, depth: usize) -> Vec<State> {
         let now = state.now.max(op.send);
         if now > op.recv {
             self.note(depth, op, "an earlier expiry would have to come after its answer".into());
             return vec![];
         }
-        let mut s = state.clone();
+        let mut s = state;
         s.now = now;
         let result = match &op.kind {
             Kind::Acquire { worker, requested, lease_ms, answer } => match answer {
-                Answer::Known(a) => self.acquire_known(s, op, worker, requested, a).map(|s| vec![s]),
+                Answer::Known(a) => {
+                    self.acquire_known(s, op, worker, requested, lease_ms, a).map(|s| vec![s])
+                }
                 Answer::Unknown => Ok(self.acquire_lost(s, op, worker, requested, *lease_ms)),
             },
             Kind::AcquireRefused { worker, executor, code } => {
@@ -349,7 +356,9 @@ impl Checker {
                     let (index, premise) = (*index, premise.clone());
                     expect_with_expiries(s, op, |o| match o.clone().commit(executor, worker, *x, *n, steps) {
                         Err(Rejection::StaleRight) if code == "stale_right" => Ok(()),
-                        Ok(_) if code == "stale_right" => Err(Need::End(executor.clone())),
+                        // Held in the oracle: the server's refusal needs the right ended first
+                        // (it checks the right before the steps, api.md §3.2).
+                        _ if code == "stale_right" => Err(Need::End(executor.clone())),
                         Err(Rejection::IllegalStep { index: i, premise: p })
                             if code == "illegal_step"
                                 && index == Some(i as u64)
@@ -437,9 +446,11 @@ impl Checker {
                                 }
                             }
                         } else if held(&s.oracle) {
-                            let renewed = op.send + *lease_ms as f64;
+                            // The server sets the lease to its now + lease_ms, replacing the old one,
+                            // which may be longer.
+                            let renewed = op.send.floor() + *lease_ms as f64;
                             if let Some(lease) = s.leases.get_mut(x) {
-                                lease.earliest_end = lease.earliest_end.map(|e| e.max(renewed));
+                                lease.earliest_end = Some(renewed);
                             }
                         } else {
                             error = Some(format!("right {x} of {executor} is renewed but not held"));
@@ -551,11 +562,28 @@ impl Checker {
                 }
             },
             Kind::Outcome { x, n, answer } => {
-                let mine = outcome(&s, *x, *n);
-                if mine == *answer {
-                    Ok(vec![s])
-                } else {
-                    Err(format!("the outcome of ({x}, {n}) is {mine} by the oracle, {answer} by the server"))
+                let (x, n) = (*x, *n);
+                let mut s = s;
+                loop {
+                    let mine = outcome(&s, x, n);
+                    if mine == *answer {
+                        break Ok(vec![s]);
+                    }
+                    // `possible: false` while the oracle still holds the right: it may have
+                    // expired first.
+                    let holder = s.oracle.rights().into_iter().find(|(_, _, r, _)| *r == x).map(|(c, ..)| c);
+                    let expired = match holder {
+                        Some(c) if answer["possible"] == false => end_by_expiry(s.clone(), op, &c),
+                        _ => None,
+                    };
+                    match expired {
+                        Some(t) => s = t,
+                        None => {
+                            break Err(format!(
+                                "the outcome of ({x}, {n}) is {mine} by the oracle, {answer} by the server"
+                            ));
+                        }
+                    }
                 }
             }
             Kind::Start { revoke_unleased } => {
@@ -585,6 +613,7 @@ impl Checker {
         op: &Op,
         worker: &str,
         requested: &Option<String>,
+        lease_ms: &Option<u64>,
         a: &Acquired,
     ) -> Result<State, String> {
         if requested.as_ref().is_some_and(|r| *r != a.executor) {
@@ -604,7 +633,22 @@ impl Checker {
                 if view == a.view { "" } else { "; the views differ" }
             ));
         }
-        s.leases.insert(x, Lease { earliest_end: a.lease_expires });
+        // The lease's earliest end is what the request asked for, from when it was sent; the
+        // server's stated end must lie within the window of the request (whole milliseconds).
+        let earliest_end = match (lease_ms, a.lease_expires) {
+            (Some(ms), Some(end)) => {
+                let (low, high) = (op.send.floor() + *ms as f64, op.recv.ceil() + *ms as f64);
+                if end < low || end > high {
+                    return Err(format!(
+                        "the lease asked for {ms} ms ends at {end}, outside [{low}, {high}]"
+                    ));
+                }
+                Some(low)
+            }
+            (None, None) => None,
+            (asked, given) => return Err(format!("lease asked {asked:?}, the answer's end {given:?}")),
+        };
+        s.leases.insert(x, Lease { earliest_end });
         Ok(s)
     }
 
@@ -627,7 +671,7 @@ impl Checker {
         for c in candidates {
             let mut yes = s.clone();
             if let Ok((x, _, _)) = yes.oracle.acquire(&c, worker) {
-                yes.leases.insert(x, Lease { earliest_end: lease_ms.map(|l| op.send + l as f64) });
+                yes.leases.insert(x, Lease { earliest_end: lease_ms.map(|l| op.send.floor() + l as f64) });
                 yes.inferred.push(Inference::Lost { op: op.id, happened: true });
                 if requested.is_none() {
                     yes.inferred.push(Inference::OfferedTo { op: op.id, executor: c });
@@ -730,7 +774,14 @@ fn outcome(s: &State, x: u64, n: u64) -> Value {
 
 fn fingerprint(s: &State) -> u64 {
     let mut h = DefaultHasher::new();
-    (s.oracle.journal_len(), s.oracle.generation(), s.oracle.rights()).hash(&mut h);
+    // Everything the rest of the search depends on: the whole logical state, the receipts, the
+    // leases and the time. (A memo hit only prunes, so a collision could only cause a false fail.)
+    // The journal is fixed by which commit made each kept record: the receipts and each record's
+    // generation; the rest of the logical state follows from it, the rights and what was issued.
+    let o = &s.oracle;
+    (o.journal_len(), o.generation(), o.rights(), o.issued_count()).hash(&mut h);
+    (1..=o.journal_len()).map(|i| o.record_generation(i)).for_each(|g| g.hash(&mut h));
+    s.receipts.hash(&mut h);
     s.now.to_bits().hash(&mut h);
     for (x, l) in &s.leases {
         (x, l.earliest_end.map(f64::to_bits)).hash(&mut h);
@@ -816,13 +867,35 @@ pub fn read_history(log: &str, facts: &Value) -> (Vec<Op>, Vec<String>) {
         }
     }
     let downs: Vec<f64> = marks.iter().filter(|(_, m)| m == "down").map(|(t, _)| *t).collect();
+    // An outcome says what happened to (x, n), not which request did it: it settles a lost commit
+    // only when no other request carried the same (x, n) (a Worker resends after `not_applied`).
+    let mut carried: BTreeMap<String, usize> = BTreeMap::new();
+    for (id, (_, request)) in &sent {
+        let not_sent = ended.get(id).is_some_and(|(_, e)| e["error"] == "not_sent");
+        if request["path"] == "/v1/engine/commit" && !not_sent {
+            let body = &request["body"];
+            *carried.entry(format!("{}/{}", body["right"], body["n"])).or_default() += 1;
+        }
+    }
+    let mut facts = facts.clone();
+    if let Some(outcomes) = facts.get_mut("outcomes").and_then(Value::as_object_mut) {
+        outcomes.retain(|key, _| carried.get(key).copied().unwrap_or(0) <= 1);
+    }
+    let facts = &facts;
     let revoke_unleased = facts["unleased_on_start"].as_str() != Some("keep");
     let mut ops = vec![];
     let mut next_id = sent.keys().max().map_or(0, |m| m + 1);
     for w in marks.windows(2) {
         if let [(down, a), (up, b)] = w {
             if a == "down" && b == "up" {
-                ops.push(Op { id: next_id, send: *down, recv: *up, kind: Kind::Start { revoke_unleased } });
+                // Strictly after the operations lost at this outage, which end at the mark.
+                let after = down + 0.001;
+                ops.push(Op {
+                    id: next_id,
+                    send: after,
+                    recv: up.max(after),
+                    kind: Kind::Start { revoke_unleased },
+                });
                 next_id += 1;
             }
         }

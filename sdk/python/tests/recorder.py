@@ -37,6 +37,8 @@ import base64
 import http.client
 import itertools
 import json
+import os
+import signal
 import socket
 import struct
 import sys
@@ -193,6 +195,12 @@ def main() -> None:
     log = Log(path)
     proxy = Proxy(port, upstream, log)
     marks = ThreadingHTTPServer(("127.0.0.1", control_port), control(proxy, log))
+
+    def stop(*_) -> None:
+        log.lock.acquire()  # no line is half written
+        os._exit(0)
+
+    signal.signal(signal.SIGTERM, stop)
     Path(f"{path}.ready").touch()
     marks.serve_forever()
 

@@ -283,11 +283,15 @@ Three kinds of fact are kept apart:
 
 - *observed*: what the recorder logged and the outcomes the server gave;
 - *inferred*: events no answer shows but the history admits, reported with the verdict: a lease
-  expiry, placed only where the lease can have ended (its last renewal sent plus the lease, no later
-  than the answer that needs it); the effect, or not, of a request whose answer is lost or still
-  pending (an acquire tried both ways and on every executable executor if none was named; a commit
-  settled by its outcome or tried both ways);
+  expiry, placed only where the lease can have ended (the `lease_ms` the request asked for, from
+  when the acquire or last heartbeat was sent; no later than the answer that needs it); the effect,
+  or not, of a request whose answer is lost or still pending (an acquire tried both ways and on
+  every executable executor if none was named; a commit settled by its outcome when no other
+  request carried the same `(x, n)`, else tried both ways);
 - *computed*: what the oracle gives for the chosen order.
+
+A lease end the server states must lie within the request's window plus the `lease_ms` asked for;
+the check takes the earliest end from the request, never from the server's answer.
 
 No end of a right is invented: a `stale_right` refusal needs a release, revoke, restore or
 admissible expiry before it.

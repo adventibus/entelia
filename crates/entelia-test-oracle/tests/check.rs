@@ -44,16 +44,37 @@ impl History {
         id
     }
 
+    /// An acquire whose lease (if any) is asked to end at `lease_expires`.
     fn acquire(&mut self, cre: &str, worker: &str, lease_expires: Option<f64>) -> u64 {
         let (x, view, observed_at) = self.reference.acquire(cre, worker).expect("reference acquire");
+        let send = self.clock + 10.0;
         let answer = Acquired { executor: cre.into(), x, view, observed_at, lease_expires };
         self.push(Kind::Acquire {
             worker: worker.into(),
             requested: Some(cre.into()),
-            lease_ms: lease_expires.map(|_| 1000),
+            lease_ms: lease_expires.map(|end| (end - send) as u64),
             answer: Answer::Known(answer),
         });
         x
+    }
+
+    fn commit_answered(
+        &mut self,
+        cre: &str,
+        worker: &str,
+        x: u64,
+        n: u64,
+        steps: Value,
+        answer: CommitAnswer,
+    ) {
+        self.push(Kind::Commit {
+            executor: cre.into(),
+            worker: worker.into(),
+            x,
+            n,
+            steps,
+            answer: Answer::Known(answer),
+        });
     }
 
     fn commit(&mut self, cre: &str, worker: &str, x: u64, n: u64, steps: Value) {
@@ -329,4 +350,127 @@ fn operations_the_oracle_does_not_model_cost_no_search() {
         });
     }
     assert!(matches!(Checker::new(h.ops).with_budget(10).run(Oracle::new(&m0())), Verdict::Pass { .. }));
+}
+
+fn stale() -> CommitAnswer {
+    CommitAnswer::Refused { code: "stale_right".into(), index: None, premise: None }
+}
+
+// Review of the check (PR #28): one false pass and five legal histories it refused.
+
+#[test]
+fn a_lease_shorter_than_asked_fails() {
+    // Asked for 30 s; the server says the lease ends 1 ms later and refuses the next commit.
+    let mut h = History::new();
+    let (x, view, observed_at) = h.reference.acquire("gen:0", "w").expect("acquire");
+    let send = h.clock + 10.0;
+    h.push(Kind::Acquire {
+        worker: "w".into(),
+        requested: Some("gen:0".into()),
+        lease_ms: Some(30_000),
+        answer: Answer::Known(Acquired {
+            executor: "gen:0".into(),
+            x,
+            view,
+            observed_at,
+            lease_expires: Some(send + 1.0),
+        }),
+    });
+    h.commit_answered("gen:0", "w", x, 0, send_a(), stale());
+    let why = fails(h.check());
+    assert!(why.contains("outside"), "{why}");
+}
+
+#[test]
+fn an_outcome_settles_only_a_commit_no_other_request_repeated() {
+    // The Worker's first attempt is lost; its outcome query says not_applied, possible: true; the
+    // resend of the same (x, n) is applied. The end-of-test fact "applied" belongs to the resend.
+    let log = |x: u64| {
+        let body = json!({"executor": "gen:0", "worker": "w", "right": x, "n": 0, "steps": send_a()});
+        [
+            json!({"id": 1, "t": 1020.0, "send": {"method": "POST", "path": "/v1/engine/commit", "query": {}, "body": body}}),
+            json!({"id": 1, "t": 1030.0, "error": "lost"}),
+            json!({"id": 2, "t": 1200.0, "send": {"method": "POST", "path": "/v1/engine/commit", "query": {}, "body": body}}),
+        ]
+    };
+    let mut lines = vec![
+        json!({"id": 0, "t": 1000.0, "send": {"method": "POST", "path": "/v1/engine/acquire", "query": {},
+               "body": {"worker": "w", "executor": "gen:0"}}}),
+    ];
+    let mut reference = Oracle::new(&m0());
+    let (x, view, observed_at) = reference.acquire("gen:0", "w").expect("acquire");
+    lines.push(json!({"id": 0, "t": 1005.0, "status": 200, "answer":
+        {"executor": "gen:0", "right": x, "n": 0, "view": view, "observed_at": observed_at}}));
+    let after = reference.commit("gen:0", "w", x, 0, &send_a()).expect("commit");
+    lines.extend(log(x));
+    lines.push(json!({"id": 2, "t": 1205.0, "status": 200, "answer":
+        {"record": 1, "generation": 0, "n": 1, "view": after, "inputs_ignored": []}}));
+    let text: String = lines.iter().map(|l| format!("{l}\n")).collect();
+    let facts = json!({"outcomes": {format!("{x}/0"): {"status": "applied", "record": 1, "generation": 0}}});
+    let (ops, problems) = entelia_test_oracle::check::read_history(&text, &facts);
+    assert!(problems.is_empty(), "{problems:?}");
+    let inferred = passes(Checker::new(ops).run(Oracle::new(&m0())));
+    assert_eq!(inferred, vec![Inference::Lost { op: 1, happened: false }]);
+}
+
+#[test]
+fn a_stale_right_on_illegal_steps_is_explained_by_an_expiry() {
+    let mut h = History::new();
+    let end = h.clock + 12.0;
+    let x = h.acquire("gen:0", "w", Some(end));
+    let bad = json!([{"op": "write", "ep": {"chan": {"init": 0}, "sign": "-"}, "rest": [], "value": []}]);
+    h.clock += 1000.0;
+    h.commit_answered("gen:0", "w", x, 0, bad, stale());
+    assert!(matches!(passes(h.check()).as_slice(), [Inference::Expiry { .. }]));
+}
+
+#[test]
+fn a_heartbeat_may_shorten_a_lease() {
+    let mut h = History::new();
+    let end = h.clock + 10.0 + 600_000.0;
+    let x = h.acquire("gen:0", "w", Some(end));
+    h.push(Kind::Heartbeat {
+        worker: "w".into(),
+        lease_ms: 1000,
+        rights: vec![("gen:0".into(), x)],
+        ended: Answer::Known(Default::default()),
+    });
+    h.clock += 4000.0;
+    h.reference.revoke("gen:0");
+    let end = h.clock + 10.0 + 1000.0;
+    let _ = h.acquire("gen:0", "v", Some(end));
+    h.snapshot();
+    assert!(matches!(passes(h.check()).as_slice(), [Inference::Expiry { .. }]));
+}
+
+#[test]
+fn an_outcome_may_follow_a_silent_expiry() {
+    let mut h = History::new();
+    let end = h.clock + 12.0;
+    let x = h.acquire("gen:0", "w", Some(end));
+    h.clock += 4000.0;
+    h.push(Kind::Outcome { x, n: 0, answer: json!({"status": "not_applied", "possible": false}) });
+    assert!(matches!(passes(h.check()).as_slice(), [Inference::Expiry { .. }]));
+}
+
+#[test]
+fn the_memo_tells_apart_states_that_differ_only_in_receipts() {
+    // A lost commit, then a restore that drops it: only "it was applied" explains rolled_back.
+    let mut h = History::new();
+    let x = h.acquire("gen:0", "w", None);
+    let _ = h.reference.commit("gen:0", "w", x, 0, &send_a()).expect("commit");
+    h.reference.restore(0).expect("restore");
+    let (g, l) = (h.reference.generation(), h.reference.journal_len());
+    h.push(Kind::Commit {
+        executor: "gen:0".into(),
+        worker: "w".into(),
+        x,
+        n: 0,
+        steps: send_a(),
+        answer: Answer::Unknown,
+    });
+    h.push(Kind::Restore { prefix: 0, answer: Answer::Known(Some((g, l))) });
+    h.push(Kind::Outcome { x, n: 0, answer: json!({"status": "rolled_back", "record": 1, "generation": 0}) });
+    h.snapshot();
+    assert_eq!(passes(h.check()), vec![Inference::Lost { op: 1, happened: true }]);
 }

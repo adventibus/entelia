@@ -26,7 +26,7 @@ from entelia.client import AdminClient, EngineClient, ExternalClient
 from entelia.errors import EnteliaError
 
 REPO = Path(__file__).resolve().parents[3]
-ORACLE_TIMEOUT_S = 120  # the replay at teardown; normal runs take well under a second
+ORACLE_TIMEOUT_S = 300  # the history check at teardown (a release build): seconds at most for the longest tests
 
 
 # ---- OpenAPI conformance ---------------------------------------------------------------------------
@@ -157,8 +157,9 @@ class Recorded:
 def oracle_bin() -> Path:
     if "ENTELIA_ORACLE_BIN" in os.environ:
         return Path(os.environ["ENTELIA_ORACLE_BIN"])
-    subprocess.run(["cargo", "build", "-q", "-p", "entelia-test-oracle", "--bin", "oracle-check"], cwd=REPO, check=True)
-    return REPO / "target" / "debug" / "oracle-check"
+    subprocess.run(["cargo", "build", "-q", "--release", "-p", "entelia-test-oracle", "--bin", "oracle-check"],
+                   cwd=REPO, check=True)
+    return REPO / "target" / "release" / "oracle-check"
 
 
 # ---- the server binary --------------------------------------------------------------------------------
@@ -393,6 +394,7 @@ def check_history(server: Server, oracle_bin: Path) -> list[str]:
                 outcomes[key] = answer.json()
     except (EnteliaError, httpx.HTTPError) as e:
         return [f"{name}: oracle: the final state could not be read: {e}"]
+    server.stop_recorder()  # the log is complete: nothing is in flight or written any more
     (server.dir / "facts.json").write_text(json.dumps({"outcomes": outcomes, "unleased_on_start": server.unleased_on_start}))
     (server.dir / "m0.check.json").write_text(json.dumps(server.m0))
     try:

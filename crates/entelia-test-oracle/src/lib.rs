@@ -288,6 +288,11 @@ impl Oracle {
         self.rights.iter().map(|(c, r)| (c.text(), r.worker.clone(), r.x, r.n)).collect()
     }
 
+    /// How many rights were ever issued (`|Issued|`).
+    pub fn issued_count(&self) -> usize {
+        self.issued.len()
+    }
+
     /// `|J|`.
     pub fn journal_len(&self) -> u64 {
         self.journal.len() as u64
