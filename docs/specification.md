@@ -20,7 +20,9 @@ One source of truth per decision. Other documents link to it instead of restatin
 | Encodings (wire, program data, Engine values, store physical) | `architecture.md` §3.13; vectors in `tests/vectors/encoding/`, `tests/vectors/engine/` | Phase 3 draft |
 | Formal runs as data | `tests/vectors/runs/` | Phase 3 draft |
 | Core semantic realization: witnesses, scenarios, traceability to Core | [`spec/core-realization.md`](spec/core-realization.md) | draft; reviewed before Phase 8 |
-| Core protocol messages | [`spec/core-protocol.md`](spec/core-protocol.md) | non-normative input to the integration review |
+| Core and SEL program contracts in this implementation: review, programs, protocol, security, user integration | [`spec/integration-review.md`](spec/integration-review.md), [`spec/programs.md`](spec/programs.md), [`spec/security.md`](spec/security.md), [`spec/user-api.md`](spec/user-api.md) | Milestone 2 Phase 0 draft |
+| Core protocol messages (superseded) | [`spec/core-protocol.md`](spec/core-protocol.md) | superseded by `spec/programs.md` §3 |
+| Milestone 2 phases, acceptance scenarios | [`plans/milestone-2.md`](plans/milestone-2.md) | Phase 0 draft |
 | Phases, gates, acceptance criteria, reset procedure | [`plans/milestone-1.md`](plans/milestone-1.md) | draft |
 
 **Four kinds of statement, kept apart.**

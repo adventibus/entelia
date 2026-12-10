@@ -243,4 +243,4 @@ Sandbox and the like never become Engine primitives.
 **Gate status (2026-12-10).** Condition 1: Milestone 1 complete (`milestone-1-status.md`).
 Condition 2: Entelia-SEL released in `entelia-formal` `v0.1.1` (`157f1ae`); the maintainer adopted
 `v0.1.1` as the baseline of Milestone 2. Conditions 3 and 4 are Phase 0 of
-Milestone 2.
+[`milestone-2.md`](milestone-2.md).
