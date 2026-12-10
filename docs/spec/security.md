@@ -70,7 +70,7 @@ cannot tell a secret from data. So the obligation lies with the programs and the
 | $H_{\mathrm{scope}}$ (SEL11) | the Workspace Worker checks the scope recorded for the reading end before every storage operation and credential issue | — |
 | $H_W$ / $H_W^{\mathrm{file}}$ | the `Storage` adapter: the local adapter is a directory with per-object writes, linearized by the filesystem | the local adapter is not shared storage; several services on one `w` rely on the filesystem |
 | $H_K$ (SEL12) | the Sandbox Worker configures the runtime only with credentials read in attach replies | — |
-| $H_S$ | **not met by the local runtime**, which runs commands as the Worker's user in a scratch directory | no physical isolation is claimed; a production deployment supplies a container runtime adapter |
+| $H_S$ | the `bwrap` runtime (Linux): every namespace unshared (no network, no host processes), system directories read-only, only the attached copy and a private `/tmp`; **not** the `local` runtime, which runs commands as the Worker's user | the isolation is bubblewrap's (kernel namespaces), not a VM boundary; resource limits are the deployment's |
 | $H_{\mathrm{pure}}$, $H_{\mathrm{svc}}$ (SEL14) | the standard Agent's Worker hosts only Engine calls; external interaction exists only in service programs' adapters | a developer's non-standard Agent is outside SEL-19 |
 | $H_{\mathrm{ops}}$, $H_{\mathrm{MCP}}$ (SEL15) | described Tools invoke only declared operations; the MCP adapter maps calls one-to-one to `tools/call` | the MCP server's behaviour |
 | Confinement (SEL-21) | a run check over the journal (`entelia_std.checks.capability_flow`) | not a runtime mechanism; no secrecy or physical isolation |

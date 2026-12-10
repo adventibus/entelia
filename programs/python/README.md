@@ -16,12 +16,12 @@ identities: every Worker hosting `entelia_std.PROGRAMS` can run any of them. Spe
 | `services` | Model, Workspace (scopes, narrowing, attach), Sandbox (non-repeatable), MCP, Auth (credential references), User Interaction (identity channels) |
 | `session` | Session Provider (exposed `sessions`) and the User executor (exposed `session.<id>`) |
 | `agent` | the standard pure, step-local Agent and its model-driven tool loop |
-| `adapters` | local implementations of the external hypotheses: assertions, policy, vault, storage, sandbox runtime, MCP stdio client, scripted model |
+| `adapters` | local implementations of the external hypotheses: assertions, policy, vault, storage, sandbox runtimes (`local`, isolating `bwrap`), MCP stdio client, scripted models and the Claude model adapter |
 | `runtime` | `serve()`: the Worker with the current right (H_NR) and alias binding of run-time executors (G2) |
 | `gateway` | the user-facing HTTP gateway (outside the model) |
 | `provider` | the configured provider (SEL6): `prov(type, def)`, `InitLinked`, E3 `Pending(h)` |
 | `admin` | the administrator's User executor (exposed `admin`): keyed calls through its ends, answers in its data |
-| `checks` | contract checkers over a committed history: Tool records, ingress, TableGranted, confinement, member records |
+| `checks` | contract checkers over a committed history: Tool records, ingress, TableGranted, confinement, member records, acyclicity (SEL-A) |
 | `standard` | `PROGRAMS`; `m0()` (static) or `bootstrap_m0()` + `configure()` (through Root); the demonstration model script |
 
 ```sh
@@ -36,5 +36,7 @@ history checked on the oracle. `ENTELIA_SERVER_BIN` and `ENTELIA_ORACLE_BIN` as 
 cd programs/python && python -m pytest tests -q
 ```
 
-The local adapters are for one machine and tests. The local sandbox runtime is **not** an isolation
-boundary ($H_S$ is not met), and the scripted model is not an LLM.
+The local adapters are for one machine and tests. The `local` sandbox runtime is **not** an
+isolation boundary; `sandbox_runtime: bwrap` is ($H_S$, security.md §5). The model is a script
+(`echo`, `summarize`) or Claude (`script: claude`, with the optional `claude` extra installed and the
+SDK's own credential, `ANTHROPIC_API_KEY` or `ant auth login`, in the Worker's environment).

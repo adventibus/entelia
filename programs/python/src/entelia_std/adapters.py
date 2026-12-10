@@ -144,12 +144,25 @@ def storage_list(root: str, path: str) -> list[str]:
     return sorted(c.name + ("/" if c.is_dir() else "") for c in p.iterdir())
 
 
-# ---- sandbox runtime (H_K; H_S is NOT met locally: security.md §5) ------------------------------
+# ---- sandbox runtime (H_K; H_S: met by the ``bwrap`` runtime, NOT by ``local``: security.md §5) ------
+
+
+def _bwrap(scratch: str) -> list[str]:
+    """The ``bwrap`` runtime (H_S on Linux): every namespace unshared (no network, no host processes),
+    system directories read-only, nothing of the host's files but those, the attached copy at
+    ``/work`` and a private ``/tmp``; the process dies with the Worker."""
+    args = ["bwrap", "--unshare-all", "--die-with-parent", "--new-session", "--clearenv",
+            "--ro-bind", "/usr", "/usr", "--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp",
+            "--bind", scratch, "/work", "--chdir", "/work"]
+    for link in ("bin", "lib", "lib64", "sbin"):
+        if Path(f"/{link}").is_symlink():
+            args += ["--symlink", os.readlink(f"/{link}"), f"/{link}"]
+    return args + ["--setenv", "PATH", "/usr/bin:/bin", "--"]
 
 
 def sandbox_run(argv: list[str], attached: dict | None, tag: Any = None, timeout_s: float = 30.0) -> dict:
-    """Runs ``argv`` in a scratch directory holding a copy of the attached scope. The local runtime
-    is not an isolation boundary. ``sandbox_log`` (configuration) records every start, for tests
+    """Runs ``argv`` in a scratch directory holding a copy of the attached scope. ``sandbox_runtime``:
+    ``local`` (the default; not an isolation boundary) or ``bwrap`` (isolated, ``_bwrap``). ``sandbox_log`` (configuration) records every start, for tests
     and audit; ``sandbox_hold_file`` holds a started run while the file exists (tests)."""
     with tempfile.TemporaryDirectory(prefix="entelia-sandbox-") as scratch:
         if attached is not None:
@@ -164,8 +177,10 @@ def sandbox_run(argv: list[str], attached: dict | None, tag: Any = None, timeout
         deadline = time.monotonic() + 60
         while hold is not None and hold.exists() and time.monotonic() < deadline:
             time.sleep(0.05)
+        command, cwd = (_bwrap(scratch) + argv, None) if cfg.get("sandbox_runtime") == "bwrap" else (argv, scratch)
         try:
-            r = subprocess.run(argv, cwd=scratch, capture_output=True, text=True, timeout=timeout_s, check=False)
+            r = subprocess.run(command, cwd=cwd, capture_output=True, text=True, timeout=timeout_s, check=False,
+                               env={"PATH": "/usr/bin:/bin", "LANG": "C.UTF-8"} if cwd is None else None)
         except (OSError, subprocess.TimeoutExpired) as e:
             return {"exit": -1, "stdout": "", "stderr": str(e)}
         return {"exit": r.returncode, "stdout": r.stdout[-8192:], "stderr": r.stderr[-8192:]}
@@ -220,3 +235,80 @@ def scripted_model(name: str, transcript: list[dict]) -> dict:
 @script("echo")
 def _echo(transcript: list[dict]) -> dict:
     return {"action": "final", "text": transcript[0]["text"] if transcript else ""}
+
+
+# ---- Claude model adapter (SEL16, product) -----------------------------------------------------
+#
+# The transcript is rebuilt into a Messages request at every inference (the Model is stateless: the
+# Agent's state holds the transcript). One client tool, ``use``, names a service, an operation and
+# its input; an answer without a tool call is the final text. The API credential is the SDK's own
+# (``ANTHROPIC_API_KEY`` or an ``ant auth login`` profile in the Worker's environment): never in a
+# state, a message or the journal (security.md §2).
+
+CLAUDE_TOOL = {
+    "name": "use",
+    "description": "Call one of the task's services: `tool` is the service name (e.g. workspace, "
+                   "sandbox, mcp, ui), `op` its operation, `input` the operation's input object.",
+    "input_schema": {"type": "object", "additionalProperties": False, "required": ["tool", "op", "input"],
+                     "properties": {"tool": {"type": "string"}, "op": {"type": "string"},
+                                    "input": {"type": "object"}}},
+    "strict": True,
+}
+CLAUDE_SYSTEM = ("You carry out the user's task with the services you can call through the `use` tool. "
+                 "Each tool result is the service's answer (ok, refused or uncertain). When the task "
+                 "is done, or cannot be done, answer in plain text without calling a tool.")
+
+_claude_client: Any = None
+
+
+def claude_client() -> Any:
+    """The Anthropic client (credentials from the Worker's environment); replaceable in tests."""
+    global _claude_client
+    if _claude_client is None:
+        import anthropic
+        _claude_client = anthropic.Anthropic()
+    return _claude_client
+
+
+def claude_messages(transcript: list[dict]) -> list[dict]:
+    """The transcript as Messages turns: the task, then for each recorded step the ``use`` call and
+    its result (ids ``s<i>``, deterministic, so the same transcript is the same request)."""
+    messages: list[dict] = [{"role": "user", "content": transcript[0]["text"]}]
+    for i, t in enumerate(transcript[1:]):
+        if t.get("op") in ("lookup", "narrow"):
+            continue  # the harness's own steps, not the model's
+        call = {"type": "tool_use", "id": f"s{i}", "name": "use",
+                "input": {"tool": t["tool"], "op": t["op"],
+                          "input": {k: v for k, v in t.get("req", {}).items() if k != "op"}}}
+        messages.append({"role": "assistant", "content": [call]})
+        messages.append({"role": "user", "content": [
+            {"type": "tool_result", "tool_use_id": f"s{i}", "content": json.dumps(t["out"], sort_keys=True)}]})
+    return messages
+
+
+def claude_model(transcript: list[dict]) -> dict:
+    """The next action from Claude: a ``use`` call, or the final text. A refusal or an unusable
+    answer is a final text saying so (never a guessed action)."""
+    cfg = runtime.config()
+    response = claude_client().beta.messages.create(
+        model=cfg.get("claude_model", "claude-opus-5-5"),
+        max_tokens=16000,
+        thinking={"type": "adaptive"},
+        output_config={"effort": cfg.get("claude_effort", "medium")},
+        betas=["server-side-fallback-2026-07-01"],
+        fallbacks="default",
+        system=CLAUDE_SYSTEM,
+        tools=[CLAUDE_TOOL],
+        messages=claude_messages(transcript),
+    )
+    if response.stop_reason == "refusal":
+        return {"action": "final", "text": "the model declined the task"}
+    for block in response.content:
+        if block.type == "tool_use" and block.name == "use":
+            i = block.input
+            if isinstance(i, dict) and isinstance(i.get("tool"), str) and isinstance(i.get("op"), str):
+                return {"action": "tool", "tool": i["tool"], "op": i["op"], "input": i.get("input") or {}}
+            return {"action": "final", "text": "the model gave an invalid call"}
+    if response.stop_reason == "max_tokens":
+        return {"action": "final", "text": "the model ran out of output"}
+    return {"action": "final", "text": "".join(b.text for b in response.content if b.type == "text")}

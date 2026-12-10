@@ -107,12 +107,33 @@ and every decision listed there remains open to change.
   `ē` owned by the target, offers and consents cleared), and a Workspace whose root scope is on the
   handover end. `programs/python/tests`: 12 passed, three runs in a row, every history conforming
   and every contract checker clean.
-- **Milestone 1 suites:** SDK 271 passed. In `tests/system`,
-  `test_independence::test_11_worker_independence` sometimes fails with the assertion
-  `'api,sdk,api' in 'api,sdk,sdk,api,api'`. It fails the same way on the unchanged develop server
-  (1 run in 6): a pre-existing, scheduling-dependent assertion, not a regression.
+- **Isolating sandbox runtime** (SEL12, $H_S$): `sandbox_runtime: bwrap` runs every command under
+  bubblewrap, with every namespace unshared (no network, no host processes), system directories
+  read-only, and only the attached copy at `/work` and a private `/tmp`. The e2e deployment uses it
+  whenever `bwrap` is installed. `test_sandbox_runtime.py` shows that host files are absent, the pid
+  namespace is private and the only network interface is loopback, while the `local` runtime reads
+  the host file.
+- **Claude model adapter** (SEL16): `std.model` with `script: claude` rebuilds the transcript into a
+  Messages request at every inference, with one strict client tool `use` (service, operation,
+  input). The request uses `claude-opus-5-5`, adaptive thinking, effort `medium` (both
+  configurable) and server-side refusal fallbacks. A refusal, an invalid call or a truncated answer
+  becomes a final text and is never a guessed action. The credential is the SDK's own (environment
+  or profile), never in a state, a message or the journal. Tests use a fake client, so no live call
+  or billing.
+- **Checker `acyclic`** (SEL-A, optional): the parent relation has no cycle in any retained state.
+  Shown to catch one.
+- **Milestone 1 suites:** SDK 271 passed. `tests/system` `test_11_worker_independence` failed
+  intermittently, on the unchanged develop server as well (1 run in 6). Two causes, both in the
+  test scenario:
+  - a rest is a recorded commit, and the SDK Leaf rests when it is offered `L` before the
+    requester's next call;
+  - the scenario's phases advanced on an API-only rest.
+
+  Both now count only commits with steps, the rule every trigger in the harness already follows.
+  The asserted alternation (API-only, SDK, API-only, each continuing from the other's state) is
+  unchanged.
 
 ### Not implemented
 
-Product work, out of scope for the SEL: an LLM model adapter, a container sandbox runtime ($H_S$)
-and user screens. SEL-A (acyclicity) is an optional composition property and is not enforced.
+User screens (product UI; the directive excludes speculative screens). Resource limits for the
+sandbox are the deployment's (cgroups), outside bubblewrap.

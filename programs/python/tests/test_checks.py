@@ -67,3 +67,12 @@ def test_member_records():
     assert checks.member_records([snap(states, channels)]) == []
     states["a"] = ("std.agent", {"env": {"pending": ref(8, "-")}})  # not its parent: a stale record
     assert any("is not a member" in v for v in checks.member_records([snap(states, channels)]))
+
+
+def test_acyclic():
+    states = {"a": ("std.registry", {"env": {"endpoint": ref(1, "+")}}),
+              "b": ("std.registry", {"env": {"endpoint": ref(2, "+")}})}
+    channels = {"alloc:1:0:1": chan("a", "b"), "alloc:2:0:1": chan("b", "c")}
+    assert checks.acyclic([snap(states, channels)]) == []
+    channels["alloc:2:0:1"] = chan("b", "a")
+    assert any("cycle" in v for v in checks.acyclic([snap(states, channels)]))

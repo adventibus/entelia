@@ -12,6 +12,7 @@ replace the Engine oracle, which checks the history against the DEM.
 - ``table_granted`` (SEL7 TableGranted): a session registry holds exactly names its principal is
   allowed;
 - ``member_records`` (SEL5.4, SEL-12): every member a registry records has it as its parent;
+- ``acyclic`` (SEL-A, optional): the parent relation has no cycle;
 - ``confinement`` (SEL21, SEL-21 on this configuration): no channel joins members of sessions of two
   different principals; every Workspace scope and every Auth binding reachable from a session is
   its principal's.
@@ -188,5 +189,28 @@ def member_records(h: list[Snapshot]) -> list[str]:
     return bad
 
 
+def acyclic(h: list[Snapshot]) -> list[str]:
+    """SEL-A (optional, SEL5.6) on the retained history: the parent relation — an executor whose
+    RegistryRef is ``Endpoint(d)`` has the owner of ``d̄`` as parent — has no cycle at any state."""
+    bad = []
+    for i, s in enumerate(h):
+        parent = {}
+        for c, (_, x) in s.states.items():
+            env = x.get("env") if isinstance(x, dict) else None
+            d = env.get("endpoint") if isinstance(env, dict) else None
+            p = s.peer(d) if isinstance(d, dict) and "chan" in d else None
+            if p is not None and p != c:
+                parent[c] = p
+        for start in parent:
+            seen, c = set(), start
+            while c in parent and c not in seen:
+                seen.add(c)
+                c = parent[c]
+            if c == start:
+                bad.append(f"J≤{i} a parent cycle through {start}")
+                break
+    return bad
+
+
 def all_checks(h: list[Snapshot], allow: Callable[[str, str], bool]) -> list[str]:
-    return tool_records(h) + ingress(h) + table_granted(h, allow) + confinement(h) + member_records(h)
+    return tool_records(h) + ingress(h) + table_granted(h, allow) + confinement(h) + member_records(h) + acyclic(h)

@@ -27,6 +27,8 @@ class Model(ToolService):
         transcript = job["req"].get("transcript")
         if not isinstance(transcript, list):
             return P.refused("bad_request")
+        if x["script"] == "claude":
+            return P.ok(A.claude_model(transcript))
         return P.ok(A.scripted_model(x["script"], transcript))
 
 

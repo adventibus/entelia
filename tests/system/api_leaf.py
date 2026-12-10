@@ -97,7 +97,7 @@ class ApiLeafWorker(InteropWorker):
         self.abandoned: dict | None = None  # that commit's body
         self.error: Exception | None = None
         self.on_abandon = None  # called with (self, body) as it dies
-        self.on_commit = None  # called with (self, executor) after each commit it made
+        self.on_commit = None  # called with (self, executor, steps) after each commit it made
         self.on_steps = None  # called with (view, executor, steps or None) for each computation
         self.commits: list[tuple[str, int]] = []  # (executor, record) of every commit it made
 
@@ -122,7 +122,7 @@ class ApiLeafWorker(InteropWorker):
         if path == "/v1/engine/commit" and status == 200:
             self.commits.append((body["executor"], answer["record"]))
             if self.on_commit:
-                self.on_commit(self, body["executor"])
+                self.on_commit(self, body["executor"], body["steps"])
         return status, answer
 
     def activation(self, right, n, view) -> None:

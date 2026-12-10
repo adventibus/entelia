@@ -5,6 +5,7 @@ from __future__ import annotations
 import base64
 import json
 import os
+import shutil
 import signal
 import subprocess
 import sys
@@ -151,7 +152,8 @@ def deployment(request, start_server, tmp_path: Path):
     cfg.write_text(json.dumps({
         "assertion_key_file": str(d / "assertion.key"), "policy": POLICY, "vault_dir": str(d / "vault"),
         "resource_secrets_file": str(d / "secrets.json"), "exposure_token_file": str(server.dir / "exposure.token"),
-        "sandbox_log": str(d / "sandbox.log"), "sandbox_hold_file": str(d / "hold"), "lease_ms": 2000}))
+        "sandbox_log": str(d / "sandbox.log"), "sandbox_hold_file": str(d / "hold"), "lease_ms": 2000,
+        "sandbox_runtime": "bwrap" if shutil.which("bwrap") else "local"}))
     gw = Gateway({"engine": server.url, "alias_dir": str(server.dir / "aliases"),
                   "exposure_token_file": str(server.dir / "exposure.token"),
                   "assertion_key_file": str(d / "assertion.key"), "users_file": str(d / "users.json")})

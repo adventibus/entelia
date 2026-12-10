@@ -86,7 +86,9 @@ class Chaos:
         if steps != expected:
             self.failures.append(f"the API-only Leaf on {x}: {steps!r} != {expected!r}")
 
-    def committed(self, worker: ApiLeafWorker, x: str) -> None:
+    def committed(self, worker: ApiLeafWorker, x: str, steps: list) -> None:
+        if not steps:  # a rest continues nothing (like every trigger, the phases wait for steps)
+            return
         if self.phase == "api" and all(a.abandoned for a in self.apis if a.worker_id in ("api-0", "api-1")):
             if self.s.states()[x][1]["served"] <= CALLS - 2:  # L has a call for the SDK, one for API
                 self.L, self.phase = x, "to-sdk"
@@ -275,9 +277,12 @@ def test_11_worker_independence(system):
     check_7_8(s, h)
 
     # The API-only and SDK Workers alternated on L, each continuing from the state the other
-    # committed: API-only, then SDK, then API-only, consecutively among L's commits.
+    # committed: API-only, then SDK, then API-only, consecutively among L's commits that change
+    # its state. A rest is recorded too (an empty commit records its view) but continues nothing:
+    # the SDK Leaf rests when it is offered L before the requester's next call has arrived, and the
+    # ``after`` trigger, like every trigger, waits for the commit with steps.
     api_records = {r for a in chaos.apis for _, r in a.commits}
-    by = ["api" if c.index in api_records else "sdk" for c in h.of(chaos.L)]
+    by = ["api" if c.index in api_records else "sdk" for c in h.of(chaos.L) if c.steps]
     assert "api,sdk,api" in ",".join(by), by
     assert s.states()[chaos.L][1]["served"] == CALLS
 
