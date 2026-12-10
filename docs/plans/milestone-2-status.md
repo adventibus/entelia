@@ -57,16 +57,35 @@ and every decision listed there remains open to change.
   commit, so an intent recorded at intake let the invocation happen in the commit that introduced
   it. The kill test caught a command run twice for the same call.
 
+### Added the same day
+
+- **Bootstrap through Root** (Phase 1). `standard.bootstrap_m0()` is `M0 = {u, Root}`. The
+  administrator's User executor `std.admin` is exposed as `admin`; its keyed calls go through its
+  ends, and their answers are kept in its data. `standard.configure()` is the administrator's calls:
+  - Root's `create` (C11.1, the E1 environment) makes each service;
+  - then it makes the Session Provider, giving it a new end to each service and moving the
+    Workspace's root scope and the Auth admin end to it (a scoped end is moved, never duplicated);
+  - the stages are awaited in order, since a channel's messages have no order.
+
+  The full user flow runs on this configuration as well as on the static `M0`.
+- **Registry protocols** (Phase 2, SEL5): `resolve` with upstream forwarding (budget,
+  `Fwd = ⊥`, refusals passed back, concurrent forwards), `grantAdmin`, `register` of a transferred
+  end, `list`.
+- **Contract checkers** (`entelia_std.checks`). They run on the retained history of every test,
+  after the oracle:
+  - Tool records (T1–T3, and non-repeatable entries entering as intents);
+  - ingress (I0–I4);
+  - TableGranted;
+  - confinement (no channel joins two principals' sessions; every scope and Auth binding reachable
+    from a session is its principal's).
+
+  Each checker is shown to catch an injected fault, and the session membership it relies on is
+  asserted on a real run.
+
 ### Not yet implemented (against `milestone-2.md`)
 
-- Phase 1: `M0 = {u, Root}` with Core provisioning through Root and providers (C4.1, the C6.1
-  E1–E3 deliveries), and the administrator's User executor. The standard configuration is a static
-  `M0` instead.
-- Phase 2: `resolve` with forwarding and its budget, member records and migration, `grantAdmin`,
-  the `ConfiguredProvider` with `InitLinked`, and the deduplicated effect class with idempotency
-  keys.
-- Contract checkers over committed histories (`entelia_std.checks`: T0–T3, I0–I4, W0–W3, A1–A2,
-  SEL-21). Today the histories are checked only by the Engine oracle (the DEM), and the SEL
-  properties only by the scenario assertions.
+- Member records and member migration (SEL5.4–5.5), the `ConfiguredProvider` with `InitLinked`
+  (SEL8), the C6.1 E3 delivery through a pending handover, and the deduplicated effect class with
+  idempotency keys.
 - Product work, out of scope: an LLM model adapter, a container sandbox runtime ($H_S$) and user
   screens.

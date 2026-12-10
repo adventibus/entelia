@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import json
 import os
 import signal
@@ -21,6 +22,7 @@ REPO = HERE.parents[2]
 PYTHONPATH = os.pathsep.join([str(REPO / "sdk" / "python" / "src"), str(REPO / "programs" / "python" / "src")])
 
 from entelia_std import m0  # noqa: E402
+from entelia_std.standard import bootstrap_m0, configure, state_of  # noqa: E402
 from entelia_std.gateway import Gateway  # noqa: E402
 
 SECRET = "mcp-secret-0f9e8d7c"
@@ -91,6 +93,24 @@ class Deployment:
             out.append((e["executor"], s[0] if s else None, s[1] if s else e["data"], e["executable"]))
         return out
 
+    def history(self) -> list:
+        """The states after every prefix of the retained journal (operator's view, not recorded)."""
+        from entelia_std import checks
+        headers = {"Authorization": f"Bearer {self.server.token('admin.token')}"}
+
+        def get(i: int) -> dict:
+            r = httpx.get(f"{self.server.direct_url}/v1/admin/snapshot", params={"prefix": i},
+                          headers=headers, timeout=60)
+            r.raise_for_status()
+            return r.json()
+
+        return checks.history(get, get(0)["journal_length"])
+
+    def contract_violations(self) -> list[str]:
+        from entelia_std import checks
+        allowed = POLICY["allow"]
+        return checks.all_checks(self.history(), lambda p, a: a in allowed.get(p, []))
+
     # ---- the user's side: the gateway -----------------------------------------------------------
 
     def call(self, method: str, path: str, token: str, body: dict | None = None) -> tuple[int, dict]:
@@ -114,7 +134,7 @@ class Deployment:
 
 
 @pytest.fixture
-def deployment(start_server, tmp_path: Path):
+def deployment(request, start_server, tmp_path: Path):
     d = tmp_path / "deploy"
     (d / "ws" / "users" / "alice" / "notes").mkdir(parents=True)
     (d / "ws" / "users" / "bob").mkdir(parents=True)
@@ -122,8 +142,10 @@ def deployment(start_server, tmp_path: Path):
     (d / "assertion.key").write_text("assertion-key-" + os.urandom(8).hex())
     (d / "secrets.json").write_text(json.dumps({"mcp": SECRET}))
     (d / "users.json").write_text(json.dumps(USERS))
-    initial = m0(workspace_root=str(d / "ws"),
-                 mcp_command=[sys.executable, str(HERE / "mcp_server.py"), str(d / "secrets.json")])
+    spec = {"workspace_root": str(d / "ws"),
+            "mcp_command": [sys.executable, str(HERE / "mcp_server.py"), str(d / "secrets.json")]}
+    bootstrap = getattr(request, "param", "static") == "bootstrap"
+    initial = bootstrap_m0() if bootstrap else m0(**spec)
     server = start_server(initial, {"server.exposure_token_file": "exposure.token", "lease.reaper_interval_ms": 200})
     cfg = d / "worker.json"
     cfg.write_text(json.dumps({
@@ -139,8 +161,21 @@ def deployment(start_server, tmp_path: Path):
     dep = Deployment(server, d, cfg, f"http://127.0.0.1:{http.server_address[1]}")
     dep.start_worker("w1")
     dep.start_worker("w2")
+    if bootstrap:  # the operator builds the standard configuration through Root
+        admin = {"Authorization": f"Bearer {gw.alias_token('admin')}"}
+        def results():
+            return state_of(httpx.get(f"{server.url}/v1/external/admin/data", headers=admin).json()["data"])[1]["results"]
+
+        for stage in configure(**spec):
+            for c in stage:
+                raw = base64.b64encode(json.dumps(c).encode()).decode()
+                httpx.post(f"{server.url}/v1/external/admin/inputs", json={"input": raw},
+                           headers=admin).raise_for_status()
+            got = until(lambda: all(c["key"] in results() for c in stage) and results(), 60, "configured")
+            assert all(got[c["key"]] == {"ok": {}} for c in stage), got
     yield dep
     (d / "states.json").write_text(json.dumps(dep.states(), indent=1, default=str))
     http.shutdown()
     problems = dep.stop()
+    problems += [f"contract: {v}" for v in dep.contract_violations()]
     assert not problems, "\n".join(problems)

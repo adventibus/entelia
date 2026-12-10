@@ -57,6 +57,10 @@ def digest(req: dict) -> str:
 class SessionProvider(Std):
     type = "std.sessions"
     exposed = True
+
+    @staticmethod
+    def alias_of(x: Any) -> str | None:
+        return "sessions"  # bound by its Worker when created at run time (user-api.md §2.2)
     FIELDS = {"grants": {}, "sessions": {}, "pending": {}, "refused": 0}
     uses_env = False
 

@@ -12,14 +12,16 @@ identities: every Worker hosting `entelia_std.PROGRAMS` can run any of them. Spe
 | `protocol` | messages, the keyed envelope `call(κ, q)` / `reply(κ, q, out)`, references, RegistryRef |
 | `base` | `Std`: intake by message kind, keyed calls from a committed counter, C6.1 environment acceptance, work queue |
 | `tool` | `ToolService`: the Tool record (T0–T3) and the invocation rule of each effect class, H_NR included |
-| `registry` | names → endpoints; `lookup` by `dup`, or by `derive` for scoped and principal-bound services |
+| `registry` | names → endpoints; `lookup` by `dup` or `derive`; `resolve` with upstream forwarding; `list`, `register`, `grantAdmin`, `create` |
 | `services` | Model, Workspace (scopes, narrowing, attach), Sandbox (non-repeatable), MCP, Auth (credential references), User Interaction (identity channels) |
 | `session` | Session Provider (exposed `sessions`) and the User executor (exposed `session.<id>`) |
 | `agent` | the standard pure, step-local Agent and its model-driven tool loop |
 | `adapters` | local implementations of the external hypotheses: assertions, policy, vault, storage, sandbox runtime, MCP stdio client, scripted model |
 | `runtime` | `serve()`: the Worker with the current right (H_NR) and alias binding of run-time executors (G2) |
 | `gateway` | the user-facing HTTP gateway (outside the model) |
-| `standard` | `PROGRAMS`, `m0()`, the demonstration model script |
+| `admin` | the administrator's User executor (exposed `admin`): keyed calls through its ends, answers in its data |
+| `checks` | contract checkers over a committed history: Tool records, ingress, TableGranted, confinement |
+| `standard` | `PROGRAMS`; `m0()` (static) or `bootstrap_m0()` + `configure()` (through Root); the demonstration model script |
 
 ```sh
 python -m entelia_std worker <engine-url> <worker.token> <worker.json> [name]

@@ -28,6 +28,7 @@ from entelia.wire import Endpoint, View
 from . import protocol as P
 
 COMMON = {"env": None, "ctr": 0, "calls": [], "work": [], "member": None}
+TYPES: dict[str, type] = {}  # every standard program by its type, for run-time creation
 
 
 def owned(view: View, r: Any) -> bool:
@@ -46,6 +47,11 @@ class Std(StandardProgram[dict]):
 
     FIELDS: dict[str, Any] = {}
     uses_env = True  # the C6.1 child's side applies
+
+    def __init_subclass__(cls, **kw: Any) -> None:
+        super().__init_subclass__(**kw)
+        if "type" in cls.__dict__:
+            TYPES[cls.type] = cls
 
     # ---- state ------------------------------------------------------------------------------
 

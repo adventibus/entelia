@@ -8,11 +8,14 @@ from __future__ import annotations
 
 import json
 
+import pytest
+
 from deployment import PLAN, SECRET, until
 
 ALICE, BOB, CAROL = "tok-alice", "tok-bob", "tok-carol"
 
 
+@pytest.mark.parametrize("deployment", ["static", "bootstrap"], indirect=True)
 def test_session_task_with_every_service(deployment):
     d = deployment
     sid = d.session(ALICE)
@@ -48,6 +51,14 @@ def test_session_task_with_every_service(deployment):
     d.call("POST", f"/v1/sessions/{bob}/requests", BOB, {"key": "b1", "text": "summarize /users/alice/notes/plan.md"})
     out = d.done(BOB, bob, "b1")["result"]["ok"]["text"]
     assert "cannot read" in out and "out_of_scope" in out, out
+
+    # the contract checkers (run on every history at teardown) see each session's members
+    from entelia_std import checks
+    final = d.history()[-1]
+    members = checks.sessions(final)
+    kinds = {(p, final.states[c][0]) for c, p in members.items()}
+    for p in ("alice", "bob"):
+        assert {(p, "std.session"), (p, "std.registry"), (p, "std.ui"), (p, "std.agent")} <= kinds, kinds
 
     # H_cred: no secret in the journal, the committed data, or the inbox
     snapshot = d.server.admin().snapshot() if hasattr(d.server.admin(), "snapshot") else None
