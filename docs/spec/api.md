@@ -9,7 +9,7 @@ interoperates with the Engine; nothing here depends on the Engine's language, th
 framework or the Store.
 
 Labels: **[F]** formal, **[I]** implementation decision. Formal baseline: `entelia-formal`
-`v0.1.0` (`c6e3dbb`); the interfaces are CEM K4's.
+`v0.1.1` (`157f1ae`); the interfaces are CEM K4's.
 
 ## 1. Interfaces
 

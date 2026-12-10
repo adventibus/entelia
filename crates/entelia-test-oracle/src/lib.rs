@@ -1,7 +1,7 @@
 //! The independent test oracle of Milestone 1 (`docs/spec/verification.md` §4).
 //!
-//! A literal transcription of the formal execution model of `entelia-formal` `v0.1.0`
-//! (`c6e3dbb`): the EM (`spec/execution.md`), the DEM (`spec/distributed.md`) and the CEM
+//! A literal transcription of the formal execution model of `entelia-formal` `v0.1.1`
+//! (`157f1ae`; EM, DEM and CEM unchanged from `v0.1.0` `c6e3dbb`): the EM (`spec/execution.md`), the DEM (`spec/distributed.md`) and the CEM
 //! instance (`spec/cem.md` K2.1, K3.1), with the Lean definitions under `lean/Entelia/` as the
 //! reference for every detail. It is written from the formal text, not from the Engine, and
 //! shares no code with it. It is used only by tests. Speed is irrelevant: everything derived
