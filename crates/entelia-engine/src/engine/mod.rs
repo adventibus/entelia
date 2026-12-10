@@ -710,6 +710,21 @@ impl<S: Store, C: Clock, N: Notifier, P: Scheduler> Engine<S, C, N, P> {
         })
     }
 
+    /// The committed data of the executor an alias is bound to, with the generation and the
+    /// journal length, in one read transaction: K4 egress by observing committed data (CEM K4).
+    /// `None` when the executor has ended. A read: no transition, no effect on executability.
+    pub fn exposed_data(&self, alias: &str) -> Result<ExposedData, EngineError> {
+        self.read(|tx| {
+            let meta = meta(tx)?;
+            let cre = tx.exposure(alias)?.ok_or(EngineError::UnknownAlias)?.cre;
+            let data = match tx.executor(&cre)? {
+                Some(row) => Some(decode(&row.data, "data")?),
+                None => None,
+            };
+            Ok(ExposedData { generation: meta.generation, journal_length: meta.journal_length, data })
+        })
+    }
+
     // ---- inspection (read transactions; never an observation for programs, D-O) ----------------
 
     /// The logical snapshot (§14).

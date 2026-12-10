@@ -36,7 +36,8 @@ long-lived special right (K4).
   their files at start (a missing file is created with a random token, readable by its owner
   only); an alias's token is the file named after the alias in `external_token_dir`, read at each
   request, so aliases are granted and withdrawn without a restart (no file or an empty one:
-  `401`). The token is checked before the request is read further: an unauthenticated request
+  `401`). With `exposure_token_file` set, a third token (created likewise) is accepted on
+  `/v1/admin/exposure` only, beside the admin token. The token is checked before the request is read further: an unauthenticated request
   gets `401` whatever its body or parameters.
 - **Errors:** status code plus a body `{"error": <code>, "message": <text>, ...details}`. The codes
   are those of [`engine.md`](engine.md) §17 plus `malformed`, `unauthorized`, `too_large`. Each
@@ -242,6 +243,12 @@ alias (`/v1/admin/exposure`).
   offered again (policy, `architecture.md` §3.9); the client may resubmit.
 - `GET /v1/external/{alias}/outputs?after=<seq>&limit=` → `{outputs: [{seq, key, output,
   posted_ms}]}` in posting order.
+- `GET /v1/external/{alias}/data` → `200 {generation, journal_length, data}`: the committed data
+  of the executor the alias is bound to, read in one transaction (K4 egress by observing committed
+  data); `404 unknown_alias`; `410 ended` once the executor has ended. A read: no transition, no
+  effect on executability; a later restore can roll back what was observed. Nothing else of the
+  executor is returned. The program decides what its data holds; the Core and SEL programs keep
+  there only what their users may see (`user-api.md` §2.1).
 - **No exactly-once.** Marking records that an input id was listed by at most one applied commit;
   it does not prevent a program from repeating an input's effect, and an output may be produced
   again after a failure (once per key). Programs that need more state it in their own contracts
@@ -253,7 +260,7 @@ alias (`/v1/admin/exposure`).
 |---|---|---|
 | `POST /v1/admin/revoke` `{executor, right?}` → `204` | ends the executor's right, if any; with `right`, only if it is that one | D6 revoke |
 | `POST /v1/admin/restore` `{prefix, expected_generation?}` → `200 {generation, journal_length}` | with `expected_generation`, the generation is that one (`409 generation_changed {generation}`, checked in the restore's transaction); `0 ≤ prefix ≤ |J|` (`422 bad_prefix`); replays `M0` with the first `prefix` records, generation + 1, ends every right, keeps issued rights | D6 restore, E6 |
-| `PUT /v1/admin/exposure/{alias}` `{executor}` / `DELETE` | bind / unbind an alias | K4 exposure (configuration) |
+| `PUT /v1/admin/exposure/{alias}` `{executor}` / `DELETE` | bind / unbind an alias; `exposure_token_file` (optional): a credential accepted on the exposure operations only, for the Workers and gateways that bind run-time executors (`user-api.md` §2.2) | K4 exposure (configuration) |
 | `GET /v1/admin/exposure` → `{generation, exposure: [{alias, executor}…]}` | every bound alias, ascending by alias, read in one transaction; an alias stays bound to an executor that ended | K4 exposure (configuration) |
 | `GET /v1/admin/executable` | `Executable_DEM` and executors executable with a right held | E12.3, D12 |
 | `GET /v1/admin/journal?from=&limit=` | records: index, generation, actor, realized steps, declared context | E3 |

@@ -303,6 +303,30 @@ paths:
         '401': {$ref: '#/components/responses/Unauthorized'}
         '404': {$ref: '#/components/responses/Error'}
 
+  /v1/external/{alias}/data:
+    get:
+      tags: [external]
+      operationId: readData
+      summary: The committed data of the exposed executor (K4 egress by observing committed data)
+      parameters:
+        - $ref: '#/components/parameters/Alias'
+      responses:
+        '200':
+          description: The data, with the generation and journal length of the read.
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required: [generation, journal_length, data]
+                properties:
+                  generation: {type: integer, minimum: 0}
+                  journal_length: {type: integer, minimum: 0}
+                  data: {$ref: '#/components/schemas/Payload'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '404': {$ref: '#/components/responses/Error'}
+        '410': {$ref: '#/components/responses/Error'}
+
   /v1/admin/revoke:
     post:
       tags: [admin]
@@ -593,7 +617,7 @@ components:
     bearer:
       type: http
       scheme: bearer
-      description: Worker token for /v1/engine, admin token for /v1/admin, the alias token for /v1/external/{alias}.
+      description: Worker token for /v1/engine, admin token for /v1/admin (or, on /v1/admin/exposure only, the exposure token when configured), the alias token for /v1/external/{alias}.
 
   parameters:
     Alias:

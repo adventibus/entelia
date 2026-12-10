@@ -176,6 +176,15 @@ pub struct Inspection {
 }
 
 /// Every alias and the executor it names, ascending by alias, with the generation, read together
+/// The committed data of an exposed executor (`Engine::exposed_data`); `data` is `None` once it
+/// has ended.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ExposedData {
+    pub generation: u64,
+    pub journal_length: u64,
+    pub data: Option<Payload>,
+}
+
 /// (`Engine::exposures`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ExposureListing {
