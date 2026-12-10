@@ -58,3 +58,12 @@ def test_table_and_confinement():
     found = checks.confinement([s])
     assert any("joins sessions of alice and bob" in v for v in found)
     assert any("/users/bob reachable from alice" in v for v in found)
+
+
+def test_member_records():
+    e = ref(7, "-")  # the registry's end; the member's environment end is its dual
+    states = {"r": ("std.registry", {"members": [e]}), "a": ("std.agent", {"env": {"endpoint": ref(7, "+")}})}
+    channels = {"alloc:7:0:1": chan("a", "r")}
+    assert checks.member_records([snap(states, channels)]) == []
+    states["a"] = ("std.agent", {"env": {"pending": ref(8, "-")}})  # not its parent: a stale record
+    assert any("is not a member" in v for v in checks.member_records([snap(states, channels)]))

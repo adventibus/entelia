@@ -148,10 +148,11 @@ class Sandbox(ToolService):
 
 class Mcp(ToolService):
     """An MCP server's tools as Tool operations (SEL15): ``list`` from ``tools/list``; ``invoke``
-    maps one-to-one to ``tools/call`` with the secret a credential reference resolves to."""
+    maps one-to-one to ``tools/call`` with the secret a credential reference resolves to, as a
+    deduplicated operation: the call's idempotency key travels in ``_meta``."""
 
     type = "std.mcp"
-    EFFECTS = {"list": "read", "invoke": "read"}
+    EFFECTS = {"list": "read", "invoke": "deduplicated"}
     FIELDS = {**ToolService.FIELDS, "command": [], "resource": "mcp"}
 
     def invoke(self, view: View, x: dict, job: dict) -> dict:
@@ -163,7 +164,8 @@ class Mcp(ToolService):
         if secret is None:
             return P.refused("bad_credential")
         [r] = A.mcp_session(x["command"], [{"method": "tools/call", "params": {
-            "name": req.get("operation"), "arguments": req.get("input", {})}}], secret)
+            "name": req.get("operation"), "arguments": req.get("input", {}),
+            "_meta": {"idempotencyKey": self.idempotency_key(job)}}}], secret)
         if "error" in r or r.get("result", {}).get("isError"):
             return P.refused("tool_error")
         return P.ok({"content": [c.get("text") for c in r["result"].get("content", [])]})

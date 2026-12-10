@@ -11,6 +11,7 @@ replace the Engine oracle, which checks the history against the DEM.
   changes, the principal and alias never change;
 - ``table_granted`` (SEL7 TableGranted): a session registry holds exactly names its principal is
   allowed;
+- ``member_records`` (SEL5.4, SEL-12): every member a registry records has it as its parent;
 - ``confinement`` (SEL21, SEL-21 on this configuration): no channel joins members of sessions of two
   different principals; every Workspace scope and every Auth binding reachable from a session is
   its principal's.
@@ -169,5 +170,23 @@ def confinement(h: list[Snapshot]) -> list[str]:
     return bad
 
 
+def member_records(h: list[Snapshot]) -> list[str]:
+    """SEL-12 on this configuration (standard members keep their environment end): every recorded
+    member end ``ē`` of a registry ``r`` is owned by ``r``, and the owner of its dual ``d`` has
+    ``Endpoint(d)`` as its RegistryRef: ``parent(a) = r``."""
+    bad = []
+    for i, s in enumerate(h):
+        for r, x in s.of("std.registry").items():
+            for e in x["members"]:
+                if s.owner(e) != r:
+                    continue  # given up in this commit; dropped by the registry's next commit
+                d = {"chan": e["chan"], "sign": "-" if e["sign"] == "+" else "+"}
+                a = s.peer(e)
+                env = s.states.get(a, ("", {}))[1].get("env") if a in s.states else None
+                if env != {"endpoint": d}:
+                    bad.append(f"J≤{i} {r}: member {key(e['chan'])} is not a member: {a} has {env}")
+    return bad
+
+
 def all_checks(h: list[Snapshot], allow: Callable[[str, str], bool]) -> list[str]:
-    return tool_records(h) + ingress(h) + table_granted(h, allow) + confinement(h)
+    return tool_records(h) + ingress(h) + table_granted(h, allow) + confinement(h) + member_records(h)

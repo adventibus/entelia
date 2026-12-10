@@ -7,6 +7,7 @@ import os
 import sys
 
 EXPECTED = json.load(open(sys.argv[1]))["mcp"]
+LOG = os.path.join(os.path.dirname(sys.argv[1]), "mcp.log")  # every call with its idempotency key
 
 for line in sys.stdin:
     try:
@@ -24,6 +25,9 @@ for line in sys.stdin:
         if os.environ.get("MCP_TOKEN") != EXPECTED:
             result = {"isError": True, "content": [{"type": "text", "text": "unauthorized"}]}
         else:
+            with open(LOG, "a") as f:
+                f.write(json.dumps({"tool": m["params"]["name"],
+                                    "key": m["params"].get("_meta", {}).get("idempotencyKey")}) + "\n")
             text = m["params"]["arguments"].get("text", "")
             result = {"content": [{"type": "text", "text": f"words: {len(text.split())}"}]}
     else:

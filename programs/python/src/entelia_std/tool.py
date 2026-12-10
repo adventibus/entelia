@@ -5,6 +5,10 @@ Each operation has an effect class (H_F_T):
 
 - ``read`` / ``idempotent``: invoked in the commit that reads the call, recorded ``done`` with the
   reply in that commit (a recomputed commit may invoke again: harmless for these classes);
+- ``deduplicated``: invoked in the reading commit with an idempotency key fixed by the call
+  (``idempotency_key``: the service type, the reading end, κ), so a repeated invocation — a commit
+  computed again, a Worker that failed before committing — is recognized by the external service
+  (H_F_T: that it honours the key is its hypothesis, not checked here);
 - ``nonrepeatable``: the intent is recorded, by a transition (never at intake, which shares the
   transition's commit), with the identity ``x`` of the right it is committed under; the invocation
   happens only in a later commit under the same ``x`` (H_NR) — a later transition, since a commit
@@ -54,7 +58,7 @@ class ToolService(Std):
                 return self.answer(view, x, job, e["out"])
             return self.answer(view, x, job, P.UNCERTAIN)
         effect = self.EFFECTS[job["req"]["op"]]
-        if effect in ("read", "idempotent"):
+        if effect in ("read", "idempotent", "deduplicated"):
             out = self.invoke(view, x, job)
             if out is None:  # the operation waits for a call of its own (prepare)
                 return Transition(x)
@@ -85,6 +89,11 @@ class ToolService(Std):
             y = {**x, "record": [*x["record"][:i], {**e, "st": "done", "out": out}, *x["record"][i + 1:]]}
             return self.answer(view, y, job, out)
         return None
+
+    def idempotency_key(self, job: dict) -> str:
+        import hashlib
+        import json
+        return hashlib.sha256(json.dumps([self.type, job["via"], job["key"]], sort_keys=True).encode()).hexdigest()
 
     def ready(self, entry: dict) -> bool:
         return True

@@ -34,6 +34,10 @@ def test_session_task_with_every_service(deployment):
     assert text.startswith(PLAN.splitlines()[0]), text
     assert "lines: 3" in text and f"words: {len(PLAN.split())}" in text and "style: yes" in text, text
 
+    # the deduplicated MCP call carried its call's idempotency key
+    calls = [json.loads(r) for r in (d.dir / "mcp.log").read_text().splitlines()]
+    assert len(calls) == 1 and len(calls[0]["key"]) == 64, calls
+
     # the non-repeatable command ran once
     runs = (d.dir / "sandbox.log").read_text().splitlines()
     assert [json.loads(r)["argv"] for r in runs] == [["wc", "-l", "plan.md"]]

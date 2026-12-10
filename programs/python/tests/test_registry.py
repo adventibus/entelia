@@ -112,7 +112,7 @@ def test_resolve_forwarding_and_admin_ends(system):
     call("reg2", "child-user", {"op": "register", "name": "model3"}, give="r1")
     assert result("reg2") == {"refused": "not_admin"}
     call("l1", "child-user", {"op": "list"})
-    assert result("l1") == {"ok": {"names": ["model2"]}}
+    assert result("l1") == {"ok": {"entries": [["model2", None]]}}
     call("r7", "child-user", {"op": "resolve", "name": "model2", "budget": 0})
     assert "ok" in result("r7")
     call("i2", "r7", {"op": "infer", "transcript": [{"role": "user", "text": "again"}]})

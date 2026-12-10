@@ -19,11 +19,12 @@ from entelia import codec
 from . import adapters as A
 from .admin import AdminUser
 from .agent import Agent
+from .provider import ConfiguredProvider
 from .registry import Registry
 from .services import Auth, Mcp, Model, Sandbox, UserInteraction, Workspace
 from .session import SessionProvider, UserSession
 
-PROGRAMS = [AdminUser(), SessionProvider(), UserSession(), Registry(), Agent(), Model(), Workspace(), Sandbox(), Mcp(),
+PROGRAMS = [AdminUser(), ConfiguredProvider(), SessionProvider(), UserSession(), Registry(), Agent(), Model(), Workspace(), Sandbox(), Mcp(),
             Auth(), UserInteraction()]
 
 SERVICES = ["model", "workspace", "sandbox", "mcp", "auth"]

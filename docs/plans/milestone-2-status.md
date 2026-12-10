@@ -82,10 +82,37 @@ and every decision listed there remains open to change.
   Each checker is shown to catch an injected fault, and the session membership it relies on is
   asserted on a real run.
 
-### Not yet implemented (against `milestone-2.md`)
+### Completed the same day
 
-- Member records and member migration (SEL5.4–5.5), the `ConfiguredProvider` with `InitLinked`
-  (SEL8), the C6.1 E3 delivery through a pending handover, and the deduplicated effect class with
-  idempotency keys.
-- Product work, out of scope: an LLM model adapter, a container sandbox runtime ($H_S$) and user
-  screens.
+- **Configured provisioning** (SEL6, `std.provider`):
+  - `prov(type, def)` admitted by `Ok` (the allowed types);
+  - one commit spawns the child in `init_τ(def, N)`, where `"$self"`, `"$grant:<name>"` and
+    `"$handover"` name the child's actual initial ends (`InitLinked`);
+  - children that use an environment start `Pending(h)`.
+- **E3 delivery** (C6.1): the administrator's `deliver` gives the registry by inheritance; the
+  child accepts it and writes its member notice.
+- **Member records and migration** (SEL5.4, SEL5.5):
+  - members are added only from a notice read through the end, or by an Attach;
+  - `migrateOut` runs Offer (μ allocated in the commit), Consent, Detach+Transfer (accepted requests
+    and forwards answered, every record of `ē` removed, `moved` written) and Attach;
+  - offers through ends outside `MigAllow` are ignored. Registries never write member notices, so
+    no registry's end is ever migrated.
+- **Discovery** (SEL8): descriptions `Δ`, and `list(filter)` sound and complete over the table.
+- **Deduplicated effect class** (SEL4): invoked in the reading commit with an idempotency key fixed
+  by the call. MCP `tools/call` carries it in `_meta`, and the e2e test checks it arrives.
+- **Checker `member_records`** (SEL-12): every recorded member has the registry as its parent.
+  Shown to catch a stale record.
+- **Tests:** `test_provisioning.py` covers `Ok`, E3 with `InitLinked`, delivery, the member
+  record, listing with and without a filter, a refused and a successful migration (Agent untouched,
+  `ē` owned by the target, offers and consents cleared), and a Workspace whose root scope is on the
+  handover end. `programs/python/tests`: 12 passed, three runs in a row, every history conforming
+  and every contract checker clean.
+- **Milestone 1 suites:** SDK 271 passed. In `tests/system`,
+  `test_independence::test_11_worker_independence` sometimes fails with the assertion
+  `'api,sdk,api' in 'api,sdk,sdk,api,api'`. It fails the same way on the unchanged develop server
+  (1 run in 6): a pre-existing, scheduling-dependent assertion, not a regression.
+
+### Not implemented
+
+Product work, out of scope for the SEL: an LLM model adapter, a container sandbox runtime ($H_S$)
+and user screens. SEL-A (acyclicity) is an optional composition property and is not enforced.

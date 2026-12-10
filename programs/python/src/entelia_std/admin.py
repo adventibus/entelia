@@ -6,13 +6,17 @@ gave, named by that call's key); ``give`` names an end transferred with the call
 (C3.3), whose reference the request carries as ``ep``. Answers are kept in its data under the
 caller's key, for the operator to observe (K4 egress). Authentication is the alias credential: the
 operator's, outside the model.
+
+``{"op": "deliver", "key", "to", "registry"}`` delivers an environment (C6.1 E3, inheritance) to the
+child behind the handover end ``to``: a new end across the registry end ``registry``, transferred
+over ``to`` with ``env(d)`` in one commit.
 """
 
 from __future__ import annotations
 
 from typing import Any
 
-from entelia.program import Transition
+from entelia.program import StateAfter, Transition
 from entelia.wire import View
 
 from . import protocol as P
@@ -31,6 +35,9 @@ class AdminUser(Std):
 
     def on_input(self, view: View, x: dict, value: Any, input_id: int) -> dict:
         key = value.get("key")
+        if value.get("op") == "deliver" and isinstance(key, str) and key not in x["results"]:
+            x["pending"][key] = {"deliver": True, "to": value.get("to"), "registry": value.get("registry"), "sent": False}
+            return x
         if value.get("op") != "call" or not isinstance(key, str) or key in x["results"] or key in x["pending"] \
                 or not isinstance(value.get("req"), dict) or not isinstance(value["req"].get("op"), str):
             return x
@@ -42,6 +49,21 @@ class AdminUser(Std):
             if c["sent"]:
                 continue
             to = x["ends"].get(c["to"])
+            if c.get("deliver"):
+                r = x["ends"].get(c["registry"])
+                y = {**x, "pending": {k: v for k, v in x["pending"].items() if k != key}}
+                if to is None or r is None or not owned(view, to) or not owned(view, r):
+                    return Transition({**y, "results": {**x["results"], key: P.refused("no_such_end")}})
+                made: dict = {}
+
+                def deliver(ex, to=to, r=r):
+                    d = ex.dup(P.ep(r))
+                    made["d"] = P.ref(d)
+                    ex.xfer(d, P.ep(to))
+                    ex.send(P.ep(to), P.payload(P.env(made["d"])))
+
+                return Transition(StateAfter(lambda ex: {**y, "results": {**x["results"], key: P.ok({"d": made["d"]})}}),
+                                  deliver)
             give = x["ends"].get(c["give"]) if c["give"] else None
             y = {**x, "pending": {**x["pending"], key: {**c, "sent": True}}}
             if to is None or not owned(view, to) or (c["give"] and (give is None or not owned(view, give))):
