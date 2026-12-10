@@ -1,6 +1,9 @@
 # Core protocol — input for the integration review
 
-**Status: non-normative.** Unreviewed input to the Core and SEL program-level review after
+**Status: superseded** by [`programs.md`](programs.md) §3 (Milestone 2, Phase 0). Kept as the record
+of the input to the integration review.
+
+**Former status: non-normative.** Unreviewed input to the Core and SEL program-level review after
 Milestone 1 ([`milestone-1.md`](../plans/milestone-1.md#after-milestone-1-the-integration-gate)),
 carried over from the API draft of 2026-12-07; not part of Milestone 1, and no implementation may
 rely on it. That review decides it. The Engine never reads these messages.
