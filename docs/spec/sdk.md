@@ -142,7 +142,7 @@ class Execution:
 The Standard Program Model is a first-class programming model of the SDK: a program is written as
 its parts `P = (S, D, Init, T, H)` with `Admit` and `Rest`, its graphs, and optionally an invariant
 and a refinement projection; the SDK translates each commit exactly as C9.3 and checks at run time
-what can be checked. Normative source: Core C9.2–C9.4 (`v0.1.0`); the names follow the Lean
+what can be checked. Normative source: Core C9.2–C9.4 (`v0.1.1`); the names follow the Lean
 structure `StandardProgram` (`lean/Entelia/Core/StandardProgram.lean`): `X`, `control`, `Input`, `dec`/`enc`, `Init`,
 `Admit`, `H`, `T`, `Rest`, `Rh`, `Rt`. Level 1 (§3) stays: a program may be written as
 `Program.run` directly, without the model.

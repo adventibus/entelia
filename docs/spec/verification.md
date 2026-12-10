@@ -1,7 +1,7 @@
 # Verification specification
 
 **Status:** approved (Phase 3, 2026-12-07). How Milestone 1 shows that the implementation
-realizes `entelia-formal` `v0.1.0` and that the Store, Server and SDK keep their contracts. It
+realizes `entelia-formal` `v0.1.1` and that the Store, Server and SDK keep their contracts. It
 verifies the implementation by tests; it is not a refinement proof (`overview.md` §6).
 
 Labels: **[F]** what is checked comes from the formal specification; **[I]** how it is checked.

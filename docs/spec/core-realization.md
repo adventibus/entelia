@@ -3,7 +3,7 @@
 **Status:** complete for Phase 8 (gate review against `v0.1.0`, 2026-12-08: the Core runs'
 scenarios, obligation kinds, hypotheses and X1's endpoint corrected; see `milestone-1-status.md`). Requirement:
 [`milestone-1.md`](../plans/milestone-1.md), acceptance criteria 13–15 and Phase 8. Formal
-baseline: `entelia-formal` `v0.1.0` (`c6e3dbb`), `spec/core.md` C3–C11 and `lean/Entelia/Core/`.
+baseline: `entelia-formal` `v0.1.1` (`157f1ae`) (Core unchanged from `v0.1.0` `c6e3dbb`), `spec/core.md` C3–C11 and `lean/Entelia/Core/`.
 
 ## 1. Purpose and what is claimed
 
@@ -361,7 +361,7 @@ under `lean/Entelia/`).
 | C11.2 Root (legacy `rootProgram`) | D, T | `UserRootParams.rootProgram`, `root_admin_only_configuration`, `request_provenance` | BootstrapRun | legacy evidence only; the revised Root is C5.1's instance (row C5.1, R-4) |
 | K7 / D-I `term` only by self | T | `terminate_refused_open_view` (`Distributed/Run.lean`, a concrete example), `ClosedObservedViewExact`/`closed_observed_view_exact` (`Distributed/`) | E | 10, 13 |
 
-Not checked: C6.6 (a decision record, no statement) and C11.3 (superseded).
+Not checked: C6.6 (a rationale, no statement) and C11.3 (the provisioning program whose contract is C4.1/C4.2, checked in those rows).
 
 Items the Lean runs never exercise and Milestone 1 does (from the review of the runs): unregister
 (in no run, BootstrapRun included) and reconfiguration; register by the revised Registry witness

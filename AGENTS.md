@@ -4,11 +4,17 @@ The workspace rules in `../CLAUDE.md` also apply (branches, versions, releases).
 
 ## Formal baseline
 
-- The semantics are those of `adventibus/entelia-formal` **`v0.1.0`** (`main` at `c6e3dbb`). This
+- The semantics are those of `adventibus/entelia-formal` **`v0.1.1`** (`main` at `157f1ae`). This
   repository implements them and does not redesign them. No `formal/` directory, Lean or TLA+
   mirrors, or competing specifications here.
 - A semantic question is answered from the formal specification. If the implementation seems to
   need a semantic change, stop and report it; do not decide it in code.
+- `v0.1.1` adds Entelia-SEL (`spec/sel.md`, `lean/Entelia/SEL/`). Foundations, EM, DEM, SEM, CEM
+  and Core are unchanged from `v0.1.0` (`c6e3dbb`): outside `lean/Entelia/SEL/` the Lean sources
+  differ only in comments and the `import Entelia.SEL` line, every non-SEL `#print axioms` check is
+  the same, and the lower specifications lost only development-history wording (three record
+  sections of Core, C2.2, C12.2 and C12.6, are gone; no cited label changed). Citations of Lean
+  names, module paths and labels made at `c6e3dbb` stay valid.
 - `c6e3dbb` is the replacement `v0.1.0` release, which follows the formal naming refactor. It
   replaces `9d3b2d1`, the first `v0.1.0`, which was withdrawn. The semantics did not change: the
   semantic audit found 7,519 of 7,519 constants equal (`reports/naming/audit/` in
@@ -29,11 +35,12 @@ The workspace rules in `../CLAUDE.md` also apply (branches, versions, releases).
   ([`docs/architecture.md`](docs/architecture.md) §0.1).
 - **No management primitives.** Create, register, discover, connect and stop are local executions
   of programs, never Engine operations.
-- **Scope.** Milestone 1 is the execution infrastructure (Engine, Store, API, Worker SDK), in the
-  phases of [`docs/plans/milestone-1.md`](docs/plans/milestone-1.md), including the complete C9
-  Standard Program Model in the SDK. Core and SEL programs, their protocols and SDK libraries come
-  after the integration gate in that plan; SEL is formalized in parallel. Scope and exclusions:
-  `docs/overview.md`.
+- **Scope.** Milestone 1 (complete) is the execution infrastructure (Engine, Store, API, Worker
+  SDK), including the complete C9 Standard Program Model in the SDK
+  ([`docs/plans/milestone-1.md`](docs/plans/milestone-1.md)). The production Core and SEL programs,
+  their protocols and SDK libraries follow the integration gate of that plan, which Milestone 2
+  starts with. SEL adds no Engine semantics (`sel.md` SEL0): the Engine stays as it is unless a
+  contract is shown unrealizable on it. Scope and exclusions: `docs/overview.md`.
 - **Decisions.** Each decision has one source of truth ([`docs/specification.md`](docs/specification.md)).
   Implementation choices are made in `docs/architecture.md`, not in code.
 

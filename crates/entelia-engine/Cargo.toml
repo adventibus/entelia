@@ -1,6 +1,6 @@
 [package]
 name = "entelia-engine"
-description = "Entelia Engine: the execution semantics of entelia-formal v0.1.0 over a Store contract"
+description = "Entelia Engine: the execution semantics of entelia-formal v0.1.1 over a Store contract"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
