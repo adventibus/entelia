@@ -3,6 +3,9 @@
 **Formal baseline:** `entelia-formal` `v0.1.1` (`157f1ae`). **Precondition:** the integration gate
 of [`milestone-1.md`](milestone-1.md#after-milestone-1-the-integration-gate); this plan is its Phase 0.
 
+**Continuation (approved 2026-12-11):** [`platform-design.md`](platform-design.md): executor
+packages, runtime configuration, system definitions and backends, with a revised roadmap from M2-A on.
+
 **Goal.** The production Core and SEL programs as independent Worker program libraries
 (`entelia-std`), usable without the app, on local and remote systems, with production
 initialization and bootstrap, and an integrated system realized end to end: a user authenticates,
