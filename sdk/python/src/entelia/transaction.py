@@ -72,7 +72,14 @@ class Transaction:
 
         The child's initial state is ``state``; or ``state(ends)``, a function of the child's own
         ends (``ends.spawn``, ``ends.links``) for a child whose state names them (SEL6
-        ``InitLinked``); or ``program``'s state class built from ``fields``."""
+        ``InitLinked``); or ``program``'s state class built from ``fields``.
+
+        ``program`` may be a type name: then ``state`` (or ``state(ends)``) is the child's
+        initialization parameters, encoded field values, and its initial state comes from the type's
+        descriptor without its code, or from its implementation if it has none
+        (``packages.initial_payload``, worker-package.md §5). The same two steps either way."""
+        if isinstance(program, str):
+            return self._spawn_named(program, state, sign, links)
         prog = program() if isinstance(program, type) else program
         if state is None:
             state_cls = getattr(prog, "State", None)
@@ -85,6 +92,17 @@ class Transaction:
         child_links = [Endpoint(self._ex.next_name(after=2 + j), "-" if sign == "+" else "+") for j in range(links)]
         build = (lambda e: state(ChildEnds(e.dual, list(child_links)))) if callable(state) else state
         end = self._ex.spawn_typed(prog, build, sign)
+        mine = [self._ex.dup(end, sign) for _ in range(links)]
+        assert [m.dual for m in mine] == child_links, (mine, child_links)
+        return (end, mine) if links else end
+
+    def _spawn_named(self, type_: str, params: Any, sign: str, links: int) -> Any:
+        from .packages import initial_payload
+        chan = self._ex.next_name(after=1)  # the spawn follows the comp
+        child_links = [Endpoint(self._ex.next_name(after=2 + j), "-" if sign == "+" else "+") for j in range(links)]
+        if callable(params):
+            params = params(ChildEnds(Endpoint(chan, sign).dual, list(child_links)))
+        end = self._ex.spawn_data(initial_payload(type_, params or {}), sign, chan)
         mine = [self._ex.dup(end, sign) for _ in range(links)]
         assert [m.dual for m in mine] == child_links, (mine, child_links)
         return (end, mine) if links else end

@@ -194,6 +194,6 @@ unknown outcome as uncertain. The standard Agent System (`adventibus/entelia-sel
 ## Where next
 
 - `docs/spec/sdk.md` §7: the full Program API.
-- `docs/spec/sdk.md` §9: distributing programs as executor packages, run by `entelia-worker`.
+- `docs/spec/sdk.md` §9: distributing programs as worker packages, run by `entelia-worker` (contract: `docs/spec/worker-package.md`).
 - `adventibus/entelia-sel`: the standard Agent System, all written with the Program API.
 - `docs/spec/sdk.md` §1–§5: the Raw API, for other runtimes and program models.

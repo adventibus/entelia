@@ -7,7 +7,7 @@ semantics. One Engine API extension is approved: type-aware acquire (§4).
 
 The goal of Milestone 2 is a complete, independently deployable SEL-based Agent System, not only a
 reference implementation or a set of acceptance witnesses. A deployment of the SEL distribution
-alone is a working Agent System. Executor packages written by others can be installed and used
+alone is a working Agent System. Worker packages written by others can be installed and used
 without changing the Engine, the SEL programs or the Agent. The App is an interface to that
 system. It implements none of the system's functions. Entelia's own programs do the logical
 composition, and existing infrastructure supervises the processes: no second orchestration
@@ -51,74 +51,29 @@ Engine reopens its store and goes on from the committed state.
 
 | Definition | Answers | Who carries it out |
 |---|---|---|
-| **Executor package** (`entelia.yaml`) | which programs exist, and what they need to run | Server (install), Worker (load) |
+| **Worker package** (`entelia.yaml`, docs/spec/worker-package.md) | which program types a Worker can run, how to initialize them, what running them requires | the platform installer (install), Worker (load) |
 | **Runtime configuration** (`runtime.yaml`) | which Workers run where, with which backends and credentials | App supervisor, systemd, Helm |
 | **System definition** | which executors to create and how to connect them | an ordinary Entelia program, started by an administrator |
 
 The journal records what the system actually became. The three definitions are inputs; none of them
 is the logical state.
 
-## 3. Executor packages
+## 3. Worker packages
 
-### 3.1 Manifest
+The contract is `docs/spec/worker-package.md`. In short:
 
-```yaml
-apiVersion: entelia.adventibus.com/v1
-kind: ExecutorPackage            # or SkillPackage (§7.2)
-metadata: {name: entelia/workspace, version: 0.1.0}
-compatibility: {protocol: sel/v1, sdk: ">=0.1"}
-programs:
-  - type: std.workspace          # the program type committed with every state (§3.3)
-    entrypoint: entelia_workspace:Workspace
-provides: [workspace/v1]         # interfaces (SEL contracts) the programs serve
-requires: []                     # interfaces they call
-configuration: {schema: schemas/config.json}   # the Worker-side configuration (backends, §6)
-permissions: [storage]           # requested, not granted
-runtime: {language: python, artifact: entelia_workspace-0.1.0.whl}
-```
-
-The Server reads the manifest without running the code. `permissions` is a request shown to the
-administrator. What is actually granted is decided by the runtime configuration and by the ends
-the system hands out.
-
-Four steps stay distinct, and none implies the next:
-
-| Step | What it establishes | Done by |
-|---|---|---|
-| install | the code is in the package store | Server |
-| hosting | a Worker can run the package's types | runtime configuration |
-| provisioning | an executor of a type exists | a Provider, through a call |
-| registration | a name in a registry leads to it | a Registry, through a call |
-
-### 3.2 Loading
-
-Programs are found through the Python entry point group `entelia.programs`. A Worker is started
-with the packages it hosts, for example `entelia-worker --packages entelia/agent,entelia/model`.
-This replaces today's hard-coded lists (`entelia_std.standard.PROGRAMS`, `__main__`). Packages do
-not import each other's internals. They cooperate only through channels, calls and registries. The
-shared library is the SEL protocol and base (`protocol`, `Std`).
-
-### 3.3 Program types and versions
-
-A program type names a contract, not only a state encoding. A new package version may keep the
-type only if it keeps all of these:
-
-- every state the type has committed decodes and means the same;
-- the messages it reads and writes (protocol) stay compatible with its peers;
-- pending calls and recorded intents (SEL4) recover as before: a call outstanding before the upgrade
-  is answered or settled after it;
-- its external resource bindings (§6) still name the same resources;
-- its program contract (what it promises to callers) holds.
-
-- **A compatible change** is a new package version under the same type.
-- **An incompatible change** is a new type (`std.workspace.v2`). It is rolled out by
-  reconfiguration (Core C6.5): a new service is created and registered under the name, new lookups
-  reach it, and existing ends keep the old one until it finishes. No executor is rewritten.
-- **Retention:** the Server keeps the package artifacts that the supported restore points need, not
-  only those that live executors use. Restore can bring back a type no live executor has. An
-  uninstall that would remove an artifact a supported restore point needs is refused. Before a
-  restore, the Server checks that every type in the target prefix has an installable package, and
-  refuses the restore otherwise.
+- A worker package is a **physical** unit: a Worker implementation of some program types, their
+  initialization descriptors, and what running them requires. Installing, starting, stopping or
+  removing a Worker creates, registers, connects or terminates no executor. Composition is done by
+  ordinary executions (create, provision, register, transfer, environment delivery), never by
+  installation.
+- Metadata, initialization and implementation are separate. A creator builds a type's initial state
+  from its descriptor without the type's code. A Worker loads only the code it hosts.
+- `provides`/`requires` are logical. Checks of them are diagnostics, never refusals: a service may
+  come from an existing registry, a provider or a later delivery.
+- Versions, retention and restore checks: worker-package.md §9. The catalog, installer, signed
+  bundles, per-package environments and per-Worker execution rights are not implemented yet
+  (worker-package.md §10).
 
 ### 3.4 Splitting `entelia-std`
 
@@ -431,8 +386,8 @@ deployment.
 
 - **The Engine knows no Agent.** A system on it may be agents, workflows or any stateful
   distributed program. `entelia` passes its whole test suite with no SEL code.
-- **The package format is generic.** Manifests (`kind: ExecutorPackage`), entry-point loading and
-  `entelia-worker --packages` belong to `entelia`: any executor package installs and runs the same
+- **The package format is generic.** Manifests (`kind: WorkerPackage`, docs/spec/worker-package.md), entry-point loading and
+  `entelia-worker --packages` belong to `entelia`: any worker package installs and runs the same
   way, SEL or not. A package may name the Worker runtime it needs (SEL's adds the H_NR right
   tracking and alias binding).
 - **The console is a tool, not a control plane.** Each target keeps its own manager: programs for

@@ -245,6 +245,42 @@ def _codec_for(tp: Any) -> _Codec:
     raise TypeError(f"{tp!r} is not a supported state type (sdk.md §7.2)")
 
 
+def value_schema(tp: Any) -> dict:
+    """The schema of the encoded values of a supported state type, following its codec exactly
+    (worker-package.md §5): JSON Schema keywords, with ``"type": "endpoint"`` (``{"chan", "sign"}``)
+    and ``"type": "bytes"`` for the data model's own kinds; ``{}`` is any value."""
+    if tp is Any:
+        return {}
+    if tp is None or tp is type(None):
+        return {"type": "null"}
+    simple = {bool: "boolean", int: "integer", str: "string", bytes: "bytes", list: "array", dict: "object"}
+    if tp in simple:
+        return {"type": simple[tp]}
+    if isinstance(tp, type) and issubclass(tp, enum.Enum):
+        return {"enum": [m.value for m in tp]}
+    if tp is Endpoint:
+        return {"type": "endpoint"}
+    if isinstance(tp, type) and issubclass(tp, _Record_Base):
+        props = tp.field_schemas()
+        required = [f.name for f in dataclasses.fields(tp)
+                    if f.default is dataclasses.MISSING and f.default_factory is dataclasses.MISSING]
+        tag = tp._tag_entry()
+        if tag is not None:
+            props = {**props, tag[0]: {"enum": [tag[1]]}}
+            required = [*required, tag[0]]
+        return {"type": "object", "properties": props, "required": required, "additionalProperties": False}
+    origin, args = typing.get_origin(tp), typing.get_args(tp)
+    if origin is list or (origin is tuple and len(args) == 2 and args[1] is Ellipsis):
+        return {"type": "array", "items": value_schema(args[0])}
+    if origin is tuple:
+        return {"type": "array", "prefixItems": [value_schema(a) for a in args], "items": False}
+    if origin is dict:
+        return {"type": "object", "additionalProperties": value_schema(args[1])}
+    if origin in (typing.Union, types.UnionType):
+        return {"anyOf": [value_schema(a) for a in args]}
+    raise TypeError(f"{tp!r} is not a supported state type (sdk.md §7.2)")
+
+
 def _wrap_mutable_defaults(cls: type) -> None:
     """A list, dict, set or record default becomes a factory of a copy (each instance its own)."""
     for name in cls.__dict__.get("__annotations__", {}):
@@ -275,6 +311,12 @@ class _Record_Base:
     @classmethod
     def _tag_entry(cls) -> tuple[str, str] | None:
         return None
+
+    @classmethod
+    def field_schemas(cls) -> dict[str, dict]:
+        """Each field's ``value_schema``: what its encoded value may be."""
+        hints = typing.get_type_hints(cls)
+        return {f.name: value_schema(hints[f.name]) for f in dataclasses.fields(cls)}
 
     def to_value(self) -> codec.Value:
         """The value of the codec's data model this record encodes to."""

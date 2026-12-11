@@ -1,4 +1,4 @@
-"""Executor packages (sdk.md §9): packages declared by distribution metadata on ``sys.path`` (no
+"""Worker packages (worker-package.md): packages declared by distribution metadata on ``sys.path`` (no
 install), found by entry point, checked, and hosted by ``entelia-worker`` against a real server."""
 
 from __future__ import annotations
@@ -42,7 +42,8 @@ def data(type_: str) -> list[dict[str, object]]:
 
 
 def write_package(root: Path, module: str, name: str, programs: dict[str, str], *, provides=(), requires=(),
-                  worker: str | None = None, entry_points: dict[str, str] | None = None, code: str = "") -> None:
+                  worker: str | None = None, entry_points: dict[str, str] | None = None, code: str = "",
+                  compatibility: str = '{api: v1, sdk: ">=0.1"}') -> None:
     """A package ``module`` with its manifest, and a distribution declaring its entry points."""
     pkg = root / module
     pkg.mkdir()
@@ -51,8 +52,9 @@ def write_package(root: Path, module: str, name: str, programs: dict[str, str], 
     runtime = f'{{language: python, worker: "{worker}"}}' if worker else "{language: python}"
     (pkg / "entelia.yaml").write_text(textwrap.dedent(f"""\
         apiVersion: entelia.adventibus.com/v1
-        kind: ExecutorPackage
+        kind: WorkerPackage
         metadata: {{name: {name}, version: 0.1.0}}
+        compatibility: {compatibility}
         programs: [{", ".join(f'{{type: {t}, entrypoint: "{v}"}}' for t, v in programs.items())}]
         provides: [{", ".join(provides)}]
         requires: [{", ".join(requires)}]
@@ -106,15 +108,51 @@ def test_installed_packages_are_found_by_their_entry_points(site):
     assert [p.type for p in hosting.programs] == ["t.a"] and hosting.worker is None
 
 
+def test_a_worker_loads_only_what_it_hosts(site):
+    two_packages(site)
+    packages.installed()  # manifests are read without running any package's code
+    assert "pkg_a" not in sys.modules and "pkg_b" not in sys.modules
+    packages.hosted(["test/a"])
+    assert "pkg_a" in sys.modules and "pkg_b" not in sys.modules
+    assert packages.program("t.b").type == "t.b"  # another type's code, when a program creates it
+
+
+def test_requires_are_met_by_the_composed_system_not_by_the_worker(site):
+    two_packages(site)
+    write_package(site, "pkg_c", "test/c", {"t.c": "pkg_c:C"}, requires=["missing/v1", "a/v1"])
+    assert [p.type for p in packages.hosted(["test/c"]).programs] == ["t.c"]  # served elsewhere, maybe
+    assert packages.unmet(["t.a", "t.b"]) == {}  # a diagnostic: what these types leave to others
+    assert packages.unmet(["t.b"]) == {"a/v1": ["t.b"]}
+    assert packages.unmet(["t.a", "t.c"]) == {"missing/v1": ["t.c"]}
+    assert packages.unknown(["t.a", "t.z"]) == ["t.z"]
+
+
+def test_compatibility_is_checked(site):
+    assert packages.satisfies("0.1.0", ">=0.1") and packages.satisfies("0.1.0", ">=0.1,<0.2")
+    assert not packages.satisfies("0.1.0", ">=0.2") and not packages.satisfies("1.0", "<1")
+    write_package(site, "pkg_n", "test/new", {"t.n": "pkg_n:N"}, compatibility='{api: v1, sdk: ">=9.0"}')
+    with pytest.raises(packages.PackageError, match="needs SDK >=9.0"):
+        packages.installed()
+
+
+def test_an_engine_api_the_sdk_does_not_speak_is_refused(site):
+    write_package(site, "pkg_v", "test/v", {"t.v": "pkg_v:V"}, compatibility="{api: v9}")
+    with pytest.raises(packages.PackageError, match="needs Engine API v9"):
+        packages.installed()
+
+
+def test_compatibility_names_only_the_engine_api_and_the_sdk(site):
+    write_package(site, "pkg_s", "test/s", {"t.s": "pkg_s:S"}, compatibility="{api: v1, protocol: sel/v1}")
+    with pytest.raises(packages.PackageError, match="interop"):
+        packages.installed()
+
+
 def test_inconsistent_packages_are_refused(site):
     two_packages(site)
     with pytest.raises(packages.PackageError, match="not installed: test/z"):
         packages.hosted(["test/z"])
     with pytest.raises(packages.PackageError, match="different Worker runtimes"):
         packages.hosted(["test/a", "test/b"])
-    write_package(site, "pkg_c", "test/c", {"t.c": "pkg_c:C"}, requires=["missing/v1"])
-    with pytest.raises(packages.PackageError, match="requires missing/v1"):
-        packages.hosted(["test/c"])
     write_package(site, "pkg_d", "test/d", {"t.d": "pkg_d:D"}, entry_points={"t.d": "pkg_d:D", "t.e": "pkg_d:D"})
     with pytest.raises(packages.PackageError, match="differ from entry points"):
         packages.installed()

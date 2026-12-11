@@ -18,8 +18,8 @@ commits, recovery from Worker failure, and journal restore.
 - [`docs/specification.md`](docs/specification.md) — where each decision lives.
 - [`docs/tutorial.md`](docs/tutorial.md) — a first program with the Python SDK's Program API.
 - [`docs/plans/milestone-1.md`](docs/plans/milestone-1.md) — phases, gates, acceptance criteria, reset procedure.
-- [`docs/spec/`](docs/spec/) — implementation specifications (approved, Phase 3): [`engine.md`](docs/spec/engine.md), [`store.md`](docs/spec/store.md), [`store-sqlite.md`](docs/spec/store-sqlite.md), [`worker.md`](docs/spec/worker.md), [`api.md`](docs/spec/api.md) with [`api/openapi.yaml`](api/openapi.yaml), [`sdk.md`](docs/spec/sdk.md), [`scheduler.md`](docs/spec/scheduler.md), [`verification.md`](docs/spec/verification.md).
-- [`docs/plans/platform-design.md`](docs/plans/platform-design.md) — the platform: executor packages, Worker pools, repositories and distributions.
+- [`docs/spec/`](docs/spec/) — implementation specifications (approved, Phase 3): [`engine.md`](docs/spec/engine.md), [`store.md`](docs/spec/store.md), [`store-sqlite.md`](docs/spec/store-sqlite.md), [`worker.md`](docs/spec/worker.md), [`api.md`](docs/spec/api.md) with [`api/openapi.yaml`](api/openapi.yaml), [`sdk.md`](docs/spec/sdk.md), [`worker-package.md`](docs/spec/worker-package.md), [`scheduler.md`](docs/spec/scheduler.md), [`verification.md`](docs/spec/verification.md).
+- [`docs/plans/platform-design.md`](docs/plans/platform-design.md) — the platform: worker packages, Worker pools, repositories and distributions.
 - The standard Agent System (Core and SEL programs, Milestone 2) is a separate repository, [`adventibus/entelia-sel`](https://github.com/adventibus/entelia-sel), built on this SDK.
 - [`tests/vectors/`](tests/vectors/) — normative encoding vectors and the formal CEM run as data.
 

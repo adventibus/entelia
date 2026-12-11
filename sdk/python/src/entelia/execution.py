@@ -231,7 +231,14 @@ class Execution:
             chan = self.next_name(after=1)  # the spawn follows the comp
         if callable(state):
             state = state(Endpoint(chan, sign))
-        v = program.initial_state(state)[1]
+        return self.spawn_data(program.initial_state(state)[1], sign, chan)
+
+    def spawn_data(self, v: Payload, sign: Sign = "+", chan: ChannelName | None = None) -> Endpoint:
+        """``comp(d + v); spawn(v, chan, sign)`` for a typed initial state ``v`` built elsewhere (an
+        initialization descriptor, worker-package.md §5): both steps or neither. The fragment's
+        spawn check (§4.4) applies as to any spawn."""
+        if chan is None:
+            chan = self.next_name(after=1)
         view, count = self.view, len(self.steps)
         try:
             self.comp(self._current().data + v)

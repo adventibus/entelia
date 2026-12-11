@@ -34,7 +34,7 @@ program that needs a part the Program API does not derive (a custom codec, a pro
 | `entelia.declarative` | Program API | `Program`, `State`, `Message`, the decorators, `Transaction` (exported by `entelia`) |
 | `entelia.schema`, `entelia.rules`, `entelia.transaction` | Program API, internal | the parts `entelia.declarative` compiles: `State`/`Message` and their encoding; the decorators and `Idle`; the guard and handler contexts and `Transaction` |
 | `entelia.worker` | runtime | `Worker`: the K3 loop, leases, capacity, outcome handling |
-| `entelia.packages`, `entelia.worker_cli` | runtime | executor packages: found by entry point, hosted by `entelia-worker` (§9) |
+| `entelia.packages`, `entelia.initialization`, `entelia.worker_cli` | runtime | worker packages: found by entry point, initialized from descriptors, hosted by `entelia-worker` (§9) |
 | `entelia.testing` | tests | the test harness, a pytest plugin: a real server per test, the recorder, the oracle check (§8) |
 
 [P] Runtime dependencies: `httpx` (HTTP client), `cbor2` (encoding), `pyyaml` (package manifests).
@@ -354,6 +354,13 @@ and the decoded state encodes back to exactly that payload (the child's first co
 type it does not host, only the typed form is checked and initiality is the author's obligation. After the spawn the child's data is that payload (Foundation 4.9), so the
 child starts in a state of its program (type preservation across the spawn).
 
+`Execution.spawn_data(v, sign, chan)` is the same two steps for a typed initial state `v` built
+elsewhere. `Transaction.spawn("type", params | f(ends), links=k)` uses it with the payload of
+`packages.initial_payload` (§9; worker-package.md §5): the type's descriptor, without its code, or
+its code. Spawning by name is a convenience over the same legal steps, not a new operation; the
+spawn check above applies unchanged, and for a type the Worker does not host the descriptor's
+verified claim is what makes the state initial.
+
 ### 4.5 Checks, guarantees and obligations
 
 | C9 | What | Runtime check by the SDK | Guarantee (formal) | Author's obligation |
@@ -663,26 +670,34 @@ this repository's suites and for program repositories alike:
 - Binaries: `ENTELIA_SERVER_BIN`, `ENTELIA_ORACLE_BIN`; inside an `entelia` checkout they are built
   with cargo when unset.
 
-## 9. Executor packages — `entelia.packages`, `entelia-worker`
+## 9. Worker packages — `entelia.packages`, `entelia.initialization`, `entelia-worker`
 
-Programs are distributed as ordinary Python distributions: one entry point per program type in
-the group `entelia.programs`, and a manifest `entelia.yaml` beside the package's module
-(`apiVersion: entelia.adventibus.com/v1`, `kind: ExecutorPackage`: `metadata.name`/`version`, `programs`
-`[{type, entrypoint}]`, `provides`, `requires`, `permissions` (requested, not granted), `runtime`
-`{language, worker?}`). Nothing lists programs: what is installed is what the environment's
-distributions declare. The SDK knows nothing of what any package does.
+The Python realization of the worker package contract (worker-package.md, which defines it). A
+package is an ordinary Python distribution: one entry point per program type in the group
+`entelia.programs`, a manifest `entelia.yaml` beside the package's module, and its initialization
+descriptors. `ENTELIA_CATALOG` adds packages known by their metadata only. The SDK knows nothing of
+what any package does.
 
-- `installed()`: every package, checked: its manifest's programs are exactly its entry points; no
-  type belongs to two packages.
-- `program(type)`: the program class of an installed type. Packages create each other's types by
-  name, never by import.
-- `hosted(names)`: the packages a Worker runs, checked: installed, their `requires` provided by
-  installed packages, one Worker runtime among them.
+- `installed()`: every package known here, read from manifests without running code, checked
+  (worker-package.md §3): its programs are exactly its entry points; compatibility; no type in two
+  packages.
+- `hosted(names)`: the packages a Worker runs, checked (installed with code, one runtime). Only
+  their code is loaded. Their `requires` are not checked.
+- `program(type)`: an implementation, where its code is installed. `descriptor(type)`,
+  `initial_payload(type, params)`: a type's initial state from its descriptor without its code, or
+  else from its code (`initialization.programmatic`); either way the default initial state with the
+  given fields.
+- `unknown(types)`, `unmet(types)`: diagnostics, never refusals (worker-package.md §4).
+- `initialization`: `describe(program, params)` writes a descriptor; `verify(program, descriptor,
+  samples)` checks it against the implementation; `check(schema, value)`.
+- `State.field_schemas()` / `schema.value_schema(type)`: the schema of each field's encoded values,
+  following its codec exactly.
 - `entelia-worker [--packages a,b] <engine> <token file> [config.json] [worker id]`: a Worker for the
-  named packages (all installed by default), offered only their types (acquire `types`, api.md
-  §3.1). Its runtime is the factory the manifests name (`runtime.worker`, `"module:function"`,
-  called as `factory(engine, token, programs, config, **options)`), else the SDK's `Worker`.
-  `entelia-worker --list`: the installed packages and their types.
+  named packages (by default every package installed with its code), offered only their types
+  (acquire `types`, api.md §3.1). Its runtime is the factory the manifests name (`runtime.worker`,
+  `"module:function"`, called as `factory(engine, token, programs, config, **options)`), else the
+  SDK's `Worker`. `entelia-worker --list`: the known packages and their types.
 
 Tests: `tests/test_packages.py` (a package declared by a distribution's metadata on `sys.path`,
-hosted by `entelia-worker` against a real server).
+hosted by `entelia-worker` against a real server), `tests/test_initialization.py` (a type known by its
+metadata only, spawned from its descriptor: the same commit as the class-based spawn).
