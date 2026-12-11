@@ -11,18 +11,18 @@ spawns the child in ``init_τ(def, N)`` and hands the requester a new end ``g`` 
 
 A child that uses an environment starts ``Pending(h)`` (E3) and accepts the registry its requester
 delivers through ``g`` (C6.1). ``InitLinked``: the child's initial data names exactly the ends it
-holds after the commit, because the names are the canonical ones the commit allocates.
+holds after the commit: ``Transaction.spawn(links=1)`` makes the handover channel right after the
+spawn and gives the child's state its ends by the names the commit allocates.
 """
 
 from __future__ import annotations
 
 from typing import Any
 
-from entelia.program import Transition
-from entelia.wire import Endpoint, View
+from entelia import Endpoint
 
 from . import protocol as P
-from .base import TYPES, Std, owned
+from .base import TYPES, Std, StdState
 from .registry import _placeholders, _subst
 
 
@@ -36,45 +36,45 @@ def _subst_all(v: Any, given: dict, me: Any, h: Any) -> Any:
     return _subst(v, given, me)
 
 
+class ProviderState(StdState):
+    grants: dict[str, Endpoint] = {}
+    types: list = []  # Ok: the types it may create
+    made: int = 0
+
+
 class ConfiguredProvider(Std):
     type = "std.provider"
+    State = ProviderState
     uses_env = False
-    FIELDS = {"grants": {}, "types": [], "made": 0}
 
-    def accept(self, view: View, x: dict, via: P.Ref, req: dict) -> str | None:
+    def accept(self, c: Any, req: dict) -> str | None:
         if req["op"] != "prov":
             return "unknown_op"
-        if req.get("type") not in x["types"] or req.get("type") not in TYPES or not isinstance(req.get("def"), dict):
+        if req.get("type") not in c.state.types or req.get("type") not in TYPES or not isinstance(req.get("def"), dict):
             return "not_allowed"  # Ok
-        if not _placeholders(req["def"]) <= set(x["grants"]):
+        if not _placeholders(req["def"]) <= set(c.state.grants):
             return "not_granted"
         return None
 
-    def serve(self, view: View, x: dict, job: dict) -> Transition | None:
-        req = job["req"]
+    def serve(self, tx: Any, job: dict) -> None:
+        req, s = job["req"], tx.state
         program = TYPES[req["type"]]
         names = sorted(_placeholders(req["def"]))
-        if not owned(view, job["via"]) or not all(owned(view, x["grants"][n]) for n in names):
-            return Transition(x)
-        child = program()
+        via = P.ep(job["via"])
+        if not tx.owns(via) or not all(tx.owns(s.grants[n]) for n in names):
+            return
+        given = {n: P.ref(tx.dup(s.grants[n])) for n in names}
 
-        def fragment(ex):
-            given = {n: P.ref(ex.dup(P.ep(x["grants"][n]))) for n in names}
-            # the handover end: the dup after spawn_typed's comp and spawn and one xfer per grant
-            h = Endpoint(ex.next_name(after=2 + len(names)), "-")
+        def child_state(ends: Any) -> Any:
+            h = P.ref(ends.links[0])
+            init = _subst_all(req["def"], given, P.ref(ends.spawn), h)
+            if program.uses_env:
+                init = {**init, "env": P.pending_env(h)}
+            return program().initial(**init)
 
-            def init(e):
-                s = child.initial(**_subst_all(req["def"], given, P.ref(e.dual), P.ref(h)))
-                if child.uses_env:
-                    s["env"] = P.pending_env(P.ref(h))
-                return s
-
-            q = ex.spawn_typed(program, init)
-            for f in given.values():
-                ex.xfer(P.ep(f), q)
-            g = ex.dup(q)
-            assert g.dual == h, (g, h)
-            ex.xfer(g, P.ep(job["via"]))
-            self.write_reply(ex, job, P.ok({"ep": P.ref(g)}))
-
-        return Transition({**x, "made": x["made"] + 1}, fragment)
+        q, (g,) = tx.spawn(program, child_state, links=1)
+        for f in given.values():
+            tx.xfer(P.ep(f), q)
+        tx.xfer(g, via)
+        self.answer(tx, job, P.ok({"ep": P.ref(g)}))
+        s.made += 1

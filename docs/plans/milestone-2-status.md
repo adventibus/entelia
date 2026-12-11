@@ -196,9 +196,86 @@ From the SDK review. No Engine change; no SEL concept in the SDK.
   optimized. Tutorials: the SDK and `entelia-std` READMEs give the entry points; full tutorials
   are future work.
 
+## 2026-12-11 — Program API; entelia-std written with it
+
+From the SDK design review: two developer levels, the **Program API** and the **Raw API**
+(`sdk.md` §7). A program is a `State` class and a `Program` with `@handle` / `@on_input` handlers,
+`@transition` bodies building one commit through a `Transaction`, `@invariant` / `@initial`
+predicates and an `idle` policy. It compiles into the existing C9 translation, so no execution rule
+is added. Codec, initial state, `Admit`, `H`, `T`, `R_h` and `R_t` are derived from the
+declaration.
+
+- **Equivalence:** declared programs and hand-written C9 twins give the same commit, step for step,
+  refusals included (`test_declarative.py`).
+- **entelia-std** is written with the Program API. No `Transition`, `StateAfter`, fragment or step
+  counting is left. Committed states and messages are byte-identical, so the checkers, the
+  gateway and every end-to-end scenario run unchanged and pass.
+- **Differences:**
+  - the provider's handover channel is made right after the spawn (`spawn(links=1)`), so its name
+    differs;
+  - malformed protocol messages (extra keys, wrong types) are now read and dropped instead of
+    partly processed.
+
+## 2026-12-11 — Program API review corrections
+
+- **Each rule keeps to its own target.** A handler changed the state the SDK compared it against,
+  so a handler without a target could change the control state, and one with a target could set
+  another value that was then silently overwritten. Where another handler declared that edge, the
+  C9 graph check let it through. A handler now works on a copy; both cases are refused. A
+  regression test reproduces it (`test_each_handler_keeps_to_its_own_target`), and `sdk.md` §7.1
+  states the rule.
+- **`entelia.declarative` split** into `schema` (records and their encoding), `rules`
+  (decorators, `Idle`), `transaction` (guard and handler contexts, `Transaction`) and
+  `declarative` (the compilation to C9). All internal; `entelia` still exports the same Program
+  API, and the two developer levels are unchanged.
+- **Agent made readable.** `next_move` now only names the move. Each move is its own transition:
+  `lookup`, `infer`, `finish`, `give_up`, `attach`, `call_tool`. On 1 152 generated states (task,
+  action, tools, waiting, attached end, owned ends) the old and new Agents give identical commits,
+  rests and refusals.
+- **Tutorial and example:** `docs/tutorial.md` walks through `examples/python/orders.py`, the
+  dispatcher declared with the Program API, which is tested on a server like the other examples.
+
+## 2026-12-11 — recovery and authorization review (independent)
+
+An independent review of `entelia_std` against SEL2–SEL4, SEL7.3 and SEL9–SEL11 confirmed the
+recovery behaviour (rights across restore, H_NR, keys, prompts, exposure) and the authorization
+paths (BoundAuthorized, delegation, ingress, scope narrowing, no secret in the journal). Fixed:
+
+- **The Sandbox kept callers' Workspace ends** and ran any caller's command over any end it
+  held. This was confirmed on a server: the administrator read Alice's file. A first fix lent each
+  end to one call, but the reviewers rejected it, because it still told ends apart by their names:
+  a name is not a secret and not proof of delegation. The fix is now structural (2026-12-11, second
+  round). No Sandbox is shared: the Session Provider makes one per session through a Sandbox
+  provider and binds it once, through its handover end, to a Workspace end of the session's
+  principal. Only that session's registry gets the handover end. `run` takes `dir`, a path inside
+  the bound scope, instead of an end, and the Agent no longer transfers ends with calls. Tests:
+  `test_each_session_has_its_own_sandbox` and `test_sandbox_calls.py`. The `confinement` checker
+  counts the Sandbox as a member of its session.
+- **Two intents for one call** when the call was read twice during its attach (SEL4 T0). The
+  attach path now checks the record first; `test_sandbox_calls.py`.
+- **The `session` claim of a createSession assertion** was minted but never checked; now it must
+  match.
+- **Principals must be one path segment** (they name `/users/<principal>`); `..` would have
+  reached the root.
+- **Gateway observation by a delegate** now also needs `Allow` for the operation (SEL7.3: the same
+  binding).
+
+Kept for the phase that implements each one (the reviewers' list; contract gaps, not new audits):
+
+| Item | Contract | Phase |
+|---|---|---|
+| A resolved prompt asked again answers `unknown_prompt`; SEL10 returns the recorded resolution | SEL10 | before M2-C |
+| A non-repeatable invocation must not start after its activation ended (`runtime.once` checks the right, not that the activation is live) | H_NR | before M2-D |
+| MCP effect class and idempotency: the key is `(type, via, κ)` with no request digest; `security.md` says `(spawn channel, end, κ)` | SEL15, H_F_T | M2-D |
+| Workspace `write` is declared `idempotent`; a repeated overwrite after a restore can undo a later write. Match the backend's real consistency and deduplication | SEL11 Restore | M2-D |
+| Credential references are bearer: `vault_resolve` does not check the grant's principal; `acquireCredential` issues a new grant per repetition; no lifetime | SEL9 | M2-E |
+| A provider restored away keeps its exposure alias; the recreated one fails `claim` | K4, restore | before M2-E |
+
 ## Remaining limitations
 
 - **Phase 0 design not implemented**, each optional for the contracts: `programs.md` §16.
+  This includes Stop (C3.5): `protocol.Stop` is defined, but no standard program handles it, so
+  ending an Agent's work on request is a product policy still to decide.
 - **External hypotheses** stay hypotheses: Auth's assertion verification, $H_W$, $H_K$, $H_S$
   (met by `bwrap` on Linux, not by `local`), $H_{\mathrm{MCP}}$, the vault. None is
   Engine-enforced. `security.md` §2 lists the obligations.

@@ -11,6 +11,7 @@ not product programs: their message formats belong to no protocol.
 | [`spawner.py`](spawner.py) | 1 | `spawn`, `dup` and `xfer` in one commit; canonical names `alloc(x, n, i)` known before committing (K3.2) |
 | [`router.py`](router.py) | 1 | a router hands each client a fresh channel to a service (`dup` across, `xfer` over); the two then talk directly |
 | [`dispatcher.py`](dispatcher.py) | 2 | a Standard Program (C9): handlers, deferred work, transitions, graphs, an invariant, typed spawn of child programs |
+| [`orders.py`](orders.py) | Program API | the dispatcher declared with the Program API (`sdk.md` §7): `State`, `Message`, `@handle`, `@transition`, `@invariant`, `tx.spawn`; walked through in [`docs/tutorial.md`](../../docs/tutorial.md) |
 | [`ender.py`](ender.py) | 1 | ending: return the endpoint (`xfer e e`), then `term` at `n = 0` from a closed view; the keeper closes the channel |
 | [`echo.py`](echo.py) | 1 | an exposed executor: External API inputs taken in by a commit, outputs posted after it (K4) |
 | [`recoverable.py`](recoverable.py) | 2 | state only in the executor's data: a killed Worker and a restore lose nothing committed (P-7, D7) |

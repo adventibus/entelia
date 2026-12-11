@@ -11,7 +11,7 @@ Labels: **[F]** formal (cited, never restated as a new rule), **[I]** implementa
 ## 1. Package architecture [I, D1]
 
 One Python distribution, `entelia-std`, in `programs/python/`, depending only on the SDK
-distribution `entelia` (Level 2 `StandardProgram`, the Worker runtime and its hooks, `codec`,
+distribution `entelia` (its Program API over the Level 2 `StandardProgram`, the Worker runtime and its hooks, `codec`,
 `wire`, the clients). It knows no Worker identity, no physical placement and nothing of
 `entelia-app`. The SDK contains no SEL concept; everything below is ordinary programs.
 
@@ -52,13 +52,17 @@ is deployment configuration; nothing in the programs depends on it.
 
 ### 1.2 Program parts [I]
 
-A standard program is a `Std` (a `StandardProgram` whose state is a map). Its fixed fields:
-`env` (RegistryRef: `null` = Self, `{"endpoint": d}`, `{"pending": h}`), `ctr` (the caller's key
+A standard program is a `Std`: a program declared with the SDK's Program API
+(`entelia.declarative`, `sdk.md` §7) whose state class extends `StdState`. Its fixed fields: `env`
+(RegistryRef: `null` = Self, `{"endpoint": d}`, `{"pending": h}`), `ctr` (the caller's key
 counter), `calls` (outstanding calls `{via, key, req, …}`), `work` (accepted requests), `member`.
-A subclass gives `accept(view, x, via, req)` ($\operatorname{Acc}$: `None` or a refusal reason),
-`serve` (the transition for one work item), `on_reply`, `on_message`, `on_input`, `step`. Exposed
-programs set `EXPOSED = True`; the SDK never rests them (K4). Children are spawned with the SDK's
-`spawn_typed`, whose state may be a function of the new channel's parent end (`InitLinked`).
+`Std` declares the intake handlers (calls, replies, `env`, and one that reads and drops any other
+message) and the transitions that send the member notice and take the head of `work`. A subclass
+gives `accept(ctx, req)` ($\operatorname{Acc}$: `None` or a refusal reason), `serve(tx, job)` (one
+work item), `on_reply(ctx, call, reply)`, and its own handlers and guarded transitions. Exposed
+programs declare `idle = Idle.RELEASE` and are never rested (K4); the others rest
+(`Idle.REST`). Children are spawned with `Transaction.spawn`, whose state may be a function of the
+child's own ends (`InitLinked`).
 
 A program written without these parts is equally standard if its committed histories meet the
 contracts; `entelia_std.checks` checks them on any history.
@@ -111,7 +115,8 @@ claim. An ok-result that names an endpoint transfers it to the caller in the rep
 | Configured provider | `prov` | `type, def` (`"$self"`, `"$grant:<n>"`, `"$handover"`) | `{"ep": g}` (the handover) | C4.1, SEL6 |
 | Model | `infer` | `transcript` | the next action | SEL16 |
 | Workspace | `read`, `list`, `stat`, `write`; `narrow`, `derive`; `attach` | `path`, `text` / `prefix, mode` / — | `{"text"}`, `{"names"}`, `{}` / `{"ep": ē}` / `{"root", "prefix", "mode"}` (the credential) | SEL11, SEL12 |
-| Sandbox | `run` (non-repeatable) | `argv, ws` (a Workspace end transferred with the call; the Sandbox attaches it) | `{"exit", "stdout", "stderr"}` | SEL12 |
+| Sandbox | `run` (non-repeatable) | `argv, dir?` (a path within the scope the session's Sandbox is bound to) | `{"exit", "stdout", "stderr"}` | SEL12 |
+| Sandbox | `bind` (once, by its provisioner) | `ws` (a Workspace end transferred with the call) | `{}` | SEL12 |
 | MCP | `list`; `invoke` (deduplicated) | — / `operation, input, cred?` | `{"tools"}` / `{"content"}` | SEL15 |
 | Auth | `session` (admin end), `derive`; `acquireCredential` | `principal` / — / `resource` | `{"ep": ē}` / `{"cred": ι}` | SEL9 |
 | User Interaction | `ask` | `question` | `{"answer": a, "by": u}` | SEL10 |
@@ -186,9 +191,10 @@ until then.
 
 `ConfiguredProvider(grants, types)`: `prov(τ, def)` is accepted iff `τ ∈ types` and every
 `"$grant:<n>"` in `def` names a grant (`Ok`). One commit: `dup` of each named grant, the child
-spawned by `spawn_typed` in `init_τ(def, N)` with `"$self"`, `"$grant:<n>"`, `"$handover"` replaced
-by its actual initial ends (`InitLinked`), `xfer` of the grant ends to the child, `dup` of the
-handover `g` across the spawn end, `xfer` of `g` to the requester, reply `ok {"ep": g}`. A child
+spawned in `init_τ(def, N)` with `"$self"`, `"$grant:<n>"`, `"$handover"` replaced by its actual
+initial ends (`InitLinked`) and, right after it, the handover `g` made by `dup` across the spawn end
+(`Transaction.spawn(links=1)`), `xfer` of the grant ends to the child, `xfer` of `g` to the
+requester, reply `ok {"ep": g}`. A child
 that uses an environment starts `Pending(h)` (E3); the requester delivers it (`deliver`, §3.3).
 
 ## 7. Session Provider and User executor [F: SEL7]
@@ -201,7 +207,9 @@ that uses an environment starts `Pending(h)` (E3); the requester delivers it (`d
   Compute (`Auth`) and `Allow(u, createSession)` by policy; otherwise nothing but a count is
   committed (refused) or the session is recorded `denied`.
 - **Creation:** keyed calls obtain a Workspace end narrowed to `/users/<u>` and an Auth end bound to
-  `u`; then one commit spawns the session's User Interaction service `UI`, its registry `R` with the
+  `u`, and, if `Allow(u, use:sandbox)`, the session's own Sandbox (§10): a `prov` call to the Sandbox
+  provider gives its handover end `g`, a second Workspace end narrowed to `/users/<u>` is sent with
+  `bind` through `g`, and its answer awaited; then one commit spawns the session's User Interaction service `UI`, its registry `R` with the
   table of exactly the names `u` is allowed (`TableGranted`: each a new end to the named service, the
   narrowed Workspace and bound Auth ends, the end to `UI`), and `U` holding `e⁺` toward `R` and the
   end toward `UI`; transfers `R`'s and `UI`'s ends and `U`'s own spawn end to `U`. It keeps none of
@@ -251,7 +259,17 @@ committed by `U` under BoundAuthorized (§7.2).
   the caller's scope. Storage is a local directory (`root`) ($H_W$).
 - **Attachment:** `attach` returns a credential for the end's scope; the Sandbox uses only such
   credentials ($H_K$).
-- **Sandbox:** `run` executes `argv` over a copy of the attached scope, non-repeatable. Runtime
+- **One Sandbox per session:** no Sandbox is shared between sessions. The configuration's
+  `sandbox` service is a provider (`std.provider` allowed `std.sandbox`), held only by the Session
+  Provider; each session's Sandbox is made by it and bound once, by `bind` through its handover end
+  `g`, to a Workspace end of the session's principal. Only the provider's spawn end and `g` lead to a
+  new Sandbox, so the end it is bound to came from its provisioner: no end is ever told apart by its
+  name. `g` is then moved into the session's registry (`dup` entry), so only the session's Agents
+  reach it. A later `bind` is refused (`not_bindable`), a `run` before one `unbound`. The physical
+  runtime (`local`, `bwrap`, later containers) is shared by every Sandbox a Worker hosts.
+- **Sandbox:** `run` attaches the bound end ($H_K$) and executes `argv` over a copy of `dir` (within
+  the bound scope; the whole scope by default), non-repeatable. A call read twice while its attach
+  is outstanding records one intent (SEL4 T0). Runtime
   `local`: a scratch directory, **not** an isolation boundary; runtime `bwrap`: bubblewrap with
   every namespace unshared, read-only system directories, the copy at `/work` ($H_S$ on Linux).
 
@@ -278,7 +296,7 @@ committed by `U` under BoundAuthorized (§7.2).
 
 `standard.configure(workspace_root, mcp_command, model_script)` returns the administrator's calls
 to Root, in two stages, each awaited (a channel's messages are a multiset): `create` the services
-(`model`, `workspace`, `sandbox`, `mcp`, `auth`), then the Session Provider with a new end to each
+(`model`, `workspace`, `sandbox` — a provider of per-session Sandboxes —, `mcp`, `auth`), then the Session Provider with a new end to each
 service, the Workspace root scope and the Auth admin end moved to it. Its Worker exposes it as
 `sessions`. Secrets stay in files the Worker configuration names, never in the calls.
 

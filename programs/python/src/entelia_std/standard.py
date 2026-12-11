@@ -2,7 +2,7 @@
 initial configuration ``M0`` of a system offering Sessions.
 
 ``M0``: the Session Provider (exposed as ``sessions``) holds one end toward each standard service —
-Model, Workspace, Sandbox, MCP, Auth — whose initial states record that end as the Workspace's root
+Model, Workspace, the Sandbox provider (a Sandbox per session), MCP, Auth — whose initial states record that end as the Workspace's root
 scope and the Auth Service's admin end. Everything else (sessions, their registries, User
 executors, User Interaction services, Agents) is created at run time.
 """
@@ -60,7 +60,7 @@ def configure(*, workspace_root: str, mcp_command: list[str], model_script: str 
     return [[
         create("model", "std.model", {"script": model_script}),
         create("workspace", "std.workspace", {"root": workspace_root, "scopes": [["$self", "/", "rw"]]}),
-        create("sandbox", "std.sandbox", {}),
+        create("sandbox", "std.provider", {"types": ["std.sandbox"]}),  # one Sandbox per session
         create("mcp", "std.mcp", {"command": mcp_command}),
         create("auth", "std.auth", {"admins": ["$self"]}),
     ], [
@@ -87,8 +87,8 @@ def _last(transcript: list[dict], tool: str, op: str) -> dict | None:
 
 @A.script("summarize")
 def summarize(transcript: list[dict]) -> dict:
-    """Summarize a file named in the task: read it, count its lines in a sandbox over the attached
-    directory, ask the MCP tool for word statistics with a credential reference, ask the user a
+    """Summarize a file named in the task: read it, count its lines in the session's sandbox over
+    the file's directory, ask the MCP tool for word statistics with a credential reference, ask the user a
     question, answer. A step whose result is ``uncertain`` is asked again (a new key); a refused
     step is reported."""
     m = re.search(r"(/\S+)", transcript[0]["text"])
@@ -104,8 +104,7 @@ def summarize(transcript: list[dict]) -> dict:
     run = _last(transcript, "sandbox", "run")
     if run is None or "uncertain" in run["out"]:
         return {"action": "tool", "tool": "sandbox", "op": "run",
-                "input": {"argv": ["wc", "-l", posixpath.basename(path)]},
-                "attach": {"prefix": posixpath.dirname(path), "mode": "r"}}
+                "input": {"argv": ["wc", "-l", posixpath.basename(path)], "dir": posixpath.dirname(path)}}
     lines = run["out"].get("ok", {}).get("stdout", "").split()[:1]
     cred = _last(transcript, "auth", "acquireCredential")
     if cred is None:

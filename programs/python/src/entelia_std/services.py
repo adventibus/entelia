@@ -7,49 +7,36 @@ from __future__ import annotations
 
 from typing import Any
 
-from entelia.program import StateAfter, Transition
-from entelia.wire import View
+from entelia import Endpoint, handle
 
 from . import adapters as A
 from . import protocol as P
-from .base import owned
-from .tool import ToolService
+from .tool import ToolService, ToolState
+
+
+class ModelState(ToolState):
+    script: str = "echo"
 
 
 class Model(ToolService):
     """Inference (SEL16): read-only, invoked in the reading commit."""
 
     type = "std.model"
+    State = ModelState
     EFFECTS = {"infer": "read"}
-    FIELDS = {**ToolService.FIELDS, "script": "echo"}
 
-    def invoke(self, view: View, x: dict, job: dict) -> dict:
+    def invoke(self, s: ModelState, job: dict) -> dict:
         transcript = job["req"].get("transcript")
         if not isinstance(transcript, list):
             return P.refused("bad_request")
-        if x["script"] == "claude":
+        if s.script == "claude":
             return P.ok(A.claude_model(transcript))
-        return P.ok(A.scripted_model(x["script"], transcript))
+        return P.ok(A.scripted_model(s.script, transcript))
 
 
-def _issue_end(service: ToolService, view: View, x: dict, job: dict, field: str, value: list) -> Transition:
-    """A new end made by the service across the reading end (``dup``: the requester gets the far
-    end), recorded in ``field`` with ``value`` before any message can arrive on it, and the keyed
-    reply naming it, in one commit."""
-    made: dict = {}
-
-    def fragment(ex):
-        f = ex.dup(P.ep(job["via"]))
-        made["f"] = f
-        service.write_reply(ex, job, P.ok({"ep": P.ref(f.dual)}))
-
-    def state(ex):
-        f = made["f"]
-        out = P.ok({"ep": P.ref(f.dual)})
-        entry = {"via": job["via"], "key": job["key"], "req": job["req"], "st": "done", "out": out, "x": None}
-        return {**x, field: [*x[field], [P.ref(f), *value]], "record": [*x["record"], entry]}
-
-    return Transition(StateAfter(state), fragment)
+class WorkspaceState(ToolState):
+    root: str = ""
+    scopes: list[list] = []  # [end, prefix, mode]
 
 
 class Workspace(ToolService):
@@ -58,94 +45,133 @@ class Workspace(ToolService):
     only by the service itself (``narrow``, ``derive``)."""
 
     type = "std.workspace"
+    State = WorkspaceState
     EFFECTS = {"read": "read", "list": "read", "stat": "read", "attach": "read",
                "write": "idempotent", "narrow": "scope", "derive": "scope"}
-    FIELDS = {**ToolService.FIELDS, "root": "", "scopes": []}
 
-    def scope(self, x: dict, via: P.Ref) -> list | None:
-        return next((s for s in x["scopes"] if s[0] == via), None)
+    @staticmethod
+    def scope(s: WorkspaceState, via: P.Ref) -> list | None:
+        return next((k for k in s.scopes if k[0] == via), None)
 
-    def serve(self, view: View, x: dict, job: dict) -> Transition | None:
+    def serve(self, tx: Any, job: dict) -> None:
         req = job["req"]
-        if self.entry(x, job["via"], job["key"]) is None and self.EFFECTS[req["op"]] == "scope":
-            s = self.scope(x, job["via"])
-            if s is None:
-                return self.answer(view, x, job, P.refused("no_scope"))
-            prefix, mode = s[1], s[2]
-            if req["op"] == "narrow":
-                prefix = A.norm(req.get("prefix"))
-                mode = req.get("mode", s[2])
-                if prefix is None or not A.within(prefix, s[1]) or mode not in ("r", "rw") \
-                        or (mode == "rw" and s[2] != "rw"):
-                    return self.answer(view, x, job, P.refused("beyond_scope"))
-            if not owned(view, job["via"]):
-                return Transition(x)
-            return _issue_end(self, view, x, job, "scopes", [prefix, mode])
-        return super().serve(view, x, job)
-
-    def invoke(self, view: View, x: dict, job: dict) -> dict:
-        req = job["req"]
-        s = self.scope(x, job["via"])
+        if self.EFFECTS[req["op"]] != "scope" or self.recorded(tx.state, job) is not None:
+            return super().serve(tx, job)
+        s = self.scope(tx.state, job["via"])
         if s is None:
+            return self.answer(tx, job, P.refused("no_scope"))
+        prefix, mode = s[1], s[2]
+        if req["op"] == "narrow":
+            prefix = A.norm(req.get("prefix"))
+            mode = req.get("mode", s[2])
+            if prefix is None or not A.within(prefix, s[1]) or mode not in ("r", "rw") \
+                    or (mode == "rw" and s[2] != "rw"):
+                return self.answer(tx, job, P.refused("beyond_scope"))
+        if tx.owns(P.ep(job["via"])):
+            self.issue_end(tx, job, tx.state.scopes, [prefix, mode])
+
+    def invoke(self, s: WorkspaceState, job: dict) -> dict:
+        req = job["req"]
+        scope = self.scope(s, job["via"])
+        if scope is None:
             return P.refused("no_scope")
-        _, prefix, mode = s
+        _, prefix, mode = scope
         if req["op"] == "attach":  # a credential within the scope (H_K, SEL12)
-            return P.ok({"root": x["root"], "prefix": prefix, "mode": mode})
+            return P.ok({"root": s.root, "prefix": prefix, "mode": mode})
         path = A.norm(req.get("path"))
         if path is None or not A.within(path, prefix):
             return P.refused("out_of_scope")
         if req["op"] == "read":
-            text = A.storage_read(x["root"], path)
+            text = A.storage_read(s.root, path)
             return P.ok({"text": text}) if text is not None else P.refused("not_found")
         if req["op"] in ("list", "stat"):
-            return P.ok({"names": A.storage_list(x["root"], path)})
+            return P.ok({"names": A.storage_list(s.root, path)})
         if mode != "rw":
             return P.refused("read_only")
         text = req.get("text")
         if not isinstance(text, str):
             return P.refused("bad_request")
-        A.storage_write(x["root"], path, text)
+        A.storage_write(s.root, path, text)
         return P.ok()
 
 
+class SandboxState(ToolState):
+    ws: Endpoint | None = None  # the Workspace end it runs over, bound once by its provisioner
+
+
 class Sandbox(ToolService):
-    """Command execution (SEL12), non-repeatable: intent with the right, invocation in a later
-    commit under it (H_NR). A request may name a Workspace end transferred with it (``ws``); the
-    Sandbox attaches it first and runs over a copy of the attached scope."""
+    """Command execution for one authority scope (SEL12), non-repeatable: intent with the right,
+    invocation in a later commit under it (H_NR).
+
+    A Sandbox is not shared between sessions. A provider (``std.provider`` allowed ``std.sandbox``)
+    makes one per session; its provisioner (the Session Provider) binds it to a Workspace end
+    narrowed to the session's principal: ``bind`` through the handover end ``g``, the end
+    transferred with the call. Only the provider's spawn end and ``g`` lead to a new Sandbox, so the
+    end it is bound to came from its provisioner: no end is told apart by its name, and nobody
+    outside the session can reach it once ``g`` is in the session's registry. The first ``bind``
+    holds; later ones are refused.
+
+    ``run(argv, dir?)`` attaches the bound end (H_K) and runs over a copy of ``dir`` (a path
+    within the bound scope; the whole scope by default)."""
 
     type = "std.sandbox"
-    EFFECTS = {"run": "nonrepeatable"}
+    State = SandboxState
+    EFFECTS = {"run": "nonrepeatable", "bind": "bind"}
 
-    def serve(self, view: View, x: dict, job: dict) -> Transition | None:
-        req = job["req"]
-        argv = req.get("argv")
+    def serve(self, tx: Any, job: dict) -> None:
+        req, s = job["req"], tx.state
         if "attached" in job:  # the attach reply came: the intent, introduced by this transition
-            return self.intend(view, x, {k: job[k] for k in ("via", "key", "req")}, attached=job["attached"])
-        if self.entry(x, job["via"], job["key"]) is None:
-            if not isinstance(argv, list) or not argv or not all(isinstance(a, str) for a in argv):
-                return self.answer(view, x, job, P.refused("bad_request"))
-            if "ws" in req:
-                if not owned(view, req["ws"]):
-                    return self.answer(view, x, job, P.refused("no_workspace"))
-                return self.calling(x, req["ws"], {"op": "attach"}, job=job)
-        return super().serve(view, x, job)
+            if self.recorded(s, job) is not None:  # the same call read twice (SEL4 T0)
+                return super().serve(tx, {k: job[k] for k in ("via", "key", "req")})
+            return self.intend(tx, {k: job[k] for k in ("via", "key", "req")}, attached=job["attached"])
+        if self.recorded(s, job) is not None:
+            return super().serve(tx, job)
+        if req["op"] == "bind":
+            ws = req.get("ws")
+            if s.ws is not None or not isinstance(ws, dict) or not tx.owns(P.ep(ws)):
+                return self.answer(tx, job, P.refused("not_bindable"))
+            s.ws = P.ep(ws)
+            return self.done(tx, job, P.ok())
+        argv, where = req.get("argv"), req.get("dir")
+        if not isinstance(argv, list) or not argv or not all(isinstance(a, str) for a in argv) \
+                or not (where is None or isinstance(where, str)):
+            return self.answer(tx, job, P.refused("bad_request"))
+        if s.ws is None or not tx.owns(s.ws):
+            return self.answer(tx, job, P.refused("unbound"))
+        if self.attaching(s, job):
+            return None  # the same call again while its attach is outstanding: answered once
+        self.send_call(tx, s.ws, {"op": "attach"}, job=job)
 
-    def on_reply(self, view: View, x: dict, call: dict, m: dict) -> dict:
+    @staticmethod
+    def attaching(s: SandboxState, job: dict) -> bool:
+        same = lambda j: j is not None and (j["via"], j["key"]) == (job["via"], job["key"])  # noqa: E731
+        return any(same(c.get("job")) for c in s.calls) or any(same(w) for w in s.work if "attached" in w)
+
+    def on_reply(self, c: Any, call: dict, m: P.Reply) -> None:
         """The attach reply is queued as work; the intent is recorded by a transition, never at
         intake: intake and a transition share a commit, and the invocation must come in a commit
         after the one that introduced the intent (H_NR)."""
         job = call.get("job")
         if job is None:
-            return x
-        if P.outcome(m) != "ok":
-            x["work"] = [*x["work"], {**job, "out": P.refused("attach_failed")}]
-            return x
-        x["work"] = [*x["work"], {**job, "attached": m["out"]["ok"]}]
-        return x
+            return
+        if P.outcome(m.out) != "ok":
+            c.state.work.append({**job, "out": P.refused("attach_failed")})
+        else:
+            c.state.work.append({**job, "attached": m.out["ok"]})
 
-    def invoke(self, view: View, x: dict, job: dict) -> dict:
-        result = A.sandbox_run(job["req"]["argv"], job.get("attached"), tag=[job["via"], job["key"]])
-        return P.ok(result)
+    def invoke(self, s: ToolState, job: dict) -> dict:
+        attached, where = job.get("attached"), job["req"].get("dir")
+        if where is not None:  # a part of the bound scope
+            where = A.norm(where)
+            if attached is None or where is None or not A.within(where, attached["prefix"]):
+                return P.refused("out_of_scope")
+            attached = {**attached, "prefix": where}
+        return P.ok(A.sandbox_run(job["req"]["argv"], attached, tag=[job["via"], job["key"]]))
+
+
+class McpState(ToolState):
+    command: list = []
+    resource: str = "mcp"
 
 
 class Mcp(ToolService):
@@ -154,23 +180,28 @@ class Mcp(ToolService):
     deduplicated operation: the call's idempotency key travels in ``_meta``."""
 
     type = "std.mcp"
+    State = McpState
     EFFECTS = {"list": "read", "invoke": "deduplicated"}
-    FIELDS = {**ToolService.FIELDS, "command": [], "resource": "mcp"}
 
-    def invoke(self, view: View, x: dict, job: dict) -> dict:
+    def invoke(self, s: McpState, job: dict) -> dict:
         req = job["req"]
         if req["op"] == "list":
-            [r] = A.mcp_session(x["command"], [{"method": "tools/list", "params": {}}], None)
+            [r] = A.mcp_session(s.command, [{"method": "tools/list", "params": {}}], None)
             return P.ok({"tools": [t["name"] for t in r.get("result", {}).get("tools", [])]})
-        secret = A.vault_resolve(req.get("cred"), x["resource"])
+        secret = A.vault_resolve(req.get("cred"), s.resource)
         if secret is None:
             return P.refused("bad_credential")
-        [r] = A.mcp_session(x["command"], [{"method": "tools/call", "params": {
+        [r] = A.mcp_session(s.command, [{"method": "tools/call", "params": {
             "name": req.get("operation"), "arguments": req.get("input", {}),
             "_meta": {"idempotencyKey": self.idempotency_key(job)}}}], secret)
         if "error" in r or r.get("result", {}).get("isError"):
             return P.refused("tool_error")
         return P.ok({"content": [c.get("text") for c in r["result"].get("content", [])]})
+
+
+class AuthState(ToolState):
+    admins: list[Endpoint] = []
+    bound: list[list] = []  # [end, principal]
 
 
 class Auth(ToolService):
@@ -179,26 +210,28 @@ class Auth(ToolService):
     answers a credential reference ι, never the secret (H_cred), under ``Allow``."""
 
     type = "std.auth"
+    State = AuthState
     EFFECTS = {"session": "bind", "derive": "bind", "acquireCredential": "idempotent"}
-    FIELDS = {**ToolService.FIELDS, "admins": [], "bound": []}
 
-    def principal(self, x: dict, via: P.Ref) -> str | None:
-        return next((b[1] for b in x["bound"] if b[0] == via), None)
+    @staticmethod
+    def principal(s: AuthState, via: P.Ref) -> str | None:
+        return next((b[1] for b in s.bound if b[0] == via), None)
 
-    def serve(self, view: View, x: dict, job: dict) -> Transition | None:
+    def serve(self, tx: Any, job: dict) -> None:
         req = job["req"]
-        if self.entry(x, job["via"], job["key"]) is None and self.EFFECTS[req["op"]] == "bind":
-            if req["op"] == "session":
-                principal = req.get("principal") if job["via"] in x["admins"] else None
-            else:
-                principal = self.principal(x, job["via"])
-            if not isinstance(principal, str) or not owned(view, job["via"]):
-                return self.answer(view, x, job, P.refused("not_allowed"))
-            return _issue_end(self, view, x, job, "bound", [principal])
-        return super().serve(view, x, job)
+        if self.EFFECTS[req["op"]] != "bind" or self.recorded(tx.state, job) is not None:
+            return super().serve(tx, job)
+        via = P.ep(job["via"])
+        if req["op"] == "session":
+            principal = req.get("principal") if via in tx.state.admins else None
+        else:
+            principal = self.principal(tx.state, job["via"])
+        if not isinstance(principal, str) or not tx.owns(via):
+            return self.answer(tx, job, P.refused("not_allowed"))
+        self.issue_end(tx, job, tx.state.bound, [principal])
 
-    def invoke(self, view: View, x: dict, job: dict) -> dict:
-        principal = self.principal(x, job["via"])
+    def invoke(self, s: AuthState, job: dict) -> dict:
+        principal = self.principal(s, job["via"])
         resource = job["req"].get("resource")
         if principal is None or not isinstance(resource, str):
             return P.refused("unbound")
@@ -210,6 +243,11 @@ class Auth(ToolService):
             return P.refused("unknown_resource")
 
 
+class InteractionState(ToolState):
+    parent: Endpoint | None = None  # the end toward the User executor
+    ids: list[Endpoint] = []  # every ι made, never reused
+
+
 class UserInteraction(ToolService):
     """A question to the session's user (SEL10). The intent commit allocates the request's identity
     ι: a channel made by ``dup`` across the end toward the User executor, which therefore receives
@@ -217,41 +255,32 @@ class UserInteraction(ToolService):
     later responses and responses through any other end change nothing."""
 
     type = "std.ui"
+    State = InteractionState
     EFFECTS = {"ask": "interaction"}
-    FIELDS = {**ToolService.FIELDS, "parent": None, "ids": []}
 
-    def serve(self, view: View, x: dict, job: dict) -> Transition | None:
-        if self.entry(x, job["via"], job["key"]) is not None:
-            return super().serve(view, x, job)
-        q = job["req"].get("question")
-        if not isinstance(q, str) or not owned(view, x["parent"]):
-            return self.answer(view, x, job, P.refused("bad_request"))
-        made: dict = {}
+    def serve(self, tx: Any, job: dict) -> None:
+        if self.recorded(tx.state, job) is not None:
+            return super().serve(tx, job)
+        question = job["req"].get("question")
+        if not isinstance(question, str) or not tx.owns(tx.state.parent):
+            return self.answer(tx, job, P.refused("bad_request"))
+        iota = tx.dup(tx.state.parent)
+        tx.send(iota, P.Prompt(question))
+        tx.state.record.append({"via": job["via"], "key": job["key"], "req": job["req"], "st": "intent",
+                                "out": None, "x": None, "iota": P.ref(iota)})
+        tx.state.ids.append(iota)
 
-        def fragment(ex):
-            g = ex.dup(P.ep(x["parent"]))
-            made["g"] = g
-            ex.send(g, P.payload({"p": "prompt", "question": q}))
+    def invoke_intent(self, tx: Any) -> None:
+        """Not a transition here: an intent is resolved by its response only."""
+        raise AssertionError("not a transition of std.ui")
 
-        def state(ex):
-            entry = {"via": job["via"], "key": job["key"], "req": job["req"], "st": "intent", "out": None,
-                     "x": None, "iota": P.ref(made["g"])}
-            return {**x, "record": [*x["record"], entry], "ids": [*x["ids"], P.ref(made["g"])]}
+    @handle(P.Respond, when=lambda c, m: c.via in c.state.ids)
+    def take_response(self, c: Any, m: P.Respond) -> None:
+        for e in c.state.record:
+            if e.get("iota") == P.ref(c.via) and e["st"] == "intent":
+                out = P.ok({"answer": m.answer, "by": m.principal})
+                e["st"], e["out"] = "done", out
+                c.state.work.append({"via": e["via"], "key": e["key"], "req": e["req"], "out": out})
 
-        return Transition(StateAfter(state), fragment)
-
-    def step(self, view: View, x: dict) -> Transition | None:
-        return None  # intents are resolved by responses only
-
-    def on_message(self, view: View, x: dict, via: P.Ref, m: dict) -> dict:
-        if m.get("p") != "respond" or via not in x["ids"]:
-            return x
-        for i, e in enumerate(x["record"]):
-            if e.get("iota") == via and e["st"] == "intent":
-                out = P.ok({"answer": m.get("answer"), "by": m.get("principal")})
-                x["record"] = [*x["record"][:i], {**e, "st": "done", "out": out}, *x["record"][i + 1:]]
-                x["work"] = [*x["work"], {"via": e["via"], "key": e["key"], "req": e["req"], "out": out}]
-        return x
-
-    def invoke(self, view: View, x: dict, job: dict) -> Any:
+    def invoke(self, s: ToolState, job: dict) -> Any:
         raise AssertionError("not invoked")

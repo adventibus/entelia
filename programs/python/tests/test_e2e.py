@@ -214,3 +214,71 @@ def test_stale_response_after_restore(deployment):
     assert not d.call("GET", f"/v1/sessions/{sid}/prompts", ALICE)[1]["prompts"][0]["answered"]
     answer(d, ALICE, sid, "r1", "fresh")
     assert "style: fresh" in d.done(ALICE, sid, "t1")["result"]["ok"]["text"]
+
+
+def admin_call(d, body):
+    """A call by the administrator's User executor (exposed as ``admin``), and its result."""
+    import httpx
+    from entelia_std.standard import state_of
+    tok = (d.server.dir / "aliases" / "admin").read_text()
+    raw = base64.b64encode(json.dumps(body).encode()).decode()
+    httpx.post(f"{d.server.url}/v1/external/admin/inputs", json={"input": raw},
+               headers={"Authorization": f"Bearer {tok}"}).raise_for_status()
+
+    def result():
+        r = httpx.get(f"{d.server.url}/v1/external/admin/data", headers={"Authorization": f"Bearer {tok}"})
+        return state_of(r.json()["data"])[1]["results"].get(body["key"])
+    return until(result, 60, body["key"])
+
+
+def test_each_session_has_its_own_sandbox(deployment):
+    """SEL12, SEL-21: no Sandbox is shared between sessions. Each session gets a Sandbox bound,
+    through its handover end, to a Workspace end of the session's principal; the Sandbox the
+    registry ``root`` names is a provider, and a Sandbox made through it is bound to nothing (found
+    by review: a shared Sandbox could be made to run over another caller's Workspace end)."""
+    d = deployment
+    s1, s2 = d.session(ALICE), d.session(ALICE)
+    d.call("POST", f"/v1/sessions/{s1}/requests", ALICE, {"key": "t1", "text": "summarize /users/alice/notes/plan.md"})
+    d.prompted(ALICE, s1)
+    sandboxes = {cre: x for cre, t, x, _ in d.states() if t == "std.sandbox"}
+    assert len(sandboxes) == 2 and all(x["ws"] is not None for x in sandboxes.values()), sandboxes
+    runs = [[e for e in x["record"] if e["req"]["op"] == "run"] for x in sandboxes.values()]
+    ran = [r for r in runs if r]
+    assert len(ran) == 1 and ran[0][0]["out"]["ok"]["stdout"].split()[0] == "3", runs
+    assert s2  # the other session's Sandbox ran nothing
+    admin_call(d, {"op": "call", "key": "lk", "to": "root", "req": {"op": "lookup", "name": "sandbox"}})
+    made = admin_call(d, {"op": "call", "key": "sb", "to": "lk", "req": {"op": "prov", "type": "std.sandbox", "def": {}}})
+    assert "ok" in made, made
+    out = admin_call(d, {"op": "call", "key": "run", "to": "sb", "req": {"op": "run", "argv": ["cat", "notes/plan.md"]}})
+    assert out == {"refused": "unbound"}, out
+
+
+def test_create_session_needs_an_assertion_for_that_session(deployment):
+    """The gateway's assertion names the session it was minted for; one minted for another
+    session is refused (found by review: the claim was minted and never checked)."""
+    import httpx
+    from entelia_std import adapters as A
+    d = deployment
+    key = (d.dir / "assertion.key").read_bytes().strip()
+    tok = (d.server.dir / "aliases" / "sessions").read_text()
+
+    def create(sid, claim):
+        raw = json.dumps({"op": "createSession", "session": sid,
+                          "assertion": A.mint_assertion(key, "alice", "sessions", session=claim)}).encode()
+        r = httpx.post(f"{d.server.url}/v1/external/sessions/inputs", json={"input": base64.b64encode(raw).decode()},
+                       headers={"Authorization": f"Bearer {tok}"})
+        assert r.status_code in (200, 201, 202), r.text
+
+    def provider():
+        return next(x for _, t, x, _ in d.states() if t == "std.sessions")
+    create("aaaaaaaa1", "bbbbbbbb2")
+    until(lambda: provider()["refused"] >= 1, what="the mismatched assertion refused")
+    assert "aaaaaaaa1" not in provider()["sessions"]
+    create("cccccccc3", "cccccccc3")
+    until(lambda: "cccccccc3" in provider()["sessions"], what="the matching one taken")
+
+
+def test_principals_are_one_path_segment():
+    from entelia_std.session import PRINCIPAL
+    assert all(PRINCIPAL.match(p) for p in ("alice", "a.b", "alice@example.com", "x-1"))
+    assert not any(PRINCIPAL.match(p) for p in ("..", ".", "", "alice/x", "a b", "x" * 129))
