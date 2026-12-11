@@ -6,11 +6,15 @@ replace the Engine oracle, which checks the history against the DEM.
 - ``tool_records`` (SEL4 T1–T3): per Tool executor, an entry per ``(c̄, κ)``; entries are never
   removed; ``done`` and ``uncertain`` never change; an intent keeps its request; a non-repeatable
   operation enters the record as an intent, never directly as done (H_NR's precondition);
-- ``ingress`` (SEL7.3 I0–I4): per User executor, a request's key is never removed, its digest
-  never changes, its status only advances (accepted → dispatched → done), a done answer never
-  changes, the principal and alias never change;
-- ``table_granted`` (SEL7 TableGranted): a session registry holds exactly names its principal is
-  allowed;
+- ``ingress`` (SEL7.3 I0–I4): per User executor, a request's key is never removed, its digest and
+  requester never change, its status only advances (accepted → dispatched → done), a done answer
+  never changes; a new entry is recorded for its requester only with ``Allow`` and as the principal
+  or under a delegation recorded before it covering its operation; a delegation is added only with
+  the principal's ``delegate`` entry of that commit and never removed; a dispatch is one call
+  carrying the accepted request, to an Agent of the session's registry; principal and alias never
+  change. Not checked (not in committed data by design): that the assertion verified;
+- ``table_granted`` (SEL7 TableGranted): a session registry holds exactly the names its principal
+  is allowed, each an end leading to a service of that name (``ui``: the session's own);
 - ``member_records`` (SEL5.4, SEL-12): every member a registry records has it as its parent;
 - ``acyclic`` (SEL-A, optional): the parent relation has no cycle;
 - ``confinement`` (SEL21, SEL-21 on this configuration): no channel joins members of sessions of two
@@ -95,28 +99,68 @@ def tool_records(h: list[Snapshot]) -> list[str]:
     return bad
 
 
-def ingress(h: list[Snapshot]) -> list[str]:
+def ingress(h: list[Snapshot], allow: Callable[[str, str], bool]) -> list[str]:
+    """I0–I4 on the committed record of every User executor ``U``. Admission itself (the
+    assertion's verification, ``Auth(k)``) is not in committed data by design — the assertion is
+    never committed — so it is shown by the negative e2e tests; what is checked here is every
+    recorded decision against the policy and the recorded delegations, and every dispatch against
+    its acceptance and its target."""
     bad = []
     for i in range(1, len(h)):
-        for cre, after in h[i].of("std.session").items():
+        s = h[i]
+        for cre, after in s.of("std.session").items():
             before = h[i - 1].states.get(cre)
             if before is None:
                 continue
             b = before[1]
             if (b["principal"], b["alias"]) != (after["principal"], after["alias"]):
-                bad.append(f"J≤{i} {cre}: principal or alias changed")
+                bad.append(f"J≤{i} {cre}: principal or alias changed")  # I4
+            new_del = [d for d in after["delegations"] if d not in b["delegations"]]
+            if b["delegations"] != after["delegations"][:len(b["delegations"])]:
+                bad.append(f"J≤{i} {cre}: a delegation removed or changed")
             for k, r in b["requests"].items():
                 n = after["requests"].get(k)
                 if n is None:
-                    bad.append(f"J≤{i} {cre}: request {k} removed")
+                    bad.append(f"J≤{i} {cre}: request {k} removed")  # I0
                     continue
-                if n["digest"] != r["digest"]:
+                if n["digest"] != r["digest"] or n.get("by") != r.get("by"):
                     bad.append(f"J≤{i} {cre}: request {k} changed")
                 if ORDER[n["status"]] < ORDER[r["status"]]:
                     bad.append(f"J≤{i} {cre}: request {k} went back from {r['status']} to {n['status']}")
                 if r["status"] == "done" and n["out"] != r["out"]:
                     bad.append(f"J≤{i} {cre}: the answer of {k} changed")
+                if r["status"] == "accepted" and n["status"] == "dispatched":  # I1
+                    bad += _dispatch(s, i, cre, after, k, n)
+            for k, n in after["requests"].items():
+                if k in b["requests"]:
+                    continue
+                if n["status"] == "dispatched":  # I1: acceptance and dispatch in one commit
+                    bad += _dispatch(s, i, cre, after, k, n)
+                u, op = n.get("by"), n.get("op")  # BoundAuthorized's recorded decision
+                if not allow(u, f"session:{op}"):
+                    bad.append(f"J≤{i} {cre}: request {k} of {u} recorded without Allow")
+                if u != after["principal"] and not any(d == u and op in sc for d, sc in b["delegations"]):
+                    bad.append(f"J≤{i} {cre}: request {k} of {u}, neither the principal nor delegated for {op}")
+            for d in new_del:  # I4: only by the principal's delegate request admitted in this commit
+                if not any(k not in b["requests"] and n.get("op") == "delegate" and n.get("by") == after["principal"]
+                           for k, n in after["requests"].items()):
+                    bad.append(f"J≤{i} {cre}: delegation {d} added without the principal's request")
     return bad
+
+
+def _dispatch(s: Snapshot, i: int, cre: str, x: dict, k: str, r: dict) -> list[str]:
+    """I1 and effect correspondence: the dispatch is the call for ``k`` carrying the accepted
+    request, to an Agent whose environment is an end to this session's registry ``R``."""
+    calls = [c for c in x["calls"] if c.get("request") == k]
+    if len(calls) != 1 or calls[0]["req"] != {"op": "task", "text": r["text"]}:
+        return [f"J≤{i} {cre}: dispatch of {k} is not one call carrying the accepted request"]
+    agent = s.peer(calls[0]["via"])
+    env = s.states.get(agent, ("", {}))[1].get("env") if agent in s.states else None
+    reg = s.peer(x["r"]) if x["r"] else None
+    if s.states.get(agent, ("",))[0] != "std.agent" or not isinstance(env, dict) \
+            or s.peer(env.get("endpoint", {"chan": {}, "sign": "+"})) != reg:
+        return [f"J≤{i} {cre}: dispatch of {k} not to an Agent of this session's registry"]
+    return []
 
 
 def sessions(s: Snapshot) -> dict[str, str]:
@@ -137,16 +181,37 @@ def sessions(s: Snapshot) -> dict[str, str]:
     return member
 
 
+SERVICE_TYPES = {"model": "std.model", "workspace": "std.workspace", "sandbox": "std.sandbox",
+                 "mcp": "std.mcp", "auth": "std.auth", "ui": "std.ui"}
+
+
 def table_granted(h: list[Snapshot], allow: Callable[[str, str], bool]) -> list[str]:
+    """TableGranted (SEL7): a session registry's names are exactly those its principal is allowed
+    (sound and complete), and each entry is an end the registry owns whose other end is held by a
+    service of that name's type; ``ui`` is the session's own User Interaction service. That the
+    Workspace and Auth ends are the principal's is ``confinement``'s."""
     bad = []
     for i, s in enumerate(h):
         for u, x in s.of("std.session").items():
             r = s.peer(x["r"]) if x["r"] else None
             if r is None or r not in s.states:
                 continue
-            for name, _, _ in s.states[r][1]["D"]:
-                if not allow(x["principal"], "use:" + name):
+            table = s.states[r][1]["D"]
+            names = [name for name, _, _ in table]
+            want = [n for n in SERVICE_TYPES if allow(x["principal"], "use:" + n)]
+            for name in names:
+                if name not in want:
                     bad.append(f"J≤{i} {r}: name {name!r} not allowed to {x['principal']}")
+            for name in want:
+                if name not in names:
+                    bad.append(f"J≤{i} {r}: allowed name {name!r} missing for {x['principal']}")
+            for name, end, _ in table:
+                if s.owner(end) != r:
+                    continue  # given up in this commit
+                holder = s.peer(end)
+                if s.states.get(holder, ("",))[0] != SERVICE_TYPES.get(name) \
+                        or (name == "ui" and holder != (s.peer(x["ui"]) if x["ui"] else None)):
+                    bad.append(f"J≤{i} {r}: entry {name!r} does not lead to the session's {name} service")
     return bad
 
 
@@ -213,4 +278,4 @@ def acyclic(h: list[Snapshot]) -> list[str]:
 
 
 def all_checks(h: list[Snapshot], allow: Callable[[str, str], bool]) -> list[str]:
-    return tool_records(h) + ingress(h) + table_granted(h, allow) + confinement(h) + member_records(h) + acyclic(h)
+    return tool_records(h) + ingress(h, allow) + table_granted(h, allow) + confinement(h) + member_records(h) + acyclic(h)

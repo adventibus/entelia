@@ -5,8 +5,15 @@ User executor, and answers from ``U``'s committed data (K4 egress) only what is 
 authenticated user (SEL21.4).
 
 Configuration (JSON): ``engine`` (server URL), ``alias_dir`` (the server's external token
-directory), ``exposure_token_file`` (G2), ``assertion_key_file``, ``users_file``
-(``{bearer token: principal}``: the local identity provider).
+directory), ``assertion_key_file``, ``users_file``
+(``{bearer token: principal}``: the local identity provider), and optionally ``policy`` (the same
+``Allow`` as the Workers': a request the User executor would not admit is answered 403 at once
+instead of staying unknown; ``U`` enforces it regardless).
+
+Visible (SEL7.3 egress, SEL21.4): a session is visible to its principal and to the principals it
+recorded a delegation for; a request's status and result to the principal and to the principal
+who made it; prompts to the principal and to delegates whose scope covers ``respond``. A prompt is
+named by its channel ι, never by a position.
 """
 
 from __future__ import annotations
@@ -19,10 +26,12 @@ import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
+from urllib.parse import unquote
 
 import httpx
 
 from . import adapters as A
+from .session import prompt_id
 from .standard import state_of
 
 KEY = re.compile(r"^[A-Za-z0-9._:-]{1,128}$")
@@ -34,7 +43,6 @@ class Gateway:
         self.http = httpx.Client(base_url=cfg["engine"], timeout=30)
         self.alias_dir = Path(cfg["alias_dir"])
         self.key = Path(cfg["assertion_key_file"]).read_bytes().strip()
-        self.exposure = {"Authorization": f"Bearer {Path(cfg['exposure_token_file']).read_text().strip()}"}
         self.tokens: dict[str, str] = {}
         self.lock = threading.Lock()
 
@@ -62,11 +70,6 @@ class Gateway:
                            headers={"Authorization": f"Bearer {self.alias_token(alias)}"})
         return r.status_code
 
-    def bound(self, alias: str) -> bool:
-        r = self.http.get("/v1/admin/exposure", headers=self.exposure)
-        r.raise_for_status()
-        return any(e["alias"] == alias for e in r.json()["exposure"])
-
     def data(self, alias: str) -> tuple[dict, Any] | None:
         r = self.http.get(f"/v1/external/{alias}/data",
                           headers={"Authorization": f"Bearer {self.alias_token(alias)}"})
@@ -77,13 +80,25 @@ class Gateway:
         return ({"generation": body["generation"], "journal_length": body["journal_length"]},
                 decoded[1] if decoded else None)
 
+    def allowed(self, principal: str, op: str) -> bool:
+        if "policy" not in self.cfg:
+            return True
+        granted = self.cfg["policy"].get("allow", {}).get(principal, [])
+        return "*" in granted or f"session:{op}" in granted
+
+    @staticmethod
+    def delegated(x: dict, principal: str, op: str | None = None) -> bool:
+        return any(u == principal and (op is None or op in scope) for u, scope in x.get("delegations", []))
+
     def session_state(self, sid: str, principal: str) -> tuple[dict, dict] | None:
-        """``U``'s state if the session is the principal's (Visible), else ``None``."""
+        """``U``'s state if the session is visible to the principal, else ``None``."""
         alias = f"session.{sid}"
-        if not re.fullmatch(r"[a-z0-9]{8,32}", sid) or not self.bound(alias):
+        if not re.fullmatch(r"[a-z0-9]{8,32}", sid):
             return None
-        got = self.data(alias)
-        if got is None or not isinstance(got[1], dict) or got[1].get("principal") != principal:
+        got = self.data(alias)  # an unbound alias answers 404: nothing
+        if got is None or not isinstance(got[1], dict):
+            return None
+        if got[1].get("principal") != principal and not self.delegated(got[1], principal):
             return None
         return got
 
@@ -107,6 +122,8 @@ class Gateway:
         key = body.get("key")
         if not isinstance(key, str) or not KEY.match(key):
             return 400, {"error": "bad_key"}
+        if not self.allowed(principal, str(body.get("op"))):
+            return 403, {"error": "forbidden"}
         alias = f"session.{sid}"
         assertion = A.mint_assertion(self.key, principal, alias)
         status = self.submit(alias, {**{k: v for k, v in body.items() if k != "assertion"}, "assertion": assertion})
@@ -117,6 +134,9 @@ class Gateway:
         if got is None:
             return 404, {"error": "unknown_session"}
         meta, x = got
+        r = x["requests"].get(key)
+        if principal != x["principal"] and (r is None or r.get("by") != principal):
+            return 200, {"status": "unknown", **meta}  # not visible: reveals nothing
         if key in x["conflicts"]:
             status = {"status": "conflict"}
         elif key in x["requests"]:
@@ -131,8 +151,10 @@ class Gateway:
         if got is None:
             return 404, {"error": "unknown_session"}
         meta, x = got
-        prompts = [{"prompt": i, "question": p["question"], "answered": p["answer"] is not None}
-                   for i, p in enumerate(x["prompts"])]
+        if principal != x["principal"] and not self.delegated(x, principal, "respond"):
+            return 200, {"prompts": [], **meta}
+        prompts = [{"prompt": prompt_id(p["iota"]), "question": p["question"], "answered": p["answer"] is not None}
+                   for p in x["prompts"]]
         return 200, {"prompts": prompts, **meta}
 
     # ---- HTTP ------------------------------------------------------------------------------------
@@ -155,9 +177,9 @@ class Gateway:
             return self.get_request(principal, rest[0], rest[2])
         if method == "GET" and len(rest) == 2 and rest[1] == "prompts":
             return self.get_prompts(principal, rest[0])
-        if method == "POST" and len(rest) == 3 and rest[1] == "prompts" and rest[2].isdigit():
+        if method == "POST" and len(rest) == 3 and rest[1] == "prompts":
             return self.post_request(principal, rest[0], {"op": "respond", "key": body.get("key"),
-                                                          "prompt": int(rest[2]), "answer": body.get("answer")})
+                                                          "prompt": unquote(rest[2]), "answer": body.get("answer")})
         return 404, {"error": "not_found"}
 
     def server(self, host: str = "127.0.0.1", port: int = 0) -> ThreadingHTTPServer:

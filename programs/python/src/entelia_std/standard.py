@@ -34,25 +34,7 @@ def init_ref(k: int, sign: str) -> dict:
     return {"chan": {"init": k}, "sign": sign}
 
 
-def m0(*, workspace_root: str, mcp_command: list[str], model_script: str = "summarize") -> dict[str, Any]:
-    states: list[tuple[Any, dict]] = [
-        (SessionProvider(), {"grants": {n: init_ref(k + 1, "+") for k, n in enumerate(SERVICES)}}),
-        (Model(), {"script": model_script}),
-        (Workspace(), {"root": workspace_root, "scopes": [[init_ref(2, "-"), "/", "rw"]]}),
-        (Sandbox(), {}),
-        (Mcp(), {"command": mcp_command}),
-        (Auth(), {"admins": [init_ref(5, "-")]}),
-    ]
-    executors = []
-    for k, (program, params) in enumerate(states):
-        b = program.initial_state(program.initial(**params))[1]
-        executors.append({"id": k, "data": [{"msg": base64.b64encode(m).decode(), "count": c} for m, c in b.items()]})
-    channels = [{"id": k, "plus": {"owner": 0, "payload": []}, "minus": {"owner": k, "payload": []}}
-                for k in range(1, len(SERVICES) + 1)]
-    return {"executors": executors, "channels": channels, "exposure": {"sessions": 0}}
-
-
-def bootstrap_m0() -> dict[str, Any]:
+def m0() -> dict[str, Any]:
     """``M0 = {u, Root}`` (programs.md §4): the administrator's User executor (exposed as ``admin``)
     holding Root's only admin end; everything else is created by ``configure``'s calls."""
     u, root = AdminUser(), Registry()

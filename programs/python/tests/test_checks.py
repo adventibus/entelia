@@ -33,15 +33,55 @@ def test_tool_records():
 
 
 def user(**requests):
-    return {"principal": "alice", "alias": "session.a", "requests": requests, "r": None, "ui": None}
+    return {"principal": "alice", "alias": "session.a", "requests": requests, "r": None, "ui": None,
+            "delegations": [], "calls": []}
+
+
+ALLOW = {"alice": ["session:task", "session:delegate", "use:sandbox"], "bob": ["session:task", "session:respond"]}
+
+
+def allow(p, a):
+    return a in ALLOW.get(p, [])
 
 
 def test_ingress():
-    r = {"digest": "d", "status": "done", "out": {"ok": {}}}
+    r = {"digest": "d", "status": "done", "out": {"ok": {}}, "by": "alice", "op": "task"}
     a = snap({"u": ("std.session", user(k=r))})
-    assert any("went back" in v for v in checks.ingress([a, snap({"u": ("std.session", user(k={**r, "status": "accepted"}))})]))
-    assert any("changed" in v for v in checks.ingress([a, snap({"u": ("std.session", user(k={**r, "digest": "e"}))})]))
-    assert any("removed" in v for v in checks.ingress([a, snap({"u": ("std.session", user())})]))
+
+    def check(*xs):
+        return checks.ingress([a, *[snap({"u": ("std.session", x)}) for x in xs]], allow)
+
+    assert any("went back" in v for v in check(user(k={**r, "status": "accepted"})))
+    assert any("changed" in v for v in check(user(k={**r, "digest": "e"})))
+    assert any("removed" in v for v in check(user()))
+    # a request of another principal without a delegation, and one without Allow
+    assert any("neither the principal" in v for v in check(user(k=r, b={**r, "by": "bob"})))
+    assert any("without Allow" in v for v in check(user(k=r, c={**r, "op": "respond"})))
+    # a delegation that no admitted request of the principal made; then one that did
+    sneaky = {**user(k=r), "delegations": [["bob", ["task"]]]}
+    assert any("without the principal's request" in v for v in check(sneaky))
+    made = {**user(k=r, g={**r, "op": "delegate"}), "delegations": [["bob", ["task"]]]}
+    assert check(made) == []
+    assert any("neither the principal" in v for v in check({**made, "requests": {**made["requests"], "b": {**r, "by": "bob"}}}))
+    assert check(made, {**made, "requests": {**made["requests"], "b": {**r, "by": "bob"}}}) == []
+
+
+def test_dispatch_grounding():
+    acc = {"digest": "d", "status": "accepted", "out": None, "by": "alice", "op": "task", "text": "hi"}
+    u0 = {**user(k=acc), "r": ref(1, "+")}
+    call = {"key": 0, "req": {"op": "task", "text": "hi"}, "via": ref(2, "+"), "request": "k"}
+    states = {"u": ("std.session", u0), "r": ("std.registry", {"D": []}),
+              "a": ("std.agent", {"env": {"endpoint": ref(3, "+")}})}
+    channels = {"alloc:1:0:1": chan("u", "r"), "alloc:2:0:1": chan("u", "a"), "alloc:3:0:1": chan("a", "r")}
+    disp = {**u0, "requests": {"k": {**acc, "status": "dispatched"}}, "calls": [call]}
+    good = snap({**states, "u": ("std.session", disp)}, channels)
+    assert checks.ingress([snap(states, channels), good], allow) == []
+    wrong = {**disp, "calls": [{**call, "req": {"op": "task", "text": "other"}}]}
+    assert any("carrying the accepted" in v for v in
+               checks.ingress([snap(states, channels), snap({**states, "u": ("std.session", wrong)}, channels)], allow))
+    elsewhere = {**channels, "alloc:3:0:1": chan("a", "x")}
+    assert any("not to an Agent of this session" in v for v in
+               checks.ingress([snap(states, elsewhere), snap({**states, "u": ("std.session", disp)}, elsewhere)], allow))
 
 
 def test_table_and_confinement():
@@ -51,10 +91,14 @@ def test_table_and_confinement():
               "u2": ("std.session", u2), "r2": ("std.registry", {"D": []}),
               "w": ("std.workspace", {"scopes": [[ref(4, "-"), "/users/bob", "rw"]]})}
     channels = {"alloc:1:0:1": chan("u1", "r1"), "alloc:2:0:1": chan("u2", "r2"),
-                "alloc:3:0:1": chan("r1", "u2"), "alloc:4:0:1": chan("r1", "w")}
+                "alloc:3:0:1": chan("r1", "u2"), "alloc:4:0:1": chan("r1", "w"), "alloc:9:0:1": chan("r1", "w")}
     s = snap(states, channels)
     assert checks.sessions(s) == {"u1": "alice", "r1": "alice", "u2": "bob", "r2": "bob"}
     assert any("'sandbox' not allowed" in v for v in checks.table_granted([s], lambda p, a: False))
+    found = checks.table_granted([s], allow)
+    assert any("'sandbox' does not lead to the session's sandbox service" in v for v in found)  # provenance
+    assert not any("missing" in v for v in found)
+    assert any("allowed name 'model' missing" in v for v in checks.table_granted([s], lambda p, a: p == "alice"))
     found = checks.confinement([s])
     assert any("joins sessions of alice and bob" in v for v in found)
     assert any("/users/bob reachable from alice" in v for v in found)

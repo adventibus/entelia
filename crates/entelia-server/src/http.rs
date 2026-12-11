@@ -266,13 +266,12 @@ async fn admin_auth(State(app): State<Arc<App>>, request: Request, next: Next) -
     }
 }
 
-/// The exposure operations: the admin token, or the exposure token when one is configured.
+/// The exposure credential's one operation (user-api.md §2.2), when an exposure token is configured.
 async fn exposure_auth(State(app): State<Arc<App>>, request: Request, next: Next) -> Response {
-    let admin = require(request.headers(), &app.admin_token);
-    let exposure = app.exposure_token.as_deref().map(|t| require(request.headers(), t));
-    match (admin, exposure) {
-        (Ok(()), _) | (_, Some(Ok(()))) => next.run(request).await,
-        (Err(e), _) => e.into_response(),
+    match app.exposure_token.as_deref().map(|t| require(request.headers(), t)) {
+        Some(Ok(())) => next.run(request).await,
+        Some(Err(e)) => e.into_response(),
+        None => ApiError::unauthorized().into_response(),
     }
 }
 
@@ -388,10 +387,11 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/v1/admin/channels", get(list_channels))
         .route("/v1/admin/rights", get(list_rights))
         .route("/v1/admin/snapshot", get(snapshot))
-        .route_layer(from_fn_with_state(Arc::clone(&app), admin_auth));
-    let exposure = Router::new()
         .route("/v1/admin/exposure", get(list_exposure))
         .route("/v1/admin/exposure/{alias}", put(set_exposure).delete(delete_exposure))
+        .route_layer(from_fn_with_state(Arc::clone(&app), admin_auth));
+    let exposure = Router::new()
+        .route("/v1/exposure/{alias}", put(claim_exposure))
         .route_layer(from_fn_with_state(Arc::clone(&app), exposure_auth));
     Router::new()
         .merge(engine)
@@ -744,6 +744,27 @@ async fn set_exposure(
     check_alias(&alias)?;
     let cre = executor(&b.executor)?;
     app.call(move |e| e.set_exposure(&alias, Some(&cre))).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ClaimBody {
+    executor: String,
+    worker: String,
+    right: u64,
+}
+
+/// Binds an alias with the exposure credential: only by the holder of the executor's current
+/// right, never rebinding an alias bound to another executor, never unbinding.
+async fn claim_exposure(
+    State(app): State<Arc<App>>,
+    P(alias): P<String>,
+    Body(b): Body<ClaimBody>,
+) -> Result<StatusCode> {
+    check_alias(&alias)?;
+    let cre = executor(&b.executor)?;
+    app.call(move |e| e.claim_exposure(&alias, &cre, &b.worker, b.right)).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 

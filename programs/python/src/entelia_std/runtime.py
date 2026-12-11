@@ -87,7 +87,8 @@ class StdWorker(Worker):
         alias = alias_of(decoded[1])
         if not alias or alias in self._bound or self._exposure is None:
             return
-        r = self._exposure.put(f"/v1/admin/exposure/{alias}", json={"executor": right.executor})
+        r = self._exposure.put(f"/v1/exposure/{alias}",
+                               json={"executor": right.executor, "worker": right.worker, "right": right.x})
         r.raise_for_status()
         self._bound.add(alias)
         log.info("bound alias %s to %s", alias, right.executor)

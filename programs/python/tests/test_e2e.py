@@ -6,16 +6,38 @@ oracle when each test ends (the SDK's fixtures)."""
 
 from __future__ import annotations
 
+import base64
 import json
-
-import pytest
 
 from deployment import PLAN, SECRET, until
 
-ALICE, BOB, CAROL = "tok-alice", "tok-bob", "tok-carol"
+ALICE, BOB, CAROL, DAVE = "tok-alice", "tok-bob", "tok-carol", "tok-dave"
 
 
-@pytest.mark.parametrize("deployment", ["static", "bootstrap"], indirect=True)
+def answer(d, token, sid, key, text):
+    """Answers the session's open prompt, named by the identity the gateway lists."""
+    prompt = d.prompted(token, sid)["prompts"][-1]["prompt"]
+    return d.call("POST", f"/v1/sessions/{sid}/prompts/{prompt}", token, {"key": key, "answer": text})
+
+
+def direct(d, principal, sid, body):
+    """An input with a valid assertion for ``principal``, submitted to the User executor directly
+    (past the gateway's own checks): only the executor's BoundAuthorized stands in the way."""
+    from entelia_std import adapters as A
+    alias = f"session.{sid}"
+    key = (d.dir / "assertion.key").read_bytes().strip()
+    raw = json.dumps({**body, "assertion": A.mint_assertion(key, principal, alias)}).encode()
+    tok = (d.server.dir / "aliases" / alias).read_text()
+    import httpx
+    r = httpx.post(f"{d.server.url}/v1/external/{alias}/inputs", json={"input": base64.b64encode(raw).decode()},
+                   headers={"Authorization": f"Bearer {tok}"})
+    assert r.status_code in (200, 201, 202), r.text
+
+
+def user_state(d, sid):
+    return next(x for _, t, x, _ in d.states() if t == "std.session" and x["session"] == sid)
+
+
 def test_session_task_with_every_service(deployment):
     d = deployment
     sid = d.session(ALICE)
@@ -26,7 +48,8 @@ def test_session_task_with_every_service(deployment):
     # the Agent's question reaches Alice through her User executor's committed data
     prompts = until(lambda: d.call("GET", f"/v1/sessions/{sid}/prompts", ALICE)[1]["prompts"], what="a prompt")
     assert prompts[0]["question"].startswith("Summarize /users/alice/notes/plan.md")
-    status, _ = d.call("POST", f"/v1/sessions/{sid}/prompts/0", ALICE, {"key": "r1", "answer": "yes"})
+    assert not str(prompts[0]["prompt"]).isdigit()  # its channel's name, not a position
+    status, _ = answer(d, ALICE, sid, "r1", "yes")
     assert status == 202
 
     result = d.done(ALICE, sid, "t1")
@@ -76,6 +99,9 @@ def test_session_task_with_every_service(deployment):
 
 
 def test_unauthenticated_and_unauthorized(deployment):
+    """BoundAuthorized (SEL7.3, SEL-2): authentication alone admits nothing. An unauthenticated
+    caller, a principal without ``Allow`` for the request, and a valid credential of another
+    principal are refused; none of their requests is committed."""
     d = deployment
     assert d.call("POST", "/v1/sessions", "nobody")[0] == 401
     status, body = d.call("POST", "/v1/sessions", CAROL)  # authenticated, not allowed createSession
@@ -83,6 +109,42 @@ def test_unauthenticated_and_unauthorized(deployment):
     sid = body["session"]
     alice = d.session(ALICE)  # a later session is created: Carol's input was taken, nothing made for it
     assert alice != sid
+    assert d.call("GET", f"/v1/sessions/{sid}", CAROL)[0] == 404
+
+    # Dave has a session but no Allow for any request in it: refused at the gateway, and by U
+    dave = d.session(DAVE)
+    assert d.call("POST", f"/v1/sessions/{dave}/requests", DAVE, {"key": "d1", "text": "hi"})[0] == 403
+    direct(d, "dave", dave, {"op": "task", "key": "d2", "text": "hi"})
+    # Bob's valid credential on Alice's session (allowed tasks in general, not hers)
+    direct(d, "bob", alice, {"op": "task", "key": "b1", "text": "summarize /users/alice/notes/plan.md"})
+    until(lambda: user_state(d, dave)["refused"] == 1 and user_state(d, alice)["refused"] == 1, what="refused")
+    assert user_state(d, dave)["requests"] == {} and user_state(d, alice)["requests"] == {}
+    assert d.request(DAVE, dave, "d2")["status"] == "unknown"
+
+
+def test_delegation(deployment):
+    """A delegation (SEL7.3 I4): Alice lets Bob respond in her session. Bob then sees and answers
+    her prompts, but may not submit tasks (outside the scope), nor delegate further; Carol sees
+    nothing. Bob's answer reaches the Agent with Bob as the responder."""
+    d = deployment
+    sid = d.session(ALICE)
+    assert d.call("GET", f"/v1/sessions/{sid}", BOB)[0] == 404
+    d.call("POST", f"/v1/sessions/{sid}/requests", ALICE, {"key": "g1", "op": "delegate", "to": "bob", "scope": ["respond"]})
+    assert d.done(ALICE, sid, "g1")["result"] == {"ok": {}}
+    d.call("POST", f"/v1/sessions/{sid}/requests", ALICE, {"key": "t1", "text": "summarize /users/alice/notes/plan.md"})
+    assert answer(d, BOB, sid, "r1", "from bob")[0] == 202
+    text = d.done(ALICE, sid, "t1")["result"]["ok"]["text"]
+    assert "style: from bob" in text, text
+    ui = next(x for _, t, x, _ in d.states() if t == "std.ui" and any(e["st"] == "done" for e in x["record"]))
+    assert [e["out"]["ok"]["by"] for e in ui["record"]] == ["bob"]
+
+    assert d.request(BOB, sid, "t1")["status"] == "unknown"  # Alice's task: not Bob's to see
+    d.call("POST", f"/v1/sessions/{sid}/requests", BOB, {"key": "b1", "text": "hi"})
+    assert d.call("POST", f"/v1/sessions/{sid}/requests", BOB,
+                  {"key": "b2", "op": "delegate", "to": "carol", "scope": ["respond"]})[0] == 403  # no Allow
+    direct(d, "bob", sid, {"op": "delegate", "key": "b3", "to": "carol", "scope": ["respond"]})  # nor in scope
+    until(lambda: user_state(d, sid)["refused"] == 2, what="Bob's task and delegation refused")
+    assert user_state(d, sid)["delegations"] == [["bob", ["respond"]]]
     assert d.call("GET", f"/v1/sessions/{sid}", CAROL)[0] == 404
 
 
@@ -102,8 +164,7 @@ def test_worker_lost_during_a_nonrepeatable_run(deployment):
     hold.unlink()
     d.start_worker("w3")
     d.start_worker("w4")
-    d.prompted(ALICE, sid)
-    d.call("POST", f"/v1/sessions/{sid}/prompts/0", ALICE, {"key": "r1", "answer": "no"})
+    answer(d, ALICE, sid, "r1", "no")
     text = d.done(ALICE, sid, "t1")["result"]["ok"]["text"]
     assert "lines: 3" in text, text
     runs = [json.loads(r) for r in log.read_text().splitlines()]
@@ -121,7 +182,7 @@ def test_restore_shows_the_retained_state(deployment):
     sid = d.session(ALICE)
     d.call("POST", f"/v1/sessions/{sid}/requests", ALICE, {"key": "t1", "text": "summarize /users/alice/notes/plan.md"})
     before = d.prompted(ALICE, sid)["journal_length"]
-    d.call("POST", f"/v1/sessions/{sid}/prompts/0", ALICE, {"key": "r1", "answer": "yes"})
+    answer(d, ALICE, sid, "r1", "yes")
     d.done(ALICE, sid, "t1")
     d.server.admin().restore(before)
     r = d.request(ALICE, sid, "t1")
@@ -129,5 +190,27 @@ def test_restore_shows_the_retained_state(deployment):
     prompts = d.call("GET", f"/v1/sessions/{sid}/prompts", ALICE)[1]["prompts"]
     assert prompts and not prompts[0]["answered"], prompts
     assert len((d.dir / "sandbox.log").read_text().splitlines()) == 1  # not undone, not repeated
-    d.call("POST", f"/v1/sessions/{sid}/prompts/0", ALICE, {"key": "r2", "answer": "after restore"})
+    answer(d, ALICE, sid, "r2", "after restore")
     assert "style: after restore" in d.done(ALICE, sid, "t1")["result"]["ok"]["text"]
+
+
+def test_stale_response_after_restore(deployment):
+    """A prompt's identity is its channel ι (SEL10), never reused (CEM G3). A restore to before
+    the task drops the prompt; the task is submitted again and asks a new question. A response
+    the user's old screen sends for the dropped prompt names no prompt in the record and is
+    refused; it never answers the new question."""
+    d = deployment
+    sid = d.session(ALICE)
+    start = d.request(ALICE, sid, "none")["journal_length"]
+    d.call("POST", f"/v1/sessions/{sid}/requests", ALICE, {"key": "t1", "text": "summarize /users/alice/notes/plan.md"})
+    old = d.prompted(ALICE, sid)["prompts"][0]["prompt"]
+    d.server.admin().restore(start)
+    assert d.request(ALICE, sid, "t1")["status"] == "unknown"
+    d.call("POST", f"/v1/sessions/{sid}/requests", ALICE, {"key": "t1", "text": "summarize /users/alice/notes/plan.md"})
+    new = d.prompted(ALICE, sid)["prompts"]
+    assert [p["prompt"] for p in new] != [old], (new, old)
+    d.call("POST", f"/v1/sessions/{sid}/prompts/{old}", ALICE, {"key": "stale", "answer": "stale"})
+    assert d.done(ALICE, sid, "stale")["result"] == {"refused": "unknown_prompt"}
+    assert not d.call("GET", f"/v1/sessions/{sid}/prompts", ALICE)[1]["prompts"][0]["answered"]
+    answer(d, ALICE, sid, "r1", "fresh")
+    assert "style: fresh" in d.done(ALICE, sid, "t1")["result"]["ok"]["text"]

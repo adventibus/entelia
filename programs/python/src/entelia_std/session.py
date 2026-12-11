@@ -14,10 +14,13 @@ one commit creates the session ``(R, U, UI)``:
 The Session Provider keeps none of the session's ends. The assertion is verified, never committed.
 
 **User executor** ``U`` (exposed by its Worker as ``session.<id>``): ingress record I0–I4 keyed by
-the client's key; a request is committed only from an assertion verified to ``U``'s principal
-(BoundAuthorized); a task is dispatched to a new Agent whose environment is a new end to ``R``;
-prompts of the session's questions are kept for the user; a response goes through the identity end
-the prompt came on. Everything a user may see is in ``U``'s committed data (K4 egress, SEL21.4).
+the client's key; a request is committed only if BoundAuthorized: the assertion verifies to a
+principal ``u``, ``Allow(u, session:<op>)`` holds, and ``u`` is ``U``'s principal or holds a recorded
+delegation covering the operation (delegations are added only by the principal's admitted
+``delegate`` request); a task is dispatched to a new Agent whose environment is a new end to ``R``;
+prompts of the session's questions are kept for the user, each named by its channel ι (never
+reused, so a stale response after a restore names no prompt and is refused); a response goes
+through ι, carrying the responder. Everything a user may see is in ``U``'s committed data (K4 egress, SEL21.4).
 """
 
 from __future__ import annotations
@@ -147,10 +150,35 @@ class SessionProvider(Std):
         return Transition(y, fragment)
 
 
+DELEGABLE = ("task", "respond")  # the requests a delegation may cover (its scope σ)
+
+
+def admitted(x: dict, claims: dict | None, op: Any) -> str | None:
+    """``BoundAuthorized_{u0,Del}`` (SEL7.3): the principal ``u`` the assertion authenticates
+    (``Auth(k) = (u, c)``), if ``Allow(u, c, q)`` and either ``u = u0`` or a recorded delegation
+    ``(u, σ)`` covers ``q``; else ``None``. ``q`` is the request's operation, and ``Allow`` is asked
+    for the action ``session:<op>``."""
+    if claims is None or not isinstance(op, str):
+        return None
+    u = claims["sub"]
+    if not A.allow(u, f"session:{op}"):
+        return None
+    if u == x["principal"] or any(d == u and op in scope for d, scope in x["delegations"]):
+        return u
+    return None
+
+
+def prompt_id(iota: P.Ref) -> str:
+    """A prompt's external identity: the name of its channel ι, allocated once and never again,
+    restores included (CEM G3), so no later prompt can take it."""
+    (kind, parts), = iota["chan"].items()
+    return ".".join([kind, *map(str, parts if isinstance(parts, list) else [parts])])
+
+
 class UserSession(Std):
     type = "std.session"
     exposed = True
-    FIELDS = {"principal": "", "session": "", "alias": "", "r": None, "ui": None,
+    FIELDS = {"principal": "", "session": "", "alias": "", "r": None, "ui": None, "delegations": [],
               "requests": {}, "conflicts": [], "prompts": [], "refused": 0}
     uses_env = False
 
@@ -162,26 +190,34 @@ class UserSession(Std):
         return _json_input(body)
 
     def on_input(self, view: View, x: dict, value: Any, input_id: int) -> dict:
-        claims = A.verify_assertion(value.get("assertion"), x["alias"])
         key = value.get("key")
-        if claims is None or claims["sub"] != x["principal"] or not isinstance(key, str) or not P.is_key(key):
-            x["refused"] += 1  # BoundAuthorized: nothing of it is committed but the count
+        u = admitted(x, A.verify_assertion(value.get("assertion"), x["alias"]), value.get("op"))
+        if u is None or not isinstance(key, str) or not P.is_key(key):
+            x["refused"] += 1  # not BoundAuthorized: nothing of it is committed but the count
             return x
         d = digest(value)
-        if key in x["requests"]:
+        if key in x["requests"]:  # I2: a retry changes nothing; a different request is a conflict
             if x["requests"][key]["digest"] != d and key not in x["conflicts"]:
                 x["conflicts"] = [*x["conflicts"], key]
             return x
         op = value["op"]
+        entry = {"op": op, "by": u, "digest": d, "out": None}
+        prompt = next((i for i, p in enumerate(x["prompts"]) if prompt_id(p["iota"]) == value.get("prompt")), None)
         if op == "task" and isinstance(value.get("text"), str):
-            x["requests"][key] = {"op": "task", "text": value["text"], "digest": d, "status": "accepted", "out": None}
-        elif op == "respond" and isinstance(value.get("prompt"), int) and 0 <= value["prompt"] < len(x["prompts"]) \
-                and x["prompts"][value["prompt"]]["answer"] is None:
-            i = value["prompt"]
-            x["prompts"][i] = {**x["prompts"][i], "answer": value.get("answer")}
-            x["requests"][key] = {"op": "respond", "prompt": i, "digest": d, "status": "accepted", "out": None}
+            x["requests"][key] = {**entry, "text": value["text"], "status": "accepted"}
+        elif op == "respond" and prompt is not None and x["prompts"][prompt]["answer"] is None:
+            x["prompts"][prompt] = {**x["prompts"][prompt], "answer": value.get("answer"), "by": u}
+            x["requests"][key] = {**entry, "prompt": value["prompt"], "status": "accepted"}
+        elif op == "respond":  # not in the record (e.g. dropped by a restore), or already answered
+            x["requests"][key] = {**entry, "status": "done", "out": P.refused("unknown_prompt")}
+        elif op == "delegate" and u == x["principal"] and isinstance(value.get("to"), str) \
+                and isinstance(value.get("scope"), list) and value["scope"] \
+                and all(q in DELEGABLE for q in value["scope"]):
+            # I4: a delegation is added only by the admitted input whose decision it is
+            x["delegations"] = [*x["delegations"], [value["to"], sorted(set(value["scope"]))]]
+            x["requests"][key] = {**entry, "status": "done", "out": P.ok()}
         else:
-            x["requests"][key] = {"op": op, "digest": d, "status": "done", "out": P.refused("bad_request")}
+            x["requests"][key] = {**entry, "status": "done", "out": P.refused("bad_request")}
         return x
 
     def on_message(self, view: View, x: dict, via: P.Ref, m: dict) -> dict:
@@ -203,11 +239,11 @@ class UserSession(Std):
             if r["op"] == "task":
                 return self.dispatch(view, x, key, r)
             if r["op"] == "respond":
-                prompt = x["prompts"][r["prompt"]]
+                prompt = next(p for p in x["prompts"] if prompt_id(p["iota"]) == r["prompt"])
                 y = {**x, "requests": {**x["requests"], key: {**r, "status": "done", "out": P.ok()}}}
                 if not owned(view, prompt["iota"]):
                     return Transition(y)
-                msg = {"p": "respond", "answer": prompt["answer"], "principal": x["principal"]}
+                msg = {"p": "respond", "answer": prompt["answer"], "principal": r["by"]}
                 return Transition(y, lambda ex: ex.send(P.ep(prompt["iota"]), P.payload(msg)))
         return None
 

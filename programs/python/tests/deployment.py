@@ -22,16 +22,17 @@ HERE = Path(__file__).resolve().parent
 REPO = HERE.parents[2]
 PYTHONPATH = os.pathsep.join([str(REPO / "sdk" / "python" / "src"), str(REPO / "programs" / "python" / "src")])
 
-from entelia_std import m0  # noqa: E402
-from entelia_std.standard import bootstrap_m0, configure, state_of  # noqa: E402
+from entelia_std.standard import configure, m0, state_of  # noqa: E402
 from entelia_std.gateway import Gateway  # noqa: E402
 
 SECRET = "mcp-secret-0f9e8d7c"
-USERS = {"tok-alice": "alice", "tok-bob": "bob", "tok-carol": "carol"}
+USERS = {"tok-alice": "alice", "tok-bob": "bob", "tok-carol": "carol", "tok-dave": "dave"}
+SESSION = ["session:task", "session:respond"]
 POLICY = {"allow": {
     "alice": ["createSession", "use:model", "use:workspace", "use:sandbox", "use:mcp", "use:auth", "use:ui",
-              "credential:mcp"],
-    "bob": ["createSession", "use:model", "use:workspace", "use:ui"],
+              "credential:mcp", *SESSION, "session:delegate"],
+    "bob": ["createSession", "use:model", "use:workspace", "use:ui", *SESSION],
+    "dave": ["createSession", "use:model", "use:ui"],  # authenticated, a session, no request allowed
 }}
 PLAN = "Plan: ship the standard library\n- protocol\n- sessions\n"
 
@@ -145,17 +146,14 @@ def deployment(request, start_server, tmp_path: Path):
     (d / "users.json").write_text(json.dumps(USERS))
     spec = {"workspace_root": str(d / "ws"),
             "mcp_command": [sys.executable, str(HERE / "mcp_server.py"), str(d / "secrets.json")]}
-    bootstrap = getattr(request, "param", "static") == "bootstrap"
-    initial = bootstrap_m0() if bootstrap else m0(**spec)
-    server = start_server(initial, {"server.exposure_token_file": "exposure.token", "lease.reaper_interval_ms": 200})
+    server = start_server(m0(), {"server.exposure_token_file": "exposure.token", "lease.reaper_interval_ms": 200})
     cfg = d / "worker.json"
     cfg.write_text(json.dumps({
         "assertion_key_file": str(d / "assertion.key"), "policy": POLICY, "vault_dir": str(d / "vault"),
         "resource_secrets_file": str(d / "secrets.json"), "exposure_token_file": str(server.dir / "exposure.token"),
         "sandbox_log": str(d / "sandbox.log"), "sandbox_hold_file": str(d / "hold"), "lease_ms": 2000,
         "sandbox_runtime": "bwrap" if shutil.which("bwrap") else "local"}))
-    gw = Gateway({"engine": server.url, "alias_dir": str(server.dir / "aliases"),
-                  "exposure_token_file": str(server.dir / "exposure.token"),
+    gw = Gateway({"engine": server.url, "alias_dir": str(server.dir / "aliases"), "policy": POLICY,
                   "assertion_key_file": str(d / "assertion.key"), "users_file": str(d / "users.json")})
     gw.alias_token("sessions")  # the gateway grants itself the sessions alias
     http = gw.server()
@@ -163,18 +161,19 @@ def deployment(request, start_server, tmp_path: Path):
     dep = Deployment(server, d, cfg, f"http://127.0.0.1:{http.server_address[1]}")
     dep.start_worker("w1")
     dep.start_worker("w2")
-    if bootstrap:  # the operator builds the standard configuration through Root
-        admin = {"Authorization": f"Bearer {gw.alias_token('admin')}"}
-        def results():
-            return state_of(httpx.get(f"{server.url}/v1/external/admin/data", headers=admin).json()["data"])[1]["results"]
+    # the operator builds the standard configuration through Root, from M0 = {u, Root}
+    admin = {"Authorization": f"Bearer {gw.alias_token('admin')}"}
 
-        for stage in configure(**spec):
-            for c in stage:
-                raw = base64.b64encode(json.dumps(c).encode()).decode()
-                httpx.post(f"{server.url}/v1/external/admin/inputs", json={"input": raw},
-                           headers=admin).raise_for_status()
-            got = until(lambda: all(c["key"] in results() for c in stage) and results(), 60, "configured")
-            assert all(got[c["key"]] == {"ok": {}} for c in stage), got
+    def results():
+        return state_of(httpx.get(f"{server.url}/v1/external/admin/data", headers=admin).json()["data"])[1]["results"]
+
+    for stage in configure(**spec):
+        for c in stage:
+            raw = base64.b64encode(json.dumps(c).encode()).decode()
+            httpx.post(f"{server.url}/v1/external/admin/inputs", json={"input": raw},
+                       headers=admin).raise_for_status()
+        got = until(lambda: all(c["key"] in results() for c in stage) and results(), 60, "configured")
+        assert all(got[c["key"]] == {"ok": {}} for c in stage), got
     yield dep
     (d / "states.json").write_text(json.dumps(dep.states(), indent=1, default=str))
     http.shutdown()

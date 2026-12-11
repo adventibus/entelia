@@ -22,7 +22,7 @@ identities: every Worker hosting `entelia_std.PROGRAMS` can run any of them. Spe
 | `provider` | the configured provider (SEL6): `prov(type, def)`, `InitLinked`, E3 `Pending(h)` |
 | `admin` | the administrator's User executor (exposed `admin`): keyed calls through its ends, answers in its data |
 | `checks` | contract checkers over a committed history: Tool records, ingress, TableGranted, confinement, member records, acyclicity (SEL-A) |
-| `standard` | `PROGRAMS`; `m0()` (static) or `bootstrap_m0()` + `configure()` (through Root); the demonstration model script |
+| `standard` | `PROGRAMS`; `m0()` (`{u, Root}`) and `configure()` (the operator's calls through Root); the demonstration model script |
 
 ```sh
 python -m entelia_std worker <engine-url> <worker.token> <worker.json> [name]
