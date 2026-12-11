@@ -31,7 +31,11 @@ may represent payloads differently, provided reading returns the identical logic
 replay, restore, receipts and identities are unchanged.
 
 1. **Measure first.** A long Agent workload (`entelia-sel`, gate item 55): bytes per commit,
-   executor state size, payload repetition, replay time, storage amplification.
+   executor state size, replay time, storage amplification. Measure **both** whole-payload
+   repetition (what step 2 can remove) **and** partial overlap between distinct successive payloads
+   of one executor (what only step 4 can remove). A state that changes a little at every commit
+   gains almost nothing from whole-payload deduplication. The ratio of the two decides whether
+   delta encoding is needed.
 2. **Content-addressed payloads.** Each distinct payload stored once (`hash → bytes`); records
    refer to hashes. Garbage collection follows truncation and retention, never a live reference.
 3. **Compression** of records and payload blocks.
