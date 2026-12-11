@@ -188,9 +188,10 @@ class StandardProgram(Generic[X]):
     def transition(self, view: View, x: X) -> Transition[X] | None:
         return None
 
-    def rule_of(self, view: View, x: X, event: Event) -> str | None:
-        """The name of the handler that takes ``event``, for traces; ``None`` if unnamed."""
-        return None
+    def handle_traced(self, view: View, x: X, event: Event) -> tuple[X, str | None]:
+        """``handle``, with the name of the rule that took the event (for traces; ``None`` if
+        unnamed): the one selection the commit uses, never a second one."""
+        return self.handle(view, x, event), None
 
     def rest(self, view: View, x: X) -> bool:
         """Whether the executor may rest (an empty commit: it runs again only when its context
@@ -377,9 +378,10 @@ def translate(
         if not program.admit(before, copy.deepcopy(xi), copy.deepcopy(event)):
             declined.add(event)  # deferred admission: the occurrence stays in h(p) (P-3)
             continue
+        handled, rule = program.handle_traced(before, copy.deepcopy(xi), copy.deepcopy(event))
         if trace:
-            rules.append(program.rule_of(before, copy.deepcopy(xi), copy.deepcopy(event)))
-        x1, b1 = program.written(program.handle(before, copy.deepcopy(xi), copy.deepcopy(event)), checks)
+            rules.append(rule)
+        x1, b1 = program.written(handled, checks)
         if checks:
             _edge(program, program.handler_graph, "handler", xi, x1)
         _invariant(program, x1, checks)

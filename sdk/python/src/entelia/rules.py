@@ -8,6 +8,8 @@ import enum
 from collections.abc import Callable, Hashable
 from typing import Any
 
+from .errors import ProgramError
+
 __all__ = ["ABSENT", "Fragment", "Idle", "Keyed", "derived", "handle", "initial", "invariant", "on_input",
            "transition"]
 
@@ -125,7 +127,20 @@ class Keyed:
             raise TypeError(f"Keyed({self.field!r}): a list field needs key=")
         out = {}
         for k, e in items:
-            st = e if self.status is None else (e.get(self.status) if isinstance(e, dict) else getattr(e, self.status))
+            if k in out:
+                raise ProgramError(f"Keyed({self.field!r}): two entries with the key {k!r}")
+            if self.status is None:
+                st = e
+            elif isinstance(e, dict) and self.status in e:
+                st = e[self.status]
+            elif not isinstance(e, dict) and hasattr(e, self.status):
+                st = getattr(e, self.status)
+            else:
+                raise ProgramError(f"Keyed({self.field!r}): the entry {k!r} has no status {self.status!r}")
+            try:
+                hash(st)
+            except TypeError:
+                raise ProgramError(f"Keyed({self.field!r}): the status of {k!r} is not hashable: {st!r}") from None
             out[k] = st
         return out
 

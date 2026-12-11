@@ -674,7 +674,11 @@ successor state. None adds an execution rule, a scheduler or a runtime.
   it. Without one, it must project onto the same control state. A field control (`control =
   "phase"`) keeps its meaning: the SDK applies a single target. The two are separate mechanisms.
 - **Trace.** `translate(…, trace=True)` fills `Commit.rules`: the handler of each event taken,
-  then the transition (a fragment's rules as `Fragment.rule`).
+  then the transition (a fragment's rules as `Fragment.rule`). It records the one selection the
+  commit makes (`handle_traced`), never a second match: tracing cannot change an execution.
+- **Order of checks.** A rule's successor is final first (a field control's target applied), then
+  checked: control edge, write scope, keyed moves. A keyed field has unique keys and every entry its
+  status, a hashable value; otherwise the rule is refused.
 - **`Program.describe()`**: the control, the keyed machines with the edges their rules declare,
   the fragments with their scopes, and the rules in their order. It is for review, not a claim that
   any edge is taken.

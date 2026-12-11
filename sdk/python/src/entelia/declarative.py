@@ -239,6 +239,9 @@ class Program(StandardProgram[S], Generic[S]):
         return self._match(view, x, event) is not None
 
     def handle(self, view: View, x: Any, event: Any) -> Any:
+        return self.handle_traced(view, x, event)[0]
+
+    def handle_traced(self, view: View, x: Any, event: Any) -> tuple[Any, str | None]:
         found = self._match(view, x, event)
         if found is None:  # translate asks admit first; a handler is found again deterministically
             raise ProgramError(f"{self.type}: no handler for {event!r}")
@@ -246,7 +249,7 @@ class Program(StandardProgram[S], Generic[S]):
         # the handler works on a copy, so its target is checked against the state before it ran
         ctx = HandlerContext(copy.deepcopy(x), view, getattr(event, "ep", None), getattr(event, "input_id", None))
         self._body(r)(ctx, msg)
-        return self._settle(r, x, ctx.state)
+        return self._settle(r, x, ctx.state), self._name(r)
 
     def transition(self, view: View, x: Any) -> Transition | None:
         for r in self._rules:
@@ -264,9 +267,6 @@ class Program(StandardProgram[S], Generic[S]):
             return Transition(StateAfter(lambda ex: result["state"]), fragment, rule=self._name(r))
         return None
 
-    def rule_of(self, view: View, x: Any, event: Any) -> str | None:
-        found = self._match(view, x, event)
-        return self._name(found[0]) if found else None
 
     def _body(self, r: _Rule) -> Callable:
         """The rule's function, bound to the program: a fragment's rule runs with the program as
@@ -301,46 +301,44 @@ class Program(StandardProgram[S], Generic[S]):
                 "rules": rules}
 
     def _settle(self, r: _Rule, before: Any, after: Any) -> Any:
-        """Applies the rule's target to the control field, and checks the body kept to it."""
+        """The successor state of rule ``r``: its target applied to a field control first, then every
+        check on that final state — the control edge, the fragment's write scope, the keyed moves."""
         if not isinstance(after, self.State):
             raise ProgramError(f"{self.type}.{r.name}: the state became {after!r}")
         name = f"{self.type}.{self._name(r)}"
-        if r.owner is not None:  # the fragment's write scope
+        # 1. Control: a field control gets its single target; a derived one is only checked.
+        s0, s1 = self.control(before), self.control(after)
+        if self.control_function is not None:
+            if r.target is None and s1 != s0:
+                raise ProgramError(f"{name}: changes the control state {s0!r} -> {s1!r} without a target")
+            if r.target is not None and s1 not in r.target:
+                raise ProgramError(f"{name}: reaches {s1!r}, not a target in {sorted(r.target, key=repr)}")
+        elif self.control_field is not None:
+            if r.target is None:
+                if s1 != s0:
+                    raise ProgramError(f"{name}: changes the control state {s0!r} -> {s1!r} without a target")
+            elif len(r.target) == 1:
+                (t,) = r.target
+                if s1 != s0 and s1 != t:
+                    raise ProgramError(f"{name}: sets {s1!r}; its target is {t!r}")
+                setattr(after, self.control_field, t)
+            elif s1 not in r.target:
+                raise ProgramError(f"{name}: must choose a target in {sorted(r.target, key=repr)}, not {s1!r}")
+        # 2. The fragment's write scope, on the final state (the applied target included).
+        if r.owner is not None:
             changed = [f for f in self.State.field_schemas() if getattr(before, f) != getattr(after, f)]
             outside = [f for f in changed if f not in r.owner.writes]
             if outside:
                 raise ProgramError(f"{name}: changes {outside}, outside its fragment's writes {list(r.owner.writes)}")
-        for k in self.keyed:  # every entry whose status changed took an edge the rule declares
+        # 3. Every keyed entry whose status changed took an edge the rule declares.
+        for k in self.keyed:
             sb, sa = k.statuses(before), k.statuses(after)
             allowed = r.edges(k.field)
             for key in [*sb, *(q for q in sa if q not in sb)]:
                 a, b = sb.get(key, ABSENT), sa.get(key, ABSENT)
                 if a != b and (a, b) not in allowed:
                     raise ProgramError(f"{name}: moves {k.field}[{key!r}] {a!r} -> {b!r}, not an edge it declares")
-        if self.control_function is not None:  # a projection: checked, never set
-            s0, s1 = self.control(before), self.control(after)
-            if r.target is None and s1 != s0:
-                raise ProgramError(f"{name}: changes the control state {s0!r} -> {s1!r} without a target")
-            if r.target is not None and s1 not in r.target:
-                raise ProgramError(f"{name}: reaches {s1!r}, not a target in {sorted(r.target, key=repr)}")
-            return after
-        if self.control_field is None:
-            return after
-        s0, s1 = self.control(before), self.control(after)
-        if r.target is None:
-            if s1 != s0:
-                raise ProgramError(f"{self.type}.{r.name}: changes the control state {s0!r} -> {s1!r} "
-                                   "without a target")
-        elif len(r.target) == 1:
-            (t,) = r.target
-            if s1 != s0 and s1 != t:
-                raise ProgramError(f"{self.type}.{r.name}: sets {s1!r}; its target is {t!r}")
-            setattr(after, self.control_field, t)
-        elif s1 not in r.target:
-            raise ProgramError(f"{self.type}.{r.name}: must choose a target in {sorted(r.target, key=repr)}, "
-                               f"not {s1!r}")
         return after
-
 
 def _decoded(message: Any, m: bytes | None) -> Any:
     if m is None:

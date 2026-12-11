@@ -201,3 +201,67 @@ def test_describe_shows_the_construction():
                                                   ("'accepted'", "'done'"), ("'done'", "'cancelled'")])
     assert d["fragments"] == [{"fragment": "Answering", "writes": ["jobs", "answered"], "needs": []}]
     assert [r["rule"] for r in d["rules"]] == ["ask", "cancel", "Answering.answer_all"]
+
+
+# ---- found by review of 519c05d ----------------------------------------------------------------
+
+
+class PhaseState(State):
+    phase: str = "idle"
+    log: list[str] = []
+    items: list[dict] = []
+
+
+def test_the_applied_control_target_is_inside_the_write_scope():
+    """The SDK sets a field control's single target before the scope check: a fragment that does not
+    write ``phase`` cannot move it by declaring a target."""
+    class Mover(Fragment):
+        writes = ("log",)
+
+        @transition(source="idle", target="busy")
+        def go(self, tx):
+            tx.state.log.append("go")
+
+    class P(Program[PhaseState]):
+        type = "t.mover"
+        control = "phase"
+        fragments = (Mover,)
+
+    with pytest.raises(ProgramError, match=r"changes \['phase'\], outside"):
+        run(P(), PhaseState())
+
+
+def test_keyed_entries_have_unique_keys_and_a_status():
+    class P(Program[PhaseState]):
+        type = "t.items"
+        keyed = (Keyed("items", status="st", key=lambda e: e["id"]),)
+
+        @transition(when=lambda g: not g.state.log)
+        def touch(self, tx):
+            tx.state.log.append("x")
+
+    with pytest.raises(ProgramError, match="two entries with the key 'a'"):
+        run(P(), PhaseState(items=[{"id": "a", "st": "x"}, {"id": "a", "st": "y"}]))
+    with pytest.raises(ProgramError, match="has no status 'st'"):
+        run(P(), PhaseState(items=[{"id": "a"}]))
+
+
+def test_the_trace_records_the_selection_made_once():
+    calls = []
+
+    class P(Program[JobsState]):
+        type = "t.count"
+
+        @handle(Ask, when=lambda c, m: calls.append(m.job) or True)
+        def ask(self, c, m):
+            c.state.log.append(m.job)
+
+    for trace in (False, True):
+        calls.clear()
+        p = P()
+        c = translate(p, View(p.typed_state(JobsState()), {A: Ask("j").payload()}), x=5, n=1, trace=trace)
+        assert c.states[-1].log == ["j"]
+        counted = len(calls)
+        if not trace:
+            untraced = counted
+    assert counted == untraced and c.rules == ["ask"]
