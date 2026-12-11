@@ -19,11 +19,16 @@ import httpx
 import pytest
 
 HERE = Path(__file__).resolve().parent
-REPO = HERE.parents[2]
-PYTHONPATH = os.pathsep.join([str(REPO / "sdk" / "python" / "src"), str(REPO / "programs" / "python" / "src")])
+# Worker pools (platform-design.md §4): disjoint sets of installed packages, each its own Workers.
+# Every package must be installed in the environment (entry points); none is imported by name here.
+POOLS = {
+    "control": ["entelia/core", "entelia/session"],
+    "agents": ["entelia/agent", "entelia/model", "entelia/interaction"],
+    "tools": ["entelia/workspace", "entelia/sandbox", "entelia/mcp", "entelia/auth"],
+}
 
+from entelia_session.gateway import Gateway  # noqa: E402
 from entelia_std.standard import configure, m0, state_of  # noqa: E402
-from entelia_std.gateway import Gateway  # noqa: E402
 
 SECRET = "mcp-secret-0f9e8d7c"
 USERS = {"tok-alice": "alice", "tok-bob": "bob", "tok-carol": "carol", "tok-dave": "dave"}
@@ -54,12 +59,20 @@ class Deployment:
     cfg: Path
     gateway_url: str
     workers: dict[str, subprocess.Popen] = field(default_factory=dict)
+    logs: list[Path] = field(default_factory=list)
 
-    def start_worker(self, name: str) -> None:
-        log = open(self.dir / f"{name}.log", "ab")
+    def start_worker(self, name: str, pool: str) -> None:
+        """A Worker of ``pool``: it hosts that pool's packages only (``entelia-worker --packages``)."""
+        path = self.dir / f"worker-{name}.log"
+        self.logs.append(path)
+        log = open(path, "ab")
         self.workers[name] = subprocess.Popen(
-            [sys.executable, "-m", "entelia_std", "worker", self.server.url, str(self.server.dir / "worker.token"),
-             str(self.cfg), name], env={**os.environ, "PYTHONPATH": PYTHONPATH}, stdout=log, stderr=log)
+            [sys.executable, "-m", "entelia_std", "worker", "--packages", ",".join(POOLS[pool]), self.server.url,
+             str(self.server.dir / "worker.token"), str(self.cfg), name], stdout=log, stderr=log)
+
+    def start_pools(self, generation: int = 1) -> None:
+        for pool in POOLS:
+            self.start_worker(f"{pool}-{generation}", pool)
 
     def prompted(self, token: str, sid: str) -> dict:
         return until(lambda: (r := self.call("GET", f"/v1/sessions/{sid}/prompts", token)[1])["prompts"] and r,
@@ -78,10 +91,12 @@ class Deployment:
                 p.wait(timeout=20)
             except subprocess.TimeoutExpired:
                 p.kill()
-        for log in self.dir.glob("w*.log"):
+        for log in self.logs:
             text = log.read_text(errors="replace")
             if "Traceback" in text or "ProgramError" in text:
                 problems.append(f"{log.name}:\n{text[-4000:]}")
+            if "no program for" in text:  # offered an executor of a type its pool does not host
+                problems.append(f"{log.name}: offered a type it does not host:\n{text[-2000:]}")
         return problems
 
     def states(self) -> list[tuple[str, Any, Any, bool]]:
@@ -159,8 +174,7 @@ def deployment(request, start_server, tmp_path: Path):
     http = gw.server()
     threading.Thread(target=http.serve_forever, daemon=True).start()
     dep = Deployment(server, d, cfg, f"http://127.0.0.1:{http.server_address[1]}")
-    dep.start_worker("w1")
-    dep.start_worker("w2")
+    dep.start_pools()
     # the operator builds the standard configuration through Root, from M0 = {u, Root}
     admin = {"Authorization": f"Bearer {gw.alias_token('admin')}"}
 

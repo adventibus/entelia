@@ -33,6 +33,9 @@ cargo build -p entelia-server -p entelia-test-oracle --bins
 # the Python SDK, in a virtual environment
 cd sdk/python && uv venv && uv pip install -e ".[test]" && cd ../..
 # (or: python3 -m venv sdk/python/.venv && sdk/python/.venv/bin/pip install -e "sdk/python[test]")
+
+# the standard programs: the shared library and every executor package (packages/)
+uv pip install --python sdk/python/.venv -e programs/python $(for p in packages/*/; do echo "-e $p"; done)
 ```
 
 Start a server on a new store and run a reference Worker against it:

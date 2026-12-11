@@ -159,11 +159,10 @@ def test_worker_lost_during_a_nonrepeatable_run(deployment):
     d.call("POST", f"/v1/sessions/{sid}/requests", ALICE, {"key": "t1", "text": "summarize /users/alice/notes/plan.md"})
     log = d.dir / "sandbox.log"
     until(lambda: log.exists() and log.read_text().strip(), what="the run started")
-    for name in list(d.workers):
+    for name in list(d.workers):  # every pool's Worker
         d.kill_worker(name)
     hold.unlink()
-    d.start_worker("w3")
-    d.start_worker("w4")
+    d.start_pools(generation=2)  # their replacements
     answer(d, ALICE, sid, "r1", "no")
     text = d.done(ALICE, sid, "t1")["result"]["ok"]["text"]
     assert "lines: 3" in text, text
@@ -279,6 +278,6 @@ def test_create_session_needs_an_assertion_for_that_session(deployment):
 
 
 def test_principals_are_one_path_segment():
-    from entelia_std.session import PRINCIPAL
+    from entelia_session.session import PRINCIPAL
     assert all(PRINCIPAL.match(p) for p in ("alice", "a.b", "alice@example.com", "x-1"))
     assert not any(PRINCIPAL.match(p) for p in ("..", ".", "", "alice/x", "a b", "x" * 129))

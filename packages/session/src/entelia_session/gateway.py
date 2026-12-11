@@ -29,10 +29,10 @@ from typing import Any
 from urllib.parse import unquote
 
 import httpx
+from entelia_std import adapters as A
+from entelia_std.standard import state_of
 
-from . import adapters as A
 from .session import prompt_id
-from .standard import state_of
 
 KEY = re.compile(r"^[A-Za-z0-9._:-]{1,128}$")
 

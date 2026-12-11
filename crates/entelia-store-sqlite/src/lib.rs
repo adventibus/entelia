@@ -378,6 +378,28 @@ impl Store for SqliteStore {
     }
 }
 
+/// `VACUUM INTO` a new file `dest`, synced with its directory entry before it is reported done.
+fn copy_into(conn: &Connection, dest: &Path) -> Result<(), OpenError> {
+    if dest.exists() {
+        return Err(OpenError(format!("{} exists", dest.display())));
+    }
+    let name = dest.to_str().ok_or_else(|| OpenError(format!("{} is not UTF-8", dest.display())))?;
+    conn.execute("VACUUM INTO ?1", [name])?;
+    let sync = |path: &Path| std::fs::File::open(path).and_then(|f| f.sync_all());
+    let dir = dest.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or(Path::new("."));
+    sync(dest)
+        .and_then(|()| if cfg!(unix) { sync(dir) } else { Ok(()) })
+        .map_err(|e| OpenError(format!("cannot sync {}: {e}", dest.display())))
+}
+
+/// `<store>.v1-<seconds since the epoch>`: a new name for each upgrade attempt.
+fn pre_upgrade_copy(path: &Path) -> PathBuf {
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+    let mut name = path.as_os_str().to_owned();
+    name.push(format!(".v1-{now}"));
+    PathBuf::from(name)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -444,26 +466,4 @@ mod tests {
         assert_eq!(store.read(|_| Ok::<_, StoreFault>(1)), Ok(1));
         assert_eq!(decisions(&store), 1);
     }
-}
-
-/// `VACUUM INTO` a new file `dest`, synced with its directory entry before it is reported done.
-fn copy_into(conn: &Connection, dest: &Path) -> Result<(), OpenError> {
-    if dest.exists() {
-        return Err(OpenError(format!("{} exists", dest.display())));
-    }
-    let name = dest.to_str().ok_or_else(|| OpenError(format!("{} is not UTF-8", dest.display())))?;
-    conn.execute("VACUUM INTO ?1", [name])?;
-    let sync = |path: &Path| std::fs::File::open(path).and_then(|f| f.sync_all());
-    let dir = dest.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or(Path::new("."));
-    sync(dest)
-        .and_then(|()| if cfg!(unix) { sync(dir) } else { Ok(()) })
-        .map_err(|e| OpenError(format!("cannot sync {}: {e}", dest.display())))
-}
-
-/// `<store>.v1-<seconds since the epoch>`: a new name for each upgrade attempt.
-fn pre_upgrade_copy(path: &Path) -> PathBuf {
-    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
-    let mut name = path.as_os_str().to_owned();
-    name.push(format!(".v1-{now}"));
-    PathBuf::from(name)
 }

@@ -20,9 +20,10 @@ from __future__ import annotations
 from typing import Any
 
 from entelia import Endpoint
+from entelia_std import protocol as P
+from entelia_std.base import Std, StdState
+from entelia_std.packages import installed_type
 
-from . import protocol as P
-from .base import TYPES, Std, StdState
 from .registry import _placeholders, _subst
 
 
@@ -50,7 +51,7 @@ class ConfiguredProvider(Std):
     def accept(self, c: Any, req: dict) -> str | None:
         if req["op"] != "prov":
             return "unknown_op"
-        if req.get("type") not in c.state.types or req.get("type") not in TYPES or not isinstance(req.get("def"), dict):
+        if req.get("type") not in c.state.types or installed_type(req.get("type")) is None or not isinstance(req.get("def"), dict):
             return "not_allowed"  # Ok
         if not _placeholders(req["def"]) <= set(c.state.grants):
             return "not_granted"
@@ -58,7 +59,7 @@ class ConfiguredProvider(Std):
 
     def serve(self, tx: Any, job: dict) -> None:
         req, s = job["req"], tx.state
-        program = TYPES[req["type"]]
+        program = installed_type(req["type"])
         names = sorted(_placeholders(req["def"]))
         via = P.ep(job["via"])
         if not tx.owns(via) or not all(tx.owns(s.grants[n]) for n in names):

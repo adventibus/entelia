@@ -1,8 +1,9 @@
-"""Standard Core and SEL programs for Entelia (docs/spec/programs.md). Independent of any
-application and of physical Worker identities: any Worker hosting ``standard.PROGRAMS`` may run
-any of them."""
+"""The shared library of the standard Entelia packages (docs/spec/programs.md): the SEL protocol,
+the program base (``Std``, ``ToolService``), the Worker runtime, the adapters, the contract
+checkers, and the package loader. The programs themselves are in the executor packages
+(``packages/``), found through the entry point group ``entelia.programs``."""
 
 from .runtime import serve
-from .standard import PROGRAMS, m0
+from .standard import m0
 
-__all__ = ["PROGRAMS", "m0", "serve"]
+__all__ = ["m0", "serve"]

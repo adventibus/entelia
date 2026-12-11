@@ -1,6 +1,6 @@
 # Production Core and SEL programs
 
-**Status:** the implementation specification of `entelia-std` as built (PR #47), for maintainer
+**Status:** the implementation specification of the standard packages and `entelia-std` as built (PR #47, packages: M2-A), for maintainer
 approval. Formal baseline `entelia-formal` `v0.1.1` (`157f1ae`): `core.md` C3–C7, C9, C11 and
 `sel.md` SEL1–SEL19. Review and decisions D1–D10: [`integration-review.md`](integration-review.md).
 Security obligations: [`security.md`](security.md). User-facing integration:
@@ -8,28 +8,41 @@ Security obligations: [`security.md`](security.md). User-facing integration:
 
 Labels: **[F]** formal (cited, never restated as a new rule), **[I]** implementation choice.
 
-## 1. Package architecture [I, D1]
+## 1. Package architecture [I, D1; packages: platform-design.md §3]
 
-One Python distribution, `entelia-std`, in `programs/python/`, depending only on the SDK
-distribution `entelia` (its Program API over the Level 2 `StandardProgram`, the Worker runtime and its hooks, `codec`,
-`wire`, the clients). It knows no Worker identity, no physical placement and nothing of
-`entelia-app`. The SDK contains no SEL concept; everything below is ordinary programs.
+The programs are **executor packages** in `packages/<name>/`, each an independently built Python
+distribution `entelia-<name>` with a manifest `src/entelia_<name>/entelia.yaml` and one entry point
+per program type in the group `entelia.programs`. They share one library, `entelia-std`
+(`programs/python/`), which depends only on the SDK distribution `entelia` (its Program API over the
+Level 2 `StandardProgram`, the Worker runtime and its hooks, `codec`, `wire`, the clients). Nothing
+lists the programs: the loader (`entelia_std.packages`) finds what the environment's distributions
+declare. A package imports no other package; it creates another package's type by name
+(`packages.program("std.registry")`), which needs that package *installed*, not hosted. Nothing
+here knows a Worker identity, a physical placement or `entelia-app`. The SDK contains no SEL
+concept; everything below is ordinary programs.
 
-| Module | Content | Formal |
+| Package | Types | Formal |
+|---|---|---|
+| `entelia/core` (`entelia_core`) | `std.registry` (the Generic Registry with the SEL5 protocols; Root is an instance), `std.provider` (`ConfiguredProvider`), `std.admin` (the administrator's User executor `u`) | C4.1, C5, C11.1, SEL5, SEL6, SEL8 |
+| `entelia/session` (`entelia_session`) | `std.sessions` (Session Provider), `std.session` (the User executor `U`); the user-facing gateway ([`user-api.md`](user-api.md)), outside the model, never commits | SEL7, K4, SEL7.3, SEL21.4 |
+| `entelia/agent` | `std.agent`: the pure Agent | SEL13, SEL14 |
+| `entelia/model` | `std.model`; the demonstration model script | SEL16 |
+| `entelia/workspace` | `std.workspace` | SEL11 |
+| `entelia/sandbox` | `std.sandbox` (one per session, §10) | SEL12 |
+| `entelia/mcp` | `std.mcp` | SEL15 |
+| `entelia/auth` | `std.auth` | SEL9 |
+| `entelia/interaction` | `std.ui` | SEL10 |
+
+| `entelia-std` module | Content | Formal |
 |---|---|---|
 | `entelia_std.protocol` | the message envelope, replies, keys, endpoint references, environment values | C3.4, C3.5, C6.1, SEL3 |
-| `entelia_std.base` | `Std`: the shared parts of every program — environment acceptance and member notice, the caller (keys, outstanding calls), the service (intake, acceptance, keyed replies), work queue; `TYPES` | C6.1, SEL3, SEL5.4 |
+| `entelia_std.base` | `Std`: the shared parts of every program — environment acceptance and member notice, the caller (keys, outstanding calls), the service (intake, acceptance, keyed replies), work queue; `TYPES` (the loaded types) | C6.1, SEL3, SEL5.4 |
 | `entelia_std.tool` | `ToolService`: the Tool record and effect classes | SEL4 T0–T3 |
-| `entelia_std.registry` | `Registry` (`std.registry`): the Generic Registry with the SEL5 protocols; Root is an instance | C5, SEL5, SEL8 |
-| `entelia_std.provider` | `ConfiguredProvider` (`std.provider`) | C4.1, SEL6 |
-| `entelia_std.admin` | `AdminUser` (`std.admin`): the administrator's User executor `u` | C11.1 |
-| `entelia_std.session` | `SessionProvider` (`std.sessions`), `UserSession` (`std.session`, the User executor `U`) | SEL7 |
-| `entelia_std.services` | `Model`, `Workspace`, `Sandbox`, `Mcp`, `Auth`, `UserInteraction` | SEL9–SEL12, SEL15, SEL16 |
-| `entelia_std.agent` | `Agent` (`std.agent`): the pure Agent | SEL13, SEL14 |
+| `entelia_std.packages` | manifests, entry-point loading, `hosted(names)`, `program(type)` | — |
 | `entelia_std.adapters` | the external functions ($\mathcal F$): assertions, policy (`Allow`), vault, storage, sandbox runtimes (`local`, `bwrap`), MCP stdio client, scripted models, the Claude model adapter | C3.7, SEL9, SEL12, SEL16 |
 | `entelia_std.runtime` | `StdWorker`, `serve`: the Worker-side obligations (§1.1) | H_NR, K4 |
-| `entelia_std.standard` | `PROGRAMS`, `m0()` (`{u, Root}`), `configure()` (the operator's calls), `state_of`, the demonstration model script | C7, SEL18 |
-| `entelia_std.gateway` | the user-facing gateway ([`user-api.md`](user-api.md)); outside the model, never commits | K4, SEL7.3, SEL21.4 |
+| `entelia_std.worker_cli` | `entelia-worker [--packages …]` | — |
+| `entelia_std.standard` | `m0()` (`{u, Root}`), `configure()` (the operator's calls, until system definitions), `state_of` | C7, SEL18 |
 | `entelia_std.checks` | contract checkers over committed histories (§15) | SEL20–SEL22 |
 
 **Independence.** Every program is an ordinary Standard Program (C9): any of them can be replaced
@@ -302,8 +315,11 @@ service, the Workspace root scope and the Auth admin end moved to it. Its Worker
 
 ## 14. Deployment [I]
 
-`python -m entelia_std worker <engine> <token file> <config> <name>` runs a `StdWorker`;
-`python -m entelia_std gateway <config> <port>` runs the gateway.
+`entelia-worker [--packages entelia/agent,entelia/model] <engine> <token file> <config> [name]`
+(or `python -m entelia_std worker …`) runs a `StdWorker` hosting the named installed packages (all
+of them by default); it names their types in acquire (engine.md §7.1), so a pool of Workers is
+offered only its own types. `entelia-worker --list` lists the installed packages.
+`python -m entelia_session gateway <config> <port>` runs the gateway.
 
 ## 15. Verification [I]
 

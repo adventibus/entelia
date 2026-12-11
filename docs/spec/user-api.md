@@ -12,7 +12,7 @@ User app ── gateway ── External API ── User executor ── SEL cont
 
 ## 1. Boundary
 
-- An application talks to the **gateway** (`entelia_std.gateway`), a deployment component outside
+- An application talks to the **gateway** (`entelia_session.gateway`), a deployment component outside
   the model (K4: the External API may be hosted in a gateway). It never commits, never holds a
   right, and never uses the Admin API.
 - A user's requests become external inputs of **that user's User executor** `U`, which commits them
