@@ -236,7 +236,7 @@ Sandbox, model and external integrations) — is planned only after the gate, wh
 
 Milestone 2's scope and order are decided then. The Core mathematical contracts stay
 authoritative; deferring their implementation reopens nothing. Until the review, Core protocol
-drafts ([`core-protocol.md`](../spec/core-protocol.md)) stay non-normative, and no message
+drafts stay non-normative, and no message
 format, system API, program architecture or external technology is chosen for them. Workspace,
 Sandbox and the like never become Engine primitives.
 

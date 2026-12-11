@@ -593,6 +593,25 @@ impl<S: Store, C: Clock, N: Notifier, P: Scheduler> Engine<S, C, N, P> {
         })
     }
 
+    /// The exposure credential's binding (user-api.md §2.2): `alias` to `executor`, only by the
+    /// holder of `executor`'s current right `(worker, x)`, and only if the alias is unbound or
+    /// already bound to `executor` (no rebinding, no unbinding). One alias per executor.
+    pub fn claim_exposure(&self, alias: &str, executor: &Cre, worker: &str, x: u64) -> Result<(), EngineError> {
+        self.write(|tx| {
+            held(tx, executor, worker, x)?;
+            if tx.executor(executor)?.is_none() {
+                return Err(EngineError::NotLive);
+            }
+            if tx.exposure(alias)?.is_some_and(|e| e.cre != *executor)
+                || tx.exposure_of(executor)?.is_some_and(|e| e.alias != alias)
+            {
+                return Err(EngineError::AliasInUse);
+            }
+            tx.put_exposure(&Exposure { alias: alias.into(), cre: *executor })?;
+            Ok(())
+        })
+    }
+
     pub fn submit_input(&self, alias: &str, body: &[u8]) -> Result<u64, EngineError> {
         let (id, cre) = self.write(|tx| {
             let now = self.clock.now_ms();
@@ -707,6 +726,21 @@ impl<S: Store, C: Clock, N: Notifier, P: Scheduler> Engine<S, C, N, P> {
                 .into_iter()
                 .map(|o| Output { seq: o.seq, key: o.key, body: o.body, posted: o.posted })
                 .collect())
+        })
+    }
+
+    /// The committed data of the executor an alias is bound to, with the generation and the
+    /// journal length, in one read transaction: K4 egress by observing committed data (CEM K4).
+    /// `None` when the executor has ended. A read: no transition, no effect on executability.
+    pub fn exposed_data(&self, alias: &str) -> Result<ExposedData, EngineError> {
+        self.read(|tx| {
+            let meta = meta(tx)?;
+            let cre = tx.exposure(alias)?.ok_or(EngineError::UnknownAlias)?.cre;
+            let data = match tx.executor(&cre)? {
+                Some(row) => Some(decode(&row.data, "data")?),
+                None => None,
+            };
+            Ok(ExposedData { generation: meta.generation, journal_length: meta.journal_length, data })
         })
     }
 

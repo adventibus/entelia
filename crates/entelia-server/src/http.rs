@@ -41,6 +41,8 @@ pub struct App {
     pub waiters: Waiters,
     pub worker_token: String,
     pub admin_token: String,
+    /// Accepted on the exposure operations only (user-api.md §2.2).
+    pub exposure_token: Option<String>,
     pub external_token_dir: PathBuf,
     /// Set when the Engine reported `Corrupt` (store.md §3): every later request is refused, and
     /// `stopping` tells the server to shut down.
@@ -264,6 +266,15 @@ async fn admin_auth(State(app): State<Arc<App>>, request: Request, next: Next) -
     }
 }
 
+/// The exposure credential's one operation (user-api.md §2.2), when an exposure token is configured.
+async fn exposure_auth(State(app): State<Arc<App>>, request: Request, next: Next) -> Response {
+    match app.exposure_token.as_deref().map(|t| require(request.headers(), t)) {
+        Some(Ok(())) => next.run(request).await,
+        Some(Err(e)) => e.into_response(),
+        None => ApiError::unauthorized().into_response(),
+    }
+}
+
 /// An alias's token is the content of `<external_token_dir>/<alias>`, read at each request so that
 /// aliases are granted and withdrawn while serving; a missing or empty file grants nothing. The
 /// alias is checked against the API's pattern first, so it never names another path.
@@ -365,21 +376,26 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/v1/external/{alias}/inputs", post(submit_input))
         .route("/v1/external/{alias}/inputs/{id}", get(input_status))
         .route("/v1/external/{alias}/outputs", get(read_outputs))
+        .route("/v1/external/{alias}/data", get(read_data))
         .route_layer(from_fn_with_state(Arc::clone(&app), alias_auth));
     let admin = Router::new()
         .route("/v1/admin/revoke", post(revoke))
         .route("/v1/admin/restore", post(restore))
-        .route("/v1/admin/exposure", get(list_exposure))
-        .route("/v1/admin/exposure/{alias}", put(set_exposure).delete(delete_exposure))
         .route("/v1/admin/executable", get(list_executable))
         .route("/v1/admin/journal", get(read_journal))
         .route("/v1/admin/executors", get(list_executors))
         .route("/v1/admin/channels", get(list_channels))
         .route("/v1/admin/rights", get(list_rights))
         .route("/v1/admin/snapshot", get(snapshot))
+        .route("/v1/admin/exposure", get(list_exposure))
+        .route("/v1/admin/exposure/{alias}", put(set_exposure).delete(delete_exposure))
         .route_layer(from_fn_with_state(Arc::clone(&app), admin_auth));
+    let exposure = Router::new()
+        .route("/v1/exposure/{alias}", put(claim_exposure))
+        .route_layer(from_fn_with_state(Arc::clone(&app), exposure_auth));
     Router::new()
         .merge(engine)
+        .merge(exposure)
         .merge(external)
         .merge(admin)
         .fallback(|| async { ApiError::new(StatusCode::NOT_FOUND, "malformed", "no such operation") })
@@ -672,6 +688,20 @@ async fn read_outputs(
     Ok(Json(json!({"outputs": outputs})))
 }
 
+/// K4 egress by observing committed data (user-api.md §2.1): the data of the executor the alias
+/// is bound to; `410 ended` once it has ended.
+async fn read_data(State(app): State<Arc<App>>, P(alias): P<String>) -> Result<Json<Value>> {
+    let d = app.call(move |e| e.exposed_data(&alias)).await?;
+    let Some(data) = d.data else {
+        return Err(ApiError::new(StatusCode::GONE, "ended", "the executor has ended"));
+    };
+    Ok(Json(json!({
+        "generation": d.generation,
+        "journal_length": d.journal_length,
+        "data": wire::payload(&data),
+    })))
+}
+
 // ---- admin (api.md §5) ---------------------------------------------------------------------------
 
 #[derive(Deserialize)]
@@ -714,6 +744,27 @@ async fn set_exposure(
     check_alias(&alias)?;
     let cre = executor(&b.executor)?;
     app.call(move |e| e.set_exposure(&alias, Some(&cre))).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ClaimBody {
+    executor: String,
+    worker: String,
+    right: u64,
+}
+
+/// Binds an alias with the exposure credential: only by the holder of the executor's current
+/// right, never rebinding an alias bound to another executor, never unbinding.
+async fn claim_exposure(
+    State(app): State<Arc<App>>,
+    P(alias): P<String>,
+    Body(b): Body<ClaimBody>,
+) -> Result<StatusCode> {
+    check_alias(&alias)?;
+    let cre = executor(&b.executor)?;
+    app.call(move |e| e.claim_exposure(&alias, &cre, &b.worker, b.right)).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 

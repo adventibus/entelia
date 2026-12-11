@@ -17,6 +17,7 @@ view the Engine gives it (P-7).
 
 from __future__ import annotations
 
+import contextvars
 import logging
 import os
 import random
@@ -71,6 +72,49 @@ class Backoff:
         while True:
             yield delay * random.uniform(0.5, 1.0)
             delay = min(delay * 2, self.cap)
+
+
+class ActivationContext:
+    """The running activation, read-only (sdk.md §6.1): what the Worker already knows about it.
+    Programs and hooks read it through ``current()``; nothing here can change the activation."""
+
+    def __init__(self, act: Activation) -> None:
+        self._act = act
+
+    @property
+    def executor(self) -> str:
+        return self._act.right.executor
+
+    @property
+    def worker(self) -> str:
+        return self._act.right.worker
+
+    @property
+    def right(self) -> int:
+        """The right's identity ``x``: activations under different rights never share it."""
+        return self._act.right.x
+
+    @property
+    def n(self) -> int:
+        """The number of the next commit under this right."""
+        return self._act.right.n
+
+    @property
+    def ended(self) -> bool:
+        return self._act.ended
+
+    @property
+    def stopping(self) -> bool:
+        return self._act.stopping
+
+
+_current: contextvars.ContextVar[ActivationContext | None] = contextvars.ContextVar("entelia_activation", default=None)
+
+
+def current() -> ActivationContext | None:
+    """The activation the calling code runs in (a program's callbacks, ``on_activation``,
+    ``on_activation_end``), else ``None``."""
+    return _current.get()
 
 
 class Activation:
@@ -344,6 +388,17 @@ class Worker:
                 log.info("releasing right %s of %s from an uncertain acquire", r.x, r.executor)
                 self._release(unknown)
 
+    # ---- lifecycle hooks (sdk.md §6.1): override in a subclass; ``current()`` is set in both ----
+
+    def on_activation(self, program: Any, data: Payload) -> None:
+        """Called before ``program`` runs under a new right, with the acquired view's data. An
+        exception is the activation's failure: the program does not run, and the right is released
+        with the growing failure hint, like a failing program."""
+
+    def on_activation_end(self) -> None:
+        """Called once every activation is over (whatever its outcome), before its right is
+        released; for cleaning up what was kept for that right. Exceptions are logged."""
+
     def _activate(self, right: Right) -> None:
         act = Activation(self, right, getattr(self._slot_state, "sent", time.monotonic()))
         with self._lock:
@@ -351,6 +406,7 @@ class Worker:
             self.running += 1
             self.peak = max(self.peak, self.running)
         hint: int | None = None
+        token = _current.set(ActivationContext(act))
         try:
             decoded = codec.decode_typed(right.view.data)
             program = self.programs.get(decoded[0]) if decoded else None
@@ -359,6 +415,7 @@ class Worker:
                 hint = self.unknown_type_retry_ms
             else:
                 try:
+                    self.on_activation(program, right.view.data)
                     if isinstance(program, StandardProgram):
                         if run_standard(program, act, self.hosted, checks=self.checks):
                             hint = self.idle_retry_ms  # nothing to do: a waiting executor
@@ -383,6 +440,11 @@ class Worker:
                     else:
                         log.warning("program %s failed on %s: %s", program.type, right.executor, e)
         finally:
+            try:
+                self.on_activation_end()
+            except Exception as e:  # noqa: BLE001 — cleanup never keeps the right
+                log.warning("on_activation_end for %s failed: %r", right.executor, e)
+            _current.reset(token)
             with self._lock:
                 self._active.pop(right.x, None)
                 self.running -= 1

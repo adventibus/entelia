@@ -182,7 +182,22 @@ class StandardProgram(Generic[X]):
         return None
 
     def rest(self, view: View, x: X) -> bool:
+        """Whether the executor may rest (an empty commit: it runs again only when its context
+        changes). Never asked while ``exposed(x)``."""
         return False
+
+    def exposed(self, x: X) -> bool:
+        """Whether the executor in state ``x`` is exposed (bound to an alias, taking external
+        inputs). An exposed executor never rests (K4): an input does not change its context, so a
+        rested executor would not run for it. It waits by having nothing to do; the runtime then
+        releases with a hint and the executor is offered again. Exposure is the deployment's, per
+        executor, so the program says which of its states are exposed."""
+        return False
+
+    @property
+    def takes_input(self) -> bool:
+        """The program decodes external inputs (it overrides ``decode_input``)."""
+        return type(self).decode_input is not StandardProgram.decode_input
 
     def invariant(self, x: X) -> bool:
         return True
@@ -313,7 +328,8 @@ def translate(
     schedule = program.schedule
 
     # 1. Rest, when the schedule prefers it.
-    if program.rest(view, copy.deepcopy(x0)) and schedule.prefer_rest(view, copy.deepcopy(x0)):
+    if not program.exposed(copy.deepcopy(x0)) and program.rest(view, copy.deepcopy(x0)) \
+            and schedule.prefer_rest(view, copy.deepcopy(x0)):
         return Commit("rest", states=[x0])
 
     # 2. Intake: admit and handle see the same pre-event view Λ_{i−1}.
@@ -407,7 +423,7 @@ def translate(
     if events or t is not None:
         return Commit("step", ex.steps, taken, states, events)
     # Never a rest instead of a dropped ``term``: a rest could leave the executor dormant for good.
-    if not term_dropped and program.rest(view, copy.deepcopy(x0)):
+    if not term_dropped and not program.exposed(copy.deepcopy(x0)) and program.rest(view, copy.deepcopy(x0)):
         return Commit("rest", states=[x0])
     return Commit("none", states=[x0])
 
@@ -419,12 +435,11 @@ def run_standard(program: StandardProgram, act: Activation, hosted: Mapping[str,
     when the Worker is stopping. True when it returns having committed nothing: the runtime then
     releases with a hint, so an executor that waits does not come straight back.
 
-    A rest while a pending input decodes is refused (K4): the input would wait on an executor
-    that no longer runs."""
-    takes_input = type(program).decode_input is not StandardProgram.decode_input
+    An exposed executor never rests (K4, ``StandardProgram.exposed``); a rest while a pending input
+    decodes is refused as well: the input would wait on an executor that no longer runs."""
     idle = True
     while not act.ended and not act.stopping:
-        inputs = [(i.id, i.body) for i in act.inputs()] if takes_input else []
+        inputs = [(i.id, i.body) for i in act.inputs()] if program.takes_input else []
         commit = translate(program, act.view, act.right.x, act.right.n, inputs, hosted=hosted, checks=checks)
         if commit.kind == "none":
             return idle

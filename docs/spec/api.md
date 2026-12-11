@@ -36,7 +36,8 @@ long-lived special right (K4).
   their files at start (a missing file is created with a random token, readable by its owner
   only); an alias's token is the file named after the alias in `external_token_dir`, read at each
   request, so aliases are granted and withdrawn without a restart (no file or an empty one:
-  `401`). The token is checked before the request is read further: an unauthenticated request
+  `401`). With `exposure_token_file` set, a third token (created likewise) is accepted on
+  `PUT /v1/exposure/{alias}` only (§4). The token is checked before the request is read further: an unauthenticated request
   gets `401` whatever its body or parameters.
 - **Errors:** status code plus a body `{"error": <code>, "message": <text>, ...details}`. The codes
   are those of [`engine.md`](engine.md) §17 plus `malformed`, `unauthorized`, `too_large`. Each
@@ -65,7 +66,7 @@ long-lived special right (K4).
 | submit input (external) | the input may exist without its id; resubmitting may add a second input, a logical duplicate the program handles (K4) |
 | admin revoke | send it with the `right` it means to end, and repeat it: a repeat ends no newer right (revoking without a right succeeds). Without `right`, a repeat may end a right issued in between |
 | admin restore | send it with `expected_generation: g`, the generation read before, and repeat the same request until answered: `200` is this request applied; `409 generation_changed {generation}` means a restore since `g` was applied and this one did nothing. The generation does not tell which request applied it; with one operator, it was the earlier attempt. Without `expected_generation`, **never repeat blindly**: a restore still running when its answer was lost can apply after a repeat, adding a second generation |
-| admin exposure set / delete | repeat it (same result) |
+| admin exposure set / delete; exposure claim | repeat it (same result) |
 - **Limits [I]:** request body ≤ 16 MiB (`413 too_large`, configurable); `wait_ms ≤ 30000`;
   `1000 ≤ lease_ms ≤ 600000`.
 
@@ -231,7 +232,13 @@ Outputs are not state; a restore does not take them back.
 ## 4. External API [K4, SEM S6; I]
 
 The outside world owns no endpoint (K4); it addresses an executor the deployment exposes under an
-alias (`/v1/admin/exposure`).
+alias (`/v1/admin/exposure`, or `PUT /v1/exposure/{alias}` below).
+
+- `PUT /v1/exposure/{alias}` `{executor, worker, right}` → `204`, with the exposure token
+  (`exposure_token_file`, optional; `user-api.md` §2.2): binds the alias to the executor only if
+  `(worker, right)` is its current right (`409 stale_right`) and the alias is unbound or already
+  bound to it, and the executor has no other alias (`409 alias_in_use`). One write transaction. It
+  never rebinds or unbinds; nothing else accepts this token.
 
 - `POST /v1/external/{alias}/inputs` `{input}` → `202 {id}`. The input waits outside the model until
   a commit takes it in; if no commit does (Worker failure, lost right), it is not in the system
@@ -242,6 +249,12 @@ alias (`/v1/admin/exposure`).
   offered again (policy, `architecture.md` §3.9); the client may resubmit.
 - `GET /v1/external/{alias}/outputs?after=<seq>&limit=` → `{outputs: [{seq, key, output,
   posted_ms}]}` in posting order.
+- `GET /v1/external/{alias}/data` → `200 {generation, journal_length, data}`: the committed data
+  of the executor the alias is bound to, read in one transaction (K4 egress by observing committed
+  data); `404 unknown_alias`; `410 ended` once the executor has ended. A read: no transition, no
+  effect on executability; a later restore can roll back what was observed. Nothing else of the
+  executor is returned. The program decides what its data holds; the Core and SEL programs keep
+  there only what their users may see (`user-api.md` §2.1).
 - **No exactly-once.** Marking records that an input id was listed by at most one applied commit;
   it does not prevent a program from repeating an input's effect, and an output may be produced
   again after a failure (once per key). Programs that need more state it in their own contracts

@@ -69,3 +69,23 @@ def test_channel_names_are_parsed_strictly(bad):
     from entelia.wire import channel_from_json
     with pytest.raises(ValueError):
         channel_from_json(bad)
+
+
+def test_payload_is_immutable_and_sized_beyond_len():
+    import pytest as _pytest
+    p = Payload.of("a")
+    with _pytest.raises(AttributeError):
+        p._items = ()
+    with _pytest.raises(AttributeError):
+        del p._items
+    big = Payload({b"m": 2**64 - 1, b"n": 2**64 - 1})
+    assert big.size == 2 * (2**64 - 1)
+    with _pytest.raises(OverflowError):
+        len(big)
+
+
+def test_payload_copies_are_itself():
+    import copy
+    import pickle
+    p = Payload.of("a", "a", "b")
+    assert copy.deepcopy(p) is p and copy.copy(p) is p and pickle.loads(pickle.dumps(p)) == p

@@ -102,6 +102,7 @@ pub fn build(config: Config) -> Result<Arc<App>, String> {
     let engine = open_engine(&config, waiters.clone())?;
     let worker_token = token(&config.server.worker_token_file)?;
     let admin_token = token(&config.server.admin_token_file)?;
+    let exposure_token = config.server.exposure_token_file.as_deref().map(token).transpose()?;
     start_rule(&engine, config.lease.unleased_on_start)?;
     Ok(Arc::new(App {
         engine: Arc::new(engine),
@@ -110,6 +111,7 @@ pub fn build(config: Config) -> Result<Arc<App>, String> {
         waiters,
         worker_token,
         admin_token,
+        exposure_token,
         stopped: AtomicBool::new(false),
         stopping: Notify::new(),
         draining: AtomicBool::new(false),

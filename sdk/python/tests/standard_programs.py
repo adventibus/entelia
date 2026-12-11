@@ -422,4 +422,7 @@ class Relay(StandardProgram[dict]):
         return Transition({**x, "sent": len(x["got"])}, lambda ex: ex.send(out[0], v))
 
     def rest(self, view, x):
-        return not x["exposed"]
+        return True
+
+    def exposed(self, x):
+        return x["exposed"]

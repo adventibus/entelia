@@ -21,6 +21,11 @@ migration (outside SEL); SEL-A.
 
 ## Phases
 
+The phases below are the plan as approved at the gate. The package came out flatter than planned
+(no `core`/`sel` subpackages; `base.Std` instead of separate `Env`/`Caller`/`Service`/`Requester`
+classes); [`programs.md`](../spec/programs.md) §1 is the structure as built and §16 lists the
+planned parts that were not implemented. Status per phase: [`milestone-2-status.md`](milestone-2-status.md).
+
 Each phase ends with its focused tests green locally (CI is disabled until the maintainer
 re-enables it), the contract checkers applied to every scenario's committed histories, and a short
 demonstration on a real server. Each phase is one or a few pull requests into `develop`.
@@ -29,7 +34,7 @@ demonstration on a real server. Each phase is one or a few pull requests into `d
 
 - **Deliverables:** [`integration-review.md`](../spec/integration-review.md),
   [`programs.md`](../spec/programs.md), [`security.md`](../spec/security.md),
-  [`user-api.md`](../spec/user-api.md), this plan; `core-protocol.md` marked superseded.
+  [`user-api.md`](../spec/user-api.md), this plan.
 - **Acceptance:** maintainer approval of decisions D1–D10, G1, G2 and the open questions.
 
 ### Phase 1 — protocol, Core library, bootstrap

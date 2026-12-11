@@ -16,6 +16,7 @@ import httpx
 from . import errors
 from .wire import (
     JSON,
+    Payload,
     CommitResult,
     Input,
     Outcome,
@@ -175,6 +176,30 @@ class ExternalClient:
             params["limit"] = limit
         outputs = self.http.request("GET", f"/v1/external/{alias}/outputs", params=params).json()["outputs"]
         return [{**o, "output": unb64(o["output"])} for o in outputs]
+
+
+    def data(self, alias: str) -> dict[str, Any]:
+        """The alias's committed data (G1): ``{"generation", "journal_length", "data": Payload}``;
+        ``Ended`` when its executor has ended, ``UnknownAlias`` when the alias is not bound."""
+        body = self.http.request("GET", f"/v1/external/{alias}/data").json()
+        return {**body, "data": Payload.from_json(body["data"])}
+
+
+class ExposureClient:
+    """The exposure credential's one operation (G2, user-api.md §2.2)."""
+
+    def __init__(self, url: str, token: str | None = None, timeout: float = 60.0, *,
+                 hooks: Sequence[Hook] = (), transport: httpx.BaseTransport | None = None) -> None:
+        self.http = _Http(url, token, timeout, hooks, transport)
+
+    def close(self) -> None:
+        self.http.close()
+
+    def claim(self, alias: str, executor: str, worker: str, right: int) -> None:
+        """Binds ``alias`` to ``executor`` under its current right ``(worker, right)``; never
+        rebinds an alias bound to another executor (``AliasInUse``), never unbinds."""
+        self.http.request("PUT", f"/v1/exposure/{alias}",
+                          body={"executor": executor, "worker": worker, "right": right})
 
 
 class AdminClient:

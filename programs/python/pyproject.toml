@@ -1,0 +1,20 @@
+[project]
+name = "entelia-std"
+version = "0.1.0"
+description = "Standard Core and SEL Worker programs for Entelia: registry, sessions, user executors, tools (model, workspace, sandbox, MCP, auth, user interaction), the standard Agent and the user gateway."
+requires-python = ">=3.11"
+dependencies = ["entelia", "httpx>=0.27"]
+
+[project.optional-dependencies]
+test = ["pytest>=8"]
+claude = ["anthropic"]
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/entelia_std"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

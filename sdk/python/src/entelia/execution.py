@@ -159,10 +159,10 @@ class Execution:
         self.n = n
         self.steps: list[Step] = []
 
-    def next_name(self) -> Alloc:
-        """``alloc(x, n, i)`` for the next step's position ``i``: the name the Engine gives the
-        channel a spawn or dup there allocates (K3.2)."""
-        return Alloc(self.x, self.n, len(self.steps) + 1)
+    def next_name(self, after: int = 0) -> Alloc:
+        """``alloc(x, n, i)`` for the position ``i`` of the next step, or of the step ``after``
+        steps later: the name the Engine gives the channel a spawn or dup there allocates (K3.2)."""
+        return Alloc(self.x, self.n, len(self.steps) + 1 + after)
 
     def add(self, step: Step) -> None:
         """Appends any step after checking it on the current view (the premises of ``check``)."""
@@ -223,8 +223,14 @@ class Execution:
     def spawn_typed(self, program: Any, state: Any, sign: Sign = "+", chan: ChannelName | None = None) -> Endpoint:
         """A child of the Standard Program ``program`` (an instance or the class) in ``state``,
         which must be initial (sdk.md §4.4): exactly ``comp(d + v); spawn(v, chan, sign)`` with
-        ``v`` the typed state; both steps or, when either fails, neither."""
+        ``v`` the typed state; both steps or, when either fails, neither. ``state`` may be a
+        function of the parent's end of the new channel (its dual is the child's end), for a
+        child whose state names that channel; the name is the spawn's canonical one."""
         program = program() if isinstance(program, type) else program
+        if chan is None:
+            chan = self.next_name(after=1)  # the spawn follows the comp
+        if callable(state):
+            state = state(Endpoint(chan, sign))
         v = program.initial_state(state)[1]
         view, count = self.view, len(self.steps)
         try:

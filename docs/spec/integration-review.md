@@ -34,9 +34,9 @@ developer could replace.
 | Place | What | Where |
 |---|---|---|
 | **E — Engine and SDK (Milestone 1)** | DEM transitions, legality, canonical names, Executable, journal, restore, External API inbox/outbox, Standard Program Model C9, Worker runtime | `crates/`, `sdk/python` (`entelia`) |
-| **C — production Core library** | the shared protocol (C3.4 answers, C3.5 Stop, C6.1 `env`), Generic Registry with Root, Generic Provider, environment clauses E0–E3 and acceptance, User (C11.1), bootstrap `{u, Root}` | new distribution `entelia-std`, package `entelia_std.core` |
-| **S — SEL library** | SEL1–SEL19 programs and contracts | `entelia_std.sel` |
-| **X — external implementation** | IdP and policy, credential vault, models, MCP servers, storage, sandbox runtime, the human | adapters behind interfaces in `entelia_std.sel.adapters`; the services themselves are outside |
+| **C — production Core library** | the shared protocol (C3.4 answers, C3.5 Stop, C6.1 `env`), Generic Registry with Root, Generic Provider, environment clauses E0–E3 and acceptance, User (C11.1), bootstrap `{u, Root}` | new distribution `entelia-std`: `entelia_std.registry`, `.provider`, `.admin`, `.standard` (`programs.md` §1) |
+| **S — SEL library** | SEL1–SEL19 programs and contracts | `entelia_std.session`, `.services`, `.agent`, `.tool` |
+| **X — external implementation** | IdP and policy, credential vault, models, MCP servers, storage, sandbox runtime, the human | adapters in `entelia_std.adapters`; the services themselves are outside |
 | **P — product / Example System** | identity provider choice, `Allow` rules, UI, harness prompts, workflows, packaging | `entelia-app` (later milestone), deployments, `examples/` |
 
 ### 2.1 Core (`core.md`)
@@ -52,7 +52,7 @@ developer could replace.
 | C5.1/C5.2 Generic Registry, contract R, R-1–R-6 | C | mechanized; R-2 recorded; R-5′, R-6 conditional | R-1 needs CanonicalNames for the registry's commits: the SDK's canonical names are always used |
 | C6.0–C6.4 environments, E0–E3, acceptance, X4 | C | mechanized (`environment_delivery_correctness`, `persistent_access_of_retention`), conditional on H1–H3 and retention | one `env` per handover end (H2) is a requester obligation the library's requester helper keeps |
 | C6.5 reconfiguration, dismantling | C | derived | no atomic replacement claimed |
-| C7 bootstrap `{u, Root}`, `u` the only initial exposure | C | definitional | `entelia_std.core.bootstrap.m0()`; the `M0` file `entelia-server init` takes |
+| C7 bootstrap `{u, Root}`, `u` the only initial exposure | C | definitional | `entelia_std.standard.m0()`; the `M0` file `entelia-server init` takes |
 | C8 guarantees C-1–C-7, C8.2 | — | mechanized/derived as labelled | cited, never restated as unconditional |
 | C9 Standard Program Model | E | mechanized (P-1–P-7) | Milestone 1 SDK, unchanged |
 | C11.1 User | C | mechanized for the bootstrap run | production User: administrator's entry; `H_admin` is the deployment's control of the `admin` alias credential |
@@ -65,7 +65,7 @@ developer could replace.
 | SEL1 interfaces, $H_{\mathrm{if}}$ | E/P | external | Worker effect and observation interfaces change no logical state; the gateway never commits |
 | SEL2 Auth, Allow, `Authorized`; VerifiedAuth | X (relations), S (use) | external relations; SEL-2 derived | `Auth` and `Allow` are adapter interfaces evaluated in Compute; VerifiedAuth is conformance of the Worker that evaluates them |
 | SEL3 call protocol, keyed grounding, caller discipline | S | definitional; SEL-4 mechanized | one envelope for every standard request; keys from a counter in the caller's data |
-| SEL4 Tool T0–T3, effect classes, $H_{\mathrm{NR}}$ | S + X | SEL-3 mechanized; $H_{\mathrm{NR}}$ external | the Tool base records intent/done; the invocation rule of $H_{\mathrm{NR}}$ is implemented in the program by recording the right of the introducing commit (`programs.md` §6.2) |
+| SEL4 Tool T0–T3, effect classes, $H_{\mathrm{NR}}$ | S + X | SEL-3 mechanized; $H_{\mathrm{NR}}$ external | the Tool base records intent/done; the invocation rule of $H_{\mathrm{NR}}$ is implemented in the program by recording the right of the introducing commit (`programs.md` §5) |
 | SEL5.1 parent, `EnvKept` | C/S | definitional; hypothesis | standard programs keep their environment by their contracts |
 | SEL5.2 standard registry, `Mgmt`, effect obligation, SEL-14 | S (extends C) | SEL-14 mechanized | one registry program, Root is an instance with SEL features off |
 | SEL5.3 resolution, forwarding, Pv1–Pv3, SEL-11 | S | (a)–(c) mechanized, (d)–(e) derived; **no liveness** | forward keys from the counter; at most one forward per read request |
@@ -85,7 +85,7 @@ developer could replace.
 | SEL15 descriptions, $H_{\mathrm{ops}}$, MCP adapter, file interface, SEL-20 | S + X | SEL-20 derived | described Tools check $\mathrm{In}_o$ / $\mathrm{Out}_o$ on every accepted call and result |
 | SEL16 Model and Tool patterns | S | derived | long-lived Model service invoked by keyed calls (the S5-G pattern) |
 | SEL17 optional execution patterns | S | optional | the standard Agent follows $P_{\mathrm{step}}$ and $P_{\mathrm{act}}$; nothing depends on it |
-| SEL18 standard configuration | C/S | derived | `entelia_std.sel.standard` builds it by ordinary commits from `{u, Root}` |
+| SEL18 standard configuration | C/S | derived | `entelia_std.standard.configure()` builds it by ordinary commits from `{u, Root}` |
 | SEL19 confinement, SEL-21 | S | mechanized, conditional | a run check, not a runtime mechanism |
 | SEL21.4 authorized observation | S + P | mechanized on U's history | the gateway shows only `Visible` items, read from committed data |
 | SEL23 Example System | P | design goals | only the slices the acceptance runs need |
@@ -109,11 +109,10 @@ developer could replace.
 3. **Exposure of executors created at run time needs a narrower credential than admin.** A
    Session's User executor is created by ordinary commits and must then be exposed (K4: exposure
    is configuration). Only the admin credential can bind aliases today, and it also restores and
-   revokes. Decision **G2**: an `exposure` credential limited to `/v1/admin/exposure`
-   (`user-api.md` §2.2), held by the Workers of the User Provider's children and by the gateway.
-4. **The non-normative `core-protocol.md` is superseded** by `programs.md` §3. It kept Core's `ans`
-   and SEL's keyed calls apart; the production protocol uses one envelope that satisfies both
-   (§3.2 below).
+   revokes. Decision **G2**: an `exposure` credential whose only operation binds a free alias to an
+   executor under its current right (`user-api.md` §2.2), held by the Workers that host exposed
+   programs; never rebinding, unbinding or listing.
+4. **One envelope** (`programs.md` §2) satisfies both Core's `ans` and SEL's keyed calls.
 5. **Witnesses are not production code.** The Milestone 1 witnesses (`tests/system/witnesses.py`)
    and the Lean witnesses fix choices that are conditions on themselves only (`sel.md` SEL21.3:
    one transition per commit, FIFO intake, ignoring as refusal, `Cleared`). The production library
@@ -130,7 +129,7 @@ developer could replace.
 | D5 | `Auth`, `Allow`, the credential vault, models, MCP servers, workspace storage and sandbox runtimes are **adapters** (Python protocols) evaluated in Compute; the library ships one local implementation of each for development and tests | C3.7; SEL is contracts, not implementations |
 | D6 | The user-facing **gateway** (`entelia_std.gateway`) is a deployment component outside the model: it authenticates users, submits inputs to User executors through the External API, and serves `Visible` items read from committed data (G1). It never commits and never uses the Admin API for observation | K4 ("may host it in a gateway"), SEL7.3 egress, SEL21.4 |
 | D7 | Secrets never enter committed data or the inbox: the gateway exchanges a user's credential for a short-lived signed **ingress assertion** bound to one session; U commits the verified principal, never the assertion | `security.md` §2 ($H_{\mathrm{cred}}$) |
-| D8 | $H_{\mathrm{NR}}$ is implemented in the Tool program: an intent records the right `x` of its introducing commit; the external call happens only in a later commit of that same activation | `programs.md` §6.2; rights are never reissued (D-2) |
+| D8 | $H_{\mathrm{NR}}$ is implemented in the Tool program: an intent records the right `x` of its introducing commit; the external call happens only in a later commit of that same activation | `programs.md` §5; rights are never reissued (D-2) |
 | D9 | The standard Agent is pure (SEL14) and step-local ($P_{\mathrm{step}}$); its harness is an adapter $(h,\iota)\mapsto(h',o)$; the library's default harness is a model-driven tool loop | SEL13–SEL17 |
 | D10 | Phase order of `milestone-2.md`, with Auth relations moved before the User executor and the Tool base before the standard registry's keyed protocols | §4 dependency analysis |
 

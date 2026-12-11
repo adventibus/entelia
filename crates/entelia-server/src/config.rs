@@ -43,6 +43,9 @@ pub struct ServerConfig {
     pub admin_token_file: PathBuf,
     /// One file per alias, named after it, holding that alias's token; read at each request.
     pub external_token_dir: PathBuf,
+    /// Optional: a credential accepted only on the exposure operations (`/v1/admin/exposure`);
+    /// it cannot revoke, restore or inspect. Created with a random token if set and missing.
+    pub exposure_token_file: Option<PathBuf>,
 }
 
 impl Default for ServerConfig {
@@ -53,6 +56,7 @@ impl Default for ServerConfig {
             worker_token_file: "./worker.token".into(),
             admin_token_file: "./admin.token".into(),
             external_token_dir: "./aliases".into(),
+            exposure_token_file: None,
         }
     }
 }

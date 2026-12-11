@@ -32,9 +32,22 @@ executor (endpoints, payloads) is returned.
 
 ### 2.2 The exposure credential [I, access control]
 
-`exposure_token_file` in the server configuration: a credential accepted only on
-`GET/PUT/DELETE /v1/admin/exposure`. It cannot revoke, restore or inspect. The Workers that host
-User executors and the Session Provider bind their aliases with it; the gateway reads bindings with it.
+`exposure_token_file` in the server configuration: a credential whose only operation is
+`PUT /v1/exposure/{alias}` `{executor, worker, right}`. It binds the alias only if `(worker, right)`
+is the executor's **current** right, and only if the alias is unbound or already bound to that
+executor. It cannot rebind, unbind, list, revoke, restore or inspect. The Workers that host User
+executors and the Session Provider bind their aliases with it, in the activation that holds the
+right (the SDK's `on_activation` hook). The gateway does not hold it: G1 answers `404` for an
+unbound alias.
+
+**Trust assumption.** The exposure credential is given to the Workers that host exposed programs,
+which are already trusted with the executors whose rights they hold (they commit for them). Its
+authority is exactly that: a holder can expose an executor it holds the current right of, under an
+alias no other executor has. It cannot take over another session's alias, remove it, or expose an
+executor it does not run. Which alias a program binds is the program's (`alias_of`): a Worker
+running a faulty program could bind a free alias such as another session's future
+`session.<id>`; the gateway therefore checks, from the alias's committed data, that the executor
+is a User executor of that session and principal before using it (§3).
 
 ## 3. Gateway API (v1)
 
