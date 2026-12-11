@@ -95,17 +95,31 @@ class Workspace(ToolService):
         return P.ok()
 
 
+class SandboxState(ToolState):
+    lent: list[dict] = []  # Workspace ends lent with a call: {ws, via, key}, until it is answered
+
+
 class Sandbox(ToolService):
     """Command execution (SEL12), non-repeatable: intent with the right, invocation in a later
     commit under it (H_NR). A request may name a Workspace end transferred with it (``ws``); the
-    Sandbox attaches it first and runs over a copy of the attached scope."""
+    Sandbox attaches it first and runs over a copy of the attached scope.
+
+    A Workspace end is *lent*: the first call naming it binds it to that call, a second call
+    naming it is refused, and the end goes back to the caller through the call's channel in the
+    commit that answers the call, whatever the answer. The Sandbox never keeps a caller's scope
+    for another call (SEL11 access path, SEL-21). The Engine does not say over which channel an
+    end arrived, so a call that names a live end before its owner's call is read can still bind
+    it; that race is a residual limit (security.md)."""
 
     type = "std.sandbox"
+    State = SandboxState
     EFFECTS = {"run": "nonrepeatable"}
 
     def serve(self, tx: Any, job: dict) -> None:
         req = job["req"]
         if "attached" in job:  # the attach reply came: the intent, introduced by this transition
+            if self.recorded(tx.state, job) is not None:  # the same call read twice (SEL4 T0)
+                return super().serve(tx, {k: job[k] for k in ("via", "key", "req")})
             return self.intend(tx, {k: job[k] for k in ("via", "key", "req")}, attached=job["attached"])
         if self.recorded(tx.state, job) is None:
             argv = req.get("argv")
@@ -114,8 +128,30 @@ class Sandbox(ToolService):
             if "ws" in req:
                 if not tx.owns(P.ep(req["ws"])):
                     return self.answer(tx, job, P.refused("no_workspace"))
-                return self.send_call(tx, req["ws"], {"op": "attach"}, job=job)
+                holder = self.lender(tx.state, req["ws"])
+                if holder is not None and (holder["via"], holder["key"]) != (job["via"], job["key"]):
+                    return self.answer(tx, job, P.refused("workspace_in_use"))
+                if holder is None:
+                    tx.state.lent.append({"ws": req["ws"], "via": job["via"], "key": job["key"]})
+                    return self.send_call(tx, req["ws"], {"op": "attach"}, job=job)
+                return None  # the same call again while its attach is outstanding: it is answered once
         super().serve(tx, job)
+
+    @staticmethod
+    def lender(s: SandboxState, ws: Any) -> dict | None:
+        return next((e for e in s.lent if e["ws"] == ws), None)
+
+    def answer(self, tx: Any, job: dict, out: dict) -> None:
+        """The reply, and the end lent with this call given back through its channel."""
+        super().answer(tx, job, out)
+        ws = job.get("req", {}).get("ws")
+        lent = self.lender(tx.state, ws) if ws is not None else None
+        if lent is None or (lent["via"], lent["key"]) != (job["via"], job["key"]):
+            return
+        tx.state.lent.remove(lent)
+        end, via = P.ep(ws), P.ep(job["via"])
+        if tx.owns(end) and tx.owns(via):
+            tx.xfer(end, via)
 
     def on_reply(self, c: Any, call: dict, m: P.Reply) -> None:
         """The attach reply is queued as work; the intent is recorded by a transition, never at

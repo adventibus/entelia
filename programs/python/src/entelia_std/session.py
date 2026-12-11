@@ -40,6 +40,7 @@ from .registry import Registry, RegistryState
 from .services import InteractionState, UserInteraction
 
 SESSION_ID = re.compile(r"^[a-z0-9]{8,32}$")
+PRINCIPAL = re.compile(r"^(?!\.{1,2}$)[A-Za-z0-9._@+-]{1,128}$")  # one path segment, not . or ..
 NAMES = ("model", "workspace", "sandbox", "mcp", "auth", "ui")
 
 
@@ -79,11 +80,12 @@ class SessionProvider(Std):
         sid = value.get("session")
         claims = A.verify_assertion(value.get("assertion"), "sessions")
         if value.get("op") != "createSession" or claims is None or not isinstance(sid, str) \
-                or not SESSION_ID.match(sid) or sid in s.sessions:
+                or not SESSION_ID.match(sid) or sid in s.sessions or claims.get("session") != sid:
             s.refused += 1
             return
         sub = claims["sub"]
-        if not A.allow(sub, "createSession"):
+        # the principal names the user's Workspace scope /users/<sub>: it must be one path segment
+        if not isinstance(sub, str) or not PRINCIPAL.match(sub) or not A.allow(sub, "createSession"):
             s.sessions[sid] = {"status": "denied", "principal": sub}
             return
         s.sessions[sid] = {"status": "pending", "principal": sub}

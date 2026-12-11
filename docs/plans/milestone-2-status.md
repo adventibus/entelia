@@ -235,6 +235,38 @@ declaration.
 - **Tutorial and example:** `docs/tutorial.md` walks through `examples/python/orders.py`, the
   dispatcher declared with the Program API, which is tested on a server like the other examples.
 
+## 2026-12-11 — recovery and authorization review (independent)
+
+An independent review of `entelia_std` against SEL2–SEL4, SEL7.3 and SEL9–SEL11 confirmed the
+recovery behaviour (rights across restore, H_NR, keys, prompts, exposure) and the authorization
+paths (BoundAuthorized, delegation, ingress, scope narrowing, no secret in the journal). Fixed:
+
+- **The Sandbox kept callers' Workspace ends** and ran any caller's command over any end it
+  held. This was confirmed on a server: the administrator read Alice's file. Ends are now lent to
+  one call and given back with its answer. The Agent strips `ws` from the model's tool input.
+  Regression test: `test_sandbox_lends_a_workspace_end_only_to_its_call`. A narrow race remains;
+  `security.md` §5 states it.
+- **Two intents for one call** when the call was read twice during its attach (SEL4 T0). The
+  attach path now checks the record first; `test_sandbox_calls.py`.
+- **The `session` claim of a createSession assertion** was minted but never checked; now it must
+  match.
+- **Principals must be one path segment** (they name `/users/<principal>`); `..` would have
+  reached the root.
+- **Gateway observation by a delegate** now also needs `Allow` for the operation (SEL7.3: the same
+  binding).
+
+Open hardening items, not contract violations:
+
+- **MCP idempotency key.** It is `(type, via, κ)`. A request digest would cover a different
+  request under a reused κ after a restore. `security.md` says `(spawn channel, end, κ)`; reconcile.
+- **Workspace `write` effect class.** It is declared `idempotent`. A repeated overwrite after a
+  restore can undo a later write whose commit was dropped. Consider non-repeatable or
+  deduplicated (SEL11 Restore).
+- **Credential references are bearer.** `vault_resolve` does not check the grant's principal, and
+  `acquireCredential` issues a new unrecorded grant on each repetition.
+- **A provider restored away keeps its alias.** The recreated provider then fails `claim` on every
+  activation.
+
 ## Remaining limitations
 
 - **Phase 0 design not implemented**, each optional for the contracts: `programs.md` §16.

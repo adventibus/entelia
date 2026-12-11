@@ -123,7 +123,9 @@ class Agent(Std):
     def call_tool(self, tx: Any) -> None:
         """Calls the action's tool; a narrowed end goes with the call (C3.3)."""
         s, act = tx.state, tx.state.action
-        tool, req = act["tool"], {"op": act["op"], **(act.get("input") or {})}
+        # "ws" is the Agent's own: the model cannot name an end to lend (C3.3, SEL11)
+        given = {k: v for k, v in (act.get("input") or {}).items() if k != "ws"}
+        tool, req = act["tool"], {"op": act["op"], **given}
         via = s.tools[tool]
         s.waiting = "tool"
         if s.attached is not None:

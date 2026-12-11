@@ -256,6 +256,10 @@ committed by `U` under BoundAuthorized (§7.2).
   the caller's scope. Storage is a local directory (`root`) ($H_W$).
 - **Attachment:** `attach` returns a credential for the end's scope; the Sandbox uses only such
   credentials ($H_K$).
+- **Lending:** a Workspace end named by a call is lent to that call alone: a second call naming
+  it is refused (`workspace_in_use`), and the end is given back through the call's channel in the
+  commit that answers it, whatever the answer. A call read twice while its attach is outstanding
+  records one intent (SEL4 T0).
 - **Sandbox:** `run` executes `argv` over a copy of the attached scope, non-repeatable. Runtime
   `local`: a scratch directory, **not** an isolation boundary; runtime `bwrap`: bubblewrap with
   every namespace unshared, read-only system directories, the copy at `/work` ($H_S$ on Linux).

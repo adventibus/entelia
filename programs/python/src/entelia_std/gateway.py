@@ -139,8 +139,9 @@ class Gateway:
             return 404, {"error": "unknown_session"}
         meta, x = got
         r = x["requests"].get(key)
-        if principal != x["principal"] and (r is None or r.get("by") != principal):
-            return 200, {"status": "unknown", **meta}  # not visible: reveals nothing
+        if principal != x["principal"] and (r is None or r.get("by") != principal
+                                            or not self.allowed(principal, "task")):
+            return 200, {"status": "unknown", **meta}  # not visible: reveals nothing (SEL7.3: same binding)
         if key in x["conflicts"]:
             status = {"status": "conflict"}
         elif key in x["requests"]:
@@ -155,7 +156,8 @@ class Gateway:
         if got is None:
             return 404, {"error": "unknown_session"}
         meta, x = got
-        if principal != x["principal"] and not self.delegated(x, principal, "respond"):
+        if principal != x["principal"] and not (self.delegated(x, principal, "respond")
+                                                and self.allowed(principal, "respond")):
             return 200, {"prompts": [], **meta}
         prompts = [{"prompt": prompt_id(p["iota"]), "question": p["question"], "answered": p["answer"] is not None}
                    for p in x["prompts"]]

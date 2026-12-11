@@ -58,7 +58,7 @@ def verify_assertion(token: Any, aud: str) -> dict | None:
         return None
     if body.get("aud") != aud or not isinstance(body.get("exp"), (int, float)) or body["exp"] < time.time():
         return None
-    return {"iss": body.get("iss"), "sub": body.get("sub")}
+    return {k: v for k, v in body.items() if k not in ("aud", "exp")}
 
 
 # ---- policy (Allow, SEL2) ------------------------------------------------------------------------
