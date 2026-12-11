@@ -94,7 +94,7 @@ fn flag(value: i64) -> Result<bool, StoreFault> {
 type Raw<T> = Result<T, rusqlite::Error>;
 
 const EXECUTOR: &str =
-    "cre, data, decl, executable, offer_key, not_before, sched_state, touched, last_acquired";
+    "cre, data, decl, executable, offer_key, not_before, sched_state, touched, last_acquired, class";
 
 struct RawExecutor(
     String,
@@ -106,6 +106,7 @@ struct RawExecutor(
     Vec<u8>,
     i64,
     Option<i64>,
+    Option<String>,
 );
 
 fn raw_executor(row: &Row<'_>) -> Raw<RawExecutor> {
@@ -119,12 +120,23 @@ fn raw_executor(row: &Row<'_>) -> Raw<RawExecutor> {
         row.get(6)?,
         row.get(7)?,
         row.get(8)?,
+        row.get(9)?,
     ))
 }
 
 fn executor_row(raw: RawExecutor) -> Result<ExecutorRow, StoreFault> {
-    let RawExecutor(cre, data, decl, executable, offer_key, not_before, sched_state, touched, last_acquired) =
-        raw;
+    let RawExecutor(
+        cre,
+        data,
+        decl,
+        executable,
+        offer_key,
+        not_before,
+        sched_state,
+        touched,
+        last_acquired,
+        class,
+    ) = raw;
     Ok(ExecutorRow {
         cre: keys::parse_cre(&cre)?,
         data,
@@ -135,6 +147,7 @@ fn executor_row(raw: RawExecutor) -> Result<ExecutorRow, StoreFault> {
         sched_state,
         touched: flag(touched)?,
         last_acquired: opt_uint(last_acquired)?,
+        class,
     })
 }
 
@@ -236,15 +249,18 @@ fn execute(conn: &Connection, query: &str, params: impl rusqlite::Params) -> Res
     conn.prepare_cached(query).map_err(sql)?.execute(params).map_err(sql)
 }
 
+/// The `meta` row's columns, in query order.
+type RawMeta = (i64, i64, i64, i64, i64, Vec<u8>, String);
+
 impl ReadTx for SqliteTx<'_> {
     fn meta(&self) -> Result<Option<Meta>, StoreFault> {
         self.op(|c| {
             let query =
-                "SELECT format, generation, journal_length, next_right, next_seq, m0 FROM meta WHERE id = 1";
-            let raw = |row: &Row<'_>| -> Raw<(i64, i64, i64, i64, i64, Vec<u8>)> {
-                Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?, row.get(5)?))
+                "SELECT format, generation, journal_length, next_right, next_seq, m0, classifier FROM meta WHERE id = 1";
+            let raw = |row: &Row<'_>| -> Raw<RawMeta> {
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?, row.get(5)?, row.get(6)?))
             };
-            one(c, query, [], raw, |(format, generation, journal_length, next_right, next_seq, m0)| {
+            one(c, query, [], raw, |(format, generation, journal_length, next_right, next_seq, m0, classifier)| {
                 let format = u32::try_from(format).map_err(|_| StoreFault::corrupt("format out of range"))?;
                 Ok(Meta {
                     format,
@@ -253,6 +269,7 @@ impl ReadTx for SqliteTx<'_> {
                     next_right: uint(next_right)?,
                     next_seq: uint(next_seq)?,
                     m0,
+                    classifier,
                 })
             })
         })
@@ -355,21 +372,56 @@ impl ReadTx for SqliteTx<'_> {
         })
     }
 
-    fn offer_candidates(&self, now: u64, limit: u32) -> Result<Vec<ExecutorRow>, StoreFault> {
+    fn offer_candidates(
+        &self,
+        now: u64,
+        limit: u32,
+        classes: Option<&[String]>,
+    ) -> Result<Vec<ExecutorRow>, StoreFault> {
         self.op(|c| {
-            // The page of undelayed candidates through `executor_offer`, merged with the due
-            // delayed ones through `executor_delay` (store-sqlite.md §4, access paths).
-            let undelayed = format!(
-                "SELECT {EXECUTOR} FROM executor INDEXED BY executor_offer
-                 WHERE executable = 1 AND has_right = 0 AND not_before IS NULL
-                 ORDER BY offer_key, cre LIMIT ?1"
-            );
+            // The page of undelayed candidates through `executor_offer` (with classes: a page per
+            // class through `executor_offer_class`), merged with the due delayed ones through
+            // `executor_delay` (store-sqlite.md §4, access paths).
             let due = format!(
                 "SELECT {EXECUTOR} FROM executor INDEXED BY executor_delay
                  WHERE not_before IS NOT NULL AND not_before <= ?1 AND executable = 1 AND has_right = 0"
             );
-            let mut rows = all(c, &undelayed, [i64::from(limit)], raw_executor, executor_row)?;
-            rows.extend(all(c, &due, [bound(now)], raw_executor, executor_row)?);
+            let mut rows = match classes {
+                None => {
+                    let undelayed = format!(
+                        "SELECT {EXECUTOR} FROM executor INDEXED BY executor_offer
+                         WHERE executable = 1 AND has_right = 0 AND not_before IS NULL
+                         ORDER BY offer_key, cre LIMIT ?1"
+                    );
+                    let mut rows = all(c, &undelayed, [i64::from(limit)], raw_executor, executor_row)?;
+                    rows.extend(all(c, &due, [bound(now)], raw_executor, executor_row)?);
+                    rows
+                }
+                Some(classes) => {
+                    let undelayed = format!(
+                        "SELECT {EXECUTOR} FROM executor INDEXED BY executor_offer_class
+                         WHERE class = ?1 AND executable = 1 AND has_right = 0 AND not_before IS NULL
+                         ORDER BY offer_key, cre LIMIT ?2"
+                    );
+                    let mut rows = Vec::new();
+                    for class in classes {
+                        rows.extend(all(
+                            c,
+                            &undelayed,
+                            params![class, i64::from(limit)],
+                            raw_executor,
+                            executor_row,
+                        )?);
+                    }
+                    let due = all(c, &due, [bound(now)], raw_executor, executor_row)?;
+                    rows.extend(
+                        due.into_iter().filter(|e| e.class.as_ref().is_some_and(|k| classes.contains(k))),
+                    );
+                    rows.sort_by_key(|a| a.cre);
+                    rows.dedup_by_key(|a| a.cre);
+                    rows
+                }
+            };
             rows.sort_by_key(|a| (a.offer_key, a.cre));
             rows.truncate(limit as usize);
             Ok(rows)
@@ -485,12 +537,12 @@ impl ReadTx for SqliteTx<'_> {
 fn put_executor(c: &Connection, e: &ExecutorRow) -> Result<(), StoreFault> {
     let query = format!(
         r#"INSERT INTO executor ({EXECUTOR}, has_right)
-           VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, EXISTS (SELECT 1 FROM "right" WHERE cre = ?1))
+           VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, EXISTS (SELECT 1 FROM "right" WHERE cre = ?1))
            ON CONFLICT (cre) DO UPDATE SET
              data = excluded.data, decl = excluded.decl, executable = excluded.executable,
              offer_key = excluded.offer_key, not_before = excluded.not_before,
              sched_state = excluded.sched_state, touched = excluded.touched,
-             last_acquired = excluded.last_acquired"#
+             last_acquired = excluded.last_acquired, class = excluded.class"#
     );
     execute(
         c,
@@ -505,6 +557,7 @@ fn put_executor(c: &Connection, e: &ExecutorRow) -> Result<(), StoreFault> {
             e.sched_state,
             i64::from(e.touched),
             opt_int(e.last_acquired)?,
+            e.class,
         ],
     )?;
     Ok(())
@@ -542,18 +595,20 @@ fn misuse(message: impl Into<String>) -> StoreFault {
 impl WriteTx for SqliteTx<'_> {
     fn put_meta(&mut self, m: &Meta) -> Result<(), StoreFault> {
         self.op(|c| {
-            let query = "INSERT INTO meta (id, format, generation, journal_length, next_right, next_seq, m0)
-                         VALUES (1, ?1, ?2, ?3, ?4, ?5, ?6)
+            let query = "INSERT INTO meta (id, format, generation, journal_length, next_right, next_seq, m0, classifier)
+                         VALUES (1, ?1, ?2, ?3, ?4, ?5, ?6, ?7)
                          ON CONFLICT (id) DO UPDATE SET format = excluded.format,
                            generation = excluded.generation, journal_length = excluded.journal_length,
-                           next_right = excluded.next_right, next_seq = excluded.next_seq, m0 = excluded.m0";
+                           next_right = excluded.next_right, next_seq = excluded.next_seq, m0 = excluded.m0,
+                           classifier = excluded.classifier";
             let values = params![
                 i64::from(m.format),
                 int(m.generation)?,
                 int(m.journal_length)?,
                 int(m.next_right)?,
                 int(m.next_seq)?,
-                m.m0
+                m.m0,
+                m.classifier
             ];
             execute(c, query, values).map(drop)
         })

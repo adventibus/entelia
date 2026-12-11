@@ -40,7 +40,7 @@ fn p(keys: &[&str]) -> Payload {
 }
 
 fn acquire(executor: Option<Cre>) -> AcquireRequest {
-    AcquireRequest { worker: "w".into(), executor, lease_ms: None }
+    AcquireRequest { classes: None, worker: "w".into(), executor, lease_ms: None }
 }
 
 fn release(executor: Cre, x: u64, hint: Option<u64>) -> ReleaseRequest {
@@ -302,7 +302,8 @@ fn fair_puts_revoked_expired_and_restored_executors_at_the_back() {
     assert!(engine.revoke(&g(0)).unwrap());
     assert_eq!(order(&engine), [g(1), g(2), g(0)]);
     // Lease expired: g(1) goes to the back.
-    let leased = AcquireRequest { worker: "w".into(), executor: Some(g(1)), lease_ms: Some(10) };
+    let leased =
+        AcquireRequest { classes: None, worker: "w".into(), executor: Some(g(1)), lease_ms: Some(10) };
     engine.acquire(&leased).unwrap().unwrap();
     clock.advance(10);
     assert_eq!(engine.expire_leases().unwrap(), vec![g(1)]);
@@ -614,7 +615,7 @@ fn fair_starves_no_executor_at_scale() {
                 };
                 while !done.load(Ordering::SeqCst) {
                     clock.advance(1);
-                    let request = AcquireRequest { worker: worker.clone(), executor: None, lease_ms: None };
+                    let request = AcquireRequest { classes: None, worker: worker.clone(), executor: None, lease_ms: None };
                     let Some(a) = engine.acquire(&request).unwrap() else { continue };
                     let cre = a.executor;
                     {

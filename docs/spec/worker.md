@@ -23,7 +23,7 @@ allowed: a right is identified by `x`, never by the worker string alone.
 
 | K3 step | Worker action | API | Notes |
 |---|---|---|---|
-| 1 acquire | ask for work | `POST /v1/engine/acquire` `{worker, lease_ms, wait_ms}` | the Engine offers an executable executor, or `204` after `wait_ms` |
+| 1 acquire | ask for work | `POST /v1/engine/acquire` `{worker, lease_ms, wait_ms, types}` | the Engine offers an executable executor of one of the hosted `types`, or `204` after `wait_ms` |
 | 2 observe | take the view | in the acquire response | the view is fixed for the activation (D2) |
 | 3 decode | read the type from the data | — | `{"type": τ, "state": s}` alone in the data ([`sdk.md`](sdk.md) §2); no type or unknown type → release (§4.6) |
 | 4 run | run the type's program on the view | — | pure computation over the view; external effects allowed under the program's S6 contract |
@@ -132,7 +132,7 @@ moment of the failure is settled by §4.2. A long-poll acquire ends; the Worker 
 
 | Situation | Worker action |
 |---|---|
-| no program for the decoded type, or no decodable type | release with `retry_after_ms` (default 60 000): another Worker may host it; the executor stays executable |
+| no program for the decoded type, or no decodable type | release with `retry_after_ms` (default 60 000): another Worker may host it; the executor stays executable. A Worker that names its types in acquire (the default, `offer_types`) is offered such an executor only if the server's classifier disagrees with its decoding |
 | the program raises; or its commit is refused by a limit (`limit_exceeded`, `rights_exhausted`) or an Engine defect (`realization_failed`) | release with `retry_after_ms` (default 5 000, doubling per consecutive failure of the same executor in this Worker, cap 300 000). Each is logged as what it is: a program failure, a limit of the implementation, or an Engine defect |
 | `422 illegal_step` | as above, and log the step index and premise |
 | the activation commits nothing for the Worker's time limit (`activation_limit_ms`, default 600 000; none for no limit) | the Worker stops renewing the right and releases it once, with the doubling `retry_after_ms` of a program failure, without holding up other renewals (if that fails, the right ends by its lease). The program itself cannot always be stopped; nothing it does later is sent, since its activation is over. Its slot stays taken until the program returns |

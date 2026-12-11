@@ -411,7 +411,13 @@ struct AcquireBody {
     executor: Option<String>,
     lease_ms: Option<u64>,
     wait_ms: Option<u64>,
+    /// Offer only executors of these program types (§3.1; engine.md §7.1).
+    types: Option<Vec<String>>,
 }
+
+/// At most this many program types in one acquire, each at most this many bytes.
+const MAX_TYPES: usize = 64;
+const MAX_TYPE_BYTES: usize = 256;
 
 /// §3.1. Without `executor`, a long-poll: the offer is retried when a notice arrives and at least
 /// every `acquire.recheck_ms`, until `wait_ms` has passed (engine.md §15).
@@ -429,6 +435,7 @@ async fn acquire(State(app): State<Arc<App>>, Body(b): Body<AcquireBody>) -> Res
         worker: worker(&b.worker)?,
         executor: b.executor.as_deref().map(executor).transpose()?,
         lease_ms,
+        classes: types(b.types)?,
     };
     let named = request.executor.is_some();
     let deadline = Instant::now() + Duration::from_millis(wait_ms);
@@ -455,6 +462,18 @@ async fn acquire(State(app): State<Arc<App>>, Body(b): Body<AcquireBody>) -> Res
         }
         let _ = tokio::time::timeout((deadline - now).min(recheck), notified).await;
     }
+}
+
+/// The `types` of an acquire: none (every executor), or a non-empty list of short texts.
+fn types(types: Option<Vec<String>>) -> Result<Option<Vec<String>>> {
+    let Some(types) = types else { return Ok(None) };
+    if types.is_empty() || types.len() > MAX_TYPES {
+        return Err(ApiError::malformed(format!("types: 1 to {MAX_TYPES} program types")));
+    }
+    if types.iter().any(|t| t.is_empty() || t.len() > MAX_TYPE_BYTES) {
+        return Err(ApiError::malformed(format!("types: each 1 to {MAX_TYPE_BYTES} bytes")));
+    }
+    Ok(Some(types))
 }
 
 #[derive(Deserialize)]

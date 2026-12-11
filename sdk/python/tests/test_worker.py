@@ -216,8 +216,9 @@ def test_program_failures_release_with_doubling_hints(start_server):
         if response.request.url.path in ("/v1/engine/release", "/v1/engine/commit"):
             bodies.append({"path": response.request.url.path, **json.loads(response.request.content)})
 
+    # offer_types=False: offered every type, so the unknown one too (with types it never is)
     w = worker(server, [Faulty()], hooks=[record], error_retry_ms=50, max_error_retry_ms=200,
-               unknown_type_retry_ms=777, max_activations=1)
+               unknown_type_retry_ms=777, max_activations=1, offer_types=False)
     t = w.start()
     counts = lambda: [sum(b["executor"] == e for b in list(bodies)) for e in ("gen:0", "gen:1", "gen:2")]
     until(lambda: (lambda c: c[0] >= 4 and c[1] >= 2 and c[2] >= 1)(counts()), what="repeated failures")

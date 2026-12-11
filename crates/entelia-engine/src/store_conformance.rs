@@ -86,7 +86,15 @@ fn bytes(seed: u8, len: usize) -> Vec<u8> {
 }
 
 fn meta(generation: u64) -> Meta {
-    Meta { format: 1, generation, journal_length: 0, next_right: 7, next_seq: 3, m0: bytes(1, 40) }
+    Meta {
+        format: 1,
+        generation,
+        journal_length: 0,
+        next_right: 7,
+        next_seq: 3,
+        m0: bytes(1, 40),
+        classifier: "typed-state".into(),
+    }
 }
 
 fn executor(cre: Cre, offer_key: Option<u64>) -> ExecutorRow {
@@ -100,6 +108,7 @@ fn executor(cre: Cre, offer_key: Option<u64>) -> ExecutorRow {
         sched_state: Vec::new(),
         touched: false,
         last_acquired: None,
+        class: None,
     }
 }
 
@@ -114,6 +123,7 @@ fn full_executor(cre: Cre) -> ExecutorRow {
         sched_state: bytes(4, 9),
         touched: true,
         last_acquired: Some((1 << 63) - 1),
+        class: Some("std.agent".into()),
     }
 }
 
@@ -192,7 +202,7 @@ fn snapshot<S: Store>(store: &S) -> Snapshot {
             exposed: tx.exposed_count()?,
             inputs: (0..12).map(|i| tx.input(i)).collect::<Result<_, _>>()?,
             outputs,
-            offers: tx.offer_candidates(u64::MAX >> 1, 100)?,
+            offers: tx.offer_candidates(u64::MAX >> 1, 100, None)?,
             executable: tx.executable_executors()?,
         })
     })
@@ -333,9 +343,15 @@ pub fn sc02_read_your_writes<H: Harness>(h: &H) {
         assert_eq!(tx.channel(&ChannelName::Init(4))?, None);
         tx.put_right(&right(g(0), 8, "v", Some(3)))?;
         assert_eq!(tx.right_by_x(8)?.map(|r| r.cre), Some(g(0)));
-        assert!(tx.offer_candidates(1000, 10)?.iter().all(|e| e.cre != g(0)), "a right hides the executor");
+        assert!(
+            tx.offer_candidates(1000, 10, None)?.iter().all(|e| e.cre != g(0)),
+            "a right hides the executor"
+        );
         tx.delete_right(&g(0))?;
-        assert!(tx.offer_candidates(1000, 10)?.iter().any(|e| e.cre == g(0)), "and its deletion shows it");
+        assert!(
+            tx.offer_candidates(1000, 10, None)?.iter().any(|e| e.cre == g(0)),
+            "and its deletion shows it"
+        );
         tx.append_record(&record(4))?;
         assert_eq!(tx.records(4, 4)?, vec![record(4)]);
         tx.truncate_records(2)?;
@@ -687,7 +703,10 @@ pub fn sc11_offer_candidates<H: Harness>(h: &H) {
         tx.put_executor(&executor(g(7), Some(0)))
     });
     let offers = |now, limit| {
-        read(&store, |tx| tx.offer_candidates(now, limit)).into_iter().map(|e| e.cre).collect::<Vec<_>>()
+        read(&store, |tx| tx.offer_candidates(now, limit, None))
+            .into_iter()
+            .map(|e| e.cre)
+            .collect::<Vec<_>>()
     };
     let undelayed = vec![g(2), g(0), g(1), g(10), at(0, 1, 1)];
     assert_eq!(offers(99, 100), undelayed);
@@ -726,6 +745,36 @@ pub fn sc11_offer_candidates<H: Harness>(h: &H) {
     sorted.sort();
     assert_eq!(executable, sorted);
     assert_eq!(executable.len(), 8);
+    // With classes (engine.md §7.1): only executors of those classes, in the same order; an
+    // executor without a class is never listed; delayed ones only when due.
+    let store = h.fresh();
+    let of = |k, key, class: Option<&str>| ExecutorRow {
+        class: class.map(Into::into),
+        ..executor(g(k), Some(key))
+    };
+    write(&store, |tx| {
+        tx.put_executor(&of(0, 3, Some("a")))?;
+        tx.put_executor(&of(1, 1, Some("b")))?;
+        tx.put_executor(&of(2, 2, Some("a")))?;
+        tx.put_executor(&of(3, 0, None))?;
+        tx.put_executor(&ExecutorRow { not_before: Some(100), ..of(4, 0, Some("b")) })?;
+        tx.put_executor(&ExecutorRow { executable: false, ..of(5, 0, Some("a")) })?;
+        tx.put_executor(&of(6, 0, Some("a")))?;
+        tx.put_right(&right(g(6), 9, "w", None))
+    });
+    let classed = |now, limit, classes: &[&str]| {
+        let classes: Vec<String> = classes.iter().map(|c| (*c).into()).collect();
+        read(&store, |tx| tx.offer_candidates(now, limit, Some(&classes)))
+            .into_iter()
+            .map(|e| e.cre)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(classed(0, 10, &["a"]), vec![g(2), g(0)]);
+    assert_eq!(classed(0, 10, &["a", "b"]), vec![g(1), g(2), g(0)]);
+    assert_eq!(classed(100, 10, &["b", "a"]), vec![g(4), g(1), g(2), g(0)]);
+    assert_eq!(classed(100, 2, &["a", "b", "a"]), vec![g(4), g(1)]);
+    assert_eq!(classed(0, 10, &["c"]), Vec::<Cre>::new());
+    assert_eq!(offers_all(&store), vec![g(3), g(1), g(2), g(0)]);
 }
 
 /// SC-12: `channels_of` returns channels owned at either end, both ends at once included;
@@ -781,7 +830,10 @@ pub fn sc12_lookups<H: Harness>(h: &H) {
         assert_eq!(tx.input(u64::MAX)?, None);
         assert!(tx.records(u64::MAX, u64::MAX)?.is_empty());
         assert!(tx.outputs(&g(0), u64::MAX, 10)?.is_empty());
-        assert_eq!(tx.offer_candidates(u64::MAX, 10)?.len(), tx.offer_candidates(1 << 40, 10)?.len());
+        assert_eq!(
+            tx.offer_candidates(u64::MAX, 10, None)?.len(),
+            tx.offer_candidates(1 << 40, 10, None)?.len()
+        );
         Ok(())
     });
 }
@@ -951,4 +1003,8 @@ macro_rules! store_conformance_tests {
             $crate::store_conformance::sc15_increasing_ids(&$harness)
         }
     };
+}
+
+fn offers_all<S: Store>(store: &S) -> Vec<Cre> {
+    read(store, |tx| tx.offer_candidates(0, 100, None)).into_iter().map(|e| e.cre).collect()
 }

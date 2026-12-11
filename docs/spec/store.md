@@ -37,7 +37,7 @@ the Engine ([`engine.md`](engine.md) §1.3); a backend stores and returns them e
 | Entity | Key | Fields | Kind |
 |---|---|---|---|
 | **Meta** (one) | — | `format: u32`, `generation: u64`, `journal_length: u64`, `next_right: u64`, `next_seq: u64`, `m0: bytes` | EM/DEM state and physical counters |
-| **Executor** | `cre: Cre` | `data: bytes`, `decl: bytes?`, `executable: bool`, `offer_key: u64?` (set for every executable executor; §2.1 invariants), `not_before: u64?`, `sched_state: bytes`, `touched: bool`, `last_acquired: u64?` | data: EM; decl, executable: derived; rest: physical (offer metadata, [`scheduler.md`](scheduler.md)) |
+| **Executor** | `cre: Cre` | `data: bytes`, `decl: bytes?`, `executable: bool`, `offer_key: u64?` (set for every executable executor; §2.1 invariants), `not_before: u64?`, `sched_state: bytes`, `touched: bool`, `last_acquired: u64?`, `class: text?` (engine.md §7.1) | data: EM; decl, executable: derived; rest: physical (offer metadata, [`scheduler.md`](scheduler.md)) |
 | **Channel** | `name: ChannelName` | `ref: bytes`, `plus_owner: Cre`, `plus_h: bytes`, `minus_owner: Cre`, `minus_h: bytes` | EM |
 | **Right** | `cre: Cre` | `worker: text`, `x: u64` (unique), `n: u64`, `view: bytes`, `observed_at: u64`, `lease_expires: u64?` | DEM; lease physical |
 | **Record** | `index: u64` | `generation: u64`, `actor: Cre`, `steps: bytes`, `decl: bytes?` | EM journal |
@@ -71,7 +71,7 @@ Read operations (available in read and write transactions):
 | `records(from, to)` | Records with `from ≤ index ≤ to`, ascending |
 | `receipt(x, n)` | Receipt or none |
 | `checkpoint_at_or_before(i)` | the Checkpoint with the greatest `index ≤ i`, or none |
-| `offer_candidates(now, limit)` | up to `limit` executors with `executable`, no Right, and `not_before` absent or `≤ now`, ascending by `(offer_key, cre)` |
+| `offer_candidates(now, limit, classes?)` | up to `limit` executors with `executable`, no Right, and `not_before` absent or `≤ now`, ascending by `(offer_key, cre)`; with `classes`, only those whose `class` is one of them |
 | `executable_executors()` | every `cre` with `executable` |
 | `all_executors()`, `all_channels()`, `all_rights()` | everything, in key order |
 | `exposure(alias)`, `exposure_of(cre)`, `exposed_count()` | Exposure lookups |

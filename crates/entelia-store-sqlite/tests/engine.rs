@@ -112,7 +112,7 @@ fn p(keys: &[&str]) -> Payload {
 }
 
 fn acquire(worker: &str, executor: Option<Cre>) -> AcquireRequest {
-    AcquireRequest { worker: worker.into(), executor, lease_ms: None }
+    AcquireRequest { classes: None, worker: worker.into(), executor, lease_ms: None }
 }
 
 fn commit(executor: Cre, worker: &str, x: u64, n: u64, steps: Vec<LocalStep>) -> CommitRequest {
@@ -365,8 +365,12 @@ fn empty_commits_and_executable() {
 fn leases_expire_and_heartbeats_renew() {
     let (clock, notifier) = (ManualClock::new(1_000), RecordingNotifier::default());
     let engine = start(&bootstrap(), &clock, &notifier);
-    let lease =
-        |executor| AcquireRequest { worker: "w".into(), executor: Some(executor), lease_ms: Some(100) };
+    let lease = |executor| AcquireRequest {
+        classes: None,
+        worker: "w".into(),
+        executor: Some(executor),
+        lease_ms: Some(100),
+    };
     let a = engine.acquire(&lease(g(0))).unwrap().unwrap();
     assert_eq!(a.lease_expires, Some(1_100));
     clock.advance(90);
@@ -399,11 +403,12 @@ fn leases_expire_and_heartbeats_renew() {
 fn inspection_agrees_with_the_snapshot() {
     let (clock, notifier) = (ManualClock::new(1_000), RecordingNotifier::default());
     let engine = start(&bootstrap(), &clock, &notifier);
-    let leased = AcquireRequest { worker: "w".into(), executor: Some(g(0)), lease_ms: Some(500) };
+    let leased =
+        AcquireRequest { classes: None, worker: "w".into(), executor: Some(g(0)), lease_ms: Some(500) };
     let a = engine.acquire(&leased).unwrap().unwrap();
     engine.commit(&commit(g(0), "w", a.x, 0, send(&a.view, e0(Sign::Plus), &["m"]))).unwrap();
     engine
-        .acquire(&AcquireRequest { worker: "u".into(), executor: Some(g(1)), lease_ms: None })
+        .acquire(&AcquireRequest { classes: None, worker: "u".into(), executor: Some(g(1)), lease_ms: None })
         .unwrap()
         .unwrap();
     let snapshot = engine.snapshot().unwrap();
@@ -723,7 +728,7 @@ proptest! {
     ) {
         let (clock, notifier) = (ManualClock::new(0), RecordingNotifier::default());
         let engine = start_with(policy, &many(), &clock, &notifier);
-        let leased = |executor| AcquireRequest { worker: "w".into(), executor, lease_ms: Some(50) };
+        let leased = |executor| AcquireRequest { classes: None, worker: "w".into(), executor, lease_ms: Some(50) };
         let mut held: BTreeMap<Cre, (u64, u64, View)> = BTreeMap::new();
         let live = |engine: &TestEngine<'_>| -> Vec<Cre> {
             engine.snapshot().unwrap().executors.into_iter().map(|(c, _)| c).collect()
@@ -839,7 +844,12 @@ fn heartbeat_expires_an_expired_right() {
     let (clock, notifier) = (ManualClock::new(0), RecordingNotifier::default());
     let engine = start(&bootstrap(), &clock, &notifier);
     let a = engine
-        .acquire(&AcquireRequest { worker: "w".into(), executor: Some(g(0)), lease_ms: Some(10) })
+        .acquire(&AcquireRequest {
+            classes: None,
+            worker: "w".into(),
+            executor: Some(g(0)),
+            lease_ms: Some(10),
+        })
         .unwrap()
         .unwrap();
     clock.advance(10);
@@ -850,14 +860,24 @@ fn heartbeat_expires_an_expired_right() {
     assert!(engine.rights().unwrap().is_empty());
     // pending_inputs and post_output follow the same rule.
     let b = engine
-        .acquire(&AcquireRequest { worker: "w".into(), executor: Some(g(0)), lease_ms: Some(10) })
+        .acquire(&AcquireRequest {
+            classes: None,
+            worker: "w".into(),
+            executor: Some(g(0)),
+            lease_ms: Some(10),
+        })
         .unwrap()
         .unwrap();
     clock.advance(10);
     assert_eq!(engine.pending_inputs(&g(0), "w", b.x), Err(EngineError::StaleRight));
     assert!(engine.rights().unwrap().is_empty(), "expired by pending_inputs");
     let c = engine
-        .acquire(&AcquireRequest { worker: "w".into(), executor: Some(g(0)), lease_ms: Some(10) })
+        .acquire(&AcquireRequest {
+            classes: None,
+            worker: "w".into(),
+            executor: Some(g(0)),
+            lease_ms: Some(10),
+        })
         .unwrap()
         .unwrap();
     clock.advance(10);
@@ -867,7 +887,12 @@ fn heartbeat_expires_an_expired_right() {
     assert!(engine.outputs("user", 0, 10).unwrap().is_empty());
     // A lease beyond 2^63 is clamped, not a store failure.
     let d = engine
-        .acquire(&AcquireRequest { worker: "w".into(), executor: Some(g(0)), lease_ms: Some(u64::MAX) })
+        .acquire(&AcquireRequest {
+            classes: None,
+            worker: "w".into(),
+            executor: Some(g(0)),
+            lease_ms: Some(u64::MAX),
+        })
         .unwrap()
         .unwrap();
     assert_eq!(d.lease_expires, Some(engine::COUNTER_BOUND));
@@ -1045,7 +1070,12 @@ fn a_legal_commit_beyond_the_count_range_is_a_limit_not_illegal() {
     let send = |v: Payload| {
         vec![LocalStep::Comp { data: v.clone() }, LocalStep::Write { p: plus, d0: Payload::default(), v }]
     };
-    let request = AcquireRequest { worker: "w".into(), executor: Some(Identity::Gen(0)), lease_ms: None };
+    let request = AcquireRequest {
+        classes: None,
+        worker: "w".into(),
+        executor: Some(Identity::Gen(0)),
+        lease_ms: None,
+    };
     let a = engine.acquire(&request).unwrap().unwrap();
     let commit = |n: u64, steps: Vec<LocalStep>| {
         engine.commit(&CommitRequest {
@@ -1127,7 +1157,8 @@ fn a_lease_expiry_refusal_and_its_end_are_one_transaction() {
         let store = SqliteStore::memory().unwrap();
         StepEngine::init(&store, &Policy::Fifo, &&clock, &m0).unwrap();
         let engine = Engine::open(store, &clock, &notifier, Policy::Fifo).unwrap();
-        let leased = AcquireRequest { worker: "w".into(), executor: Some(g(1)), lease_ms: Some(100) };
+        let leased =
+            AcquireRequest { classes: None, worker: "w".into(), executor: Some(g(1)), lease_ms: Some(100) };
         let a = engine.acquire(&leased).unwrap().unwrap();
         // The first read sees the lease passed; every later read is back before its end.
         *clock.0.lock().unwrap() = vec![1_200, 1_050];

@@ -61,7 +61,10 @@ pub fn scheduler(config: &Config) -> Policy {
 pub fn open_engine(config: &Config, waiters: Waiters) -> Result<ServerEngine, String> {
     let store = SqliteStore::open(&config.store.path)
         .map_err(|e| format!("cannot open the store {}: {e:?}", config.store.path.display()))?;
-    let engine_config = EngineConfig { checkpoint_interval_records: config.checkpoint.interval_records };
+    let classifier = crate::classify::named(&config.acquire.classifier)
+        .ok_or_else(|| format!("unknown classifier {:?}", config.acquire.classifier))?;
+    let engine_config =
+        EngineConfig { checkpoint_interval_records: config.checkpoint.interval_records, classifier };
     Engine::open_with(store, SystemClock, waiters, scheduler(config), engine_config)
         .map_err(|e| format!("cannot open the Engine: {e:?}"))
 }

@@ -464,6 +464,7 @@ max_retry_delay_ms = 300000
 [acquire]
 max_wait_ms = 30000
 recheck_ms = 1000                  # long-poll waiters re-check even without a notice
+classifier = "typed-state"         # offer classes for `types` (engine.md §7.1), or "none"
 
 [checkpoint]
 interval_records = 10000           # 0 = none; measured in Phase 5

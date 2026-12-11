@@ -43,7 +43,7 @@ fn open(dir: &std::path::Path, m0: &InitialConfig, interval: u64) -> Bench {
     let path = dir.join("state.db");
     let store = SqliteStore::create(&path).unwrap();
     Bench::init(&store, &Fair::default(), &SystemClock, m0).unwrap();
-    let config = EngineConfig { checkpoint_interval_records: interval };
+    let config = EngineConfig { checkpoint_interval_records: interval, ..EngineConfig::default() };
     Engine::open_with(store, SystemClock, NoNotifier, Fair::default(), config).unwrap()
 }
 
@@ -52,7 +52,12 @@ fn open(dir: &std::path::Path, m0: &InitialConfig, interval: u64) -> Bench {
 fn cycle(engine: &Bench, worker: &str, round: u64) -> Option<[Duration; 3]> {
     let t0 = Instant::now();
     let a = engine
-        .acquire(&AcquireRequest { worker: worker.into(), executor: None, lease_ms: Some(60_000) })
+        .acquire(&AcquireRequest {
+            classes: None,
+            worker: worker.into(),
+            executor: None,
+            lease_ms: Some(60_000),
+        })
         .unwrap()?;
     let t1 = Instant::now();
     let mut steps = Vec::new();
@@ -217,7 +222,12 @@ fn section4(dir: &tempfile::TempDir, quick: bool, scale: u64) {
         for _ in 0..(2_000 / scale) {
             let t = Instant::now();
             let a = engine
-                .acquire(&AcquireRequest { worker: "w".into(), executor: None, lease_ms: Some(60_000) })
+                .acquire(&AcquireRequest {
+                    classes: None,
+                    worker: "w".into(),
+                    executor: None,
+                    lease_ms: Some(60_000),
+                })
                 .unwrap()
                 .expect("offered");
             samples.push(t.elapsed());

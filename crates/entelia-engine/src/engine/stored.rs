@@ -8,6 +8,7 @@ use std::collections::BTreeMap;
 use crate::cbor::{self, DecodeError, Item};
 use crate::encoding::{EngineValue, array, fixed};
 use crate::resources::{Channel, End, MemoryResources, Resources};
+use crate::scheduler::Classifier;
 use crate::store::{ChannelRow, ExecutorRow, ReadTx, StoreFault, WriteTx};
 use crate::value::{ChannelName, Context, Cre, Endpoint, Identity, Payload, RealizedStep, Sign};
 
@@ -36,8 +37,8 @@ pub fn channel(row: &ChannelRow) -> Result<Channel, StoreFault> {
 }
 
 /// A new executor's row: executable, no declaration, no offer metadata yet (the Engine reports
-/// its `Created` event in the same transaction).
-pub fn new_executor(cre: Cre, data: &Payload) -> ExecutorRow {
+/// its `Created` event in the same transaction), its class from `classifier` (§7.1).
+pub fn new_executor(cre: Cre, data: &Payload, classifier: Classifier) -> ExecutorRow {
     ExecutorRow {
         cre,
         data: data.encode(),
@@ -48,6 +49,7 @@ pub fn new_executor(cre: Cre, data: &Payload) -> ExecutorRow {
         sched_state: Vec::new(),
         touched: false,
         last_acquired: None,
+        class: (classifier.classify)(data),
     }
 }
 
@@ -68,8 +70,8 @@ pub fn observe<T: ReadTx + ?Sized>(tx: &T, cre: &Cre) -> Result<Option<Context>,
 }
 
 /// The resource state of a write transaction. Writing an executor's data keeps the rest of its
-/// row; a new executor gets [`new_executor`].
-pub struct StoreResources<'a, W: ?Sized>(pub &'a mut W);
+/// row and classifies it again; a new executor gets [`new_executor`].
+pub struct StoreResources<'a, W: ?Sized>(pub &'a mut W, pub Classifier);
 
 impl<W: WriteTx + ?Sized> Resources for StoreResources<'_, W> {
     type Error = StoreFault;
@@ -80,8 +82,8 @@ impl<W: WriteTx + ?Sized> Resources for StoreResources<'_, W> {
 
     fn put_executor(&mut self, cre: &Cre, data: &Payload) -> Result<(), StoreFault> {
         let row = match self.0.executor(cre)? {
-            Some(row) => ExecutorRow { data: data.encode(), ..row },
-            None => new_executor(*cre, data),
+            Some(row) => ExecutorRow { data: data.encode(), class: (self.1.classify)(data), ..row },
+            None => new_executor(*cre, data, self.1),
         };
         self.0.put_executor(&row)
     }

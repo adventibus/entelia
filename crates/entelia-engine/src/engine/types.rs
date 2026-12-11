@@ -28,6 +28,9 @@ pub struct AcquireRequest {
     /// Named acquire; `None` asks the Scheduler for an offer.
     pub executor: Option<Cre>,
     pub lease_ms: Option<u64>,
+    /// For an offer: only executors of these classes are listed (§7.1). Ignored for a named
+    /// acquire. A scheduling hint from the Worker, not an authorization.
+    pub classes: Option<Vec<String>>,
 }
 
 /// An acquired right: `(cre, x, n = 0, Λ, j)`.
@@ -371,6 +374,8 @@ pub struct EngineConfig {
     /// Write a checkpoint after a commit when the journal has grown by this many records since
     /// the last one (§9); `0`: never (restore and `verify` replay from `M0`).
     pub checkpoint_interval_records: u64,
+    /// Derives offer classes for type-aware acquire (§7.1).
+    pub classifier: crate::scheduler::Classifier,
 }
 
 impl EngineConfig {
@@ -383,6 +388,9 @@ impl EngineConfig {
 
 impl Default for EngineConfig {
     fn default() -> Self {
-        Self { checkpoint_interval_records: Self::DEFAULT_CHECKPOINT_INTERVAL_RECORDS }
+        Self {
+            checkpoint_interval_records: Self::DEFAULT_CHECKPOINT_INTERVAL_RECORDS,
+            classifier: crate::scheduler::Classifier::NONE,
+        }
     }
 }

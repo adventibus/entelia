@@ -89,8 +89,12 @@ class EngineClient:
         self.http.close()
 
     def acquire(self, worker: str, *, executor: str | None = None, lease_ms: int | None = None,
-                wait_ms: int = 0) -> Right | None:
+                wait_ms: int = 0, types: Sequence[str] | None = None) -> Right | None:
+        """An offer (or the named ``executor``). With ``types``, only executors of those program
+        types are offered (api.md §3.1): a scheduling hint, not an authorization."""
         body: dict[str, Any] = {"worker": worker}
+        if types is not None:
+            body["types"] = list(types)
         if executor is not None:
             body["executor"] = executor
         if lease_ms is not None:

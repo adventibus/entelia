@@ -523,3 +523,26 @@ def test_declared_programs_run_on_a_server(start_server):
     for e in children:
         s = Child().state_of(Payload.from_json(e["data"]))
         assert isinstance(s, ChildState) and s.parent is not None
+
+
+def test_a_worker_is_offered_only_the_types_it_hosts(start_server, caplog):
+    """Type-aware acquire (api.md §3.1, engine.md §7.1): the Worker names the types it hosts, and
+    the server's typed-state classifier reads them from the executors' data."""
+    counter = Counter().encode(CounterState(phase=Phase.READY, pending=[1]))
+    child = Child().encode(ChildState())
+    server = start_server(m0([("eq.counter", counter), ("eq.child", child)]))
+    engine, admin = server.engine(), server.admin()
+    assert engine.acquire("probe", lease_ms=5000, types=["eq.nothing"]) is None
+    r = engine.acquire("probe", lease_ms=5000, types=["eq.child"])
+    assert r is not None and r.executor == "gen:1"
+    engine.release(r)
+    w = Worker(server.url, [Counter], client=server.engine(), worker_id="w", **FAST)
+    assert w.offer_types == ["eq.counter"]
+    caplog.set_level("INFO", logger="entelia.worker")
+    t = w.start()
+    until(lambda: Counter().state_of(Payload.from_json(
+        next(e for e in admin.executors() if e["executor"] == "gen:0")["data"])).count == 1, what="counted")
+    time.sleep(0.5)  # time enough for further acquires
+    w.stop()
+    t.join(15)
+    assert not any("no program for" in r.getMessage() for r in caplog.records), "offered a type it does not host"

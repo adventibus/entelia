@@ -210,3 +210,35 @@ impl Scheduler for Adversarial {
         exposed_count.saturating_add(16)
     }
 }
+
+/// Derives an executor's offer class from its data, for type-aware acquire (engine.md §7.1).
+///
+/// The Engine does not know how programs encode their data (`architecture.md` §3.7); a
+/// classifier, chosen by configuration like the Scheduler, does. The class is physical offer
+/// metadata: it only narrows which candidates a filtered acquire lists, never `Executable`, and
+/// no transition reads it. `id` names the classifier; a store whose classes another classifier
+/// computed is reclassified when the Engine opens it.
+#[derive(Clone, Copy)]
+pub struct Classifier {
+    pub id: &'static str,
+    pub classify: fn(&crate::value::Payload) -> Option<String>,
+}
+
+impl Classifier {
+    /// No classes: a filtered acquire lists nothing.
+    pub const NONE: Classifier = Classifier { id: "none", classify: |_| None };
+}
+
+impl std::fmt::Debug for Classifier {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Classifier({})", self.id)
+    }
+}
+
+impl PartialEq for Classifier {
+    fn eq(&self, other: &Self) -> bool {
+        self.id == other.id
+    }
+}
+
+impl Eq for Classifier {}

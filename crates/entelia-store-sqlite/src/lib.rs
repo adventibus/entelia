@@ -115,6 +115,7 @@ impl SqliteStore {
     /// Opens an existing store file; refuses another schema version.
     pub fn open(path: &Path) -> Result<Self, OpenError> {
         let conn = schema::connect(path, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+        schema::upgrade(&conn)?;
         schema::check_version(&conn)?;
         let readers = (0..READERS)
             .map(|_| schema::connect(path, OpenFlags::SQLITE_OPEN_READ_ONLY))
@@ -392,7 +393,15 @@ mod tests {
     }
 
     fn meta(generation: u64) -> Meta {
-        Meta { format: 1, generation, journal_length: 0, next_right: 0, next_seq: 0, m0: vec![] }
+        Meta {
+            classifier: String::new(),
+            format: 1,
+            generation,
+            journal_length: 0,
+            next_right: 0,
+            next_seq: 0,
+            m0: vec![],
+        }
     }
 
     /// After an `Indeterminate` commit (simulated: the flag `write` sets), the next transaction,

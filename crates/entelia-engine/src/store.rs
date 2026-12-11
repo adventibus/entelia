@@ -20,6 +20,9 @@ pub struct Meta {
     pub next_seq: u64,
     /// The initial configuration, encoded by the Engine.
     pub m0: Vec<u8>,
+    /// The id of the classifier that computed every executor's `class` (engine.md §7.1); empty:
+    /// none has run. Physical metadata, outside the logical state.
+    pub classifier: String,
 }
 
 /// A live executor.
@@ -36,6 +39,9 @@ pub struct ExecutorRow {
     pub sched_state: Vec<u8>,
     pub touched: bool,
     pub last_acquired: Option<u64>,
+    /// The executor's offer class (engine.md §7.1): a label the configured classifier derived
+    /// from its data, for type-aware acquire. Physical metadata, never read by a transition.
+    pub class: Option<String>,
 }
 
 /// A live channel. `identity` is the encoded channel identity.
@@ -187,8 +193,14 @@ pub trait ReadTx {
     fn receipt(&self, x: u64, n: u64) -> Result<Option<Receipt>, StoreFault>;
     fn checkpoint_at_or_before(&self, index: u64) -> Result<Option<CheckpointRow>, StoreFault>;
     /// Up to `limit` executors that are executable, hold no right, and have `not_before` absent
-    /// or `≤ now`, ascending by `(offer_key, cre)`.
-    fn offer_candidates(&self, now: u64, limit: u32) -> Result<Vec<ExecutorRow>, StoreFault>;
+    /// or `≤ now`, ascending by `(offer_key, cre)`. With `classes`, only executors whose `class`
+    /// is one of them (an executor without a class is then never listed).
+    fn offer_candidates(
+        &self,
+        now: u64,
+        limit: u32,
+        classes: Option<&[String]>,
+    ) -> Result<Vec<ExecutorRow>, StoreFault>;
     fn executable_executors(&self) -> Result<Vec<Cre>, StoreFault>;
     fn all_executors(&self) -> Result<Vec<ExecutorRow>, StoreFault>;
     fn all_channels(&self) -> Result<Vec<ChannelRow>, StoreFault>;
