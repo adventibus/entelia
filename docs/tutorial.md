@@ -188,11 +188,12 @@ A commit is atomic inside the Engine: its reads, writes, spawns and new state ar
 or not at all. A call to an outside system (an HTTP request, a file write) made inside a body is
 **not** part of the commit. It is not undone if the commit is refused, and it may run again when
 the program retries. Programs that act on the outside world record what they did and treat an
-unknown outcome as uncertain. The standard programs (`entelia-std`, `docs/spec/programs.md`) show
-how.
+unknown outcome as uncertain. The standard Agent System (`adventibus/entelia-sel`,
+`docs/spec/programs.md` there) shows how.
 
 ## Where next
 
 - `docs/spec/sdk.md` §7: the full Program API.
-- `programs/python` (`entelia-std`): the standard programs, all written with the Program API.
+- `docs/spec/sdk.md` §9: distributing programs as executor packages, run by `entelia-worker`.
+- `adventibus/entelia-sel`: the standard Agent System, all written with the Program API.
 - `docs/spec/sdk.md` §1–§5: the Raw API, for other runtimes and program models.

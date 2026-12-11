@@ -201,8 +201,10 @@ checkpoints. Journal only would make every view a replay; state only cannot rest
 
 Each level composes the one below and adds no semantics. Developers see two: the **Program API**
 and the **Raw API** (levels 0–1); level 2 is what the Program API compiles to (`sdk.md` §7). The
-Core and SEL programs are not part of the SDK: they are the separate library `entelia-std`
-(`programs/python`), written with the Program API (`spec/programs.md`). The SDK checks local legality before
+Core and SEL programs are not part of the SDK or of this repository: they are the executor packages
+of `adventibus/entelia-sel`, written with the Program API. The SDK provides only what any program
+distribution needs: package discovery and `entelia-worker` (`sdk.md` §9), and the test harness
+(`sdk.md` §8). The SDK checks local legality before
 sending; the Engine checks again. Python is the first SDK, not a requirement: the API document and
 the normative encoding vectors are all another language needs.
 

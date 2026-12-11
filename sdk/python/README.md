@@ -16,8 +16,9 @@ Two levels (`docs/spec/sdk.md`):
   handlers change the state on messages, and whose `@transition` bodies build one commit through
   a `Transaction` (`send`, `spawn`, `dup`, `xfer`, `close`, `terminate`). Run it with
   `Worker(engine, [MyProgram], token=…).run()`. Start with the tutorial, `docs/tutorial.md`, and
-  its example `examples/python/orders.py`; more in `tests/test_declarative.py`; a whole library:
-  `programs/python` (`entelia-std`).
+  its example `examples/python/orders.py`; more in `tests/test_declarative.py`; a whole system:
+  `adventibus/entelia-sel`. Programs ship as executor packages run by `entelia-worker` (sdk.md §9);
+  tests use the harness `entelia.testing` (sdk.md §8).
 - **Raw API** — `entelia.wire`, `entelia.codec`, `entelia.client`, `entelia.execution`: the
   Engine's semantics directly, for other runtimes and program models.
 

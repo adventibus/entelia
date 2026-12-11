@@ -41,7 +41,7 @@ pub struct App {
     pub waiters: Waiters,
     pub worker_token: String,
     pub admin_token: String,
-    /// Accepted on the exposure operations only (user-api.md §2.2).
+    /// Accepted on the exposure operations only (api.md §4).
     pub exposure_token: Option<String>,
     pub external_token_dir: PathBuf,
     /// Set when the Engine reported `Corrupt` (store.md §3): every later request is refused, and
@@ -266,7 +266,7 @@ async fn admin_auth(State(app): State<Arc<App>>, request: Request, next: Next) -
     }
 }
 
-/// The exposure credential's one operation (user-api.md §2.2), when an exposure token is configured.
+/// The exposure credential's one operation (api.md §4), when an exposure token is configured.
 async fn exposure_auth(State(app): State<Arc<App>>, request: Request, next: Next) -> Response {
     match app.exposure_token.as_deref().map(|t| require(request.headers(), t)) {
         Some(Ok(())) => next.run(request).await,
@@ -707,7 +707,7 @@ async fn read_outputs(
     Ok(Json(json!({"outputs": outputs})))
 }
 
-/// K4 egress by observing committed data (user-api.md §2.1): the data of the executor the alias
+/// K4 egress by observing committed data (api.md §4): the data of the executor the alias
 /// is bound to; `410 ended` once it has ended.
 async fn read_data(State(app): State<Arc<App>>, P(alias): P<String>) -> Result<Json<Value>> {
     let d = app.call(move |e| e.exposed_data(&alias)).await?;

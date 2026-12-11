@@ -20,8 +20,8 @@ One source of truth per decision. Other documents link to it instead of restatin
 | Encodings (wire, program data, Engine values, store physical) | `architecture.md` §3.13; vectors in `tests/vectors/encoding/`, `tests/vectors/engine/` | Phase 3 draft |
 | Formal runs as data | `tests/vectors/runs/` | Phase 3 draft |
 | Core semantic realization: witnesses, scenarios, traceability to Core | [`spec/core-realization.md`](spec/core-realization.md) | draft; reviewed before Phase 8 |
-| Core and SEL program contracts in this implementation: review, programs, protocol, security, user integration | [`spec/integration-review.md`](spec/integration-review.md), [`spec/programs.md`](spec/programs.md), [`spec/security.md`](spec/security.md), [`spec/user-api.md`](spec/user-api.md) | Milestone 2; `programs.md` describes `entelia-std` as built |
-| Milestone 2 phases, acceptance scenarios, status | [`plans/milestone-2.md`](plans/milestone-2.md), [`plans/milestone-2-status.md`](plans/milestone-2-status.md) | Phase 0 draft; first realization |
+| Core and SEL program contracts (programs, protocol, security, user integration), Milestone 2 plan and status | [`adventibus/entelia-sel`](https://github.com/adventibus/entelia-sel) `docs/` | moved with the code (split at `02ce4aa`) |
+| Platform: packages, Worker pools, repositories, distributions | [`plans/platform-design.md`](plans/platform-design.md) | approved |
 | Phases, gates, acceptance criteria, reset procedure | [`plans/milestone-1.md`](plans/milestone-1.md) | draft |
 
 **Four kinds of statement, kept apart.**

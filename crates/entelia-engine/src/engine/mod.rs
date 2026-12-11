@@ -608,7 +608,7 @@ impl<S: Store, C: Clock, N: Notifier, P: Scheduler> Engine<S, C, N, P> {
         })
     }
 
-    /// The exposure credential's binding (user-api.md §2.2): `alias` to `executor`, only by the
+    /// The exposure credential's binding (api.md §4): `alias` to `executor`, only by the
     /// holder of `executor`'s current right `(worker, x)`, and only if the alias is unbound or
     /// already bound to `executor` (no rebinding, no unbinding). One alias per executor.
     pub fn claim_exposure(

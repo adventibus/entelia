@@ -190,7 +190,7 @@ class ExternalClient:
 
 
 class ExposureClient:
-    """The exposure credential's one operation (G2, user-api.md §2.2)."""
+    """The exposure credential's one operation (api.md §4)."""
 
     def __init__(self, url: str, token: str | None = None, timeout: float = 60.0, *,
                  hooks: Sequence[Hook] = (), transport: httpx.BaseTransport | None = None) -> None:

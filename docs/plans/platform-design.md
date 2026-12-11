@@ -391,7 +391,7 @@ vendor:
 PR #47 (SEL programs) and PR #48 (Program API) are the foundation. Their programs move into
 packages in M2-A without changing behaviour.
 
-Contract gaps kept for the phase that implements each (milestone-2-status.md; no separate audit):
+Contract gaps kept for the phase that implements each (`entelia-sel` `milestone-2-status.md`; no separate audit):
 
 | Item | Phase |
 |---|---|
@@ -504,4 +504,12 @@ journal restore after an offline update.
 5. Continue M2-B to M2-E in `entelia-sel`.
 6. Create `entelia-app` (new), `entelia-desktop` (M2.5) and `entelia-server` (M2-F) when their work
    starts.
+
+**Status (2026-12-11).** Steps 1–4 done: #47–#50 merged (`02ce4aa`); `adventibus/entelia-sel`
+holds the SEL library (`entelia_std` renamed `entelia_sel`), the packages, their tests and the SEL
+documents (`programs.md`, `security.md`, `user-api.md`, `integration-review.md`, the Milestone 2
+plan and status, cited above by name); the SDK holds `entelia.packages`, `entelia-worker` and the
+test harness `entelia.testing`; `entelia-app` is `entelia-console`. Step 6 brought forward at
+the maintainer's request: `entelia-app` (new), `entelia-desktop` and `entelia-server` exist, empty
+but for their README and rules. Next: step 5.
 

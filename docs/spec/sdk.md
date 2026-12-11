@@ -13,7 +13,7 @@ everything again and trusts nothing the SDK computed.
 
 - **Program API** (§7, `from entelia import Program, State, …`): a program is its state class, its
   handlers, its transitions and its invariants. It is what developers write programs with, and
-  what `entelia-std` is written with.
+  what the standard Agent System (`adventibus/entelia-sel`) is written with.
 - **Raw API** (§1–§3, §5): wire values, the program-data codec, the HTTP clients and local
   executions with local legality — the Engine's semantics directly, for other program models,
   other runtimes and other languages.
@@ -34,8 +34,11 @@ program that needs a part the Program API does not derive (a custom codec, a pro
 | `entelia.declarative` | Program API | `Program`, `State`, `Message`, the decorators, `Transaction` (exported by `entelia`) |
 | `entelia.schema`, `entelia.rules`, `entelia.transaction` | Program API, internal | the parts `entelia.declarative` compiles: `State`/`Message` and their encoding; the decorators and `Idle`; the guard and handler contexts and `Transaction` |
 | `entelia.worker` | runtime | `Worker`: the K3 loop, leases, capacity, outcome handling |
+| `entelia.packages`, `entelia.worker_cli` | runtime | executor packages: found by entry point, hosted by `entelia-worker` (§9) |
+| `entelia.testing` | tests | the test harness, a pytest plugin: a real server per test, the recorder, the oracle check (§8) |
 
-[P] Runtime dependencies: `httpx` (HTTP client), `cbor2` (encoding). Nothing else. No async
+[P] Runtime dependencies: `httpx` (HTTP client), `cbor2` (encoding), `pyyaml` (package manifests).
+Nothing else. No async
 framework is required: the Worker uses threads, one per activation.
 
 ## 1. Values — `entelia.wire` [F, D2, D3, K2.1, K3.1]
@@ -636,11 +639,50 @@ edge is refused); for declared programs and hand-written C9 twins with the same 
 (intake with deferred admission, control edges, guards, spawn naming its channels, dup, xfer,
 send, term, external input); the derived codec round-trips and decodes strictly; targets, graphs
 and invariants are enforced; declared programs run on a server, replayed on the oracle.
-`entelia-std` is written with the Program API, and its suite (end-to-end scenarios, contract
-checkers, oracle) is the larger check.
+The standard Agent System (`entelia-sel`) is written with the Program API, and its suite
+(end-to-end scenarios, contract checkers, oracle) is the larger check.
 
-## 8. Testing programs
+## 8. Testing programs — `entelia.testing`
 
 Programs are tested against a real server started by the test (`entelia-server serve` on a
 temporary file). There is no in-process imitation of the Engine: one implementation of the
 semantics.
+
+`entelia.testing` is that harness as a pytest plugin (`pytest_plugins = ["entelia.testing"]`), for
+this repository's suites and for program repositories alike:
+
+- `start_server(m0, config=None, oracle=True)` → `Server`: a server on a fresh store initialized
+  from `m0` (api.md §6); its clients (`engine()`, `admin()`, `external(alias)`) go through the
+  **recorder** (`entelia.testing.recorder`), a proxy process that logs every request and answer
+  (verification.md §8); `restart()`, `stop(signal)` keep the recorded history whole.
+- At teardown the recorded history is checked on the oracle (`oracle-check`), every store must
+  still `verify`, and any failure in `HOOK_FAILURES` (also those Worker threads caught) fails the
+  test.
+- `RESPONSE_HOOKS`: functions that see every response of the clients a `Server` makes. This
+  repository's suites add the OpenAPI conformance check (`sdk/python/tests/conftest.py`).
+- Binaries: `ENTELIA_SERVER_BIN`, `ENTELIA_ORACLE_BIN`; inside an `entelia` checkout they are built
+  with cargo when unset.
+
+## 9. Executor packages — `entelia.packages`, `entelia-worker`
+
+Programs are distributed as ordinary Python distributions: one entry point per program type in
+the group `entelia.programs`, and a manifest `entelia.yaml` beside the package's module
+(`apiVersion: entelia.io/v1`, `kind: ExecutorPackage`: `metadata.name`/`version`, `programs`
+`[{type, entrypoint}]`, `provides`, `requires`, `permissions` (requested, not granted), `runtime`
+`{language, worker?}`). Nothing lists programs: what is installed is what the environment's
+distributions declare. The SDK knows nothing of what any package does.
+
+- `installed()`: every package, checked: its manifest's programs are exactly its entry points; no
+  type belongs to two packages.
+- `program(type)`: the program class of an installed type. Packages create each other's types by
+  name, never by import.
+- `hosted(names)`: the packages a Worker runs, checked: installed, their `requires` provided by
+  installed packages, one Worker runtime among them.
+- `entelia-worker [--packages a,b] <engine> <token file> [config.json] [worker id]`: a Worker for the
+  named packages (all installed by default), offered only their types (acquire `types`, api.md
+  §3.1). Its runtime is the factory the manifests name (`runtime.worker`, `"module:function"`,
+  called as `factory(engine, token, programs, config, **options)`), else the SDK's `Worker`.
+  `entelia-worker --list`: the installed packages and their types.
+
+Tests: `tests/test_packages.py` (a package declared by a distribution's metadata on `sys.path`,
+hosted by `entelia-worker` against a real server).

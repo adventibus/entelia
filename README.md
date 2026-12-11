@@ -19,7 +19,8 @@ commits, recovery from Worker failure, and journal restore.
 - [`docs/tutorial.md`](docs/tutorial.md) — a first program with the Python SDK's Program API.
 - [`docs/plans/milestone-1.md`](docs/plans/milestone-1.md) — phases, gates, acceptance criteria, reset procedure.
 - [`docs/spec/`](docs/spec/) — implementation specifications (approved, Phase 3): [`engine.md`](docs/spec/engine.md), [`store.md`](docs/spec/store.md), [`store-sqlite.md`](docs/spec/store-sqlite.md), [`worker.md`](docs/spec/worker.md), [`api.md`](docs/spec/api.md) with [`api/openapi.yaml`](api/openapi.yaml), [`sdk.md`](docs/spec/sdk.md), [`scheduler.md`](docs/spec/scheduler.md), [`verification.md`](docs/spec/verification.md).
-- [`docs/spec/programs.md`](docs/spec/programs.md), [`security.md`](docs/spec/security.md), [`user-api.md`](docs/spec/user-api.md) — the Core and SEL programs (`entelia-std`, Milestone 2).
+- [`docs/plans/platform-design.md`](docs/plans/platform-design.md) — the platform: executor packages, Worker pools, repositories and distributions.
+- The standard Agent System (Core and SEL programs, Milestone 2) is a separate repository, [`adventibus/entelia-sel`](https://github.com/adventibus/entelia-sel), built on this SDK.
 - [`tests/vectors/`](tests/vectors/) — normative encoding vectors and the formal CEM run as data.
 
 ## Getting started
@@ -33,9 +34,6 @@ cargo build -p entelia-server -p entelia-test-oracle --bins
 # the Python SDK, in a virtual environment
 cd sdk/python && uv venv && uv pip install -e ".[test]" && cd ../..
 # (or: python3 -m venv sdk/python/.venv && sdk/python/.venv/bin/pip install -e "sdk/python[test]")
-
-# the standard programs: the shared library and every executor package (packages/)
-uv pip install --python sdk/python/.venv -e programs/python $(for p in packages/*/; do echo "-e $p"; done)
 ```
 
 Start a server on a new store and run a reference Worker against it:

@@ -239,7 +239,7 @@ The outside world owns no endpoint (K4); it addresses an executor the deployment
 alias (`/v1/admin/exposure`, or `PUT /v1/exposure/{alias}` below).
 
 - `PUT /v1/exposure/{alias}` `{executor, worker, right}` → `204`, with the exposure token
-  (`exposure_token_file`, optional; `user-api.md` §2.2): binds the alias to the executor only if
+  (`exposure_token_file`, optional: for a gateway that exposes executors it does not administer): binds the alias to the executor only if
   `(worker, right)` is its current right (`409 stale_right`) and the alias is unbound or already
   bound to it, and the executor has no other alias (`409 alias_in_use`). One write transaction. It
   never rebinds or unbinds; nothing else accepts this token.
@@ -257,8 +257,8 @@ alias (`/v1/admin/exposure`, or `PUT /v1/exposure/{alias}` below).
   of the executor the alias is bound to, read in one transaction (K4 egress by observing committed
   data); `404 unknown_alias`; `410 ended` once the executor has ended. A read: no transition, no
   effect on executability; a later restore can roll back what was observed. Nothing else of the
-  executor is returned. The program decides what its data holds; the Core and SEL programs keep
-  there only what their users may see (`user-api.md` §2.1).
+  executor is returned. The program decides what its data holds: a program whose data users read
+  keeps there only what they may see.
 - **No exactly-once.** Marking records that an input id was listed by at most one applied commit;
   it does not prevent a program from repeating an input's effect, and an output may be produced
   again after a failure (once per key). Programs that need more state it in their own contracts

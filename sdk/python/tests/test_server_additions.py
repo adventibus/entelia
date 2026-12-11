@@ -1,4 +1,4 @@
-"""The two server additions (user-api.md §2): G1, the committed-data read on the alias credential;
+"""The two server additions for user-facing gateways (api.md §4): G1, the committed-data read on the alias credential;
 G2, the exposure credential, which only binds an alias for the holder of the executor's current
 right (no rebinding, no unbinding, nothing else)."""
 
@@ -6,7 +6,7 @@ import base64
 
 import httpx
 from entelia import codec
-from tests.conftest import ring  # the SDK's M0 helper
+from .conftest import ring
 
 
 def test_data_read_and_exposure_credential(start_server):
