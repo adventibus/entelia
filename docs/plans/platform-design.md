@@ -1,7 +1,8 @@
 # Platform design: packages, runtime, system definitions, backends
 
 Status: **direction approved on 2026-12-11, with the refinements of the second review folded in
-(§10).** Nothing here is implemented yet. It adds no Formal semantics and changes no Engine
+(§10); repositories and distributions decided the same day (§12).** M2-A (packages, type-aware
+acquire, Worker pools) is implemented (#50); the rest is not. It adds no Formal semantics and changes no Engine
 semantics. One Engine API extension is approved: type-aware acquire (§4).
 
 The goal of Milestone 2 is a complete, independently deployable SEL-based Agent System, not only a
@@ -405,3 +406,102 @@ M2-A acceptance, as approved: independently packaged programs are loaded and exe
 Worker pools on the same Engine, with recovery after Worker replacement and no hard-coded global
 program list. The Oracle checks that histories conform; it does not show that every SEL security
 contract holds, which the contract checkers and the items above address.
+
+## 12. Repositories and distributions (decided 2026-12-11)
+
+Engine, SDK and SEL were developed together to check the implementation against the Formal model.
+Their directions and release cycles now differ. Keeping Workspace, Sandbox, OIDC, MCP, model
+adapters, skills and the Agent harness in `entelia` would turn the Engine repository into an
+Agent framework. Seven repositories, each depending only on the published artifacts of the
+ones below it:
+
+| Repository | Identity | Holds |
+|---|---|---|
+| `entelia-formal` | theory | the formal model, specification, Lean proofs |
+| `entelia` | execution platform | Engine, Store, server, oracle, SDK, Execution API, Worker runtime, type-aware acquire, the **generic** package manifest, loader and `entelia-worker` |
+| `entelia-sel` | standard Agent System | the SEL protocol, Registry, Provider, Session, Agent, Workspace, Sandbox, Auth, Model, MCP, Interaction, gateway, backend adapters, system definitions, skills, SEL contract checkers and end-to-end tests |
+| `entelia-console` | developer and administrator tool (formerly `entelia-app`) | executor graph, channels, state, journal and restore, rights and Workers, registries, packages; generic management without SEL, SEL management when SEL is present |
+| `entelia-app` (new) | the user's frontend, one web bundle | chat, agents, workspaces, workflows, skills, Needs You; the SEL User API and OIDC only |
+| `entelia-desktop` | personal distribution | Electron shell, local supervisor, bundled runtime, offline installer |
+| `entelia-server` | organizational distribution | container images, Helm, Compose, integrations (Keycloak, object storage, OpenSandbox, Vault) |
+
+- **The Engine knows no Agent.** A system on it may be agents, workflows or any stateful
+  distributed program. `entelia` passes its whole test suite with no SEL code.
+- **The package format is generic.** Manifests (`kind: ExecutorPackage`), entry-point loading and
+  `entelia-worker --packages` belong to `entelia`: any executor package installs and runs the same
+  way, SEL or not. A package may name the Worker runtime it needs (SEL's adds the H_NR right
+  tracking and alias binding).
+- **The console is a tool, not a control plane.** Each target keeps its own manager: programs for
+  executors, the Engine for the journal, the supervisor or Kubernetes for processes. Closing the
+  console changes nothing. Its administrator credential is separate from users' OIDC
+  credentials: the journal holds every user's data.
+- **One product, two distributions.** Desktop and server ship the same `entelia-app` bundle and the
+  same SEL; they differ in identity (local OIDC or external), storage, model endpoint and process
+  management. They hold packaging, configuration and integration tests, little code.
+- **Names.** The Engine's HTTP server binary stays `entelia-server`; the distribution repository of
+  the same name is a deployment repository, not a second server.
+- **Releases are independent.** Each distribution records the exact verified combination in a
+  lock manifest: component versions, artifact hashes, OS and architecture, Python ABI,
+  dependencies, and the compatibility of Engine API, store schema and SEL protocol.
+
+### 12.1 Inference is outside Entelia
+
+The Model service is an ordinary Tool that calls an **OpenAI-compatible endpoint** (backend,
+endpoint, model, credential reference). Entelia keeps the Agent harness, conversation, tool calls,
+durable state and journal. The inference engine (llama.cpp, vLLM, Ollama, or a hosted API) keeps
+weights, GPUs, KV cache, batching and scheduling, and none of its state enters the journal. A
+desktop distribution may ship and start an inference process, but that is process management
+only. Distribution, inference runtime and model weights are three separately updated artifacts.
+
+### 12.2 Self-contained distributions
+
+No distribution assumes Python, pip, uv, Node.js, Docker or WSL on the user's machine, nor network
+access during installation.
+
+- **Bundled runtime.** A relocatable CPython (python-build-standalone) per OS and architecture;
+  the standard packages pre-installed in a verified environment; a wheelhouse for repair and
+  additional installs; `uv` as a small binary for offline installs. Workers run with the bundled
+  interpreter in isolated mode (`-I`): no system `PYTHONPATH`, no user site packages.
+- **One Python process per pool,** running many logical executors; not one per Agent.
+- **Offline package bundle** (`.entpkg`): an archive, not a new Python format, holding
+  `entelia.yaml`, a hash-pinned `requirements.lock`, the wheels of the package and all its
+  dependencies, optional native binaries, schemas, skills, licenses and a signature. Install:
+  verify signature, hashes, OS and SDK compatibility; prepare an environment from the bundled
+  interpreter; install from the bundled wheels only (`--offline --no-index --require-hashes`,
+  binary wheels only); start its Worker; configure the system through a provider and a registry.
+  A missing artifact refuses the install and names it, and nothing is fetched.
+- **Environments per dependency set.** The standard packages share one verified environment;
+  other packages get their own environment from the same interpreter. A virtual environment
+  isolates dependencies, not code: untrusted code still needs physical isolation (§8).
+- **Program and data are separate.** The application directory is immutable (Engine, interpreter,
+  bundled packages, default definitions). The user data directory survives updates: store and
+  journal, workspaces, installed packages, and the package versions and interpreters that
+  supported restore points need (§3.3).
+- **Builds per OS and architecture,** native wheels included; Windows NSIS, macOS DMG (signed and
+  notarized, the interpreter and native libraries included), Linux AppImage or tar.gz. Features that
+  differ by OS (isolation: bubblewrap on Linux) state their support explicitly.
+- **Server images** are built from the same packages and versions, with nothing installed at
+  start; an air-gapped set adds OCI image archives, the Helm chart and the backend images.
+- **Offline installation is not offline inference.** A fully offline distribution also ships an
+  inference runtime and at least one redistributable model (§12.1), with further model packs
+  installable offline.
+
+Acceptance for M2.5, on clean machines with no Python, Node.js, pip or uv and the network cut:
+install; first start; local sign-in; the standard system configured; an Agent task on a local
+model; workspace files created and changed; a skill run; an external package installed offline
+and used; a Worker killed and recovered; sessions and workspaces kept across an app restart; a
+journal restore after an offline update.
+
+### 12.3 Order of work
+
+1. Merge #47–#50 into `develop`: the verified M2-A baseline.
+2. Create `entelia-sel` from that baseline (a fresh repository, its first commit naming the
+   `entelia` commit it came from) and remove the SEL code from `entelia`.
+3. Move the generic package loader and `entelia-worker` into the `entelia` SDK. `entelia` passes
+   every test without SEL, and `entelia-sel` runs its end-to-end tests against a released or
+   built `entelia-server` binary.
+4. Rename `entelia-app` to `entelia-console`.
+5. Continue M2-B to M2-E in `entelia-sel`.
+6. Create `entelia-app` (new), `entelia-desktop` (M2.5) and `entelia-server` (M2-F) when their work
+   starts.
+
