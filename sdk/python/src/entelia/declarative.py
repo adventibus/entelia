@@ -32,7 +32,7 @@ from .errors import ProgramError
 from .execution import Execution
 from .program import NOT_DECODED, ChannelEvent, ExternalEvent, StandardProgram, StateAfter, Transition
 from .rules import Ctl, Idle, _Rule, handle, initial, invariant, on_input, transition
-from .schema import Message, State, field
+from .schema import Message, State, _Bad, field
 from .transaction import ChildEnds, Guard, HandlerContext, Transaction
 from .wire import View
 
@@ -134,6 +134,18 @@ class Program(StandardProgram[S], Generic[S]):
 
     def initial(self, **params: Any) -> Any:
         return self.State(**params)
+
+    def construct(self, params: dict[str, codec.Value]) -> Any:
+        """``initial`` with each parameter decoded by its field's codec."""
+        fields = self.State._field_codecs()
+        unknown = sorted(set(params) - set(fields))
+        if unknown:
+            raise ProgramError(f"{self.type}: not fields of its state: {unknown}")
+        try:
+            typed = {k: fields[k].decode(v) for k, v in params.items()}
+        except _Bad as e:
+            raise ProgramError(f"{self.type}: {e}") from None
+        return self.initial(**typed)
 
     def is_initial(self, x: Any) -> bool:
         return all(getattr(self, name)(x) for name in self._initials)

@@ -185,6 +185,7 @@ class StandardProgram(Generic[X]):
     def control(self, x: X) -> Ctl                         # control : X → S
     def is_initial(self, x: X) -> bool                     # Init ⊆ X
     def initial(self, **params) -> X                       # a constructor of initial states
+    def construct(self, params: dict) -> X                 # the same from data-model values (spawn by name)
     def decode_input(self, body: bytes) -> In | NotDecoded # typed external input (C9.2; Lean `Input`)
 
     # events and their policy (C9.2)

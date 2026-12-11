@@ -166,6 +166,12 @@ class StandardProgram(Generic[X]):
     def initial(self, **params: Any) -> X:
         raise NotImplementedError(f"{type(self).__name__} defines no initial-state constructor")
 
+    def construct(self, params: dict[str, codec.Value]) -> X:
+        """The initial state for initialization parameters given as data-model values (a spawn by
+        type name, worker-package.md §5): by default ``initial(**params)``. Deterministic and free
+        of external effects; creating an external resource is execution, never initialization."""
+        return self.initial(**params)
+
     def decode_input(self, body: bytes) -> Any:
         """The typed input ``In``; ``NOT_DECODED``: not an input of this program (never offered)."""
         return NOT_DECODED

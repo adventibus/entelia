@@ -128,3 +128,116 @@ def test_state_schemas_follow_the_codec():
     initialization.check({"type": "object", "additionalProperties": {"type": "endpoint"}}, {"a": SERVICE.to_json()})
     with pytest.raises(InitError):
         initialization.check({"type": "array", "items": {"type": "integer"}}, [1, "2"])
+
+
+# ---- one fail-closed schema checker (worker-package.md §5) -------------------------------------
+
+
+def test_unsupported_schema_keywords_are_refused_at_any_depth():
+    for schema in [{"type": "string", "format": "uri"},
+                   {"type": "object", "properties": {"a": {"type": "integer", "multipleOf": 2}}},
+                   {"oneOf": [{"type": "string"}, {"if": {"type": "string"}}]},
+                   {"type": "array", "items": {"exclusiveMinimum": 0}}]:
+        with pytest.raises(InitError, match="unsupported schema keywords"):
+            initialization.check_schema(schema)
+        with pytest.raises(InitError, match="unsupported schema keywords"):  # checking never ignores it
+            initialization.check(schema, "x")
+    with pytest.raises(InitError, match="unknown type"):
+        initialization.check_schema({"type": "number"})
+
+
+def test_bounds_patterns_and_alternatives_are_enforced():
+    check = initialization.check
+    budget = {"type": "integer", "minimum": 1000, "maximum": 200000}
+    check(budget, 1000)
+    for bad in (5, 200001):
+        with pytest.raises(InitError):
+            check(budget, bad)
+    with pytest.raises(InitError, match="fewer than 1 items"):
+        check({"type": "array", "minItems": 1, "maxItems": 2}, [])
+    with pytest.raises(InitError, match="more than 2 items"):
+        check({"type": "array", "minItems": 1, "maxItems": 2}, [1, 2, 3])
+    with pytest.raises(InitError, match="does not match"):
+        check({"type": "string", "pattern": "^https://"}, "http://inner")
+    with pytest.raises(InitError, match="exactly one"):  # both alternatives match
+        check({"oneOf": [{"type": "string"}, {"type": "string", "maxLength": 9}]}, "short")
+
+
+def test_a_rule_across_fields_refuses_a_disallowed_combination(catalog):
+    path = catalog / "init" / "init.child.json"
+    d = json.loads(path.read_text())
+    d["params"]["count"] = {"type": "integer", "minimum": 0, "maximum": 0}
+    d["all"] = {"oneOf": [  # a service-less child takes only the label "local"
+        {"properties": {"service": {"type": "null"}, "label": {"const": "local"}}},
+        {"properties": {"service": {"type": "endpoint"}}}]}
+    path.write_text(initialization.dumps(d))
+    packages.initial_payload("init.child", {"label": "local"})
+    packages.initial_payload("init.child", {"service": SERVICE.to_json(), "label": "other"})
+    with pytest.raises(InitError, match="parameters: does not match exactly one"):
+        packages.initial_payload("init.child", {"label": "other"})
+    d["all"] = {"type": "object", "dependentRequired": {}}
+    path.write_text(initialization.dumps(d))
+    with pytest.raises(packages.PackageError, match="unsupported schema keywords"):  # refused when read
+        packages.descriptor("init.child")
+
+
+# ---- constructors (programmatic initialization) -------------------------------------------------
+
+
+class TargetState(State):
+    target: str
+    model: str
+    label: str = ""
+
+
+class Target(Program[TargetState]):
+    """No default state: a target and a model are required; the label is derived."""
+    type = "init.target"
+
+    def initial(self, **params):
+        if params.get("target") not in ("local", "cloud"):
+            raise InitError("target is local or cloud")
+        return TargetState(target=params["target"], model=params["model"],
+                           label=f"{params['target']}/{params['model']}")
+
+
+def test_a_program_without_a_default_state_is_made_by_its_constructor():
+    payload = initialization.programmatic(Target, {"target": "local", "model": "qwen"})
+    assert Target().state_of(payload) == TargetState(target="local", model="qwen", label="local/qwen")
+    with pytest.raises(InitError, match="local or cloud"):
+        initialization.programmatic(Target, {"target": "elsewhere", "model": "qwen"})
+    with pytest.raises(InitError):
+        initialization.programmatic(Target, {"target": "local"})  # a required input is missing
+
+
+def test_a_nondeterministic_constructor_is_refused():
+    import itertools
+    counter = itertools.count()
+
+    class Drifting(Target):
+        type = "init.drifting"
+
+        def initial(self, **params):
+            return TargetState(target="local", model="m", label=str(next(counter)))
+
+    with pytest.raises(InitError, match="not deterministic"):
+        initialization.programmatic(Drifting, {})
+
+
+def test_typed_parameters_are_decoded_for_the_constructor():
+    payload = initialization.programmatic(Child, {"parent": SERVICE.to_json(), "label": "ok"})
+    assert Child().state_of(payload).parent == SERVICE
+
+
+# ---- metadata compatibility is not execution compatibility --------------------------------------
+
+
+def test_metadata_of_another_sdk_version_is_readable_where_its_code_is_not_run(catalog):
+    manifest = catalog / "entelia.yaml"
+    manifest.write_text(manifest.read_text().replace('sdk: ">=0.1"', 'sdk: ">=99"'))
+    p = packages.installed()["test/init-child"]  # metadata only: the format binds, the SDK does not
+    assert not p.code
+    packages.initial_payload("init.child", {"label": "ok"})
+    m = packages._read(manifest)
+    with pytest.raises(packages.PackageError, match="needs SDK"):  # a Worker running its code is bound
+        packages._package(m, "init_child", catalog, code=True)

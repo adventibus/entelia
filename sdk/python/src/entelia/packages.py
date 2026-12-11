@@ -117,7 +117,7 @@ def _package(m: dict[str, Any], module: str, root: Path, code: bool) -> Package:
     name = meta.get("name")
     if not isinstance(name, str) or not name or not isinstance(meta.get("version"), str):
         raise PackageError(f"{root}: metadata needs a name and a version")
-    _compatible(name, m)
+    _compatible(name, m, code)
     provides, requires = _strings(m.get("provides"), f"{name} provides"), _strings(m.get("requires"), f"{name} requires")
     specs = []
     for p in m.get("programs") or []:
@@ -163,13 +163,16 @@ def satisfies(version: str, spec: str) -> bool:
     return True
 
 
-def _compatible(name: str, m: dict[str, Any]) -> None:
-    """The manifest's ``compatibility`` holds for this SDK."""
+def _compatible(name: str, m: dict[str, Any], code: bool) -> None:
+    """The manifest's ``compatibility`` holds here. Its format (``apiVersion``, already read) binds
+    every reader; ``sdk`` binds only a Worker that has the package's code: one that reads only its
+    metadata (``code=False``) builds states from descriptors, whatever SDK the package's Workers
+    run. The Engine API binds both: the spawn goes to this Engine."""
     from . import __version__
     c = m.get("compatibility")
     if not isinstance(c, dict) or "api" not in c or not set(c) <= {"api", "sdk"}:
         raise PackageError(f"{name}: compatibility is {{api, sdk?}} (other interoperability goes in interop)")
-    if "sdk" in c and not satisfies(__version__, str(c["sdk"])):
+    if code and "sdk" in c and not satisfies(__version__, str(c["sdk"])):
         raise PackageError(f"{name} needs SDK {c['sdk']}, this is {__version__}")
     if "api" in c and c["api"] not in ENGINE_APIS:
         raise PackageError(f"{name} needs Engine API {c['api']}, this SDK speaks {', '.join(ENGINE_APIS)}")
@@ -229,17 +232,20 @@ def descriptor(type_: str) -> dict | None:
     if not path.is_file():
         raise PackageError(f"{p.name}: {type_}'s descriptor {sp.init} is not a file of the package")
     d = json.loads(path.read_text())
-    if not isinstance(d, dict) or d.get("type") != type_ or not isinstance(d.get("params"), dict) \
-            or not isinstance(d.get("state"), dict):
+    try:
+        initialization.check_descriptor(d, f"{p.name}: {sp.init}")
+    except initialization.InitError as e:
+        raise PackageError(str(e)) from None
+    if d.get("type") != type_:
         raise PackageError(f"{p.name}: {sp.init} is not an initialization descriptor of {type_}")
     return d
 
 
 def initial_payload(type_: str, params: dict[str, Any]) -> Any:
     """The typed initial state ``⟨τ, s⟩`` of ``type_`` for ``params`` (encoded field values): from
-    its descriptor, without its code; else from its implementation (``initialization.programmatic``),
-    which must then be installed here. Either way: the type's default initial state with the
-    given fields. ``InitError`` if refused."""
+    its descriptor, without its code; else from its implementation's constructor
+    (``initialization.programmatic``), which must then be installed here. ``InitError`` if
+    refused."""
     try:
         d = descriptor(type_)
         if d is not None:

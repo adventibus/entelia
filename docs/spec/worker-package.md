@@ -121,9 +121,20 @@ stay distinct:
 ```
 
 The initial state for given parameters is `state` with those fields replaced, each checked against
-its schema. The schemas use JSON Schema keywords, plus `"type": "endpoint"` and `"type": "bytes"` for
-the data model's own kinds. A creator builds the state from the descriptor and spawns it. It never
-needs the type's code.
+its schema; an optional `"all"` schema is then checked against the complete parameter object (the
+defaults with the given fields), so rules across fields (this target allows these models) are
+enforced. A creator builds the state from the descriptor and spawns it. It never needs the type's
+code.
+
+**One schema checker, fail-closed.** Descriptors and provider policies use one checker with a fixed
+vocabulary: `type` (JSON's kinds without `number`, plus `"endpoint"` and `"bytes"` for the data
+model's own), `enum`, `const`, `anyOf`, `oneOf`, `allOf`, `properties`, `required`,
+`additionalProperties`, `items`, `prefixItems`, `minimum`, `maximum`, `minLength`, `maxLength`,
+`minItems`, `maxItems`, `pattern`, and the annotations `title`, `description`. A schema with any
+other keyword, at any depth, is refused when a descriptor is read, when a policy is configured, and
+whenever a value is checked: never ignored. Four checks stay apart: the schema (well-formed
+parameters), initiality (below), provisioning authorization (a provider's policy), and physical
+backend access (the Worker, at execution).
 
 **A schema check is not initiality.** Core requires every spawned state to be initial for its type
 (C9.3 clause 4, `TypedInitialData`). A descriptor is the package author's claim that every state it
@@ -135,7 +146,18 @@ type checks a spawn of it in its own fragments.
 A type whose initial states are not exactly what its parameters build has no descriptor. An example
 is a type with an initial predicate that depends on its configuration. Such a type is initialized
 **programmatically**: by a creator whose Worker has its code, typically a trusted provider for that
-type.
+type. Programmatic initialization calls the program's own constructor with the parameters as
+data-model values (Python: `construct(params)`, by default `initial(**params)`; a typed program
+decodes each parameter by its field's codec first), so a type with required inputs needs no default
+state. A constructor is deterministic and free of external effects: no backend call, no resource
+creation, no clock or randomness; creating an external resource is the executor's execution, under
+its Tool contract. The SDK computes it twice and refuses differing bytes, then checks the result as
+for a descriptor (initial, invariant, codec round trip); InitLinked is as below.
+
+**Metadata compatibility is not execution compatibility.** The manifest's format (`apiVersion`, which
+covers its descriptors) binds every reader. `compatibility.sdk` binds only a Worker that runs the
+package's code: a Worker that reads only its metadata builds states from descriptors whatever SDK
+the package's own Workers use. `compatibility.api` binds both: the spawn goes to this Engine.
 
 **InitLinked.** Ends a child's state names must be the ones allocated in the creating commit (SEL6).
 The creator fills endpoint parameters with the child's own ends, whose names that commit allocates.
@@ -176,7 +198,8 @@ typed spawn: `comp(d + v); spawn(v)`. The Engine sees a spawn of a typed state, 
 - `entelia.packages`: `installed()` (metadata only, no code run), `hosted(names)` (loads only those
   packages' code), `program(type)` (an implementation, where installed), `descriptor(type)`,
   `initial_payload(type, params)`, `unknown(types)` and `unmet(types)` (diagnostics).
-  `entelia.initialization`: `describe`, `verify`, `programmatic`, the schema check.
+  `entelia.initialization`: `describe`, `verify`, `programmatic`, the schema checker (`check`,
+  `check_schema`, `check_descriptor`, `VOCABULARY`).
 - `Transaction.spawn("type", params | f(ends), links=k)` creates by type name (sdk.md §4.4).
 
 ## 9. Versions, retention, restore
@@ -198,9 +221,9 @@ typed spawn: `comp(d + v); spawn(v)`. The Engine sees a spawn of a typed state, 
 | Hosting loads only the hosted packages' code; acquire by type | implemented |
 | Declarative initialization from descriptors; spawn by type name; verification against the code | implemented |
 | Metadata-only packages (`ENTELIA_CATALOG`) | implemented, as a directory list |
-| One schema checker for descriptors and provider policies; fixed vocabulary, unknown keywords refused at any depth; whole-object schemas for cross-field rules | **planned** (next; today unknown keywords are ignored) |
-| Program constructors (`construct(params)`): deterministic, effect-free, InitLinked and the codec round trip kept | **planned** (next; today programmatic initialization overrides fields of `initial()`) |
-| Metadata compatibility (manifest and descriptor format) separate from execution compatibility (`sdk`, only for the Worker running the code) | **planned** (next; today a metadata-only package is checked against the reader's SDK) |
+| One schema checker for descriptors and provider policies; fixed vocabulary, unknown keywords refused at any depth; whole-object schemas (`all`) for cross-field rules | implemented (`entelia-sel` `policy.py` uses it) |
+| Program constructors (`construct(params)`): deterministic (computed twice), effect-free by contract, InitLinked and the codec round trip kept | implemented; freedom from effects is the author's obligation, not checked |
+| Metadata compatibility (manifest and descriptor format) separate from execution compatibility (`sdk`, only for the Worker running the code) | implemented |
 | Worker configuration and backends: connectivity, adapters, secret resolution; executors select backends; no fallback; resource identity, not address | **planned** (`entelia-sel` `sel-target.md` §6.0) |
 | Tested: a Worker without a type's code creates it in a non-Root registry; another executor discovers and calls it; its Worker is replaced and the executor continues | `entelia-sel` `tests/test_third_party.py` |
 | Package catalog (artifact digests, versions, types, state schema versions) | **not implemented** |
