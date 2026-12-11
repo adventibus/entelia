@@ -313,7 +313,11 @@ different and are not mixed up:
 
  Each service has a scope:
 global (model provider), tenant (shared workspace, shared skills), user (personal workspace and
-credentials), session (interaction, session registry) or task (agent, one-off sandbox). An
+credentials), session (interaction, session registry, sandbox) or task (agent, one-off sandbox).
+**A scoped service is its own executor:** the Provider and the physical backend are shared, the
+logical service is not. A sandbox is made per session (or task) by a provider and bound, through
+its handover end, to that scope's workspace end; nobody outside the scope holds an end to it. An end
+is never authorized by its name: names are neither secret nor proof of delegation. An
 installed package is available to a tenant only once an administrator has created its service
 there and the tenant's policy allows it.
 
@@ -385,3 +389,19 @@ vendor:
 
 PR #47 (SEL programs) and PR #48 (Program API) are the foundation. Their programs move into
 packages in M2-A without changing behaviour.
+
+Contract gaps kept for the phase that implements each (milestone-2-status.md; no separate audit):
+
+| Item | Phase |
+|---|---|
+| SEL10: a resolved prompt asked again returns the recorded resolution | before M2-C |
+| H_NR: no non-repeatable invocation starts after its activation ended | before M2-D |
+| MCP effect classes and idempotency guarantees | M2-D |
+| Workspace write consistency and recovery, matched to the backend's real guarantees | M2-D |
+| Credential-reference authorization and lifetime | M2-E |
+| Exposure alias recovery after restore | before M2-E |
+
+M2-A acceptance, as approved: independently packaged programs are loaded and executed by different
+Worker pools on the same Engine, with recovery after Worker replacement and no hard-coded global
+program list. The Oracle checks that histories conform; it does not show that every SEL security
+contract holds, which the contract checkers and the items above address.
