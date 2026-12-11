@@ -451,6 +451,38 @@ def test_a_subclass_redefinition_replaces_an_inherited_rule():
     assert translate(Again(), View(Again().typed_state(S()), {}), x=1, n=1).states[-1] == S(n=2)
 
 
+def test_each_handler_keeps_to_its_own_target():
+    """A handler's target is checked against the state before that handler ran, so a handler cannot
+    borrow a control step that only another handler declares (here IDLE -> DONE, declared by stop)."""
+    class S(State):
+        phase: Phase = Phase.IDLE
+
+    class Borrow(Program[S]):
+        type = "eq.borrow"
+        control = "phase"
+
+        @handle(Add, source=Phase.IDLE, when=lambda ctx, e: e.amount == 0)
+        def sneaky(self, ctx, event):  # no target: may not change the control state
+            ctx.state.phase = Phase.DONE
+
+        @handle(Add, source=Phase.IDLE, target=Phase.READY)
+        def wrong(self, ctx, event):  # one target: may not set another
+            ctx.state.phase = Phase.DONE
+
+        @handle(Stop, source=Phase.IDLE, target=Phase.DONE)
+        def stop(self, ctx, event):
+            pass
+
+    p = Borrow()
+    assert (Phase.IDLE, Phase.DONE, "stop") in p.graph()["handler"]  # the step is in the handler graph
+    for amount in (0, 1):
+        v = View(p.typed_state(S()), {IN: Payload([msg({"type": "Add", "amount": amount})])})
+        with pytest.raises(ProgramError, match="sneaky|wrong"):
+            translate(p, v, x=1, n=1)
+    done = translate(p, View(p.typed_state(S()), {IN: Payload([msg({"type": "stop"})])}), x=1, n=1)
+    assert done.states[-1].phase is Phase.DONE
+
+
 def test_handlers_cannot_write_and_unhandled_messages_stay():
     v = View(Counter().typed_state(CounterState()), {IN: Payload([b"\xff", msg({"type": "Add", "amount": -1})])})
     c = translate(Counter(), v, x=1, n=1)

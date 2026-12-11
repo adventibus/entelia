@@ -31,12 +31,12 @@ def m0(executors: Sequence[tuple[str, Any]], channels: Sequence[tuple] = (),
 
     Channel ``k`` (``init(k)``) is ``(owner of +, owner of −)``, optionally followed by the
     messages waiting for the owner of ``+`` and those waiting for the owner of ``−`` (lists of
-    ``str``). A message waiting for the owner of ``−`` was written through ``+``: it is ``h(+)``.
+    ``str`` or ``bytes``). A message waiting for the owner of ``−`` was written through ``+``: it is ``h(+)``.
     ``exposure`` maps an External API alias to an executor index.
     """
 
     def waiting(messages: Sequence[str]) -> list[dict[str, Any]]:
-        return payload_json(Payload([m.encode() for m in messages]))
+        return payload_json(Payload([m if isinstance(m, bytes) else m.encode() for m in messages]))
 
     return {
         "executors": [{"id": k, "data": payload_json(codec.typed(t, s))} for k, (t, s) in enumerate(executors)],

@@ -15,8 +15,9 @@ Two levels (`docs/spec/sdk.md`):
   invariant, Worker` (§7). A program is a `State` class and a `Program[State]` whose `@handle`
   handlers change the state on messages, and whose `@transition` bodies build one commit through
   a `Transaction` (`send`, `spawn`, `dup`, `xfer`, `close`, `terminate`). Run it with
-  `Worker(engine, [MyProgram], token=…).run()`. Examples: `tests/test_declarative.py`; a whole
-  library: `programs/python` (`entelia-std`).
+  `Worker(engine, [MyProgram], token=…).run()`. Start with the tutorial, `docs/tutorial.md`, and
+  its example `examples/python/orders.py`; more in `tests/test_declarative.py`; a whole library:
+  `programs/python` (`entelia-std`).
 - **Raw API** — `entelia.wire`, `entelia.codec`, `entelia.client`, `entelia.execution`: the
   Engine's semantics directly, for other runtimes and program models.
 

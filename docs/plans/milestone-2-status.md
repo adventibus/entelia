@@ -216,9 +216,30 @@ declaration.
   - malformed protocol messages (extra keys, wrong types) are now read and dropped instead of
     partly processed.
 
+## 2026-12-11 — Program API review corrections
+
+- **Each rule keeps to its own target.** A handler changed the state the SDK compared it against,
+  so a handler without a target could change the control state, and one with a target could set
+  another value that was then silently overwritten. Where another handler declared that edge, the
+  C9 graph check let it through. A handler now works on a copy; both cases are refused. A
+  regression test reproduces it (`test_each_handler_keeps_to_its_own_target`), and `sdk.md` §7.1
+  states the rule.
+- **`entelia.declarative` split** into `schema` (records and their encoding), `rules`
+  (decorators, `Idle`), `transaction` (guard and handler contexts, `Transaction`) and
+  `declarative` (the compilation to C9). All internal; `entelia` still exports the same Program
+  API, and the two developer levels are unchanged.
+- **Agent made readable.** `next_move` now only names the move. Each move is its own transition:
+  `lookup`, `infer`, `finish`, `give_up`, `attach`, `call_tool`. On 1 152 generated states (task,
+  action, tools, waiting, attached end, owned ends) the old and new Agents give identical commits,
+  rests and refusals.
+- **Tutorial and example:** `docs/tutorial.md` walks through `examples/python/orders.py`, the
+  dispatcher declared with the Program API, which is tested on a server like the other examples.
+
 ## Remaining limitations
 
 - **Phase 0 design not implemented**, each optional for the contracts: `programs.md` §16.
+  This includes Stop (C3.5): `protocol.Stop` is defined, but no standard program handles it, so
+  ending an Agent's work on request is a product policy still to decide.
 - **External hypotheses** stay hypotheses: Auth's assertion verification, $H_W$, $H_K$, $H_S$
   (met by `bwrap` on Linux, not by `local`), $H_{\mathrm{MCP}}$, the vault. None is
   Engine-enforced. `security.md` §2 lists the obligations.

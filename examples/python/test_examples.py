@@ -17,6 +17,7 @@ import dispatcher
 import echo
 import ender
 import nonconforming
+import orders
 import ping_pong
 import recoverable
 import router
@@ -156,6 +157,23 @@ def test_dispatcher_spawns_typed_jobs(start_server):
     for s in spawns:
         t, st = codec.decode_typed(Payload.from_json(s["init"]))
         assert t == dispatcher.JOB and st["done"] is False
+
+
+def test_orders_declared_with_the_program_api(start_server):
+    server = start_server(orders.initial(orders=("a", "b", "c")))
+    admin = server.admin()
+    run(server, orders.PROGRAMS)
+    d, = of_type(admin, orders.DISPATCHER)
+    assert sorted(d["done"]) == ["a", "b", "c"] and d["queue"] == [] and d["running"] == []
+    assert d["phase"] == "idle" and d["received"] == 3
+    jobs = of_type(admin, orders.JOB)
+    assert sorted(j["order"] for j in jobs) == ["a", "b", "c"] and all(j["reported"] for j in jobs)
+    # each job was spawned in its initial state, naming its own end of the spawn channel
+    spawns = [s for r in records(admin) for s in r["steps"] if s["op"] == "spawn"]
+    assert len(spawns) == 3
+    for s in spawns:
+        t, st = codec.decode_typed(Payload.from_json(s["init"]))
+        assert t == orders.JOB and st["reported"] is False and st["dispatcher"] is not None
 
 
 def test_ender_returns_its_endpoint_then_terms(start_server):

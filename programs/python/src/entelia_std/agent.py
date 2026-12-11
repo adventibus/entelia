@@ -28,39 +28,45 @@ class AgentState(StdState):
     result: Any = None
 
 
-def next_move(a: Any) -> tuple | None:
-    """What the Agent does next, from its state and the ends it owns (``a``: a guard or a
-    transaction), or ``None`` while it waits (a call outstanding, or an end it needs not owned)."""
+def next_move(a: Any) -> str | None:
+    """The Agent's next move, from its state and the ends it owns (``a``: a guard or a
+    transaction): the name of the transition that makes it, or ``None`` while it waits (a call
+    outstanding, or an end it needs not owned). The order of the tests is the Agent's priority."""
     s = a.state
     if s.task is None or s.waiting is not None:
         return None
     if "model" not in s.tools:
-        return lookup(a, "model")
+        return lookup_or_wait(a)
     act = s.action
     if act is None:
-        return ("infer",)
+        return "infer"
     if act.get("action") == "final":
-        return ("final", act.get("text"))
-    tool = act.get("tool")
-    if not isinstance(tool, str):
-        return ("give up", "the model gave no tool")
-    if tool not in s.tools:
-        return lookup(a, tool)
-    attach = act.get("attach")
-    if attach is not None and s.attached is None:
-        if "workspace" not in s.tools:
-            return lookup(a, "workspace")
-        return ("attach", attach)
-    req = {"op": act.get("op"), **(act.get("input") or {})}
-    if not isinstance(req["op"], str):
-        return ("give up", "the model gave no operation")
-    if not a.owns(s.tools[tool]):
-        return None
-    return ("tool", tool, req)
+        return "finish"
+    if not isinstance(act.get("tool"), str):
+        return "give_up"
+    if act["tool"] not in s.tools:
+        return lookup_or_wait(a)
+    if act.get("attach") is not None and s.attached is None:
+        return "attach" if "workspace" in s.tools else lookup_or_wait(a)
+    if not isinstance(act.get("op"), str):
+        return "give_up"
+    return "call_tool" if a.owns(s.tools[act["tool"]]) else None
 
 
-def lookup(a: Any, name: str) -> tuple | None:
-    return ("lookup", name) if a.owns(P.ep(P.env_ref(a.state.env))) else None
+def lookup_or_wait(a: Any) -> str | None:
+    return "lookup" if a.owns(P.ep(P.env_ref(a.state.env))) else None
+
+
+def needed(s: AgentState) -> str:
+    """The name the Agent looks up next: the model, the action's tool, or the workspace."""
+    if "model" not in s.tools:
+        return "model"
+    return s.action["tool"] if s.action["tool"] not in s.tools else "workspace"
+
+
+def move(name: str) -> Any:
+    """The guard of the transition that makes the move ``name``."""
+    return lambda g: free(g) and next_move(g) == name
 
 
 class Agent(Std):
@@ -76,34 +82,55 @@ class Agent(Std):
         tx.state.task = job
         tx.state.transcript = [{"role": "user", "text": job["req"]["text"]}]
 
-    @transition(when=lambda g: free(g) and next_move(g) is not None)
-    def act(self, tx: Any) -> None:
+    @transition(when=move("lookup"))
+    def lookup(self, tx: Any) -> None:
+        """Asks the registry for the end of a service the Agent needs (A1)."""
+        s, name = tx.state, needed(tx.state)
+        s.waiting = "lookup"
+        self.send_call(tx, P.env_ref(s.env), {"op": "lookup", "name": name}, tag="lookup", name=name)
+
+    @transition(when=move("infer"))
+    def infer(self, tx: Any) -> None:
+        """Asks the Model for the next action on the transcript."""
         s = tx.state
-        move, *arg = next_move(tx)
-        if move == "lookup":
-            s.waiting = "lookup"
-            self.send_call(tx, P.env_ref(s.env), {"op": "lookup", "name": arg[0]}, tag="lookup", name=arg[0])
-        elif move == "infer":
-            s.waiting = "infer"
-            self.send_call(tx, s.tools["model"], {"op": "infer", "transcript": s.transcript}, tag="infer")
-        elif move == "final":
-            job, s.task, s.result = s.task, None, arg[0]
-            self.answer(tx, job, P.ok({"text": arg[0]}))
-        elif move == "give up":
-            s.action = {"action": "final", "text": arg[0]}
-        elif move == "attach":
-            s.waiting = "attach"
-            self.send_call(tx, s.tools["workspace"], {"op": "narrow", "prefix": arg[0].get("prefix"),
-                                                      "mode": arg[0].get("mode", "r")}, tag="attach")
-        else:  # a tool call; a narrowed end goes with it (C3.3)
-            tool, req = arg
-            s.waiting = "tool"
-            via = s.tools[tool]
-            if s.attached is not None:
-                req = {**req, "ws": P.ref(s.attached)}
-                tx.xfer(s.attached, via)
-                s.attached = None
-            self.send_call(tx, via, req, tag="tool", tool=tool)
+        s.waiting = "infer"
+        self.send_call(tx, s.tools["model"], {"op": "infer", "transcript": s.transcript}, tag="infer")
+
+    @transition(when=move("finish"))
+    def finish(self, tx: Any) -> None:
+        """Answers the task with the final action's text."""
+        s = tx.state
+        job, text = s.task, s.action.get("text")
+        s.task, s.result = None, text
+        self.answer(tx, job, P.ok({"text": text}))
+
+    @transition(when=move("give_up"))
+    def give_up(self, tx: Any) -> None:
+        """An action naming no tool or no operation ends the task with that reason."""
+        act = tx.state.action
+        why = "the model gave no tool" if not isinstance(act.get("tool"), str) else "the model gave no operation"
+        tx.state.action = {"action": "final", "text": why}
+
+    @transition(when=move("attach"))
+    def attach(self, tx: Any) -> None:
+        """Narrows the Workspace to the action's scope; the narrowed end goes with the tool call."""
+        s, scope = tx.state, tx.state.action["attach"]
+        s.waiting = "attach"
+        self.send_call(tx, s.tools["workspace"], {"op": "narrow", "prefix": scope.get("prefix"),
+                                                  "mode": scope.get("mode", "r")}, tag="attach")
+
+    @transition(when=move("call_tool"))
+    def call_tool(self, tx: Any) -> None:
+        """Calls the action's tool; a narrowed end goes with the call (C3.3)."""
+        s, act = tx.state, tx.state.action
+        tool, req = act["tool"], {"op": act["op"], **(act.get("input") or {})}
+        via = s.tools[tool]
+        s.waiting = "tool"
+        if s.attached is not None:
+            req = {**req, "ws": P.ref(s.attached)}
+            tx.xfer(s.attached, via)
+            s.attached = None
+        self.send_call(tx, via, req, tag="tool", tool=tool)
 
     def on_reply(self, c: Any, call: dict, m: P.Reply) -> None:
         s, tag, out = c.state, call.get("tag"), m.out

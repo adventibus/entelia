@@ -16,6 +16,7 @@ commits, recovery from Worker failure, and journal restore.
 - [`docs/overview.md`](docs/overview.md) — project definition: purpose, scope, terminology, Milestone 1 deliverables.
 - [`docs/architecture.md`](docs/architecture.md) — components, process layout, implementation decisions.
 - [`docs/specification.md`](docs/specification.md) — where each decision lives.
+- [`docs/tutorial.md`](docs/tutorial.md) — a first program with the Python SDK's Program API.
 - [`docs/plans/milestone-1.md`](docs/plans/milestone-1.md) — phases, gates, acceptance criteria, reset procedure.
 - [`docs/spec/`](docs/spec/) — implementation specifications (approved, Phase 3): [`engine.md`](docs/spec/engine.md), [`store.md`](docs/spec/store.md), [`store-sqlite.md`](docs/spec/store-sqlite.md), [`worker.md`](docs/spec/worker.md), [`api.md`](docs/spec/api.md) with [`api/openapi.yaml`](api/openapi.yaml), [`sdk.md`](docs/spec/sdk.md), [`scheduler.md`](docs/spec/scheduler.md), [`verification.md`](docs/spec/verification.md).
 - [`docs/spec/programs.md`](docs/spec/programs.md), [`security.md`](docs/spec/security.md), [`user-api.md`](docs/spec/user-api.md) — the Core and SEL programs (`entelia-std`, Milestone 2).

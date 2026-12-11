@@ -32,6 +32,7 @@ program that needs a part the Program API does not derive (a custom codec, a pro
 | `entelia.execution` | 1 | `Execution`: a local-execution builder with local legality and canonical names |
 | `entelia.program` | 2 | `StandardProgram`: the Standard Program Model (Core C9), the translation |
 | `entelia.declarative` | Program API | `Program`, `State`, `Message`, the decorators, `Transaction` (exported by `entelia`) |
+| `entelia.schema`, `entelia.rules`, `entelia.transaction` | Program API, internal | the parts `entelia.declarative` compiles: `State`/`Message` and their encoding; the decorators and `Idle`; the guard and handler contexts and `Transaction` |
 | `entelia.worker` | runtime | `Worker`: the K3 loop, leases, capacity, outcome handling |
 
 [P] Runtime dependencies: `httpx` (HTTP client), `cbor2` (encoding). Nothing else. No async
@@ -570,9 +571,11 @@ class Processor(Program[ProcessorState]):
 | `π`, `R_base` | `projection` | as §4.1, unchanged |
 | schedule | `schedule` | as §4.2, unchanged (default: every arrival, then the transition) |
 
-**Targets.** With one target the SDK sets the control field after the body. With a set of targets
-the body chooses one (assigning the control field), and any other value is refused. Without a
-target the body may not change the control field. `Program.graph()` lists the declared edges, for
+**Targets.** With one target the SDK sets the control field after the body; a body that sets
+another value is refused. With a set of targets the body chooses one (assigning the control
+field), and any other value is refused. Without a target the body may not change the control
+field. Each rule is checked against the control state before its own body ran (a handler works on
+a copy of the state), so a handler cannot take an edge that only another handler declares. `Program.graph()` lists the declared edges, for
 display; it is the program's declared graph, not a claim that any edge is reachable.
 
 **Guards, not returns.** A body returns nothing; whether a transition happens is its guard. An
@@ -628,8 +631,8 @@ Anything else (a float, a set) is refused when first encoded.
 
 ### 7.4 Verification
 
-`tests/test_declarative.py`: for declared programs and hand-written C9 twins with the same
-encoding, `translate` gives the same commit step for step on the same views, refusals included
+`tests/test_declarative.py`: each rule keeps to its own target (a handler borrowing another's
+edge is refused); for declared programs and hand-written C9 twins with the same encoding, `translate` gives the same commit step for step on the same views, refusals included
 (intake with deferred admission, control edges, guards, spawn naming its channels, dup, xfer,
 send, term, external input); the derived codec round-trips and decodes strictly; targets, graphs
 and invariants are enforced; declared programs run on a server, replayed on the oracle.
