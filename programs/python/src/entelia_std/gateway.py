@@ -78,7 +78,7 @@ class Gateway:
         body = r.json()
         decoded = state_of(body["data"])
         return ({"generation": body["generation"], "journal_length": body["journal_length"]},
-                decoded[1] if decoded else None)
+                decoded if decoded else None)
 
     def allowed(self, principal: str, op: str) -> bool:
         if "policy" not in self.cfg:
@@ -96,11 +96,15 @@ class Gateway:
         if not re.fullmatch(r"[a-z0-9]{8,32}", sid):
             return None
         got = self.data(alias)  # an unbound alias answers 404: nothing
-        if got is None or not isinstance(got[1], dict):
+        if got is None or got[1] is None:
             return None
-        if got[1].get("principal") != principal and not self.delegated(got[1], principal):
+        meta, (t, x) = got
+        # the alias is trusted only for the User executor of this session (user-api.md §2.2)
+        if t != "std.session" or not isinstance(x, dict) or x.get("session") != sid or x.get("alias") != alias:
             return None
-        return got
+        if x.get("principal") != principal and not self.delegated(x, principal):
+            return None
+        return meta, x
 
     # ---- operations (user-api.md §3) ---------------------------------------------------------------
 

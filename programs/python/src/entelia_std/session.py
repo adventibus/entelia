@@ -36,7 +36,7 @@ from entelia.wire import View
 from . import adapters as A
 from . import protocol as P
 from .agent import Agent
-from .base import Std, owned, spawn_named
+from .base import Std, owned
 from .registry import Registry
 from .services import UserInteraction
 
@@ -59,7 +59,7 @@ def digest(req: dict) -> str:
 
 class SessionProvider(Std):
     type = "std.sessions"
-    exposed = True
+    EXPOSED = True
 
     @staticmethod
     def alias_of(x: Any) -> str | None:
@@ -125,7 +125,7 @@ class SessionProvider(Std):
         y = {**x, "pending": pending, "sessions": {**x["sessions"], sid: {"status": "created", "principal": principal}}}
 
         def fragment(ex):
-            q_ui = spawn_named(ex, UserInteraction, lambda e: UserInteraction().initial(parent=P.ref(e.dual)))
+            q_ui = ex.spawn_typed(UserInteraction, lambda e: UserInteraction().initial(parent=P.ref(e.dual)))
             table, moved = [], []
             for name in allowed:
                 if name in ("workspace", "auth"):
@@ -135,13 +135,13 @@ class SessionProvider(Std):
                 f = ex.dup(q_ui if name == "ui" else P.ep(grants[name]))
                 table.append([name, P.ref(f), "dup"])
                 moved.append(P.ref(f))
-            q_r = spawn_named(ex, Registry, lambda e: Registry().initial(D=table))
+            q_r = ex.spawn_typed(Registry, lambda e: Registry().initial(D=table))
             for e in moved:
                 ex.xfer(P.ep(e), q_r)
             for name in ("workspace", "auth"):  # an end not granted is given back to its service
                 if name not in allowed:
                     ex.xfer(P.ep(p[name]), P.ep(p[name]))
-            q_u = spawn_named(ex, UserSession, lambda e: UserSession().initial(
+            q_u = ex.spawn_typed(UserSession, lambda e: UserSession().initial(
                 principal=principal, session=sid, alias=f"session.{sid}", r=P.ref(q_r), ui=P.ref(q_ui)))
             ex.xfer(q_r, q_u)
             ex.xfer(q_ui, q_u)
@@ -177,7 +177,7 @@ def prompt_id(iota: P.Ref) -> str:
 
 class UserSession(Std):
     type = "std.session"
-    exposed = True
+    EXPOSED = True
     FIELDS = {"principal": "", "session": "", "alias": "", "r": None, "ui": None, "delegations": [],
               "requests": {}, "conflicts": [], "prompts": [], "refused": 0}
     uses_env = False
@@ -255,7 +255,7 @@ class UserSession(Std):
 
         def fragment(ex):
             f = ex.dup(P.ep(x["r"]))
-            q_a = spawn_named(ex, Agent, lambda e: Agent().initial(env=P.endpoint_env(P.ref(f))))
+            q_a = ex.spawn_typed(Agent, lambda e: Agent().initial(env=P.endpoint_env(P.ref(f))))
             ex.xfer(f, q_a)
             made["q"] = P.ref(q_a)
             self.write_call(ex, made["q"], x["ctr"], req)

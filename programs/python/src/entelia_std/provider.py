@@ -19,10 +19,10 @@ from __future__ import annotations
 from typing import Any
 
 from entelia.program import Transition
-from entelia.wire import Alloc, Endpoint, View
+from entelia.wire import Endpoint, View
 
 from . import protocol as P
-from .base import TYPES, Std, owned, spawn_named
+from .base import TYPES, Std, owned
 from .registry import _placeholders, _subst
 
 
@@ -60,8 +60,8 @@ class ConfiguredProvider(Std):
 
         def fragment(ex):
             given = {n: P.ref(ex.dup(P.ep(x["grants"][n]))) for n in names}
-            # positions: comp, spawn, one xfer per grant, then the handover dup
-            h = Endpoint(Alloc(ex.x, ex.n, len(ex.steps) + 2 + len(names) + 1), "-")
+            # the handover end: the dup after spawn_typed's comp and spawn and one xfer per grant
+            h = Endpoint(ex.next_name(after=2 + len(names)), "-")
 
             def init(e):
                 s = child.initial(**_subst_all(req["def"], given, P.ref(e.dual), P.ref(h)))
@@ -69,7 +69,7 @@ class ConfiguredProvider(Std):
                     s["env"] = P.pending_env(P.ref(h))
                 return s
 
-            q = spawn_named(ex, program, init)
+            q = ex.spawn_typed(program, init)
             for f in given.values():
                 ex.xfer(P.ep(f), q)
             g = ex.dup(q)

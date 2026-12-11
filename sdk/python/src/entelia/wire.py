@@ -45,7 +45,22 @@ class Payload:
                 raise ValueError(f"a count is a natural number, not {c!r}")
             if c:
                 counts[m] = counts.get(m, 0) + c
-        self._items: tuple[tuple[bytes, int], ...] = tuple(sorted(counts.items()))
+        object.__setattr__(self, "_items", tuple(sorted(counts.items())))
+
+    def __setattr__(self, name: str, value: object) -> None:
+        raise AttributeError("a Payload is immutable")
+
+    def __delattr__(self, name: str) -> None:
+        raise AttributeError("a Payload is immutable")
+
+    def __copy__(self) -> Payload:
+        return self
+
+    def __deepcopy__(self, memo: dict) -> Payload:
+        return self
+
+    def __reduce__(self) -> tuple:
+        return (Payload, (dict(self._items),))
 
     @classmethod
     def of(cls, *messages: Msg | str) -> Payload:
@@ -82,6 +97,13 @@ class Payload:
                 yield m
 
     def __len__(self) -> int:
+        """The number of occurrences; ``OverflowError`` above ``sys.maxsize`` (Python's ``len``
+        bound). ``size`` has no bound."""
+        return self.size
+
+    @property
+    def size(self) -> int:
+        """The number of occurrences, any size (counts go up to ``2^64 − 1`` each)."""
         return sum(c for _, c in self._items)
 
     def __bool__(self) -> bool:

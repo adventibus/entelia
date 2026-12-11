@@ -444,7 +444,7 @@ max_request_bytes = 16777216
 worker_token_file = "./worker.token"   # created with a random token (mode 0600) if absent
 admin_token_file = "./admin.token"     # likewise
 external_token_dir = "./aliases"   # one token file per alias
-# exposure_token_file = "./exposure.token"  # optional: accepted on /v1/admin/exposure only
+# exposure_token_file = "./exposure.token"  # optional: PUT /v1/exposure/{alias} under a current right only
 
 [lease]                            # a Worker gives lease_ms at acquire; absent = unleased
 min_ms = 1000

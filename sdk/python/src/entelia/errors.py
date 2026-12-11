@@ -100,6 +100,12 @@ class AliasInUse(EnteliaError):
     code = "alias_in_use"
 
 
+class Ended(EnteliaError):
+    """The alias's executor has ended (G1's committed-data read, ``410``)."""
+
+    code = "ended"
+
+
 class RealizationFailed(EnteliaError):
     code = "realization_failed"
 
@@ -125,7 +131,7 @@ BY_CODE: dict[str, type[EnteliaError]] = {
     cls.code: cls
     for cls in [
         Malformed, Unauthorized, TooLarge, NotLive, RightHeld, NotExecutable, StaleRight,
-        IllegalStepError, LimitExceeded, BadPrefix, GenerationChanged, UnknownAlias, UnknownInput, AliasInUse, RealizationFailed,
+        IllegalStepError, LimitExceeded, BadPrefix, GenerationChanged, UnknownAlias, UnknownInput, AliasInUse, Ended, RealizationFailed,
         RightsExhausted, Unavailable, OutcomeUnknown,
     ]
 }

@@ -414,6 +414,35 @@ paths:
                         executor: {$ref: '#/components/schemas/ExecutorId'}
         '401': {$ref: '#/components/responses/Unauthorized'}
 
+  /v1/exposure/{alias}:
+    put:
+      tags: [external]
+      operationId: claimExposure
+      summary: Bind an alias under the executor's current right (exposure token, G2)
+      description: >-
+        Binds the alias to the executor only if (worker, right) is its current right and the alias is
+        unbound or already bound to it. Never rebinds or unbinds. The only operation of the exposure token.
+      parameters:
+        - $ref: '#/components/parameters/Alias'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [executor, worker, right]
+              properties:
+                executor: {$ref: '#/components/schemas/ExecutorId'}
+                worker: {type: string}
+                right: {type: integer, minimum: 0}
+      responses:
+        '204': {description: Bound (or already bound to this executor).}
+        '400': {$ref: '#/components/responses/Malformed'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '404': {$ref: '#/components/responses/Error'}
+        '409': {$ref: '#/components/responses/Error'}
+
   /v1/admin/exposure/{alias}:
     put:
       tags: [admin]
@@ -617,7 +646,7 @@ components:
     bearer:
       type: http
       scheme: bearer
-      description: Worker token for /v1/engine, admin token for /v1/admin (or, on /v1/admin/exposure only, the exposure token when configured), the alias token for /v1/external/{alias}.
+      description: Worker token for /v1/engine, admin token for /v1/admin, the exposure token (when configured) for PUT /v1/exposure/{alias} only, the alias token for /v1/external/{alias}.
 
   parameters:
     Alias:

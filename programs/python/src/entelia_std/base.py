@@ -83,13 +83,16 @@ class Std(StandardProgram[dict]):
     def invariant(self, x: dict) -> bool:
         return P.env_kind(x["env"]) != "invalid" and isinstance(x["ctr"], int) and x["ctr"] >= 0
 
-    exposed = False
+    EXPOSED = False  # the program's executors are exposed (the SDK never rests them, K4)
+
+    def exposed(self, x: dict) -> bool:
+        return self.EXPOSED
 
     def rest(self, view: View, x: dict) -> bool:
-        """Asked only when no transition is enabled: a waiting program rests (E12) and an arrival
-        makes it executable again. An exposed program never rests (K4): the Engine offers it when an
-        input is pending, an arrival touched it, or its idle interval passed."""
-        return not self.exposed
+        """A waiting program rests (E12): an arrival makes it executable again. Never asked of an
+        exposed one, which the Engine offers when an input is pending, an arrival touched it, or
+        its idle interval passed."""
+        return True
 
     # ---- intake -----------------------------------------------------------------------------
 
@@ -211,11 +214,3 @@ class Std(StandardProgram[dict]):
         return Transition(y, lambda ex: self.write_call(ex, via, key, req))
 
 
-def spawn_named(ex: Execution, program: Any, state: Callable[[Endpoint], dict]) -> Endpoint:
-    """Spawns a child whose initial state may name the parent's end of the new channel: the end is
-    ``alloc(x, n, i)`` for the spawn's position (``spawn_typed`` writes ``comp`` first)."""
-    from entelia.wire import Alloc
-    e = Endpoint(Alloc(ex.x, ex.n, len(ex.steps) + 2), "+")
-    got = ex.spawn_typed(program, state(e), "+", e.chan)
-    assert got == e, (got, e)
-    return e

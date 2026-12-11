@@ -26,7 +26,7 @@ from .session import _json_input
 
 class AdminUser(Std):
     type = "std.admin"
-    exposed = True
+    EXPOSED = True
     uses_env = False
     FIELDS = {"ends": {}, "pending": {}, "results": {}}
 

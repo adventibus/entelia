@@ -47,7 +47,7 @@ from entelia.program import StateAfter, Transition
 from entelia.wire import View
 
 from . import protocol as P
-from .base import TYPES, Std, owned, spawn_named
+from .base import TYPES, Std, owned
 
 self_placeholder = P.ep({"chan": {"init": 0}, "sign": "+"})  # any reference: only the shape is checked
 
@@ -176,7 +176,7 @@ class Registry(Std):
             given = {}
             for n in wanted:
                 given[n] = entries[n][1] if n in move else P.ref(ex.dup(P.ep(entries[n][1])))
-            q = spawn_named(ex, program, lambda e: program().initial(**_subst(init, given, P.ref(e.dual))))
+            q = ex.spawn_typed(program, lambda e: program().initial(**_subst(init, given, P.ref(e.dual))))
             for g in given.values():
                 ex.xfer(P.ep(g), q)
             made["q"] = P.ref(q)

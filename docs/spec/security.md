@@ -14,7 +14,7 @@ where a test can observe it.
 | User (through an app) | only `Visible` items of its own session: its requests' statuses and results, prompts addressed to it | the gateway: External API data reads of its User executor, filtered by SEL21.4 | other users' sessions, other executors, journal, Admin API |
 | Worker | the local view of the right it holds | Engine API with the worker credential | anything outside its view |
 | Auth Service, credential vault | credentials and external grants | its adapters, outside the model | — |
-| Gateway | the User executors it fronts (alias credentials), the `sessions` alias, exposure bindings | External API, the exposure credential (G2) | revoke, restore, journal, other executors |
+| Gateway | the User executors it fronts (alias credentials), the `sessions` alias | External API (inputs, G1 data) | revoke, restore, journal, other executors, exposure |
 
 Consequences: the Admin API is never a user-facing path; the gateway never holds the admin
 credential; the management app keeps its admin-only, local-by-default deployment (Milestone 1.5,

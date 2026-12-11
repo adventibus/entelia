@@ -37,7 +37,7 @@ long-lived special right (K4).
   only); an alias's token is the file named after the alias in `external_token_dir`, read at each
   request, so aliases are granted and withdrawn without a restart (no file or an empty one:
   `401`). With `exposure_token_file` set, a third token (created likewise) is accepted on
-  `/v1/admin/exposure` only, beside the admin token. The token is checked before the request is read further: an unauthenticated request
+  `PUT /v1/exposure/{alias}` only (§4). The token is checked before the request is read further: an unauthenticated request
   gets `401` whatever its body or parameters.
 - **Errors:** status code plus a body `{"error": <code>, "message": <text>, ...details}`. The codes
   are those of [`engine.md`](engine.md) §17 plus `malformed`, `unauthorized`, `too_large`. Each
@@ -66,7 +66,7 @@ long-lived special right (K4).
 | submit input (external) | the input may exist without its id; resubmitting may add a second input, a logical duplicate the program handles (K4) |
 | admin revoke | send it with the `right` it means to end, and repeat it: a repeat ends no newer right (revoking without a right succeeds). Without `right`, a repeat may end a right issued in between |
 | admin restore | send it with `expected_generation: g`, the generation read before, and repeat the same request until answered: `200` is this request applied; `409 generation_changed {generation}` means a restore since `g` was applied and this one did nothing. The generation does not tell which request applied it; with one operator, it was the earlier attempt. Without `expected_generation`, **never repeat blindly**: a restore still running when its answer was lost can apply after a repeat, adding a second generation |
-| admin exposure set / delete | repeat it (same result) |
+| admin exposure set / delete; exposure claim | repeat it (same result) |
 - **Limits [I]:** request body ≤ 16 MiB (`413 too_large`, configurable); `wait_ms ≤ 30000`;
   `1000 ≤ lease_ms ≤ 600000`.
 
@@ -232,7 +232,13 @@ Outputs are not state; a restore does not take them back.
 ## 4. External API [K4, SEM S6; I]
 
 The outside world owns no endpoint (K4); it addresses an executor the deployment exposes under an
-alias (`/v1/admin/exposure`).
+alias (`/v1/admin/exposure`, or `PUT /v1/exposure/{alias}` below).
+
+- `PUT /v1/exposure/{alias}` `{executor, worker, right}` → `204`, with the exposure token
+  (`exposure_token_file`, optional; `user-api.md` §2.2): binds the alias to the executor only if
+  `(worker, right)` is its current right (`409 stale_right`) and the alias is unbound or already
+  bound to it, and the executor has no other alias (`409 alias_in_use`). One write transaction. It
+  never rebinds or unbinds; nothing else accepts this token.
 
 - `POST /v1/external/{alias}/inputs` `{input}` → `202 {id}`. The input waits outside the model until
   a commit takes it in; if no commit does (Worker failure, lost right), it is not in the system
@@ -260,7 +266,7 @@ alias (`/v1/admin/exposure`).
 |---|---|---|
 | `POST /v1/admin/revoke` `{executor, right?}` → `204` | ends the executor's right, if any; with `right`, only if it is that one | D6 revoke |
 | `POST /v1/admin/restore` `{prefix, expected_generation?}` → `200 {generation, journal_length}` | with `expected_generation`, the generation is that one (`409 generation_changed {generation}`, checked in the restore's transaction); `0 ≤ prefix ≤ |J|` (`422 bad_prefix`); replays `M0` with the first `prefix` records, generation + 1, ends every right, keeps issued rights | D6 restore, E6 |
-| `PUT /v1/admin/exposure/{alias}` `{executor}` / `DELETE` | bind / unbind an alias; `exposure_token_file` (optional): a credential accepted on the exposure operations only, for the Workers and gateways that bind run-time executors (`user-api.md` §2.2) | K4 exposure (configuration) |
+| `PUT /v1/admin/exposure/{alias}` `{executor}` / `DELETE` | bind / unbind an alias | K4 exposure (configuration) |
 | `GET /v1/admin/exposure` → `{generation, exposure: [{alias, executor}…]}` | every bound alias, ascending by alias, read in one transaction; an alias stays bound to an executor that ended | K4 exposure (configuration) |
 | `GET /v1/admin/executable` | `Executable_DEM` and executors executable with a right held | E12.3, D12 |
 | `GET /v1/admin/journal?from=&limit=` | records: index, generation, actor, realized steps, declared context | E3 |
