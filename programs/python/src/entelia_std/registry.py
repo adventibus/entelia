@@ -43,16 +43,17 @@ recorded consent and owning ``ē``, attaches it. Offers through other ends are i
 
 from __future__ import annotations
 
-from entelia.program import StateAfter, Transition
-from entelia.wire import View
+from typing import Any
+
+from entelia import Endpoint, handle, transition
 
 from . import protocol as P
-from .base import TYPES, Std, owned
+from .base import TYPES, Std, StdState
 
-self_placeholder = P.ep({"chan": {"init": 0}, "sign": "+"})  # any reference: only the shape is checked
+SELF_PLACEHOLDER = {"chan": {"init": 0}, "sign": "+"}  # any reference: only the shape is checked
 
 
-def _placeholders(v) -> set[str]:
+def _placeholders(v: Any) -> set[str]:
     if isinstance(v, str) and v.startswith("$grant:"):
         return {v[len("$grant:"):]}
     if isinstance(v, dict):
@@ -62,7 +63,7 @@ def _placeholders(v) -> set[str]:
     return set()
 
 
-def _subst(v, given: dict, me):
+def _subst(v: Any, given: dict, me: Any) -> Any:
     if v == "$self":
         return me
     if isinstance(v, str) and v.startswith("$grant:"):
@@ -74,18 +75,26 @@ def _subst(v, given: dict, me):
     return v
 
 
+class RegistryState(StdState):
+    D: list[list] = []  # [name, end, "dup" | "derive"]
+    admins: list[Endpoint] = []
+    desc: dict = {}  # Δ: name → description
+    members: list[Endpoint] = []  # M (SEL5.4)
+    mig: list[Endpoint] = []  # migration ends (MigAllow)
+    offers: list[list] = []  # [μ, member end, migration end, job]: offers made, awaiting consent
+    consents: list[list] = []  # [μ, member end, migration end]: consents given, awaiting moved
+
+
 class Registry(Std):
     type = "std.registry"
-    FIELDS = {"D": [], "admins": [], "desc": {}, "members": [], "mig": [], "offers": [], "consents": []}
+    State = RegistryState
     uses_env = False  # the environment is given at creation (E1/E2), never delivered later
 
-    def entries(self, x: dict) -> list:
-        return [e[1] for e in x["D"]]
+    @staticmethod
+    def entry(s: RegistryState, name: Any) -> list | None:
+        return next((e for e in s.D if e[0] == name), None) if isinstance(name, str) else None
 
-    def entry(self, x: dict, name: str) -> list | None:
-        return next((e for e in x["D"] if e[0] == name), None)
-
-    def accept(self, view: View, x: dict, via: P.Ref, req: dict) -> str | None:
+    def accept(self, c: Any, req: dict) -> str | None:
         op = req["op"]
         if op in ("lookup", "list"):
             return None
@@ -93,204 +102,205 @@ class Registry(Std):
             b = req.get("budget")
             return None if isinstance(b, int) and not isinstance(b, bool) and b >= 0 else "bad_request"
         if op in ("register", "grantAdmin", "create", "migrateOut"):
-            return None if via in x["admins"] else "not_admin"
+            return None if c.via in c.state.admins else "not_admin"
         return "unknown_op"
 
-    def serve(self, view: View, x: dict, job: dict) -> Transition | None:
-        req = job["req"]
-        if req["op"] == "list":
-            f = req.get("filter", {})
-            if not isinstance(f, dict):
-                return self.answer(view, x, job, P.refused("bad_request"))
+    def serve(self, tx: Any, job: dict) -> None:
+        op = job["req"]["op"]
+        if op == "list":
+            self.listing(tx, job)
+        elif op == "register":
+            self.register(tx, job)
+        elif op == "grantAdmin":
+            self.grant_admin(tx, job)
+        elif op == "create":
+            self.create(tx, job)
+        elif op == "migrateOut":
+            self.migrate_out(tx, job)
+        else:
+            self.lookup(tx, job)
 
-            def matches(d):
-                return all(isinstance(d, dict) and d.get(k) == v for k, v in f.items())
+    # ---- the table (SEL5, SEL8) -----------------------------------------------------------------
 
-            listing = [[e[0], x["desc"].get(e[0])] for e in sorted(x["D"]) if matches(x["desc"].get(e[0]))]
-            return self.answer(view, x, job, P.ok({"entries": listing}))
-        if req["op"] == "migrateOut":
-            return self.migrate_out(view, x, job)
-        if req["op"] == "register":
-            name, e = req.get("name"), req.get("ep")
-            if not isinstance(name, str) or not owned(view, e) or self.entry(x, name) is not None:
-                return self.answer(view, x, job, P.refused("bad_register"))
-            desc = {**x["desc"], name: req["desc"]} if "desc" in req else x["desc"]
-            return self.answer(view, {**x, "D": [*x["D"], [name, e, req.get("mode", "dup")]], "desc": desc},
-                               job, P.ok())
-        if req["op"] == "create":
-            return self.create(view, x, job)
-        if req["op"] == "grantAdmin":
-            if not owned(view, job["via"]):
-                return Transition(x)
-            made: dict = {}
+    def listing(self, tx: Any, job: dict) -> None:
+        f, s = job["req"].get("filter", {}), tx.state
+        if not isinstance(f, dict):
+            return self.answer(tx, job, P.refused("bad_request"))
 
-            def grant(ex):
-                f = ex.dup(P.ep(job["via"]))
-                made["f"] = f
-                self.write_reply(ex, job, P.ok({"ep": P.ref(f.dual)}))
+        def matches(d: Any) -> bool:
+            return all(isinstance(d, dict) and d.get(k) == v for k, v in f.items())
 
-            return Transition(StateAfter(lambda ex: {**x, "admins": [*x["admins"], P.ref(made["f"])]}), grant)
-        name = req.get("name")
-        e = self.entry(x, name) if isinstance(name, str) else None
+        listing = [[e[0], s.desc.get(e[0])] for e in sorted(s.D) if matches(s.desc.get(e[0]))]
+        self.answer(tx, job, P.ok({"entries": listing}))
+
+    def register(self, tx: Any, job: dict) -> None:
+        req, s = job["req"], tx.state
+        name, e = req.get("name"), req.get("ep")
+        if not isinstance(name, str) or not tx.owns(P.ep(e)) or self.entry(s, name) is not None:
+            return self.answer(tx, job, P.refused("bad_register"))
+        s.D.append([name, e, req.get("mode", "dup")])
+        if "desc" in req:
+            s.desc[name] = req["desc"]
+        self.answer(tx, job, P.ok())
+
+    def grant_admin(self, tx: Any, job: dict) -> None:
+        via = P.ep(job["via"])
+        if tx.owns(via):
+            f = tx.dup(via)
+            tx.state.admins.append(f)
+            self.answer(tx, job, P.ok({"ep": P.ref(f.dual)}))
+
+    def lookup(self, tx: Any, job: dict) -> None:
+        """``lookup`` and ``resolve``: a new end to the named service, or a forward upstream."""
+        req, s = job["req"], tx.state
+        e = self.entry(s, req.get("name"))
         if e is None and req["op"] == "resolve":
-            up = P.env_ref(x["env"])
-            if up is None or req["budget"] == 0 or not owned(view, up):
-                return self.answer(view, x, job, P.refused("not_found"))
-            return self.calling(x, up, {"op": "resolve", "name": name, "budget": req["budget"] - 1}, job=job)
-        if e is None or not owned(view, e[1]):
-            return self.answer(view, x, job, P.refused("not_found"))
-        if not owned(view, job["via"]):
-            return Transition(x)
+            up = P.ep(P.env_ref(s.env))
+            if req["budget"] == 0 or not tx.owns(up):
+                return self.answer(tx, job, P.refused("not_found"))
+            return self.send_call(tx, up, {"op": "resolve", "name": req.get("name"), "budget": req["budget"] - 1},
+                                  job=job)
+        if e is None or not tx.owns(P.ep(e[1])):
+            return self.answer(tx, job, P.refused("not_found"))
+        via = P.ep(job["via"])
+        if not tx.owns(via):
+            return
         if e[2] == "derive":
-            return self.calling(x, e[1], {"op": "derive"}, job=job)
+            return self.send_call(tx, e[1], {"op": "derive"}, job=job)
+        f = tx.dup(P.ep(e[1]))
+        tx.xfer(f, via)
+        self.answer(tx, job, P.ok({"ep": P.ref(f)}))
 
-        def fragment(ex):
-            f = ex.dup(P.ep(e[1]))
-            ex.xfer(f, P.ep(job["via"]))
-            self.write_reply(ex, job, P.ok({"ep": P.ref(f)}))
+    def on_reply(self, c: Any, call: dict, m: P.Reply) -> None:
+        """The answer to a forward or a ``derive``: queued, to be given or refused by a transition."""
+        job = call.get("job")
+        if job is None:
+            return
+        end = P.ok_end(m.out)
+        if P.outcome(m.out) != "ok" or not c.owns(P.ep(end)):
+            why = m.out.get("refused", "uncertain") if call["req"]["op"] == "resolve" else "derive_failed"
+            c.state.work.append({**job, "out": P.refused(why)})
+        else:
+            c.state.work.append({**job, "give": end})
 
-        return Transition(x, fragment)
-
-    def create(self, view: View, x: dict, job: dict) -> Transition | None:
-        req = job["req"]
+    def create(self, tx: Any, job: dict) -> None:
+        req, s = job["req"], tx.state
         name, program, init = req.get("name"), TYPES.get(req.get("type")), req.get("init", {})
         move = req.get("move", [])
-        if not isinstance(name, str) or self.entry(x, name) is not None or program is None \
+        if not isinstance(name, str) or self.entry(s, name) is not None or program is None \
                 or not isinstance(init, dict) or not isinstance(move, list):
-            return self.answer(view, x, job, P.refused("bad_create"))
+            return self.answer(tx, job, P.refused("bad_create"))
         wanted = sorted(_placeholders(init))
-        entries = {n: self.entry(x, n) for n in wanted}
-        if any(e is None or not owned(view, e[1]) for e in entries.values()) or not set(move) <= set(wanted):
-            return self.answer(view, x, job, P.refused("bad_grant"))
+        entries = {n: self.entry(s, n) for n in wanted}
+        if any(e is None or not tx.owns(P.ep(e[1])) for e in entries.values()) or not set(move) <= set(wanted):
+            return self.answer(tx, job, P.refused("bad_grant"))
         try:  # the child's initial state must be one of its program's (checked again in the commit)
             child = program()
-            child.initial_state(child.initial(**_subst(init, {n: P.ref(self_placeholder) for n in wanted},
-                                                       P.ref(self_placeholder))))
+            child.initial_state(child.initial(**_subst(init, {n: SELF_PLACEHOLDER for n in wanted}, SELF_PLACEHOLDER)))
         except Exception:  # noqa: BLE001
-            return self.answer(view, x, job, P.refused("bad_init"))
-        if not owned(view, job["via"]):
-            return Transition(x)
-        made: dict = {}
-
-        def fragment(ex):
-            given = {}
-            for n in wanted:
-                given[n] = entries[n][1] if n in move else P.ref(ex.dup(P.ep(entries[n][1])))
-            q = ex.spawn_typed(program, lambda e: program().initial(**_subst(init, given, P.ref(e.dual))))
-            for g in given.values():
-                ex.xfer(P.ep(g), q)
-            made["q"] = P.ref(q)
-            self.write_reply(ex, job, P.ok())
-
-        def state(ex):
-            kept = [e for e in x["D"] if e[0] not in move]
-            desc = {k: v for k, v in x["desc"].items() if k not in move}
-            if "desc" in req:
-                desc[name] = req["desc"]
-            mig = [*x["mig"], made["q"]] if req.get("mig") else x["mig"]
-            return {**x, "D": [*kept, [name, made["q"], req.get("mode", "dup")]], "desc": desc, "mig": mig}
-
-        return Transition(StateAfter(state), fragment)
+            return self.answer(tx, job, P.refused("bad_init"))
+        via = P.ep(job["via"])
+        if not tx.owns(via):
+            return
+        given = {n: entries[n][1] if n in move else P.ref(tx.dup(P.ep(entries[n][1]))) for n in wanted}
+        q = tx.spawn(program, lambda ends: program().initial(**_subst(init, given, P.ref(ends.spawn))))
+        for g in given.values():
+            tx.xfer(P.ep(g), q)
+        self.answer(tx, job, P.ok())
+        s.D = [d for d in s.D if d[0] not in move] + [[name, P.ref(q), req.get("mode", "dup")]]
+        s.desc = {k: v for k, v in s.desc.items() if k not in move}
+        if "desc" in req:
+            s.desc[name] = req["desc"]
+        if req.get("mig"):
+            s.mig.append(q)
 
     # ---- member record and migration (SEL5.4, SEL5.5) ---------------------------------------------
 
-    def on_message(self, view: View, x: dict, via: P.Ref, m: dict) -> dict:
-        p = m["p"]
-        if p == "member" and via not in x["members"]:
-            x["members"] = [*x["members"], via]
-        elif p == "leave":
-            x["members"] = [e for e in x["members"] if e != via]
-        elif p == "offer" and via in x["mig"] and P.ep(m.get("ep")) and isinstance(m.get("mu"), dict):
-            if not any(c[0] == m["mu"] for c in x["consents"]):
-                x["consents"] = [*x["consents"], [m["mu"], m["ep"], via]]
-                x["work"] = [*x["work"], {"consent": [m["mu"], m["ep"], via]}]
-        elif p == "consent":
-            for o in x["offers"]:
-                if o[0] == m.get("mu") and o[1] == m.get("ep") and o[2] == via:
-                    x["work"] = [*x["work"], {"detach": o}]
-        elif p == "moved":
-            for c in x["consents"]:
-                if c[0] == m.get("mu") and c[1] == m.get("ep") and c[2] == via and owned(view, c[1]):
-                    x["consents"] = [k for k in x["consents"] if k is not c]
-                    x["members"] = [*x["members"], c[1]]
-                    break
-        return x
+    @handle(P.Member)
+    def take_member(self, c: Any, m: P.Member) -> None:
+        if c.via not in c.state.members:
+            c.state.members.append(c.via)
 
-    def migrate_out(self, view: View, x: dict, job: dict) -> Transition | None:
-        req = job["req"]
-        e, to = req.get("ep"), self.entry(x, req.get("to")) if isinstance(req.get("to"), str) else None
-        if e not in x["members"] or not owned(view, e) or to is None or to[1] not in x["mig"] \
-                or not owned(view, to[1]):
-            return self.answer(view, x, job, P.refused("bad_migration"))
-        q = to[1]
-        made: dict = {}
+    @handle(P.Leave)
+    def take_leave(self, c: Any, m: P.Leave) -> None:
+        c.state.members = [e for e in c.state.members if e != c.via]
 
-        def fragment(ex):
-            mu = ex.dup(P.ep(q))  # a fresh migration id: the channel allocated here
-            made["mu"] = mu.chan.to_json()
-            ex.send(P.ep(q), P.payload({"p": "offer", "mu": made["mu"], "ep": e}))
+    @handle(P.Offer, when=lambda c, m: c.via in c.state.mig and P.ep(m.ep) is not None and isinstance(m.mu, dict))
+    def take_offer(self, c: Any, m: P.Offer) -> None:
+        s = c.state
+        if not any(k[0] == m.mu for k in s.consents):
+            s.consents.append([m.mu, m.ep, P.ref(c.via)])
+            s.work.append({"consent": [m.mu, m.ep, P.ref(c.via)]})
 
-        return Transition(StateAfter(lambda ex: {**x, "offers": [*x["offers"], [made["mu"], e, q, job]]}), fragment)
+    @handle(P.Consent)
+    def take_consent(self, c: Any, m: P.Consent) -> None:
+        for o in c.state.offers:
+            if o[0] == m.mu and o[1] == m.ep and o[2] == P.ref(c.via):
+                c.state.work.append({"detach": o})
 
-    def detach(self, view: View, x: dict, offer: list) -> Transition:
-        mu, e, q, job = offer
-        offers = [o for o in x["offers"] if o[0] != mu]
-        if not owned(view, e) or not owned(view, q):
-            return Transition({**x, "offers": offers})
-        forwards = [c for c in x["calls"] if c.get("job", {}).get("via") == e]
-        y = {**x, "offers": offers,
-             "calls": [c for c in x["calls"] if c not in forwards],
-             "D": [d for d in x["D"] if d[1] != e],
-             "desc": {n: v for n, v in x["desc"].items() if all(d[0] != n or d[1] != e for d in x["D"])},
-             "members": [m for m in x["members"] if m != e],
-             "admins": [a for a in x["admins"] if a != e],
-             "work": [w for w in x["work"] if w.get("via") != e]}
-        unanswered = [w for w in x["work"] if w.get("via") == e and "key" in w]
+    @handle(P.Moved)
+    def take_moved(self, c: Any, m: P.Moved) -> None:
+        s = c.state
+        for k in s.consents:
+            if k[0] == m.mu and k[1] == m.ep and k[2] == P.ref(c.via) and c.owns(P.ep(k[1])):
+                s.consents.remove(k)
+                s.members.append(P.ep(k[1]))
+                return
 
-        def fragment(ex):
-            for w in unanswered:  # accepted requests of the member: refused now, before it goes
-                self.write_reply(ex, w, P.refused("migrated"))
-            for c in forwards:
-                self.write_reply(ex, c["job"], P.refused("not_found"))
-            ex.xfer(P.ep(e), P.ep(q))
-            ex.send(P.ep(q), P.payload({"p": "moved", "mu": mu, "ep": e}))
-            if owned(view, job["via"]):
-                self.write_reply(ex, job, P.ok())
+    def migrate_out(self, tx: Any, job: dict) -> None:
+        req, s = job["req"], tx.state
+        e, to = req.get("ep"), self.entry(s, req.get("to"))
+        member = P.ep(e)
+        if member not in s.members or not tx.owns(member) or to is None or P.ep(to[1]) not in s.mig \
+                or not tx.owns(P.ep(to[1])):
+            return self.answer(tx, job, P.refused("bad_migration"))
+        q = P.ep(to[1])
+        mu = tx.dup(q).chan.to_json()  # a fresh migration id: the channel allocated here
+        tx.send(q, P.Offer(mu=mu, ep=e))
+        s.offers.append([mu, e, to[1], job])
 
-        return Transition(y, fragment)
+    @transition(when=lambda g: bool(g.state.work) and "consent" in g.state.work[0])
+    def send_consent(self, tx: Any) -> None:
+        mu, e, via = tx.state.work.pop(0)["consent"]
+        if tx.owns(P.ep(via)):
+            tx.send(P.ep(via), P.Consent(mu=mu, ep=e))
 
-    def on_reply(self, view: View, x: dict, call: dict, m: dict) -> dict:
-        job = call.get("job")
-        if job is None:
-            return x
-        if P.outcome(m) != "ok" or not owned(view, m["out"]["ok"].get("ep")):
-            why = m["out"].get("refused", "uncertain") if call["req"]["op"] == "resolve" else "derive_failed"
-            x["work"] = [*x["work"], {**job, "out": P.refused(why)}]
-            return x
-        x["work"] = [*x["work"], {**job, "give": m["out"]["ok"]["ep"]}]
-        return x
+    @transition(when=lambda g: bool(g.state.work) and "detach" in g.state.work[0])
+    def detach(self, tx: Any) -> None:
+        """On the consent: every accepted request of the member and every forward it asked for
+        answered, ``ē`` removed from every alias, description, member record and admin end,
+        transferred over ``q``, and ``moved`` written."""
+        s = tx.state
+        mu, e, q, job = s.work.pop(0)["detach"]
+        s.offers = [o for o in s.offers if o[0] != mu]
+        member, q = P.ep(e), P.ep(q)
+        if not tx.owns(member) or not tx.owns(q):
+            return
+        forwards = [k for k in s.calls if k.get("job", {}).get("via") == e]
+        unanswered = [w for w in s.work if w.get("via") == e and "key" in w]
+        s.calls = [k for k in s.calls if k not in forwards]
+        s.desc = {n: v for n, v in s.desc.items() if all(d[0] != n or d[1] != e for d in s.D)}
+        s.D = [d for d in s.D if d[1] != e]
+        s.members = [m for m in s.members if m != member]
+        s.admins = [a for a in s.admins if a != member]
+        s.work = [w for w in s.work if w.get("via") != e]
+        for w in unanswered:  # accepted requests of the member: refused now, before it goes
+            self.answer(tx, w, P.refused("migrated"))
+        for k in forwards:
+            self.answer(tx, k["job"], P.refused("not_found"))
+        tx.xfer(member, q)
+        tx.send(q, P.Moved(mu=mu, ep=e))
+        self.answer(tx, job, P.ok())
 
-    def transition(self, view: View, x: dict) -> Transition | None:
-        if x["work"] and "consent" in x["work"][0]:
-            (mu, e, via), y = x["work"][0]["consent"], {**x, "work": x["work"][1:]}
-            if not owned(view, via):
-                return Transition(y)
-            return Transition(y, lambda ex: ex.send(P.ep(via), P.payload({"p": "consent", "mu": mu, "ep": e})))
-        if x["work"] and "detach" in x["work"][0]:
-            return self.detach(view, {**x, "work": x["work"][1:]}, x["work"][0]["detach"])
-        lost = [m for m in x["members"] if not owned(view, m)]
-        if lost:
-            return Transition({**x, "members": [m for m in x["members"] if m not in lost]})
-        if x["work"] and "give" in x["work"][0]:
-            job, rest = x["work"][0], x["work"][1:]
-            y = {**x, "work": rest}
-            d = job["give"]
-            if not owned(view, job["via"]) or not owned(view, d):
-                return Transition(y)
+    @transition(when=lambda g: any(not g.owns(m) for m in g.state.members))
+    def forget_lost_members(self, tx: Any) -> None:
+        tx.state.members = [m for m in tx.state.members if tx.owns(m)]
 
-            def fragment(ex):
-                ex.xfer(P.ep(d), P.ep(job["via"]))
-                self.write_reply(ex, job, P.ok({"ep": d}))
-
-            return Transition(y, fragment)
-        return super().transition(view, x)
+    @transition(when=lambda g: bool(g.state.work) and "give" in g.state.work[0])
+    def give(self, tx: Any) -> None:
+        """A forwarded or derived end, given to the requester with the reply."""
+        job = tx.state.work.pop(0)
+        d, via = P.ep(job["give"]), P.ep(job["via"])
+        if tx.owns(via) and tx.owns(d):
+            tx.xfer(d, via)
+            self.answer(tx, job, P.ok({"ep": job["give"]}))

@@ -10,8 +10,8 @@ from __future__ import annotations
 
 from typing import Any
 
-from entelia import codec
-from entelia.wire import Endpoint, Payload
+from entelia import Message
+from entelia.wire import Endpoint
 
 Ref = dict  # an endpoint reference: Endpoint.to_json(), actual names under canonical names
 
@@ -21,39 +21,92 @@ def ref(ep: Endpoint) -> Ref:
 
 
 def ep(r: Any) -> Endpoint | None:
-    """The endpoint a reference names, or ``None`` for anything that is not a reference."""
+    """The endpoint a reference (or an endpoint) names, or ``None`` for anything else."""
+    if isinstance(r, Endpoint):
+        return r
     try:
         return Endpoint.from_json(r)
     except (KeyError, TypeError, ValueError, AttributeError):
         return None
 
 
-def payload(value: Any) -> Payload:
-    """One message: the deterministic encoding of ``value``."""
-    return Payload([codec.encode(value)])
+# ---- the messages: maps with a text field "p" ---------------------------------------------------
 
 
-def message(p: Payload) -> dict | None:
-    """The message of a one-occurrence payload, if it is a protocol map."""
-    items = p.items()
-    if len(items) != 1 or items[0][1] != 1:
-        return None
-    try:
-        v = codec.decode(items[0][0])
-    except codec.EncodingError:
-        return None
-    return v if isinstance(v, dict) and isinstance(v.get("p"), str) else None
+class StdMessage(Message, tag_key="p"):
+    """A message of the standard protocol: its fields and ``"p"``, its kind."""
 
 
-# ---- the envelope (SEL3, C3.4) ---------------------------------------------------------------
+class Call(StdMessage, tag="call"):  # SEL3 call(κ, q)
+    key: int | str
+    req: dict
 
 
-def call(key: Any, req: dict) -> dict:
-    return {"p": "call", "key": key, "req": req}
+class Reply(StdMessage, tag="reply"):  # SEL3, C3.4: the answer, echoing its request
+    key: int | str
+    req: dict
+    out: dict
 
 
-def reply(key: Any, req: dict, out: dict) -> dict:
-    return {"p": "reply", "key": key, "req": req, "out": out}
+class Env(StdMessage, tag="env"):  # C6.1 E3 delivery
+    ep: Any = None
+
+
+class Member(StdMessage, tag="member"):  # SEL5.4
+    pass
+
+
+class Leave(StdMessage, tag="leave"):
+    pass
+
+
+class Stop(StdMessage, tag="stop"):  # C3.5 X2: the writer asks the reader to end itself
+    pass
+
+
+def give(e: Ref, role: str, **extra: Any) -> dict:
+    """Names an endpoint transferred in the same commit, with the role it is given for (C3.3);
+    ``"as"`` is not a field name a message class can have, so this one is a plain map."""
+    return {"p": "give", "ep": e, "as": role, **extra}
+
+
+class Offer(StdMessage, tag="offer"):  # SEL5.5 member migration
+    mu: Any = None
+    ep: Any = None
+
+
+class Consent(StdMessage, tag="consent"):
+    mu: Any = None
+    ep: Any = None
+
+
+class Moved(StdMessage, tag="moved"):
+    mu: Any = None
+    ep: Any = None
+
+
+class Prompt(StdMessage, tag="prompt"):  # SEL10: a question on its channel ι
+    question: str
+
+
+class Respond(StdMessage, tag="respond"):  # SEL10: the answer through ι
+    answer: Any = None
+    principal: Any = None
+
+
+# ---- calls and answers (SEL3, C3.4) ---------------------------------------------------------------
+
+
+def is_key(k: Any) -> bool:
+    return (isinstance(k, int) and not isinstance(k, bool)) or (isinstance(k, str) and 0 < len(k) <= 128)
+
+
+def is_call(m: Call) -> bool:
+    return is_key(m.key) and isinstance(m.req.get("op"), str)
+
+
+def is_reply(m: Reply) -> bool:
+    return is_key(m.key) and len(m.out) == 1 and next(iter(m.out)) in ("ok", "refused", "uncertain")
 
 
 def ok(result: Any = None) -> dict:
@@ -67,39 +120,14 @@ def refused(why: str) -> dict:
 UNCERTAIN = {"uncertain": None}
 
 
-def is_key(k: Any) -> bool:
-    return (isinstance(k, int) and not isinstance(k, bool)) or (isinstance(k, str) and 0 < len(k) <= 128)
+def outcome(out: dict) -> str:
+    return next(iter(out))
 
 
-def is_call(m: dict) -> bool:
-    return m.get("p") == "call" and is_key(m.get("key")) and isinstance(m.get("req"), dict) \
-        and isinstance(m["req"].get("op"), str)
-
-
-def is_reply(m: dict) -> bool:
-    out = m.get("out")
-    return (m.get("p") == "reply" and is_key(m.get("key")) and isinstance(m.get("req"), dict)
-            and isinstance(out, dict) and len(out) == 1 and next(iter(out)) in ("ok", "refused", "uncertain"))
-
-
-def outcome(m: dict) -> str:
-    return next(iter(m["out"]))
-
-
-# ---- other messages --------------------------------------------------------------------------
-
-STOP = {"p": "stop"}  # C3.5 X2: the writer asks the reader to end itself
-MEMBER = {"p": "member"}  # SEL5.4
-LEAVE = {"p": "leave"}
-
-
-def env(d: Ref) -> dict:  # C6.1 E3 delivery
-    return {"p": "env", "ep": d}
-
-
-def give(e: Ref, role: str, **extra: Any) -> dict:
-    """Names an endpoint transferred in the same commit, with the role it is given for (C3.3)."""
-    return {"p": "give", "ep": e, "as": role, **extra}
+def ok_end(out: dict) -> Any:
+    """The endpoint reference an ``ok`` answer names under ``"ep"``, if any."""
+    result = out.get("ok")
+    return result.get("ep") if isinstance(result, dict) else None
 
 
 # ---- RegistryRef (C6.0) ------------------------------------------------------------------------

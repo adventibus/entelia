@@ -1,4 +1,4 @@
-"""The Program API (sdk.md §8): programs declared as a state class, handlers and transitions.
+"""The Program API (sdk.md §7): programs declared as a state class, handlers and transitions.
 
 A ``Program`` is compiled, when its class is created, into the Standard Program Model of
 ``entelia.program`` (Core C9): every commit is still built by ``translate`` (C9.3), so the Program
@@ -6,7 +6,7 @@ API adds no execution rule. What it removes is restating: the state class is the
 initial state, the decorators are ``Admit``, ``H``, ``T`` and the graphs ``R_h``, ``R_t``, and a
 transition's body builds its fragment and its successor state in one place.
 
-- ``State`` / ``Message``: dataclasses whose encoding is derived from their annotations (§8.2).
+- ``State`` / ``Message``: dataclasses whose encoding is derived from their annotations (§7.2).
 - ``@handle(M, source=, target=, when=)``: a handler of channel messages of type ``M``;
   ``@on_input(M, …)``: of external inputs. A handler changes only the state (C9.2).
 - ``@transition(source=, target=, when=)``: a normal transition; its body gets a ``Transaction``
@@ -40,7 +40,7 @@ __all__ = [
 field = dataclasses.field
 
 
-# ---- schema-derived encoding (sdk.md §8.2) -------------------------------------------------------
+# ---- schema-derived encoding (sdk.md §7.2) -------------------------------------------------------
 
 
 class _Bad(Exception):
@@ -261,7 +261,7 @@ def _codec_for(tp: Any) -> _Codec:
         # None first: an optional value encodes None as itself, never through another alternative
         ordered = sorted(args, key=lambda a: a is not type(None))
         return _Union([_codec_for(a) for a in ordered])
-    raise TypeError(f"{tp!r} is not a supported state type (sdk.md §8.2)")
+    raise TypeError(f"{tp!r} is not a supported state type (sdk.md §7.2)")
 
 
 def _wrap_mutable_defaults(cls: type) -> None:
@@ -312,7 +312,7 @@ class _Record_Base:
 
 
 class State(_Record_Base):
-    """A program's state ``x``: a dataclass of supported field types (sdk.md §8.2). Its encoding is
+    """A program's state ``x``: a dataclass of supported field types (sdk.md §7.2). Its encoding is
     the map of its fields, decoded strictly: exactly these fields, each of its type."""
 
 
@@ -365,7 +365,7 @@ def to_payload(value: Any) -> Payload:
         raise ProgramError(f"not a message: {e}") from None
 
 
-# ---- handlers and transitions (sdk.md §8.3–§8.4) -------------------------------------------------
+# ---- handlers and transitions (sdk.md §7.1, §7.3) -------------------------------------------------
 
 
 Ctl = Hashable
@@ -546,7 +546,7 @@ S = TypeVar("S", bound=State)
 
 class Program(StandardProgram[S], Generic[S]):
     """A program declared by its state class and its decorated handlers and transitions (sdk.md
-    §8). ``class Counter(Program[CounterState])``; ``type`` names it; ``control`` names the state
+    §7). ``class Counter(Program[CounterState])``; ``type`` names it; ``control`` names the state
     field that is the control state ``S`` (absent: no control state)."""
 
     State: ClassVar[type]
@@ -570,10 +570,12 @@ class Program(StandardProgram[S], Generic[S]):
         rules, invariants, initials, seen = [], [], [], set()
         for klass in cls.__mro__:
             for name, member in klass.__dict__.items():
-                mark = getattr(member, "_entelia_rule", None)
-                if mark is None or name in seen:
+                if name in seen:  # redefined in a subclass: the subclass's member is the rule, or none
                     continue
                 seen.add(name)
+                mark = getattr(member, "_entelia_rule", None)
+                if mark is None:
+                    continue
                 if mark == "invariant":
                     invariants.append(name)
                 elif mark == "initial":

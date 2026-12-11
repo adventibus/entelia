@@ -1,6 +1,6 @@
 """Entelia Python SDK (docs/spec/sdk.md), at two levels.
 
-- **Program API** (sdk.md §8), imported from here: a program is a ``State`` class and a
+- **Program API** (sdk.md §7), imported from here: a program is a ``State`` class and a
   ``Program`` with ``@handle`` / ``@on_input`` handlers, ``@transition`` bodies building a
   ``Transaction``, ``@invariant`` / ``@initial`` predicates; ``Worker`` runs programs.
 - **Raw API**: ``entelia.wire`` (values), ``entelia.codec`` (program data), ``entelia.client``

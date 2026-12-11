@@ -196,10 +196,13 @@ checkpoints. Journal only would make every view a replay; state only cannot rest
 | 0 | API client and wire types; program data encoding | K4; K2.1, K2.3 |
 | 1 | local executions: view tracking, step builder, local legality, canonical names `(x, n, i)` | D2, D3, K3.2 |
 | 2 | Standard Program Model and its translation | Core C9 |
+| Program API | declared programs (state class, handlers, transitions, invariants), compiled to level 2 | Core C9 |
 | — | Worker runtime: the K3 loop, leases, capacity, outcome of lost commits | K3, E12 |
-| 3 | Core and SEL program libraries — after the integration gate (`plans/milestone-1.md`) | Core C3–C6, SEL |
 
-Each level composes the one below and adds no semantics. The SDK checks local legality before
+Each level composes the one below and adds no semantics. Developers see two: the **Program API**
+and the **Raw API** (levels 0–1); level 2 is what the Program API compiles to (`sdk.md` §7). The
+Core and SEL programs are not part of the SDK: they are the separate library `entelia-std`
+(`programs/python`), written with the Program API (`spec/programs.md`). The SDK checks local legality before
 sending; the Engine checks again. Python is the first SDK, not a requirement: the API document and
 the normative encoding vectors are all another language needs.
 

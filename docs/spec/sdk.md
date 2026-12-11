@@ -9,6 +9,19 @@ Labels: **[F]** formal, **[I]** implementation decision, **[P]** product detail 
 The SDK is a convenience. Everything it does can be done with the API alone; the Engine checks
 everything again and trusts nothing the SDK computed.
 
+**Two levels for developers.**
+
+- **Program API** (§7, `from entelia import Program, State, …`): a program is its state class, its
+  handlers, its transitions and its invariants. It is what developers write programs with, and
+  what `entelia-std` is written with.
+- **Raw API** (§1–§3, §5): wire values, the program-data codec, the HTTP clients and local
+  executions with local legality — the Engine's semantics directly, for other program models,
+  other runtimes and other languages.
+
+The Standard Program Model layer (§4, `entelia.program`) is what the Program API compiles to: every
+commit of a declared program is built by its translation (C9.3). It stays usable directly, for a
+program that needs a part the Program API does not derive (a custom codec, a projection).
+
 ## 0. Modules and dependencies
 
 | Module | Level | Content |
@@ -17,7 +30,8 @@ everything again and trusts nothing the SDK computed.
 | `entelia.codec` | 0 | deterministic encoding of program data (CBOR) |
 | `entelia.client` | 0 | `EngineClient`, `ExternalClient`, `AdminClient` |
 | `entelia.execution` | 1 | `Execution`: a local-execution builder with local legality and canonical names |
-| `entelia.program` | 2 | `StandardProgram`: the Standard Program Model (Core C9) |
+| `entelia.program` | 2 | `StandardProgram`: the Standard Program Model (Core C9), the translation |
+| `entelia.declarative` | Program API | `Program`, `State`, `Message`, the decorators, `Transaction` (exported by `entelia`) |
 | `entelia.worker` | runtime | `Worker`: the K3 loop, leases, capacity, outcome handling |
 
 [P] Runtime dependencies: `httpx` (HTTP client), `cbor2` (encoding). Nothing else. No async
@@ -499,7 +513,130 @@ class Worker:
   them, C9 structure for Level 2. A failed local check never reaches the Engine.
 - **Graceful stop:** no new acquires; running activations finish or release.
 
-## 7. Testing programs
+## 7. Program API — `entelia` [F, Core C9; I]
+
+A program is declared once: its state class is the codec and the initial state, its decorators are
+the admission, the handlers, the transitions and the control graphs, and a transition's body
+builds the commit's operations and its successor state together. The class is compiled, when it is
+created, into a `StandardProgram` (§4): the commits are those of §4.3, so every check of §4.5 and
+every guarantee P-1–P-7 applies unchanged. Nothing here adds an execution rule.
+
+```python
+from entelia import Endpoint, Message, Program, State, handle, on_input, transition, invariant
+
+class Phase(Enum): IDLE = "idle"; READY = "ready"
+
+class Request(Message):               # tag "Request" under the key "type"
+    value: int
+
+class ProcessorState(State):
+    phase: Phase = Phase.IDLE
+    value: int = 0
+    caller: Endpoint | None = None
+
+class Processor(Program[ProcessorState]):
+    type = "example.processor"
+    control = "phase"                 # the control state S; the other fields are D
+
+    @handle(Request, source=Phase.IDLE, target=Phase.READY)
+    def receive(self, ctx, req):
+        ctx.state.value, ctx.state.caller = req.value, ctx.via
+
+    @transition(source=Phase.READY, target=Phase.IDLE)
+    def process(self, tx):
+        tx.send(tx.state.caller, Request(tx.state.value * 2))
+        tx.state.caller = None
+
+    @invariant
+    def valid(self, s):
+        return s.phase != Phase.READY or s.caller is not None
+```
+
+### 7.1 Correspondence with C9
+
+| C9 | Program API | Derived as |
+|---|---|---|
+| `X = S × D` | the `State` class | its fields; `control = "<field>"` names `S` (absent: no control state, every edge state-preserving) |
+| `enc`, `dec` | — | from the annotations (§7.2) |
+| `Init` | `State` defaults, `@initial` predicates | `initial(**fields)` builds the state; every `@initial` predicate must hold |
+| typed input `In` | `@on_input(M)` | an input decodes if some input handler's message type decodes it |
+| `Admit` | `@handle(M, source=, when=)` | the event is one message occurrence that decodes as `M`, the control state is in `source`, `when(ctx, msg)` holds; the first handler in declaration order (a subclass's before its bases'; a name a subclass redefines is its rule, or no rule if undecorated) that matches takes it |
+| `H` | the handler body | `ctx.state` changed in place; nothing else is possible |
+| `R_h` | `source → target` of the handlers | every declared pair; no target: state-preserving |
+| `T` | `@transition(source=, when=)` and its body | the first transition in declaration order whose source holds and whose `when(g)` holds; its body builds `ô` and `x'` through a `Transaction` |
+| `R_t` | `source → target` of the transitions | as `R_h` |
+| `Rest` | `idle` | `Idle.REST` (default without input handlers) or `Idle.RELEASE` (default with them: never rests, K4); a class attribute or a method `idle(self, state)` |
+| `Inv` | `@invariant` predicates | all must hold |
+| `π`, `R_base` | `projection` | as §4.1, unchanged |
+| schedule | `schedule` | as §4.2, unchanged (default: every arrival, then the transition) |
+
+**Targets.** With one target the SDK sets the control field after the body. With a set of targets
+the body chooses one (assigning the control field), and any other value is refused. Without a
+target the body may not change the control field. `Program.graph()` lists the declared edges, for
+display; it is the program's declared graph, not a claim that any edge is reachable.
+
+**Guards, not returns.** A body returns nothing; whether a transition happens is its guard. An
+enabled transition is a step even if its body does nothing (C9.3: a transition may keep the
+state), so a guard must become false once its work is done, or the executor commits forever.
+Nothing rests because a body did nothing: a rest is decided by `idle` only when no handler admits
+an event and no transition is enabled.
+
+**Unhandled messages stay.** A message no handler admits is not read: it stays in the channel (C9
+P-3, deferred admission). Dropping a message is a handler that does nothing (`@handle(bytes)`
+matches any message, raw).
+
+### 7.2 Encoding derived from the state class [I]
+
+`State` and `Message` subclasses are dataclasses. A list, dict, set or record default is copied
+for each instance. Supported field types: `None`, `bool`, `int`, `str`, `bytes`, `list[T]`,
+`dict[str, T]`, `tuple[T, …]`, `tuple[A, B]`, `A | B` (encoded by the first alternative that
+accepts the value), `Enum` (its value), `Endpoint` (`Endpoint.to_json()`: a name, it transfers
+nothing), nested `State`/`Message` classes, and `Any` (a value of the codec's data model, §2).
+Anything else (a float, a set) is refused when first encoded.
+
+- A **state** encodes to the map of its fields and decodes strictly: exactly those fields, each of
+  its type. `dec(enc(x)) = x` holds by construction for these types; §4.5's boundary checks it on
+  every state written.
+- A **message** encodes to the map of its fields plus its tag: `class Call(Base, tag="call")`, the
+  key set once for a protocol (`class Base(Message, tag_key="p")`, default `"type"`; default tag:
+  the class name). Decoding needs the tag and every field without a default; unknown fields make it
+  another message. `message.payload()` is the payload of one message.
+- A program that needs another encoding writes `encode`/`decode` itself, or uses §4 directly.
+
+### 7.3 Handler context and transaction
+
+| | handler `ctx` | transition `tx` |
+|---|---|---|
+| state | `ctx.state`, changed in place | `tx.state`, changed in place |
+| view | `ctx.view` (before the event, C9.3 `Λ_{i−1}`), `ctx.owns(ep)` | `tx.view` (as built so far), `tx.owns(ep)` |
+| the event | `ctx.via` (the endpoint read through), `ctx.input_id` | — |
+| reading | done by the SDK, in the same commit | none (C9.2: reads are intake only) |
+| writing, spawn, dup, xfer, close, term | none (C9.2: handlers have no effects) | `send`, `spawn`, `dup`, `xfer`, `close`, `terminate` |
+
+- `tx.send(ep, m)`: one message (`Message`, `bytes`, a `Payload` or a data-model value), as
+  Compute and write.
+- `tx.spawn(P, state)`: the child's initial state, a typed initial state of `P` (C9.3 clause 4,
+  checked for hosted types). `state` may be a function of the child's own ends (`ends.spawn`,
+  `ends.links`) for a child whose state names them (SEL6 `InitLinked`); with `links=k`, `k` more
+  channels to the child are made right after it and returned with its end. The names are the
+  canonical ones of the commit: no program counts steps.
+- `tx.dup(via)`, `tx.xfer(ep, via)`, `tx.close(ep)`, `tx.terminate()`: one step each.
+- A transaction is one commit under construction, nothing more: the commit is sent only when built
+  and checked, and the Engine checks it again. A call to an external system in a body is not part of
+  it and is not undone if the commit is not applied (C3.7); external-effect contracts are the
+  program's (for the standard programs, SEL4's Tool record).
+
+### 7.4 Verification
+
+`tests/test_declarative.py`: for declared programs and hand-written C9 twins with the same
+encoding, `translate` gives the same commit step for step on the same views, refusals included
+(intake with deferred admission, control edges, guards, spawn naming its channels, dup, xfer,
+send, term, external input); the derived codec round-trips and decodes strictly; targets, graphs
+and invariants are enforced; declared programs run on a server, replayed on the oracle.
+`entelia-std` is written with the Program API, and its suite (end-to-end scenarios, contract
+checkers, oracle) is the larger check.
+
+## 8. Testing programs
 
 Programs are tested against a real server started by the test (`entelia-server serve` on a
 temporary file). There is no in-process imitation of the Engine: one implementation of the

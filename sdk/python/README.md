@@ -9,16 +9,19 @@ Everything the SDK does can be done with the HTTP API alone; the Engine checks e
 
 ## Where to start
 
-- A program: subclass `entelia.program.StandardProgram` (`sdk.md` §4): `initial`, `handle` for
-  channel and external events, `transition` for the steps it takes, `rest`; `exposed(x)` for an
-  executor the outside world addresses. Children with `Execution.spawn_typed`.
-- Running it: `entelia.worker.Worker(engine, [MyProgram], token=…).run()` (`sdk.md` §6). Per-right
-  setup and cleanup go in `on_activation` / `on_activation_end`; `entelia.worker.current()` is the
-  running activation's read-only context (§6.1).
-- The outside world: `ExternalClient` (`submit`, `status`, `outputs`, `data`); operators:
-  `AdminClient`.
-- Examples: `tests/standard_programs.py`; a whole library of programs on this SDK:
-  `programs/python` (`entelia-std`).
+Two levels (`docs/spec/sdk.md`):
+
+- **Program API** — `from entelia import Program, State, Message, handle, on_input, transition,
+  invariant, Worker` (§7). A program is a `State` class and a `Program[State]` whose `@handle`
+  handlers change the state on messages, and whose `@transition` bodies build one commit through
+  a `Transaction` (`send`, `spawn`, `dup`, `xfer`, `close`, `terminate`). Run it with
+  `Worker(engine, [MyProgram], token=…).run()`. Examples: `tests/test_declarative.py`; a whole
+  library: `programs/python` (`entelia-std`).
+- **Raw API** — `entelia.wire`, `entelia.codec`, `entelia.client`, `entelia.execution`: the
+  Engine's semantics directly, for other runtimes and program models.
+
+`entelia.program` is the C9 layer the Program API compiles to (§4). Per-right setup and cleanup in
+a Worker: `on_activation` / `on_activation_end`, with `entelia.worker.current()` (§6.1).
 
 ## Tests
 

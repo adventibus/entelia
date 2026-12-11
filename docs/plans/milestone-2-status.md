@@ -196,6 +196,26 @@ From the SDK review. No Engine change; no SEL concept in the SDK.
   optimized. Tutorials: the SDK and `entelia-std` READMEs give the entry points; full tutorials
   are future work.
 
+## 2026-12-11 — Program API; entelia-std written with it
+
+From the SDK design review: two developer levels, the **Program API** and the **Raw API**
+(`sdk.md` §7). A program is a `State` class and a `Program` with `@handle` / `@on_input` handlers,
+`@transition` bodies building one commit through a `Transaction`, `@invariant` / `@initial`
+predicates and an `idle` policy. It compiles into the existing C9 translation, so no execution rule
+is added. Codec, initial state, `Admit`, `H`, `T`, `R_h` and `R_t` are derived from the
+declaration.
+
+- **Equivalence:** declared programs and hand-written C9 twins give the same commit, step for step,
+  refusals included (`test_declarative.py`).
+- **entelia-std** is written with the Program API. No `Transition`, `StateAfter`, fragment or step
+  counting is left. Committed states and messages are byte-identical, so the checkers, the
+  gateway and every end-to-end scenario run unchanged and pass.
+- **Differences:**
+  - the provider's handover channel is made right after the spawn (`spawn(links=1)`), so its name
+    differs;
+  - malformed protocol messages (extra keys, wrong types) are now read and dropped instead of
+    partly processed.
+
 ## Remaining limitations
 
 - **Phase 0 design not implemented**, each optional for the contracts: `programs.md` §16.

@@ -11,7 +11,7 @@ Labels: **[F]** formal (cited, never restated as a new rule), **[I]** implementa
 ## 1. Package architecture [I, D1]
 
 One Python distribution, `entelia-std`, in `programs/python/`, depending only on the SDK
-distribution `entelia` (Level 2 `StandardProgram`, the Worker runtime and its hooks, `codec`,
+distribution `entelia` (its Program API over the Level 2 `StandardProgram`, the Worker runtime and its hooks, `codec`,
 `wire`, the clients). It knows no Worker identity, no physical placement and nothing of
 `entelia-app`. The SDK contains no SEL concept; everything below is ordinary programs.
 
@@ -52,13 +52,17 @@ is deployment configuration; nothing in the programs depends on it.
 
 ### 1.2 Program parts [I]
 
-A standard program is a `Std` (a `StandardProgram` whose state is a map). Its fixed fields:
-`env` (RegistryRef: `null` = Self, `{"endpoint": d}`, `{"pending": h}`), `ctr` (the caller's key
+A standard program is a `Std`: a program declared with the SDK's Program API
+(`entelia.declarative`, `sdk.md` §7) whose state class extends `StdState`. Its fixed fields: `env`
+(RegistryRef: `null` = Self, `{"endpoint": d}`, `{"pending": h}`), `ctr` (the caller's key
 counter), `calls` (outstanding calls `{via, key, req, …}`), `work` (accepted requests), `member`.
-A subclass gives `accept(view, x, via, req)` ($\operatorname{Acc}$: `None` or a refusal reason),
-`serve` (the transition for one work item), `on_reply`, `on_message`, `on_input`, `step`. Exposed
-programs set `EXPOSED = True`; the SDK never rests them (K4). Children are spawned with the SDK's
-`spawn_typed`, whose state may be a function of the new channel's parent end (`InitLinked`).
+`Std` declares the intake handlers (calls, replies, `env`, and one that reads and drops any other
+message) and the transitions that send the member notice and take the head of `work`. A subclass
+gives `accept(ctx, req)` ($\operatorname{Acc}$: `None` or a refusal reason), `serve(tx, job)` (one
+work item), `on_reply(ctx, call, reply)`, and its own handlers and guarded transitions. Exposed
+programs declare `idle = Idle.RELEASE` and are never rested (K4); the others rest
+(`Idle.REST`). Children are spawned with `Transaction.spawn`, whose state may be a function of the
+child's own ends (`InitLinked`).
 
 A program written without these parts is equally standard if its committed histories meet the
 contracts; `entelia_std.checks` checks them on any history.
@@ -186,9 +190,10 @@ until then.
 
 `ConfiguredProvider(grants, types)`: `prov(τ, def)` is accepted iff `τ ∈ types` and every
 `"$grant:<n>"` in `def` names a grant (`Ok`). One commit: `dup` of each named grant, the child
-spawned by `spawn_typed` in `init_τ(def, N)` with `"$self"`, `"$grant:<n>"`, `"$handover"` replaced
-by its actual initial ends (`InitLinked`), `xfer` of the grant ends to the child, `dup` of the
-handover `g` across the spawn end, `xfer` of `g` to the requester, reply `ok {"ep": g}`. A child
+spawned in `init_τ(def, N)` with `"$self"`, `"$grant:<n>"`, `"$handover"` replaced by its actual
+initial ends (`InitLinked`) and, right after it, the handover `g` made by `dup` across the spawn end
+(`Transaction.spawn(links=1)`), `xfer` of the grant ends to the child, `xfer` of `g` to the
+requester, reply `ok {"ep": g}`. A child
 that uses an environment starts `Pending(h)` (E3); the requester delivers it (`deliver`, §3.3).
 
 ## 7. Session Provider and User executor [F: SEL7]

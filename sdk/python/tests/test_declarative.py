@@ -421,6 +421,36 @@ def test_initial_and_idle():
     assert Prov().exposed(ProvState()) and not Counter().exposed(CounterState())  # inputs: release
 
 
+def test_a_subclass_redefinition_replaces_an_inherited_rule():
+    class S(State):
+        n: int = 0
+
+    class Base(Program[S]):
+        type = "eq.base"
+        idle = Idle.REST
+
+        @transition(when=lambda g: g.state.n == 0)
+        def bump(self, tx):
+            tx.state.n = 1
+
+    class Plain(Base):
+        type = "eq.plain"
+
+        def bump(self, tx):  # a plain method: no longer a transition
+            raise AssertionError("not a rule")
+
+    class Again(Base):
+        type = "eq.again"
+
+        @transition(when=lambda g: g.state.n == 0)
+        def bump(self, tx):  # the subclass's rule, in place of the inherited one
+            tx.state.n = 2
+
+    assert [r.name for r in Plain._rules] == [] and [r.name for r in Again._rules] == ["bump"]
+    assert translate(Plain(), View(Plain().typed_state(S()), {}), x=1, n=1).kind == "rest"
+    assert translate(Again(), View(Again().typed_state(S()), {}), x=1, n=1).states[-1] == S(n=2)
+
+
 def test_handlers_cannot_write_and_unhandled_messages_stay():
     v = View(Counter().typed_state(CounterState()), {IN: Payload([b"\xff", msg({"type": "Add", "amount": -1})])})
     c = translate(Counter(), v, x=1, n=1)

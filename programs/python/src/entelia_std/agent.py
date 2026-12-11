@@ -10,96 +10,121 @@ server, the user — is reached only through services (H_pure, H_svc).
 
 from __future__ import annotations
 
-from entelia.program import Transition
-from entelia.wire import View
+from typing import Any
+
+from entelia import Endpoint, transition
 
 from . import protocol as P
-from .base import Std, owned
+from .base import Std, StdState, free
+
+
+class AgentState(StdState):
+    task: dict | None = None  # the job being worked on
+    transcript: list = []
+    tools: dict[str, Endpoint] = {}  # ends the registry gave, by name
+    action: dict | None = None  # the Model's next action, until done
+    waiting: str | None = None  # the tag of the outstanding call
+    attached: Endpoint | None = None  # a narrowed Workspace end, to go with the next tool call
+    result: Any = None
+
+
+def next_move(a: Any) -> tuple | None:
+    """What the Agent does next, from its state and the ends it owns (``a``: a guard or a
+    transaction), or ``None`` while it waits (a call outstanding, or an end it needs not owned)."""
+    s = a.state
+    if s.task is None or s.waiting is not None:
+        return None
+    if "model" not in s.tools:
+        return lookup(a, "model")
+    act = s.action
+    if act is None:
+        return ("infer",)
+    if act.get("action") == "final":
+        return ("final", act.get("text"))
+    tool = act.get("tool")
+    if not isinstance(tool, str):
+        return ("give up", "the model gave no tool")
+    if tool not in s.tools:
+        return lookup(a, tool)
+    attach = act.get("attach")
+    if attach is not None and s.attached is None:
+        if "workspace" not in s.tools:
+            return lookup(a, "workspace")
+        return ("attach", attach)
+    req = {"op": act.get("op"), **(act.get("input") or {})}
+    if not isinstance(req["op"], str):
+        return ("give up", "the model gave no operation")
+    if not a.owns(s.tools[tool]):
+        return None
+    return ("tool", tool, req)
+
+
+def lookup(a: Any, name: str) -> tuple | None:
+    return ("lookup", name) if a.owns(P.ep(P.env_ref(a.state.env))) else None
 
 
 class Agent(Std):
     type = "std.agent"
-    FIELDS = {"task": None, "transcript": [], "tools": {}, "action": None, "waiting": None,
-              "attached": None, "result": None}
+    State = AgentState
 
-    def accept(self, view: View, x: dict, via: P.Ref, req: dict) -> str | None:
+    def accept(self, c: Any, req: dict) -> str | None:
         if req["op"] != "task" or not isinstance(req.get("text"), str):
             return "unknown_op"
-        return None if x["task"] is None and x["result"] is None else "busy"
+        return None if c.state.task is None and c.state.result is None else "busy"
 
-    def serve(self, view: View, x: dict, job: dict) -> Transition:
-        return Transition({**x, "task": job, "transcript": [{"role": "user", "text": job["req"]["text"]}]})
+    def serve(self, tx: Any, job: dict) -> None:
+        tx.state.task = job
+        tx.state.transcript = [{"role": "user", "text": job["req"]["text"]}]
 
-    def lookup(self, view: View, x: dict, name: str) -> Transition | None:
-        r = P.env_ref(x["env"])
-        if r is None or not owned(view, r):
-            return None
-        return self.calling({**x, "waiting": "lookup"}, r, {"op": "lookup", "name": name}, tag="lookup", name=name)
+    @transition(when=lambda g: free(g) and next_move(g) is not None)
+    def act(self, tx: Any) -> None:
+        s = tx.state
+        move, *arg = next_move(tx)
+        if move == "lookup":
+            s.waiting = "lookup"
+            self.send_call(tx, P.env_ref(s.env), {"op": "lookup", "name": arg[0]}, tag="lookup", name=arg[0])
+        elif move == "infer":
+            s.waiting = "infer"
+            self.send_call(tx, s.tools["model"], {"op": "infer", "transcript": s.transcript}, tag="infer")
+        elif move == "final":
+            job, s.task, s.result = s.task, None, arg[0]
+            self.answer(tx, job, P.ok({"text": arg[0]}))
+        elif move == "give up":
+            s.action = {"action": "final", "text": arg[0]}
+        elif move == "attach":
+            s.waiting = "attach"
+            self.send_call(tx, s.tools["workspace"], {"op": "narrow", "prefix": arg[0].get("prefix"),
+                                                      "mode": arg[0].get("mode", "r")}, tag="attach")
+        else:  # a tool call; a narrowed end goes with it (C3.3)
+            tool, req = arg
+            s.waiting = "tool"
+            via = s.tools[tool]
+            if s.attached is not None:
+                req = {**req, "ws": P.ref(s.attached)}
+                tx.xfer(s.attached, via)
+                s.attached = None
+            self.send_call(tx, via, req, tag="tool", tool=tool)
 
-    def step(self, view: View, x: dict) -> Transition | None:
-        if x["task"] is None or x["waiting"] is not None:
-            return None
-        tools = x["tools"]
-        if "model" not in tools:
-            return self.lookup(view, x, "model")
-        a = x["action"]
-        if a is None:
-            return self.calling({**x, "waiting": "infer"}, tools["model"],
-                                {"op": "infer", "transcript": x["transcript"]}, tag="infer")
-        if a.get("action") == "final":
-            job = x["task"]
-            return self.answer(view, {**x, "task": None, "result": a.get("text")}, job, P.ok({"text": a.get("text")}))
-        tool = a.get("tool")
-        if not isinstance(tool, str):
-            return Transition({**x, "action": {"action": "final", "text": "the model gave no tool"}})
-        if tool not in tools:
-            return self.lookup(view, x, tool)
-        attach = a.get("attach")
-        if attach is not None and x["attached"] is None:
-            if "workspace" not in tools:
-                return self.lookup(view, x, "workspace")
-            return self.calling({**x, "waiting": "attach"}, tools["workspace"],
-                                {"op": "narrow", "prefix": attach.get("prefix"), "mode": attach.get("mode", "r")},
-                                tag="attach")
-        req = {"op": a.get("op"), **(a.get("input") or {})}
-        if not isinstance(req["op"], str):
-            return Transition({**x, "action": {"action": "final", "text": "the model gave no operation"}})
-        via = tools[tool]
-        if not owned(view, via):
-            return None
-        if x["attached"] is not None:  # the narrowed end goes with the call (C3.3)
-            ws = x["attached"]
-            req = {**req, "ws": ws}
-            y, key = self.new_call({**x, "waiting": "tool", "attached": None}, via, req, tag="tool", tool=tool)
-
-            def fragment(ex):
-                ex.xfer(P.ep(ws), P.ep(via))
-                self.write_call(ex, via, key, req)
-
-            return Transition(y, fragment)
-        return self.calling({**x, "waiting": "tool"}, via, req, tag="tool", tool=tool)
-
-    def on_reply(self, view: View, x: dict, call: dict, m: dict) -> dict:
-        x["waiting"] = None
-        tag, out = call.get("tag"), m["out"]
-        ok = out.get("ok") if P.outcome(m) == "ok" else None
+    def on_reply(self, c: Any, call: dict, m: P.Reply) -> None:
+        s, tag, out = c.state, call.get("tag"), m.out
+        s.waiting = None
+        ok = out.get("ok") if P.outcome(out) == "ok" else None
+        end = P.ep(P.ok_end(out))
         if tag == "lookup":
-            if ok is not None and owned(view, ok.get("ep")):
-                x["tools"] = {**x["tools"], call["name"]: ok["ep"]}
+            if c.owns(end):
+                s.tools[call["name"]] = end
             else:
-                x["transcript"] = [*x["transcript"], {"role": "tool", "tool": call["name"], "op": "lookup", "out": out}]
-                x["action"] = None if call["name"] != "model" else {"action": "final", "text": "no model"}
+                s.transcript.append({"role": "tool", "tool": call["name"], "op": "lookup", "out": out})
+                s.action = None if call["name"] != "model" else {"action": "final", "text": "no model"}
         elif tag == "infer":
-            x["action"] = ok if isinstance(ok, dict) else {"action": "final", "text": "the model failed"}
+            s.action = ok if isinstance(ok, dict) else {"action": "final", "text": "the model failed"}
         elif tag == "attach":
-            if ok is not None and owned(view, ok.get("ep")):
-                x["attached"] = ok["ep"]
+            if c.owns(end):
+                s.attached = end
             else:
-                x["transcript"] = [*x["transcript"], {"role": "tool", "tool": "workspace", "op": "narrow", "out": out}]
-                x["action"] = None
+                s.transcript.append({"role": "tool", "tool": "workspace", "op": "narrow", "out": out})
+                s.action = None
         elif tag == "tool":
             req = {k: v for k, v in call["req"].items() if k != "ws"}
-            x["transcript"] = [*x["transcript"], {"role": "tool", "tool": call["tool"], "op": req["op"],
-                                                  "req": req, "out": out}]
-            x["action"] = None
-        return x
+            s.transcript.append({"role": "tool", "tool": call["tool"], "op": req["op"], "req": req, "out": out})
+            s.action = None
