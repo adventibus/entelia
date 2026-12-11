@@ -203,8 +203,22 @@ right; `put_executor` is `INSERT … ON CONFLICT (cre) DO UPDATE` of every colum
 Version 2 adds offer classes (engine.md §7.1): `meta.classifier`, `executor.class` and the index
 `executor_offer_class`. Opening a version-1 store adds them in one `BEGIN IMMEDIATE` transaction
 and sets `user_version = 2`; the Engine then classifies every executor when it opens the store
-(`meta.classifier` is empty). Nothing logical changes. A version-2 store cannot be opened by a
-version-1 build.
+(`meta.classifier` is empty). Nothing logical changes: no journal record, right, receipt or
+generation is touched.
+
+- **Copy first.** Before upgrading, the store copies itself (`VACUUM INTO`, synced) to
+  `<store>.v1-<seconds>` next to it, at the one moment a copy can be put back safely: nothing
+  has used the upgraded store yet. If the copy fails, the store is not opened and not changed.
+  The copy is kept; an operator removes it once the new version is accepted.
+- **Downgrade.** A version-1 build refuses a version-2 store (SQ-3); nothing converts back. The
+  only way back is to stop the server and put the pre-upgrade copy in place of the store, which
+  discards everything done since the upgrade. By §5, that is safe only if no Worker or client
+  used the upgraded store, or if all of them are reset with it (their rights, keys and outcomes
+  refer to the lost store). Otherwise stay on version 2.
+- **Servers.** Take an `entelia-server backup` before deploying the new build, as for any
+  release; the automatic copy is a second line, not a replacement.
+- **Desktop.** The app's store upgrades on the first open by the new engine; the copy sits next
+  to it in the app's data directory. Release notes must say so.
 
 ## 5. Durability and recovery
 

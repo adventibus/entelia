@@ -163,4 +163,49 @@ fn a_version_1_store_is_upgraded_and_classified() {
     let raw = rusqlite::Connection::open(&path).unwrap();
     let version: i64 = raw.query_row("PRAGMA user_version", [], |row| row.get(0)).unwrap();
     assert_eq!(version, 2);
+    // The copy taken before the upgrade is still version 1, and a version-1 build could open it.
+    let copies: Vec<_> = std::fs::read_dir(dir.path())
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .filter(|p| p.to_string_lossy().contains("state.db.v1-"))
+        .collect();
+    assert_eq!(copies.len(), 1, "{copies:?}");
+    let old = rusqlite::Connection::open(&copies[0]).unwrap();
+    let version: i64 = old.query_row("PRAGMA user_version", [], |row| row.get(0)).unwrap();
+    assert_eq!(version, 1);
+}
+
+#[test]
+fn a_restore_classifies_the_restored_executors() {
+    let (clock, notifier) = (ManualClock::new(0), RecordingNotifier::default());
+    let store = SqliteStore::memory().unwrap();
+    Engine::<_, _, &RecordingNotifier, _>::init(&store, &Fifo, &&clock, &m0(&["agent"])).unwrap();
+    let engine = Engine::open_with(store, &clock, &notifier, Fifo, config(TEXT)).unwrap();
+    let a = engine.acquire(&acquire(None, Some(&["agent"]))).unwrap().unwrap();
+    let steps = vec![LocalStep::Comp { data: Payload::single(b"agent2".to_vec()) }];
+    engine
+        .commit(&CommitRequest { executor: g(0), worker: "w".into(), x: a.x, n: 0, steps, inputs: vec![] })
+        .unwrap();
+    engine
+        .release(&ReleaseRequest { executor: g(0), worker: "w".into(), x: a.x, retry_after_ms: None })
+        .unwrap();
+    assert_eq!(class_of(engine.store(), g(0)), Some("agent2".into()));
+    engine.checkpoint().unwrap();
+    let a = engine.acquire(&acquire(None, Some(&["agent2"]))).unwrap().unwrap();
+    let steps = vec![LocalStep::Comp { data: Payload::single(b"agent3".to_vec()) }];
+    engine
+        .commit(&CommitRequest { executor: g(0), worker: "w".into(), x: a.x, n: 0, steps, inputs: vec![] })
+        .unwrap();
+    engine
+        .release(&ReleaseRequest { executor: g(0), worker: "w".into(), x: a.x, retry_after_ms: None })
+        .unwrap();
+
+    engine.restore(1).unwrap(); // from the checkpoint at record 1
+    assert_eq!(class_of(engine.store(), g(0)), Some("agent2".into()));
+    assert_eq!(engine.acquire(&acquire(None, Some(&["agent3"]))).unwrap(), None);
+
+    engine.restore(0).unwrap(); // back to M0: the executor's data, and so its class, as there
+    assert_eq!(class_of(engine.store(), g(0)), Some("agent".into()));
+    assert_eq!(engine.acquire(&acquire(None, Some(&["agent2"]))).unwrap(), None);
+    assert_eq!(engine.acquire(&acquire(None, Some(&["agent"]))).unwrap().map(|a| a.executor), Some(g(0)));
 }

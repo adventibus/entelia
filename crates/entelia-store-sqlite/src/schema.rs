@@ -37,9 +37,13 @@ pub fn configure(conn: &Connection) -> Result<(), OpenError> {
 /// Upgrades a version-1 store to version 2 in one transaction: offer classes (engine.md §7.1),
 /// physical metadata the Engine fills in when it opens the store. Any other version is left
 /// to [`check_version`].
+/// The database's schema version (`PRAGMA user_version`).
+pub fn version(conn: &Connection) -> Result<i64, OpenError> {
+    Ok(conn.query_row("PRAGMA user_version", [], |row| row.get(0))?)
+}
+
 pub fn upgrade(conn: &Connection) -> Result<(), OpenError> {
-    let version: i64 = conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
-    if version == 1 {
+    if version(conn)? == 1 {
         conn.execute_batch(
             "BEGIN IMMEDIATE;
              ALTER TABLE meta ADD COLUMN classifier TEXT NOT NULL DEFAULT '';
