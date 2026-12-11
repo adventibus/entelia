@@ -412,8 +412,9 @@ contract holds, which the contract checkers and the items above address.
 Engine, SDK and SEL were developed together to check the implementation against the Formal model.
 Their directions and release cycles now differ. Keeping Workspace, Sandbox, OIDC, MCP, model
 adapters, skills and the Agent harness in `entelia` would turn the Engine repository into an
-Agent framework. Seven repositories, each depending only on the published artifacts of the
-ones below it:
+Agent framework. What evolves independently gets its own repository; what evolves together
+shares one. Five repositories, each depending only on the published artifacts of the ones above
+it in this table:
 
 | Repository | Identity | Holds |
 |---|---|---|
@@ -421,9 +422,12 @@ ones below it:
 | `entelia` | execution platform | Engine, Store, server, oracle, SDK, Execution API, Worker runtime, type-aware acquire, the **generic** package manifest, loader and `entelia-worker` |
 | `entelia-sel` | standard Agent System | the SEL protocol, Registry, Provider, Session, Agent, Workspace, Sandbox, Auth, Model, MCP, Interaction, gateway, backend adapters, system definitions, skills, SEL contract checkers and end-to-end tests |
 | `entelia-console` | developer and administrator tool (formerly `entelia-app`) | executor graph, channels, state, journal and restore, rights and Workers, registries, packages; generic management without SEL, SEL management when SEL is present |
-| `entelia-app` (new) | the user's frontend, one web bundle | chat, agents, workspaces, workflows, skills, Needs You; the SEL User API and OIDC only |
-| `entelia-desktop` | personal distribution | Electron shell, local supervisor, bundled runtime, offline installer |
-| `entelia-server` | organizational distribution | container images, Helm, Compose, integrations (Keycloak, object storage, OpenSandbox, Vault) |
+| `entelia-app` (new) | the product and its deployments | `ui/` (chat, agents, workspaces, workflows, skills, interaction, settings: the SEL User API and OIDC only), `common/` (runtime, package manager, configuration, platform adapters), `desktop/` (Electron, supervisor, runtime bundle, installers), `server/` (hosting, OCI images, Helm, Compose, integrations), `profiles/` (`desktop`, `standalone`, `kubernetes`), `release.lock` |
+
+What changes each one: `entelia-formal`, the theory and execution semantics; `entelia`, the
+executor and SDK; `entelia-sel`, the Agent System and its executor ecosystem; `entelia-console`,
+development, observation and debugging tools; `entelia-app`, the user experience and product
+deployment.
 
 - **The Engine knows no Agent.** A system on it may be agents, workflows or any stateful
   distributed program. `entelia` passes its whole test suite with no SEL code.
@@ -435,14 +439,21 @@ ones below it:
   executors, the Engine for the journal, the supervisor or Kubernetes for processes. Closing the
   console changes nothing. Its administrator credential is separate from users' OIDC
   credentials: the journal holds every user's data.
-- **One product, two distributions.** Desktop and server ship the same `entelia-app` bundle and the
-  same SEL; they differ in identity (local OIDC or external), storage, model endpoint and process
-  management. They hold packaging, configuration and integration tests, little code.
-- **Names.** The Engine's HTTP server binary stays `entelia-server`; the distribution repository of
-  the same name is a deployment repository, not a second server.
-- **Releases are independent.** Each distribution records the exact verified combination in a
-  lock manifest: component versions, artifact hashes, OS and architecture, Python ABI,
-  dependencies, and the compatibility of Engine API, store schema and SEL protocol.
+- **One product, several deployments, one repository.** Desktop and server ship the same `ui/` and
+  the same SEL; they differ in identity (local OIDC or external), workspace storage, process
+  supervision (built-in supervisor, systemd, Kubernetes), UI hosting (Electron or a web server)
+  and format. Separate repositories would only complicate frontend and gateway compatibility,
+  versions and integration tests. Build and deployment units stay independent: the desktop
+  installer holds nothing of Kubernetes, the server images nothing of Electron. The product's
+  installer builds on the SDK's generic loader and manifest format.
+- **One release, several artifacts.** An `entelia-app` release fixes the Engine, SDK, SEL and UI
+  versions and builds every artifact from that combination: Desktop (DMG, NSIS, AppImage),
+  Standalone (offline archive), Cluster (OCI, Helm). `release.lock` records it: component
+  versions, artifact hashes, OS and architecture, Python ABI, dependencies, and the
+  compatibility of Engine API, store schema and SEL protocol. No artifact needs a download after
+  install. Repositories release in order: `entelia`, `entelia-sel`, `entelia-app`.
+- **The console stays separate.** It works without SEL and serves Engine developers and operators,
+  not users; the app may offer administrators a way into it.
 
 ### 12.1 Inference is outside Entelia
 
@@ -502,14 +513,14 @@ journal restore after an offline update.
    built `entelia-server` binary.
 4. Rename `entelia-app` to `entelia-console`.
 5. Continue M2-B to M2-E in `entelia-sel`.
-6. Create `entelia-app` (new), `entelia-desktop` (M2.5) and `entelia-server` (M2-F) when their work
-   starts.
+6. Create `entelia-app` (new), holding the desktop (M2.5) and server (M2-F) deployments.
 
 **Status (2026-12-11).** Steps 1–4 done: #47–#50 merged (`02ce4aa`); `adventibus/entelia-sel`
 holds the SEL library (`entelia_std` renamed `entelia_sel`), the packages, their tests and the SEL
 documents (`programs.md`, `security.md`, `user-api.md`, `integration-review.md`, the Milestone 2
 plan and status, cited above by name); the SDK holds `entelia.packages`, `entelia-worker` and the
 test harness `entelia.testing`; `entelia-app` is `entelia-console`. Step 6 brought forward at
-the maintainer's request: `entelia-app` (new), `entelia-desktop` and `entelia-server` exist, empty
-but for their README and rules. Next: step 5.
+the maintainer's request: `entelia-app` (new) exists with its layout and no code yet. The
+separate `entelia-desktop` and `entelia-server` repositories, created the same day, were folded
+into it and deleted. Next: step 5.
 
