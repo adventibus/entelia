@@ -2,9 +2,9 @@
 
 Its only interaction is through Engine steps: keyed calls to services it looks up in its
 environment registry (A1–A3), each answer appended to its transcript. The harness loop: ask the
-Model for the next action on the transcript; an action names a Tool, an operation and its input
-(optionally a Workspace scope to attach, narrowed first and transferred with the call); a final
-action answers the task. Everything outside the Engine — the model, the files, the commands, the MCP
+Model for the next action on the transcript; an action names a Tool, an operation and its input;
+a final action answers the task. The Agent transfers no end with a call: the session's Sandbox is
+bound to the session's Workspace scope when it is made (services.py, ``Sandbox``). Everything outside the Engine — the model, the files, the commands, the MCP
 server, the user — is reached only through services (H_pure, H_svc).
 """
 
@@ -24,7 +24,6 @@ class AgentState(StdState):
     tools: dict[str, Endpoint] = {}  # ends the registry gave, by name
     action: dict | None = None  # the Model's next action, until done
     waiting: str | None = None  # the tag of the outstanding call
-    attached: Endpoint | None = None  # a narrowed Workspace end, to go with the next tool call
     result: Any = None
 
 
@@ -46,8 +45,6 @@ def next_move(a: Any) -> str | None:
         return "give_up"
     if act["tool"] not in s.tools:
         return lookup_or_wait(a)
-    if act.get("attach") is not None and s.attached is None:
-        return "attach" if "workspace" in s.tools else lookup_or_wait(a)
     if not isinstance(act.get("op"), str):
         return "give_up"
     return "call_tool" if a.owns(s.tools[act["tool"]]) else None
@@ -111,28 +108,13 @@ class Agent(Std):
         why = "the model gave no tool" if not isinstance(act.get("tool"), str) else "the model gave no operation"
         tx.state.action = {"action": "final", "text": why}
 
-    @transition(when=move("attach"))
-    def attach(self, tx: Any) -> None:
-        """Narrows the Workspace to the action's scope; the narrowed end goes with the tool call."""
-        s, scope = tx.state, tx.state.action["attach"]
-        s.waiting = "attach"
-        self.send_call(tx, s.tools["workspace"], {"op": "narrow", "prefix": scope.get("prefix"),
-                                                  "mode": scope.get("mode", "r")}, tag="attach")
-
     @transition(when=move("call_tool"))
     def call_tool(self, tx: Any) -> None:
-        """Calls the action's tool; a narrowed end goes with the call (C3.3)."""
+        """Calls the action's tool with the action's input (data only: no end goes with it)."""
         s, act = tx.state, tx.state.action
-        # "ws" is the Agent's own: the model cannot name an end to lend (C3.3, SEL11)
-        given = {k: v for k, v in (act.get("input") or {}).items() if k != "ws"}
-        tool, req = act["tool"], {"op": act["op"], **given}
-        via = s.tools[tool]
+        tool = act["tool"]
         s.waiting = "tool"
-        if s.attached is not None:
-            req = {**req, "ws": P.ref(s.attached)}
-            tx.xfer(s.attached, via)
-            s.attached = None
-        self.send_call(tx, via, req, tag="tool", tool=tool)
+        self.send_call(tx, s.tools[tool], {**(act.get("input") or {}), "op": act["op"]}, tag="tool", tool=tool)
 
     def on_reply(self, c: Any, call: dict, m: P.Reply) -> None:
         s, tag, out = c.state, call.get("tag"), m.out
@@ -147,13 +129,7 @@ class Agent(Std):
                 s.action = None if call["name"] != "model" else {"action": "final", "text": "no model"}
         elif tag == "infer":
             s.action = ok if isinstance(ok, dict) else {"action": "final", "text": "the model failed"}
-        elif tag == "attach":
-            if c.owns(end):
-                s.attached = end
-            else:
-                s.transcript.append({"role": "tool", "tool": "workspace", "op": "narrow", "out": out})
-                s.action = None
         elif tag == "tool":
-            req = {k: v for k, v in call["req"].items() if k != "ws"}
+            req = call["req"]
             s.transcript.append({"role": "tool", "tool": call["tool"], "op": req["op"], "req": req, "out": out})
             s.action = None

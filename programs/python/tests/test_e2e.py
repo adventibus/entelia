@@ -231,23 +231,26 @@ def admin_call(d, body):
     return until(result, 60, body["key"])
 
 
-def test_sandbox_lends_a_workspace_end_only_to_its_call(deployment):
-    """SEL11 access path, SEL-21: the Sandbox gives a caller's narrowed Workspace end back with the
-    answer, so another caller naming that end later gets nothing of the first caller's scope
-    (found by review: the end used to stay with the Sandbox, and anyone with a Sandbox channel
-    could run a command over it)."""
+def test_each_session_has_its_own_sandbox(deployment):
+    """SEL12, SEL-21: no Sandbox is shared between sessions. Each session gets a Sandbox bound,
+    through its handover end, to a Workspace end of the session's principal; the Sandbox the
+    registry ``root`` names is a provider, and a Sandbox made through it is bound to nothing (found
+    by review: a shared Sandbox could be made to run over another caller's Workspace end)."""
     d = deployment
-    sid = d.session(ALICE)
-    d.call("POST", f"/v1/sessions/{sid}/requests", ALICE, {"key": "t1", "text": "summarize /users/alice/notes/plan.md"})
-    d.prompted(ALICE, sid)
-    sandbox = next(x for _, t, x, _ in d.states() if t == "std.sandbox")
-    ws = next(e["req"]["ws"] for e in sandbox["record"] if "ws" in e["req"])
-    assert sandbox["lent"] == []  # answered: nothing kept
+    s1, s2 = d.session(ALICE), d.session(ALICE)
+    d.call("POST", f"/v1/sessions/{s1}/requests", ALICE, {"key": "t1", "text": "summarize /users/alice/notes/plan.md"})
+    d.prompted(ALICE, s1)
+    sandboxes = {cre: x for cre, t, x, _ in d.states() if t == "std.sandbox"}
+    assert len(sandboxes) == 2 and all(x["ws"] is not None for x in sandboxes.values()), sandboxes
+    runs = [[e for e in x["record"] if e["req"]["op"] == "run"] for x in sandboxes.values()]
+    ran = [r for r in runs if r]
+    assert len(ran) == 1 and ran[0][0]["out"]["ok"]["stdout"].split()[0] == "3", runs
+    assert s2  # the other session's Sandbox ran nothing
     admin_call(d, {"op": "call", "key": "lk", "to": "root", "req": {"op": "lookup", "name": "sandbox"}})
-    out = admin_call(d, {"op": "call", "key": "run", "to": "lk",
-                         "req": {"op": "run", "argv": ["cat", "plan.md"], "ws": ws}})
-    assert "ship the standard library" not in json.dumps(out), out
-    assert out == {"refused": "no_workspace"}, out
+    made = admin_call(d, {"op": "call", "key": "sb", "to": "lk", "req": {"op": "prov", "type": "std.sandbox", "def": {}}})
+    assert "ok" in made, made
+    out = admin_call(d, {"op": "call", "key": "run", "to": "sb", "req": {"op": "run", "argv": ["cat", "notes/plan.md"]}})
+    assert out == {"refused": "unbound"}, out
 
 
 def test_create_session_needs_an_assertion_for_that_session(deployment):

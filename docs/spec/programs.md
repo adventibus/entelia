@@ -115,7 +115,8 @@ claim. An ok-result that names an endpoint transfers it to the caller in the rep
 | Configured provider | `prov` | `type, def` (`"$self"`, `"$grant:<n>"`, `"$handover"`) | `{"ep": g}` (the handover) | C4.1, SEL6 |
 | Model | `infer` | `transcript` | the next action | SEL16 |
 | Workspace | `read`, `list`, `stat`, `write`; `narrow`, `derive`; `attach` | `path`, `text` / `prefix, mode` / — | `{"text"}`, `{"names"}`, `{}` / `{"ep": ē}` / `{"root", "prefix", "mode"}` (the credential) | SEL11, SEL12 |
-| Sandbox | `run` (non-repeatable) | `argv, ws` (a Workspace end transferred with the call; the Sandbox attaches it) | `{"exit", "stdout", "stderr"}` | SEL12 |
+| Sandbox | `run` (non-repeatable) | `argv, dir?` (a path within the scope the session's Sandbox is bound to) | `{"exit", "stdout", "stderr"}` | SEL12 |
+| Sandbox | `bind` (once, by its provisioner) | `ws` (a Workspace end transferred with the call) | `{}` | SEL12 |
 | MCP | `list`; `invoke` (deduplicated) | — / `operation, input, cred?` | `{"tools"}` / `{"content"}` | SEL15 |
 | Auth | `session` (admin end), `derive`; `acquireCredential` | `principal` / — / `resource` | `{"ep": ē}` / `{"cred": ι}` | SEL9 |
 | User Interaction | `ask` | `question` | `{"answer": a, "by": u}` | SEL10 |
@@ -206,7 +207,9 @@ that uses an environment starts `Pending(h)` (E3); the requester delivers it (`d
   Compute (`Auth`) and `Allow(u, createSession)` by policy; otherwise nothing but a count is
   committed (refused) or the session is recorded `denied`.
 - **Creation:** keyed calls obtain a Workspace end narrowed to `/users/<u>` and an Auth end bound to
-  `u`; then one commit spawns the session's User Interaction service `UI`, its registry `R` with the
+  `u`, and, if `Allow(u, use:sandbox)`, the session's own Sandbox (§10): a `prov` call to the Sandbox
+  provider gives its handover end `g`, a second Workspace end narrowed to `/users/<u>` is sent with
+  `bind` through `g`, and its answer awaited; then one commit spawns the session's User Interaction service `UI`, its registry `R` with the
   table of exactly the names `u` is allowed (`TableGranted`: each a new end to the named service, the
   narrowed Workspace and bound Auth ends, the end to `UI`), and `U` holding `e⁺` toward `R` and the
   end toward `UI`; transfers `R`'s and `UI`'s ends and `U`'s own spawn end to `U`. It keeps none of
@@ -256,11 +259,17 @@ committed by `U` under BoundAuthorized (§7.2).
   the caller's scope. Storage is a local directory (`root`) ($H_W$).
 - **Attachment:** `attach` returns a credential for the end's scope; the Sandbox uses only such
   credentials ($H_K$).
-- **Lending:** a Workspace end named by a call is lent to that call alone: a second call naming
-  it is refused (`workspace_in_use`), and the end is given back through the call's channel in the
-  commit that answers it, whatever the answer. A call read twice while its attach is outstanding
-  records one intent (SEL4 T0).
-- **Sandbox:** `run` executes `argv` over a copy of the attached scope, non-repeatable. Runtime
+- **One Sandbox per session:** no Sandbox is shared between sessions. The configuration's
+  `sandbox` service is a provider (`std.provider` allowed `std.sandbox`), held only by the Session
+  Provider; each session's Sandbox is made by it and bound once, by `bind` through its handover end
+  `g`, to a Workspace end of the session's principal. Only the provider's spawn end and `g` lead to a
+  new Sandbox, so the end it is bound to came from its provisioner: no end is ever told apart by its
+  name. `g` is then moved into the session's registry (`dup` entry), so only the session's Agents
+  reach it. A later `bind` is refused (`not_bindable`), a `run` before one `unbound`. The physical
+  runtime (`local`, `bwrap`, later containers) is shared by every Sandbox a Worker hosts.
+- **Sandbox:** `run` attaches the bound end ($H_K$) and executes `argv` over a copy of `dir` (within
+  the bound scope; the whole scope by default), non-repeatable. A call read twice while its attach
+  is outstanding records one intent (SEL4 T0). Runtime
   `local`: a scratch directory, **not** an isolation boundary; runtime `bwrap`: bubblewrap with
   every namespace unshared, read-only system directories, the copy at `/work` ($H_S$ on Linux).
 
@@ -287,7 +296,7 @@ committed by `U` under BoundAuthorized (§7.2).
 
 `standard.configure(workspace_root, mcp_command, model_script)` returns the administrator's calls
 to Root, in two stages, each awaited (a channel's messages are a multiset): `create` the services
-(`model`, `workspace`, `sandbox`, `mcp`, `auth`), then the Session Provider with a new end to each
+(`model`, `workspace`, `sandbox` — a provider of per-session Sandboxes —, `mcp`, `auth`), then the Session Provider with a new end to each
 service, the Workspace root scope and the Auth admin end moved to it. Its Worker exposes it as
 `sessions`. Secrets stay in files the Worker configuration names, never in the calls.
 

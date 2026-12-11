@@ -2,8 +2,10 @@
 
 **Session Provider** (exposed, alias ``sessions``): takes ``createSession`` inputs, verifies the
 ingress assertion (VerifiedAuth) and ``Allow(principal, createSession)``, obtains a Workspace end
-narrowed to the principal's directory and an Auth end bound to the principal (keyed calls), then in
-one commit creates the session ``(R, U, UI)``:
+narrowed to the principal's directory and an Auth end bound to the principal (keyed calls) and, if
+the principal may use one, the session's own Sandbox: a new one from the Sandbox provider, bound
+through its handover end to a second Workspace end narrowed to the same directory. Then in one
+commit it creates the session ``(R, U, UI)``:
 
 - ``R``: a registry whose table holds exactly the names the principal is allowed (TableGranted),
   every entry an endpoint made for this session;
@@ -52,16 +54,23 @@ def digest(req: dict) -> str:
 class SessionsState(StdState):
     grants: dict[str, Endpoint] = {}  # an end toward each standard service
     sessions: dict = {}  # id → {status, principal}
-    pending: dict = {}  # id → {principal, asked, workspace, auth}
+    pending: dict = {}  # id → {principal, asked, workspace, auth, sandbox?, sandbox_ws?, bound?}
     refused: int = 0
 
 
 def session_to_create(g: Any) -> str | None:
-    """The first pending session with something to do: its calls to make, or its ends all come."""
+    """The first pending session with something to do: its calls to make, its Sandbox to bind, or
+    everything come."""
     for sid, p in g.state.pending.items():
-        if not p["asked"] or (p["workspace"] is not None and p["auth"] is not None):
+        if not p["asked"] or to_bind(p) or (p["workspace"] is not None and p["auth"] is not None
+                                            and p.get("bound", True) is True):
             return sid
     return None
+
+
+def to_bind(p: dict) -> bool:
+    """The session's new Sandbox and its Workspace end have both come, and no bind was sent."""
+    return p.get("bound") is False and p.get("sandbox") is not None and p.get("sandbox_ws") is not None
 
 
 class SessionProvider(Std):
@@ -94,8 +103,11 @@ class SessionProvider(Std):
     @transition(when=lambda g: free(g) and session_to_create(g) is not None)
     def next_session(self, tx: Any) -> None:
         sid = session_to_create(tx)
-        if not tx.state.pending[sid]["asked"]:
+        p = tx.state.pending[sid]
+        if not p["asked"]:
             self.ask(tx, sid)
+        elif to_bind(p):
+            self.bind(tx, sid)
         else:
             self.create(tx, sid)
 
@@ -109,17 +121,38 @@ class SessionProvider(Std):
                        session=sid, what="workspace")
         self.send_call(tx, s.grants["auth"], {"op": "session", "principal": p["principal"]},
                        session=sid, what="auth")
+        if A.allow(p["principal"], "use:sandbox"):  # the session's own Sandbox (SEL12, SEL-21)
+            p.update(sandbox=None, sandbox_ws=None, bound=False)
+            self.send_call(tx, s.grants["sandbox"], {"op": "prov", "type": "std.sandbox", "def": {}},
+                           session=sid, what="sandbox")
+            self.send_call(tx, s.grants["workspace"],
+                           {"op": "narrow", "prefix": f"/users/{p['principal']}", "mode": "rw"},
+                           session=sid, what="sandbox_ws")
+
+    def bind(self, tx: Any, sid: str) -> None:
+        """Binds the session's new Sandbox to its Workspace end: the end goes through the handover
+        end ``g``, which only this executor holds, so the Sandbox is bound to it alone."""
+        p = tx.state.pending[sid]
+        p["bound"] = "sent"
+        g, ws = P.ep(p["sandbox"]), P.ep(p.pop("sandbox_ws"))
+        self.send_call(tx, g, {"op": "bind", "ws": P.ref(ws)}, session=sid, what="bind")
+        tx.xfer(ws, g)
 
     def on_reply(self, c: Any, call: dict, m: P.Reply) -> None:
         s, sid = c.state, call.get("session")
         if sid not in s.pending:
             return
-        end = P.ok_end(m.out)
-        if P.outcome(m.out) != "ok" or not c.owns(P.ep(end)):
-            del s.pending[sid]
-            s.sessions[sid]["status"] = "failed"
+        if call["what"] == "bind":
+            if P.outcome(m.out) == "ok":
+                s.pending[sid]["bound"] = True
+                return
         else:
-            s.pending[sid][call["what"]] = end
+            end = P.ok_end(m.out)
+            if P.outcome(m.out) == "ok" and c.owns(P.ep(end)):
+                s.pending[sid][call["what"]] = end
+                return
+        del s.pending[sid]
+        s.sessions[sid]["status"] = "failed"
 
     def create(self, tx: Any, sid: str) -> None:
         """One commit: ``UI``, then ``R`` with exactly the allowed names, then ``U``; this
@@ -133,6 +166,10 @@ class SessionProvider(Std):
         for name in allowed:
             if name in ("workspace", "auth"):  # made for this session: moved, never duplicated
                 table.append([name, p[name], "derive"])
+                moved.append(P.ep(p[name]))
+                continue
+            if name == "sandbox":  # the session's own Sandbox: its handover end, moved
+                table.append([name, p[name], "dup"])
                 moved.append(P.ep(p[name]))
                 continue
             f = tx.dup(q_ui if name == "ui" else s.grants[name])

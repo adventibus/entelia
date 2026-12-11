@@ -96,62 +96,56 @@ class Workspace(ToolService):
 
 
 class SandboxState(ToolState):
-    lent: list[dict] = []  # Workspace ends lent with a call: {ws, via, key}, until it is answered
+    ws: Endpoint | None = None  # the Workspace end it runs over, bound once by its provisioner
 
 
 class Sandbox(ToolService):
-    """Command execution (SEL12), non-repeatable: intent with the right, invocation in a later
-    commit under it (H_NR). A request may name a Workspace end transferred with it (``ws``); the
-    Sandbox attaches it first and runs over a copy of the attached scope.
+    """Command execution for one authority scope (SEL12), non-repeatable: intent with the right,
+    invocation in a later commit under it (H_NR).
 
-    A Workspace end is *lent*: the first call naming it binds it to that call, a second call
-    naming it is refused, and the end goes back to the caller through the call's channel in the
-    commit that answers the call, whatever the answer. The Sandbox never keeps a caller's scope
-    for another call (SEL11 access path, SEL-21). The Engine does not say over which channel an
-    end arrived, so a call that names a live end before its owner's call is read can still bind
-    it; that race is a residual limit (security.md)."""
+    A Sandbox is not shared between sessions. A provider (``std.provider`` allowed ``std.sandbox``)
+    makes one per session; its provisioner (the Session Provider) binds it to a Workspace end
+    narrowed to the session's principal: ``bind`` through the handover end ``g``, the end
+    transferred with the call. Only the provider's spawn end and ``g`` lead to a new Sandbox, so the
+    end it is bound to came from its provisioner: no end is told apart by its name, and nobody
+    outside the session can reach it once ``g`` is in the session's registry. The first ``bind``
+    holds; later ones are refused.
+
+    ``run(argv, dir?)`` attaches the bound end (H_K) and runs over a copy of ``dir`` (a path
+    within the bound scope; the whole scope by default)."""
 
     type = "std.sandbox"
     State = SandboxState
-    EFFECTS = {"run": "nonrepeatable"}
+    EFFECTS = {"run": "nonrepeatable", "bind": "bind"}
 
     def serve(self, tx: Any, job: dict) -> None:
-        req = job["req"]
+        req, s = job["req"], tx.state
         if "attached" in job:  # the attach reply came: the intent, introduced by this transition
-            if self.recorded(tx.state, job) is not None:  # the same call read twice (SEL4 T0)
+            if self.recorded(s, job) is not None:  # the same call read twice (SEL4 T0)
                 return super().serve(tx, {k: job[k] for k in ("via", "key", "req")})
             return self.intend(tx, {k: job[k] for k in ("via", "key", "req")}, attached=job["attached"])
-        if self.recorded(tx.state, job) is None:
-            argv = req.get("argv")
-            if not isinstance(argv, list) or not argv or not all(isinstance(a, str) for a in argv):
-                return self.answer(tx, job, P.refused("bad_request"))
-            if "ws" in req:
-                if not tx.owns(P.ep(req["ws"])):
-                    return self.answer(tx, job, P.refused("no_workspace"))
-                holder = self.lender(tx.state, req["ws"])
-                if holder is not None and (holder["via"], holder["key"]) != (job["via"], job["key"]):
-                    return self.answer(tx, job, P.refused("workspace_in_use"))
-                if holder is None:
-                    tx.state.lent.append({"ws": req["ws"], "via": job["via"], "key": job["key"]})
-                    return self.send_call(tx, req["ws"], {"op": "attach"}, job=job)
-                return None  # the same call again while its attach is outstanding: it is answered once
-        super().serve(tx, job)
+        if self.recorded(s, job) is not None:
+            return super().serve(tx, job)
+        if req["op"] == "bind":
+            ws = req.get("ws")
+            if s.ws is not None or not isinstance(ws, dict) or not tx.owns(P.ep(ws)):
+                return self.answer(tx, job, P.refused("not_bindable"))
+            s.ws = P.ep(ws)
+            return self.done(tx, job, P.ok())
+        argv, where = req.get("argv"), req.get("dir")
+        if not isinstance(argv, list) or not argv or not all(isinstance(a, str) for a in argv) \
+                or not (where is None or isinstance(where, str)):
+            return self.answer(tx, job, P.refused("bad_request"))
+        if s.ws is None or not tx.owns(s.ws):
+            return self.answer(tx, job, P.refused("unbound"))
+        if self.attaching(s, job):
+            return None  # the same call again while its attach is outstanding: answered once
+        self.send_call(tx, s.ws, {"op": "attach"}, job=job)
 
     @staticmethod
-    def lender(s: SandboxState, ws: Any) -> dict | None:
-        return next((e for e in s.lent if e["ws"] == ws), None)
-
-    def answer(self, tx: Any, job: dict, out: dict) -> None:
-        """The reply, and the end lent with this call given back through its channel."""
-        super().answer(tx, job, out)
-        ws = job.get("req", {}).get("ws")
-        lent = self.lender(tx.state, ws) if ws is not None else None
-        if lent is None or (lent["via"], lent["key"]) != (job["via"], job["key"]):
-            return
-        tx.state.lent.remove(lent)
-        end, via = P.ep(ws), P.ep(job["via"])
-        if tx.owns(end) and tx.owns(via):
-            tx.xfer(end, via)
+    def attaching(s: SandboxState, job: dict) -> bool:
+        same = lambda j: j is not None and (j["via"], j["key"]) == (job["via"], job["key"])  # noqa: E731
+        return any(same(c.get("job")) for c in s.calls) or any(same(w) for w in s.work if "attached" in w)
 
     def on_reply(self, c: Any, call: dict, m: P.Reply) -> None:
         """The attach reply is queued as work; the intent is recorded by a transition, never at
@@ -166,8 +160,13 @@ class Sandbox(ToolService):
             c.state.work.append({**job, "attached": m.out["ok"]})
 
     def invoke(self, s: ToolState, job: dict) -> dict:
-        result = A.sandbox_run(job["req"]["argv"], job.get("attached"), tag=[job["via"], job["key"]])
-        return P.ok(result)
+        attached, where = job.get("attached"), job["req"].get("dir")
+        if where is not None:  # a part of the bound scope
+            where = A.norm(where)
+            if attached is None or where is None or not A.within(where, attached["prefix"]):
+                return P.refused("out_of_scope")
+            attached = {**attached, "prefix": where}
+        return P.ok(A.sandbox_run(job["req"]["argv"], attached, tag=[job["via"], job["key"]]))
 
 
 class McpState(ToolState):

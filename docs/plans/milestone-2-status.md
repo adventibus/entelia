@@ -242,10 +242,15 @@ recovery behaviour (rights across restore, H_NR, keys, prompts, exposure) and th
 paths (BoundAuthorized, delegation, ingress, scope narrowing, no secret in the journal). Fixed:
 
 - **The Sandbox kept callers' Workspace ends** and ran any caller's command over any end it
-  held. This was confirmed on a server: the administrator read Alice's file. Ends are now lent to
-  one call and given back with its answer. The Agent strips `ws` from the model's tool input.
-  Regression test: `test_sandbox_lends_a_workspace_end_only_to_its_call`. A narrow race remains;
-  `security.md` §5 states it.
+  held. This was confirmed on a server: the administrator read Alice's file. A first fix lent each
+  end to one call, but the reviewers rejected it, because it still told ends apart by their names:
+  a name is not a secret and not proof of delegation. The fix is now structural (2026-12-11, second
+  round). No Sandbox is shared: the Session Provider makes one per session through a Sandbox
+  provider and binds it once, through its handover end, to a Workspace end of the session's
+  principal. Only that session's registry gets the handover end. `run` takes `dir`, a path inside
+  the bound scope, instead of an end, and the Agent no longer transfers ends with calls. Tests:
+  `test_each_session_has_its_own_sandbox` and `test_sandbox_calls.py`. The `confinement` checker
+  counts the Sandbox as a member of its session.
 - **Two intents for one call** when the call was read twice during its attach (SEL4 T0). The
   attach path now checks the record first; `test_sandbox_calls.py`.
 - **The `session` claim of a createSession assertion** was minted but never checked; now it must
@@ -255,17 +260,16 @@ paths (BoundAuthorized, delegation, ingress, scope narrowing, no secret in the j
 - **Gateway observation by a delegate** now also needs `Allow` for the operation (SEL7.3: the same
   binding).
 
-Open hardening items, not contract violations:
+Kept for the phase that implements each one (the reviewers' list; contract gaps, not new audits):
 
-- **MCP idempotency key.** It is `(type, via, κ)`. A request digest would cover a different
-  request under a reused κ after a restore. `security.md` says `(spawn channel, end, κ)`; reconcile.
-- **Workspace `write` effect class.** It is declared `idempotent`. A repeated overwrite after a
-  restore can undo a later write whose commit was dropped. Consider non-repeatable or
-  deduplicated (SEL11 Restore).
-- **Credential references are bearer.** `vault_resolve` does not check the grant's principal, and
-  `acquireCredential` issues a new unrecorded grant on each repetition.
-- **A provider restored away keeps its alias.** The recreated provider then fails `claim` on every
-  activation.
+| Item | Contract | Phase |
+|---|---|---|
+| A resolved prompt asked again answers `unknown_prompt`; SEL10 returns the recorded resolution | SEL10 | before M2-C |
+| A non-repeatable invocation must not start after its activation ended (`runtime.once` checks the right, not that the activation is live) | H_NR | before M2-D |
+| MCP effect class and idempotency: the key is `(type, via, κ)` with no request digest; `security.md` says `(spawn channel, end, κ)` | SEL15, H_F_T | M2-D |
+| Workspace `write` is declared `idempotent`; a repeated overwrite after a restore can undo a later write. Match the backend's real consistency and deduplication | SEL11 Restore | M2-D |
+| Credential references are bearer: `vault_resolve` does not check the grant's principal; `acquireCredential` issues a new grant per repetition; no lifetime | SEL9 | M2-E |
+| A provider restored away keeps its exposure alias; the recreated one fails `claim` | K4, restore | before M2-E |
 
 ## Remaining limitations
 

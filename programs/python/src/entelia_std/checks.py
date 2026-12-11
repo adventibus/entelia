@@ -165,7 +165,8 @@ def _dispatch(s: Snapshot, i: int, cre: str, x: dict, k: str, r: dict) -> list[s
 
 def sessions(s: Snapshot) -> dict[str, str]:
     """Executor → principal, for the members of every session: ``U``, its registry, its User
-    Interaction service and the Agents whose environment is an end to that registry."""
+    Interaction service, its Sandbox (the registry's ``sandbox`` entry leads to it) and the Agents
+    whose environment is an end to that registry."""
     member: dict[str, str] = {}
     for u, x in s.of("std.session").items():
         member[u] = x["principal"]
@@ -173,6 +174,11 @@ def sessions(s: Snapshot) -> dict[str, str]:
             peer = s.peer(ref) if ref else None
             if peer is not None:
                 member[peer] = x["principal"]
+        r = s.peer(x["r"]) if x["r"] else None
+        for name, end, _ in (s.states[r][1].get("D", []) if r in s.states else []):
+            sandbox = s.peer(end) if name == "sandbox" else None
+            if sandbox is not None and s.states.get(sandbox, ("",))[0] == "std.sandbox":
+                member[sandbox] = x["principal"]
     for a, x in s.of("std.agent").items():
         env = x["env"].get("endpoint") if isinstance(x["env"], dict) else None
         peer = s.peer(env) if env else None
