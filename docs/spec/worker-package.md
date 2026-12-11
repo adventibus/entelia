@@ -176,6 +176,40 @@ typed spawn: `comp(d + v); spawn(v)`. The Engine sees a spawn of a typed state, 
 | `entelia-sel` | the standard worker packages and system definitions: a consumer of this contract, with no packaging of its own |
 | Engine | nothing of packages |
 
+### 6.1 Worker configuration and backends
+
+Backends — inference servers, object stores, clusters, vaults, MCP servers — are external
+infrastructure: deployed and supervised by the deployment, shareable by many Workers and executor
+types, never executors and never known to the Engine. There is no backend manager, no global
+backend registry, no shared backend base class and no Engine operation for them.
+
+| Concern | Owner |
+|---|---|
+| running a backend | the deployment, or an external provider |
+| **selecting** a backend for an executor | the program's contract: the executor's initial state, an authorized provisioning definition, or a recorded request where the contract allows it |
+| **connecting** to it | the Worker running that executor, with its package's adapter |
+| its interface | the program's package |
+| what an executor may reach through it | the logical contracts (ends, scopes) and the backend's own physical access policy |
+
+**What this contract gives a Worker** — the only generic part, `entelia`'s: a Worker's runtime
+configuration, supplied by its deployment, says what it can reach (named services and their
+addresses), which adapters it has, and how it resolves secret references. Configuration never
+replaces the backend an executor selected; secrets never enter committed state, only references
+the Worker resolves.
+
+**No fallback.** A Worker that lacks the adapter or cannot resolve the selected target serves
+nothing for that executor through another backend: it gives up the activation and reports why,
+without answering or recording an intent, so a suitable Worker takes it.
+
+**Resource identity, not address.** What recovery depends on is the external resource (a bucket, a
+model, a runtime), named in committed state where it matters. A new address for the same resource
+is an operations change; a name that now reaches a different resource is refused by the Worker,
+checked by the resource's own identity, never by equal names or endpoints; moving data is an
+explicit migration.
+
+Every backend meaning — target schemas, adapters, effect classes, recovery — belongs to the
+program's package (`entelia-sel` `sel-target.md` §6.0 for the standard ones).
+
 ## 7. Trust
 
 - `permissions` is a request shown to an administrator. What a package can reach is decided by its
@@ -224,7 +258,7 @@ typed spawn: `comp(d + v); spawn(v)`. The Engine sees a spawn of a typed state, 
 | One schema checker for descriptors and provider policies; fixed vocabulary, unknown keywords refused at any depth; whole-object schemas (`all`) for cross-field rules | implemented (`entelia-sel` `policy.py` uses it) |
 | Program constructors (`construct(params)`): deterministic (computed twice), effect-free by contract, InitLinked and the codec round trip kept | implemented; freedom from effects is the author's obligation, not checked |
 | Metadata compatibility (manifest and descriptor format) separate from execution compatibility (`sdk`, only for the Worker running the code) | implemented |
-| Worker configuration and backends: connectivity, adapters, secret resolution; executors select backends; no fallback; resource identity, not address | **planned** (`entelia-sel` `sel-target.md` §6.0) |
+| Worker configuration and backends: connectivity, adapters, secret resolution; executors select backends; no fallback; resource identity, not address | specified (§6.1); realized per package in `entelia-sel` (Model first) |
 | Tested: a Worker without a type's code creates it in a non-Root registry; another executor discovers and calls it; its Worker is replaced and the executor continues | `entelia-sel` `tests/test_third_party.py` |
 | Package catalog (artifact digests, versions, types, state schema versions) | **not implemented** |
 | Installer: install, uninstall, artifact retention, restore checks | **not implemented** |
