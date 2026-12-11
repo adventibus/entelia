@@ -4,7 +4,6 @@ network, no host processes; the ``local`` runtime does not (stated, security.md 
 import shutil
 
 import pytest
-
 from entelia_std import adapters, runtime
 
 pytestmark = pytest.mark.skipif(shutil.which("bwrap") is None, reason="bubblewrap is not installed")

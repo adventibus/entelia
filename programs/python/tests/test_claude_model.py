@@ -5,7 +5,6 @@ API (no credential, nothing billed)."""
 from types import SimpleNamespace as NS
 
 import pytest
-
 from entelia_std import adapters
 
 

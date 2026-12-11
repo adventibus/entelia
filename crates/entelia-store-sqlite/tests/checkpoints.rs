@@ -37,8 +37,14 @@ fn m0() -> InitialConfig {
 fn start<'a>(clock: &'a ManualClock, notifier: &'a RecordingNotifier, interval: u64) -> TestEngine<'a> {
     let store = SqliteStore::memory().unwrap();
     TestEngine::init(&store, &Fifo, &clock, &m0()).unwrap();
-    Engine::open_with(store, clock, notifier, Fifo, EngineConfig { checkpoint_interval_records: interval })
-        .unwrap()
+    Engine::open_with(
+        store,
+        clock,
+        notifier,
+        Fifo,
+        EngineConfig { checkpoint_interval_records: interval, ..EngineConfig::default() },
+    )
+    .unwrap()
 }
 
 /// `records` commits alternating between the two executors: `gen:0` writes a message, `gen:1`
@@ -48,7 +54,12 @@ fn history(engine: &TestEngine<'_>, records: u64) {
     for round in 0..records {
         let cre = Identity::Gen(round % 2);
         let a = engine
-            .acquire(&AcquireRequest { worker: "w".into(), executor: Some(cre), lease_ms: None })
+            .acquire(&AcquireRequest {
+                classes: None,
+                worker: "w".into(),
+                executor: Some(cre),
+                lease_ms: None,
+            })
             .unwrap()
             .unwrap();
         let steps = if round % 4 == 3 {
@@ -195,7 +206,12 @@ fn a_checkpoint_with_wrong_declarations_is_found() {
         history(&engine, 3); // records 1–3; the last is not empty
         let cre = Identity::Gen(last);
         let a = engine
-            .acquire(&AcquireRequest { worker: "w".into(), executor: Some(cre), lease_ms: None })
+            .acquire(&AcquireRequest {
+                classes: None,
+                worker: "w".into(),
+                executor: Some(cre),
+                lease_ms: None,
+            })
             .unwrap()
             .unwrap();
         engine
@@ -321,7 +337,7 @@ fn a_failed_checkpoint_is_counted_and_corrupt_is_reported() {
     let inner = SqliteStore::memory().unwrap();
     TestEngine::init(&inner, &Fifo, &&clock, &m0()).unwrap();
     let store = Failing { inner, writes: AtomicU64::new(0), plan: Mutex::new(None) };
-    let config = EngineConfig { checkpoint_interval_records: 1 };
+    let config = EngineConfig { checkpoint_interval_records: 1, ..EngineConfig::default() };
     let engine = Engine::open_with(store, &clock, &notifier, Fifo, config).unwrap();
     let e = |sign| Endpoint::new(ChannelName::Init(0), sign);
     // A commit by gen:0, with `fault` injected into the transaction after the commit's: the
@@ -329,7 +345,12 @@ fn a_failed_checkpoint_is_counted_and_corrupt_is_reported() {
     let commit = |fault: Option<TxError<()>>| {
         let cre = Identity::Gen(0);
         let a = engine
-            .acquire(&AcquireRequest { worker: "w".into(), executor: Some(cre), lease_ms: None })
+            .acquire(&AcquireRequest {
+                classes: None,
+                worker: "w".into(),
+                executor: Some(cre),
+                lease_ms: None,
+            })
             .unwrap()
             .unwrap();
         let v = p(&["m"]);

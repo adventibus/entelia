@@ -16,7 +16,7 @@ use crate::legality::{Limit, LimitExceeded, Refused, check};
 use crate::notify::{Notice, Notifier};
 use crate::realization::{Position, RealizationError, realize, replay_record, updated_view};
 use crate::resources::{Channel, End, MemoryResources, context, infallible};
-use crate::scheduler::{Candidate, OfferCause, OfferEvent, OfferMeta, Scheduler};
+use crate::scheduler::{Candidate, Classifier, OfferCause, OfferEvent, OfferMeta, Scheduler};
 use crate::store::{
     CheckpointRow, ExecutorRow, Exposure, FORMAT, Meta, NewInput, NewOutput, ReadTx, Receipt, RecordRow,
     RightRow, Store, StoreFault, WriteTx,
@@ -66,9 +66,12 @@ impl<S: Store, C: Clock, N: Notifier, P: Scheduler> Engine<S, C, N, P> {
                     next_right: 0,
                     next_seq: 0,
                     m0: encode_state(&state),
+                    // the rows below are classified by `none`; another classifier reclassifies
+                    // them when the Engine opens the store (§7.1)
+                    classifier: Classifier::NONE.id.to_string(),
                 };
                 for (cre, data) in &state.executors {
-                    tx.put_executor(&new_executor(*cre, data))?;
+                    tx.put_executor(&new_executor(*cre, data, Classifier::NONE))?;
                 }
                 for c in state.channels.values() {
                     tx.put_channel(&channel_row(c))?;
@@ -112,14 +115,19 @@ impl<S: Store, C: Clock, N: Notifier, P: Scheduler> Engine<S, C, N, P> {
             Some(meta) if meta.format != FORMAT => {
                 Err(EngineError::Corrupt(format!("store format {}; this Engine reads {FORMAT}", meta.format)))
             }
-            Some(_) => Ok(Self {
-                store,
-                clock,
-                notifier,
-                scheduler,
-                config,
-                checkpoint_failures: std::sync::atomic::AtomicU64::new(0),
-            }),
+            Some(meta) => {
+                if meta.classifier != config.classifier.id {
+                    reclassify(&store, config.classifier)?;
+                }
+                Ok(Self {
+                    store,
+                    clock,
+                    notifier,
+                    scheduler,
+                    config,
+                    checkpoint_failures: std::sync::atomic::AtomicU64::new(0),
+                })
+            }
         }
     }
 
@@ -146,7 +154,7 @@ impl<S: Store, C: Clock, N: Notifier, P: Scheduler> Engine<S, C, N, P> {
                 Some(cre) => cre,
                 None => {
                     tx.clear_due_delays(now)?;
-                    match self.select(tx, now)? {
+                    match self.select(tx, now, r.classes.as_deref())? {
                         Some(cre) => cre,
                         None => return Ok(None),
                     }
@@ -180,9 +188,14 @@ impl<S: Store, C: Clock, N: Notifier, P: Scheduler> Engine<S, C, N, P> {
     }
 
     /// The Scheduler's choice among the first `page_size` candidates.
-    fn select<W: WriteTx + ?Sized>(&self, tx: &W, now: u64) -> Result<Option<Cre>, EngineError> {
+    fn select<W: WriteTx + ?Sized>(
+        &self,
+        tx: &W,
+        now: u64,
+        classes: Option<&[String]>,
+    ) -> Result<Option<Cre>, EngineError> {
         let page = self.scheduler.page_size(tx.exposed_count()?);
-        let rows = tx.offer_candidates(now, page)?;
+        let rows = tx.offer_candidates(now, page, classes)?;
         let mut listed = Vec::with_capacity(rows.len());
         for row in &rows {
             let pending = u32::try_from(tx.pending_inputs(&row.cre)?.len()).unwrap_or(u32::MAX);
@@ -256,18 +269,20 @@ impl<S: Store, C: Clock, N: Notifier, P: Scheduler> Engine<S, C, N, P> {
             })?;
             let at = Position { actor, x: r.x, n: r.n, generation, record: index };
             let realized =
-                realize(&mut StoreResources(&mut *tx), at, &view, &r.steps).map_err(|e| match e {
-                    RealizationError::Failed { step, check } => {
-                        EngineError::RealizationFailed { step, check }
-                    }
-                    // A legal execution whose effect on the actual state cannot be represented: a
-                    // write to an end whose dual is outside the view, onto what was written
-                    // before the observation (engine.md §4).
-                    RealizationError::CountLimit { step } => {
-                        EngineError::LimitExceeded(LimitExceeded { index: step, limit: Limit::Count })
-                    }
-                    RealizationError::Resources(fault) => fault.into(),
-                })?;
+                realize(&mut StoreResources(&mut *tx, self.config.classifier), at, &view, &r.steps).map_err(
+                    |e| match e {
+                        RealizationError::Failed { step, check } => {
+                            EngineError::RealizationFailed { step, check }
+                        }
+                        // A legal execution whose effect on the actual state cannot be represented: a
+                        // write to an end whose dual is outside the view, onto what was written
+                        // before the observation (engine.md §4).
+                        RealizationError::CountLimit { step } => {
+                            EngineError::LimitExceeded(LimitExceeded { index: step, limit: Limit::Count })
+                        }
+                        RealizationError::Resources(fault) => fault.into(),
+                    },
+                )?;
             tx.append_record(&RecordRow {
                 index,
                 generation,
@@ -508,7 +523,7 @@ impl<S: Store, C: Clock, N: Notifier, P: Scheduler> Engine<S, C, N, P> {
                 rows.push(ExecutorRow {
                     decl: decl.map(|d| d.encode()),
                     executable,
-                    ..new_executor(*cre, data)
+                    ..new_executor(*cre, data, self.config.classifier)
                 });
             }
             let channels: Vec<_> = state.channels.values().map(channel_row).collect();
@@ -596,7 +611,13 @@ impl<S: Store, C: Clock, N: Notifier, P: Scheduler> Engine<S, C, N, P> {
     /// The exposure credential's binding (user-api.md §2.2): `alias` to `executor`, only by the
     /// holder of `executor`'s current right `(worker, x)`, and only if the alias is unbound or
     /// already bound to `executor` (no rebinding, no unbinding). One alias per executor.
-    pub fn claim_exposure(&self, alias: &str, executor: &Cre, worker: &str, x: u64) -> Result<(), EngineError> {
+    pub fn claim_exposure(
+        &self,
+        alias: &str,
+        executor: &Cre,
+        worker: &str,
+        x: u64,
+    ) -> Result<(), EngineError> {
         self.write(|tx| {
             held(tx, executor, worker, x)?;
             if tx.executor(executor)?.is_none() {
@@ -1287,4 +1308,21 @@ fn validate(m0: &InitialConfig) -> Result<MemoryResources, EngineError> {
         }
     }
     Ok(state)
+}
+
+/// Computes every executor's class with `classifier` and records which classifier did it (§7.1):
+/// at open, when the store's classes are from another classifier (or none). Offer metadata only.
+fn reclassify<S: Store>(store: &S, classifier: Classifier) -> Result<(), EngineError> {
+    store
+        .write(|tx| {
+            let mut meta = tx.meta()?.ok_or_else(|| corrupt("the store is not initialized"))?;
+            for row in tx.all_executors()? {
+                let data = decode(&row.data, "data")?;
+                tx.put_executor(&ExecutorRow { class: (classifier.classify)(&data), ..row })?;
+            }
+            meta.classifier = classifier.id.to_string();
+            tx.put_meta(&meta)?;
+            Ok(())
+        })
+        .map_err(EngineError::from)
 }

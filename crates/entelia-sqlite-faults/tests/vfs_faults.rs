@@ -58,7 +58,12 @@ fn m0() -> InitialConfig {
 /// A commit by `gen:0` that writes `size` bytes toward `gen:1` (large ones spill pages).
 fn commit(engine: &TestEngine<'_>, tag: &str, size: usize) -> Result<(), EngineError> {
     let a = engine
-        .acquire(&AcquireRequest { worker: "w".into(), executor: Some(Identity::Gen(0)), lease_ms: None })?
+        .acquire(&AcquireRequest {
+            classes: None,
+            worker: "w".into(),
+            executor: Some(Identity::Gen(0)),
+            lease_ms: None,
+        })?
         .expect("named");
     commit_with(engine, &a, tag, size)?;
     release(engine, &a);
@@ -221,7 +226,12 @@ fn inject(op: Op, size: usize, samples: u64) -> Seen {
 
 fn named(engine: &TestEngine<'_>) -> Activation {
     engine
-        .acquire(&AcquireRequest { worker: "w".into(), executor: Some(Identity::Gen(0)), lease_ms: None })
+        .acquire(&AcquireRequest {
+            classes: None,
+            worker: "w".into(),
+            executor: Some(Identity::Gen(0)),
+            lease_ms: None,
+        })
         .unwrap()
         .unwrap()
 }

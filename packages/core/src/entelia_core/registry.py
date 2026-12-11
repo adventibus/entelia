@@ -46,9 +46,9 @@ from __future__ import annotations
 from typing import Any
 
 from entelia import Endpoint, handle, transition
-
-from . import protocol as P
-from .base import TYPES, Std, StdState
+from entelia_std import protocol as P
+from entelia_std.base import Std, StdState
+from entelia_std.packages import installed_type
 
 SELF_PLACEHOLDER = {"chan": {"init": 0}, "sign": "+"}  # any reference: only the shape is checked
 
@@ -185,7 +185,7 @@ class Registry(Std):
 
     def create(self, tx: Any, job: dict) -> None:
         req, s = job["req"], tx.state
-        name, program, init = req.get("name"), TYPES.get(req.get("type")), req.get("init", {})
+        name, program, init = req.get("name"), installed_type(req.get("type")), req.get("init", {})
         move = req.get("move", [])
         if not isinstance(name, str) or self.entry(s, name) is not None or program is None \
                 or not isinstance(init, dict) or not isinstance(move, list):

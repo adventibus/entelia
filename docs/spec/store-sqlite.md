@@ -25,7 +25,8 @@ Applied on every connection:
 | `wal_autocheckpoint` | default (1000 pages) | bounds the WAL file |
 | `trusted_schema` | `OFF` | no functions from the schema |
 
-`PRAGMA user_version` holds the schema version (`1`); the store refuses to open another value.
+`PRAGMA user_version` holds the schema version (`2`). Opening a version-1 store upgrades it in one
+transaction (§4.1); any other value is refused.
 `PRAGMA application_id` counts decided indeterminate commits (§3) and has no other meaning.
 `create` writes the schema to a temporary file beside the store (with a rollback journal, so the
 closed file is complete), links it into place and syncs the directory, so a failed or concurrent
@@ -69,7 +70,7 @@ implicitly at `open`.
 - The single writer is this backend's way to satisfy the contract. The Engine does not know it and
   must not depend on it ([`engine.md`](engine.md) §10).
 
-## 4. Schema (version 1)
+## 4. Schema (version 2)
 
 Keys are stored as text whose byte order is the contract's key order (`ORDER BY` serves the
 ordered operations and ties of `offer_candidates`): a variant digit, then each number zero-padded
@@ -87,7 +88,8 @@ CREATE TABLE meta (
   journal_length INTEGER NOT NULL,
   next_right     INTEGER NOT NULL,
   next_seq       INTEGER NOT NULL,
-  m0             BLOB    NOT NULL
+  m0             BLOB    NOT NULL,
+  classifier     TEXT    NOT NULL DEFAULT ''
 ) STRICT;
 
 CREATE TABLE executor (
@@ -100,9 +102,12 @@ CREATE TABLE executor (
   sched_state   BLOB    NOT NULL DEFAULT x'',
   touched       INTEGER NOT NULL DEFAULT 0 CHECK (touched IN (0, 1)),
   last_acquired INTEGER,
-  has_right    INTEGER NOT NULL DEFAULT 0 CHECK (has_right IN (0, 1))  -- mirrors "right", kept in the same transaction
+  has_right    INTEGER NOT NULL DEFAULT 0 CHECK (has_right IN (0, 1)),  -- mirrors "right", kept in the same transaction
+  class         TEXT                                                     -- offer class (engine.md §7.1)
 ) STRICT;
 CREATE INDEX executor_offer ON executor (offer_key, cre) WHERE executable = 1 AND has_right = 0 AND not_before IS NULL;
+CREATE INDEX executor_offer_class ON executor (class, offer_key, cre)
+  WHERE executable = 1 AND has_right = 0 AND not_before IS NULL AND class IS NOT NULL;
 CREATE INDEX executor_delay ON executor (not_before) WHERE not_before IS NOT NULL;
 
 CREATE TABLE channel (
@@ -182,7 +187,8 @@ an executor (`term`) and its right in either order; the executor's channels are 
 their executor.
 
 **Access paths** (contract §2.3): `channels_of(cre)` is the union of the two owner indexes;
-`offer_candidates` merges, by `(offer_key, cre)` and up to `limit`, the scan of `executor_offer` and
+`offer_candidates` merges, by `(offer_key, cre)` and up to `limit`, the scan of `executor_offer` (with
+classes: a scan of `executor_offer_class` per class, each up to `limit`) and
 the due delayed executors found through `executor_delay` (`not_before ≤ now`, filtered by
 `executable = 1 AND has_right = 0`); `clear_due_delays` is an `UPDATE` through `executor_delay`.
 `has_right` is written only by `put_right`, `delete_right`, `delete_all_rights` and
@@ -190,6 +196,29 @@ the due delayed executors found through `executor_delay` (`not_before ≤ now`, 
 right; `put_executor` is `INSERT … ON CONFLICT (cre) DO UPDATE` of every column except
 `has_right`, never `REPLACE`. `outputs` uses `output_by_executor`; `expired_rights` uses `right_lease`;
 `checkpoint_at_or_before(i)` is `ORDER BY idx DESC LIMIT 1` on the primary key.
+
+
+### 4.1 Upgrade from version 1
+
+Version 2 adds offer classes (engine.md §7.1): `meta.classifier`, `executor.class` and the index
+`executor_offer_class`. Opening a version-1 store adds them in one `BEGIN IMMEDIATE` transaction
+and sets `user_version = 2`; the Engine then classifies every executor when it opens the store
+(`meta.classifier` is empty). Nothing logical changes: no journal record, right, receipt or
+generation is touched.
+
+- **Copy first.** Before upgrading, the store copies itself (`VACUUM INTO`, synced) to
+  `<store>.v1-<seconds>` next to it, at the one moment a copy can be put back safely: nothing
+  has used the upgraded store yet. If the copy fails, the store is not opened and not changed.
+  The copy is kept; an operator removes it once the new version is accepted.
+- **Downgrade.** A version-1 build refuses a version-2 store (SQ-3); nothing converts back. The
+  only way back is to stop the server and put the pre-upgrade copy in place of the store, which
+  discards everything done since the upgrade. By §5, that is safe only if no Worker or client
+  used the upgraded store, or if all of them are reset with it (their rights, keys and outcomes
+  refer to the lost store). Otherwise stay on version 2.
+- **Servers.** Take an `entelia-server backup` before deploying the new build, as for any
+  release; the automatic copy is a second line, not a replacement.
+- **Desktop.** The app's store upgrades on the first open by the new engine; the copy sits next
+  to it in the app's data directory. Release notes must say so.
 
 ## 5. Durability and recovery
 

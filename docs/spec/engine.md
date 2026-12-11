@@ -526,6 +526,31 @@ fairness is the policy's property (the default `fair`: [`scheduler.md`](schedule
 Scheduler metadata is physical: no premise and no definition of the model reads it, and it is
 never journaled.
 
+### 7.1 Offer classes (type-aware acquire)
+
+An offered acquire may name **classes**: only executors whose offer class is one of them are
+listed (`Store::offer_candidates(now, page_size, classes)`); a named acquire ignores them. A
+Worker uses this to be offered only executors whose program types it hosts (api.md §3.1).
+
+- An executor's class is derived from its data by a **classifier** chosen by configuration
+  (`architecture.md` §6), like the Scheduler. The Engine knows no program encoding
+  (`architecture.md` §3.7); the classifier does. The server's `typed-state` classifier reads the
+  program type from the SDK's typed state `{"type": τ, "state": s}` (its encoded prefix only);
+  `none` gives no classes.
+- The class is computed whenever the executor's data is written (creation, commit, spawn,
+  restore). It is physical offer metadata, like the Scheduler's: it narrows which candidates a
+  filtered acquire lists and nothing else. It never changes `Executable`, no premise reads it, and
+  it is not journaled.
+- The store records which classifier computed its classes (`Meta.classifier`); when the Engine
+  opens a store classified by another one (`init` classifies with `none`; an upgraded store has no classifier yet), it
+  reclassifies every executor in one transaction before serving.
+- Classes are a scheduling hint. A Worker that names a class is not thereby allowed to run its
+  executors; which executors a credential may run is a separate matter
+  (`docs/plans/platform-design.md` §8).
+- Waiting acquires share the offer notices (§15): a filtered waiter that takes a notice and finds
+  nothing waits again, so a waiter of another class may see a new executor only at its next
+  re-check (`acquire.recheck_ms`).
+
 ---
 
 ## 8. Journal, identities, receipts

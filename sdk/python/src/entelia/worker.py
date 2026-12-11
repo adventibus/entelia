@@ -225,6 +225,7 @@ class Worker:
         heartbeat_ms: int | None = None,
         activation_limit_ms: int | None = 600_000,
         client: EngineClient | None = None,
+        offer_types: bool = True,
     ) -> None:
         self.programs: dict[str, Any] = {}
         for p in programs:
@@ -234,6 +235,8 @@ class Worker:
             self.programs[program.type] = program
         # The Standard Programs this Worker hosts: their spawns are checked to copy initial states.
         self.hosted = {t: p for t, p in self.programs.items() if isinstance(p, StandardProgram)}
+        # Offers of these types only (api.md §3.1): a Worker is not offered executors it cannot run.
+        self.offer_types = sorted(self.programs) if offer_types and self.programs else None
         self.worker_id = worker_id or f"{socket.gethostname()}/{os.getpid()}/{random.getrandbits(32):08x}"
         self.client = client or EngineClient(engine, token, timeout=max(60.0, wait_ms / 1000 + 10))
         self.max_activations = max_activations
@@ -319,7 +322,8 @@ class Worker:
         self._slot_state.answered = False
         self._slot_state.sent = time.monotonic()
         try:
-            right = self.client.acquire(self.worker_id, lease_ms=self.lease_ms, wait_ms=self.wait_ms)
+            right = self.client.acquire(self.worker_id, lease_ms=self.lease_ms, wait_ms=self.wait_ms,
+                                        types=self.offer_types)
             self._slot_state.answered = True
         except errors.OutcomeUnknown:
             with self._lock:  # leave the count first: settlers wait for the others to return

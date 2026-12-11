@@ -271,6 +271,32 @@ Kept for the phase that implements each one (the reviewers' list; contract gaps,
 | Credential references are bearer: `vault_resolve` does not check the grant's principal; `acquireCredential` issues a new grant per repetition; no lifetime | SEL9 | M2-E |
 | A provider restored away keeps its exposure alias; the recreated one fails `claim` | K4, restore | before M2-E |
 
+## 2026-12-11 — M2-A: packages and Worker pools (PR #50)
+
+- **Type-aware acquire** (engine.md §7.1): acquire `types`; a server-configured classifier
+  (`typed-state`) keeps the Engine codec-free. Classes are physical offer metadata, recomputed on
+  every data write, after reclassification on open, and after every restore (tested from M0 and
+  from a checkpoint). The filter is a scheduling hint, not an authorization.
+- **SQLite schema v2**, upgraded from v1 on open after an automatic pre-upgrade copy
+  (`<store>.v1-<seconds>`). Downgrade only through that copy, and only if nothing used the
+  upgraded store (store-sqlite.md §4.1).
+- **Nine executor packages** in `packages/` (core, session, agent, model, workspace, sandbox, mcp,
+  auth, interaction), each with an `entelia.yaml` manifest and `entelia.programs` entry points.
+  `entelia-std` keeps the protocol, base, tool record, runtime, adapters, checkers, the loader and
+  `entelia-worker`. No program list remains. Packages create each other's types by name
+  (`packages.program`) and import none of each other (tested by an import scan).
+- **`entelia-worker --packages`**: a Worker loads every installed package and hosts the named
+  ones, naming their types in acquire.
+- **Acceptance.** The system tests run three disjoint pools (control, agents, tools) on one Engine.
+  In `test_pools_run_their_own_types_and_recover_after_replacement`, the tools Worker is killed
+  during a Sandbox run. No other pool takes the Sandbox, and a replacement tools Worker settles
+  the call (H_NR: `uncertain`, then a new call). Every Worker log is checked: none was offered a
+  type its pool does not host.
+
+Not in M2-A: package artifacts, install by the Server, retention for restore points (M2-F); system
+definitions (M2-B). Dependencies between packages are declared as interfaces
+(`provides`/`requires`); a spawned type must be *installed* where its creator runs.
+
 ## Remaining limitations
 
 - **Phase 0 design not implemented**, each optional for the contracts: `programs.md` §16.

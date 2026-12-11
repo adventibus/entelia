@@ -1,4 +1,4 @@
-//! Connection settings (`store-sqlite.md` §2) and schema version 1 (§4).
+//! Connection settings (`store-sqlite.md` §2), schema version 2 (§4) and the upgrade from 1.
 
 use std::path::Path;
 
@@ -7,7 +7,7 @@ use rusqlite::{Connection, OpenFlags};
 use crate::OpenError;
 
 /// `PRAGMA user_version` of this schema.
-pub const VERSION: i64 = 1;
+pub const VERSION: i64 = 2;
 
 /// Opens a connection to a file store with the settings of §2.
 pub fn connect(path: &Path, flags: OpenFlags) -> Result<Connection, OpenError> {
@@ -34,6 +34,29 @@ pub fn configure(conn: &Connection) -> Result<(), OpenError> {
     Ok(())
 }
 
+/// Upgrades a version-1 store to version 2 in one transaction: offer classes (engine.md §7.1),
+/// physical metadata the Engine fills in when it opens the store. Any other version is left
+/// to [`check_version`].
+/// The database's schema version (`PRAGMA user_version`).
+pub fn version(conn: &Connection) -> Result<i64, OpenError> {
+    Ok(conn.query_row("PRAGMA user_version", [], |row| row.get(0))?)
+}
+
+pub fn upgrade(conn: &Connection) -> Result<(), OpenError> {
+    if version(conn)? == 1 {
+        conn.execute_batch(
+            "BEGIN IMMEDIATE;
+             ALTER TABLE meta ADD COLUMN classifier TEXT NOT NULL DEFAULT '';
+             ALTER TABLE executor ADD COLUMN class TEXT;
+             CREATE INDEX executor_offer_class ON executor (class, offer_key, cre)
+               WHERE executable = 1 AND has_right = 0 AND not_before IS NULL AND class IS NOT NULL;
+             PRAGMA user_version = 2;
+             COMMIT;",
+        )?;
+    }
+    Ok(())
+}
+
 /// Refuses a database of another schema version (SQ-3), changing nothing.
 pub fn check_version(conn: &Connection) -> Result<(), OpenError> {
     let version: i64 = conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
@@ -43,7 +66,7 @@ pub fn check_version(conn: &Connection) -> Result<(), OpenError> {
     Ok(())
 }
 
-/// Creates schema version 1 in one transaction.
+/// Creates schema version 2 in one transaction.
 pub fn create(conn: &Connection) -> Result<(), OpenError> {
     conn.execute_batch(&format!("BEGIN IMMEDIATE; {SCHEMA} PRAGMA user_version = {VERSION}; COMMIT;"))?;
     Ok(())
@@ -57,7 +80,8 @@ CREATE TABLE meta (
   journal_length INTEGER NOT NULL,
   next_right     INTEGER NOT NULL,
   next_seq       INTEGER NOT NULL,
-  m0             BLOB    NOT NULL
+  m0             BLOB    NOT NULL,
+  classifier     TEXT    NOT NULL DEFAULT ''
 ) STRICT;
 
 CREATE TABLE executor (
@@ -70,10 +94,13 @@ CREATE TABLE executor (
   sched_state   BLOB    NOT NULL DEFAULT x'',
   touched       INTEGER NOT NULL DEFAULT 0 CHECK (touched IN (0, 1)),
   last_acquired INTEGER,
-  has_right     INTEGER NOT NULL DEFAULT 0 CHECK (has_right IN (0, 1))
+  has_right     INTEGER NOT NULL DEFAULT 0 CHECK (has_right IN (0, 1)),
+  class         TEXT
 ) STRICT;
 CREATE INDEX executor_offer ON executor (offer_key, cre)
   WHERE executable = 1 AND has_right = 0 AND not_before IS NULL;
+CREATE INDEX executor_offer_class ON executor (class, offer_key, cre)
+  WHERE executable = 1 AND has_right = 0 AND not_before IS NULL AND class IS NOT NULL;
 CREATE INDEX executor_delay ON executor (not_before) WHERE not_before IS NOT NULL;
 
 CREATE TABLE channel (

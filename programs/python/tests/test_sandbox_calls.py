@@ -4,8 +4,7 @@ from __future__ import annotations
 
 from entelia.program import translate
 from entelia.wire import Endpoint, Init, Payload, View
-
-from entelia_std.services import Sandbox, SandboxState
+from entelia_sandbox import Sandbox, SandboxState
 
 VIA, WS, OTHER = Endpoint(Init(0), "+"), Endpoint(Init(1), "+"), Endpoint(Init(2), "+")
 

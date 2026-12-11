@@ -1,8 +1,12 @@
-# entelia-std — standard Core and SEL programs
+# entelia-std — the shared library of the standard packages
 
-Worker programs for Entelia systems, independent of any application and of physical Worker
-identities: every Worker hosting `entelia_std.PROGRAMS` can run any of them. Specification:
-[`docs/spec/programs.md`](../../docs/spec/programs.md); security obligations:
+The standard Core and SEL programs are **executor packages** in [`packages/`](../../packages/), one
+distribution each (`entelia-core`, `entelia-session`, `entelia-agent`, `entelia-model`,
+`entelia-workspace`, `entelia-sandbox`, `entelia-mcp`, `entelia-auth`, `entelia-interaction`), each
+with a manifest `entelia.yaml` and its programs in the entry point group `entelia.programs`. This
+distribution is what they share, plus the `entelia-worker` command. Specification:
+[`docs/spec/programs.md`](../../docs/spec/programs.md); packages:
+[`docs/plans/platform-design.md`](../../docs/plans/platform-design.md) §3; security obligations:
 [`docs/spec/security.md`](../../docs/spec/security.md); the user-facing boundary:
 [`docs/spec/user-api.md`](../../docs/spec/user-api.md); status:
 [`docs/plans/milestone-2-status.md`](../../docs/plans/milestone-2-status.md).
@@ -12,25 +16,28 @@ identities: every Worker hosting `entelia_std.PROGRAMS` can run any of them. Spe
 | `protocol` | messages, the keyed envelope `call(κ, q)` / `reply(κ, q, out)`, references, RegistryRef |
 | `base` | `Std`: intake by message kind, keyed calls from a committed counter, C6.1 environment acceptance, work queue |
 | `tool` | `ToolService`: the Tool record (T0–T3) and the invocation rule of each effect class, H_NR included |
-| `registry` | names → endpoints; `lookup` by `dup` or `derive`; `resolve` with upstream forwarding; descriptions and `list(filter)`; `register`, `grantAdmin`, `create`; member records and `migrateOut` |
-| `services` | Model, Workspace (scopes, narrowing, attach), Sandbox (non-repeatable), MCP, Auth (credential references), User Interaction (identity channels) |
-| `session` | Session Provider (exposed `sessions`) and the User executor (exposed `session.<id>`) |
-| `agent` | the standard pure, step-local Agent and its model-driven tool loop |
+| `packages` | manifests, entry-point loading, `hosted(names)` for a Worker, `program(type)` to create another package's type by name |
 | `adapters` | local implementations of the external hypotheses: assertions, policy, vault, storage, sandbox runtimes (`local`, isolating `bwrap`), MCP stdio client, scripted models and the Claude model adapter |
 | `runtime` | `serve()`: a `StdWorker` on the SDK's activation hooks — the current right (H_NR), the per-right invocation cache, alias binding under the current right (G2), configuration per Worker |
-| `gateway` | the user-facing HTTP gateway (outside the model) |
-| `provider` | the configured provider (SEL6): `prov(type, def)`, `InitLinked`, E3 `Pending(h)` |
-| `admin` | the administrator's User executor (exposed `admin`): keyed calls through its ends, answers in its data |
+| `worker_cli` | `entelia-worker [--packages …]` |
 | `checks` | contract checkers over a committed history: Tool records, ingress, TableGranted, confinement, member records, acyclicity (SEL-A) |
-| `standard` | `PROGRAMS`; `m0()` (`{u, Root}`) and `configure()` (the operator's calls through Root); the demonstration model script |
+| `standard` | `m0()` (`{u, Root}`) and `configure()` (the operator's calls through Root, until system definitions) |
 
 ```sh
-python -m entelia_std worker <engine-url> <worker.token> <worker.json> [name]
-python -m entelia_std gateway <gateway.json> <port>
+uv pip install -e sdk/python -e programs/python -e packages/core -e packages/session …   # what a Worker may host
+entelia-worker --list
+entelia-worker --packages entelia/core,entelia/session <engine-url> <worker.token> <worker.json> [name]
+entelia-worker --packages entelia/agent,entelia/model,entelia/interaction <engine-url> …
+python -m entelia_session gateway <gateway.json> <port>
 ```
 
-Tests (`tests/`): a real `entelia-server` behind the recorder, Worker processes, the gateway; each
-history checked on the oracle. `ENTELIA_SERVER_BIN` and `ENTELIA_ORACLE_BIN` as for the SDK.
+A Worker loads every installed package (so any installed type can be created by name) and hosts
+the ones `--packages` names (all by default). It names their types in acquire, so a pool is offered
+only its own types.
+
+Tests (`tests/`): a real `entelia-server` behind the recorder, three Worker pools (control, agents,
+tools; `deployment.POOLS`), the gateway; each history checked on the oracle. Every package must be
+installed in the test environment. `ENTELIA_SERVER_BIN` and `ENTELIA_ORACLE_BIN` as for the SDK.
 
 ```sh
 cd programs/python && python -m pytest tests -q

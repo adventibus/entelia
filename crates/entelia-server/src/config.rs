@@ -114,11 +114,14 @@ pub struct AcquireConfig {
     pub max_wait_ms: u64,
     /// Long-poll waiters re-check even without a notice (engine.md §15).
     pub recheck_ms: u64,
+    /// How executors' offer classes are derived for `types` (engine.md §7.1): `"typed-state"`
+    /// (the SDK's `{"type": τ, "state": s}`) or `"none"`.
+    pub classifier: String,
 }
 
 impl Default for AcquireConfig {
     fn default() -> Self {
-        Self { max_wait_ms: 30_000, recheck_ms: 1_000 }
+        Self { max_wait_ms: 30_000, recheck_ms: 1_000, classifier: "typed-state".into() }
     }
 }
 
@@ -209,6 +212,9 @@ impl Config {
         if self.acquire.recheck_ms == 0 {
             return fail("acquire.recheck_ms: must be at least 1".into());
         }
+        if crate::classify::named(&self.acquire.classifier).is_none() {
+            return fail("acquire.classifier: \"typed-state\" or \"none\"".into());
+        }
         if !(1..=MAX_REQUEST_BYTES).contains(&self.server.max_request_bytes) {
             return fail(format!("server.max_request_bytes: 1 to {MAX_REQUEST_BYTES}"));
         }
@@ -262,6 +268,7 @@ max_retry_delay_ms = 300000
 [acquire]
 max_wait_ms = 30000
 recheck_ms = 1000
+classifier = "typed-state"
 
 [checkpoint]
 interval_records = 10000

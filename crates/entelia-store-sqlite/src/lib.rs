@@ -115,6 +115,12 @@ impl SqliteStore {
     /// Opens an existing store file; refuses another schema version.
     pub fn open(path: &Path) -> Result<Self, OpenError> {
         let conn = schema::connect(path, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+        if schema::version(&conn)? == 1 {
+            // The way back to a version-1 build: a copy taken before the upgrade, while nothing
+            // has used the upgraded store yet (store-sqlite.md §4.1).
+            copy_into(&conn, &pre_upgrade_copy(path))?;
+            schema::upgrade(&conn)?;
+        }
         schema::check_version(&conn)?;
         let readers = (0..READERS)
             .map(|_| schema::connect(path, OpenFlags::SQLITE_OPEN_READ_ONLY))
@@ -140,16 +146,7 @@ impl SqliteStore {
         }
         let conn = schema::connect(source, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
         schema::check_version(&conn)?;
-        let dest = dest.to_str().ok_or_else(|| OpenError(format!("{} is not UTF-8", dest.display())))?;
-        conn.execute("VACUUM INTO ?1", [dest])?;
-        // On disk, with its directory entry, before the copy is reported done.
-        let sync = |path: &Path| std::fs::File::open(path).and_then(|f| f.sync_all());
-        let dest = Path::new(dest);
-        let dir = dest.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or(Path::new("."));
-        sync(dest)
-            .and_then(|()| if cfg!(unix) { sync(dir) } else { Ok(()) })
-            .map_err(|e| OpenError(format!("cannot sync {}: {e}", dest.display())))?;
-        Ok(())
+        copy_into(&conn, dest)
     }
 
     /// A store in memory, for tests: the same schema and code paths on one connection.
@@ -381,6 +378,28 @@ impl Store for SqliteStore {
     }
 }
 
+/// `VACUUM INTO` a new file `dest`, synced with its directory entry before it is reported done.
+fn copy_into(conn: &Connection, dest: &Path) -> Result<(), OpenError> {
+    if dest.exists() {
+        return Err(OpenError(format!("{} exists", dest.display())));
+    }
+    let name = dest.to_str().ok_or_else(|| OpenError(format!("{} is not UTF-8", dest.display())))?;
+    conn.execute("VACUUM INTO ?1", [name])?;
+    let sync = |path: &Path| std::fs::File::open(path).and_then(|f| f.sync_all());
+    let dir = dest.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or(Path::new("."));
+    sync(dest)
+        .and_then(|()| if cfg!(unix) { sync(dir) } else { Ok(()) })
+        .map_err(|e| OpenError(format!("cannot sync {}: {e}", dest.display())))
+}
+
+/// `<store>.v1-<seconds since the epoch>`: a new name for each upgrade attempt.
+fn pre_upgrade_copy(path: &Path) -> PathBuf {
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+    let mut name = path.as_os_str().to_owned();
+    name.push(format!(".v1-{now}"));
+    PathBuf::from(name)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -392,7 +411,15 @@ mod tests {
     }
 
     fn meta(generation: u64) -> Meta {
-        Meta { format: 1, generation, journal_length: 0, next_right: 0, next_seq: 0, m0: vec![] }
+        Meta {
+            classifier: String::new(),
+            format: 1,
+            generation,
+            journal_length: 0,
+            next_right: 0,
+            next_seq: 0,
+            m0: vec![],
+        }
     }
 
     /// After an `Indeterminate` commit (simulated: the flag `write` sets), the next transaction,

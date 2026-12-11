@@ -5,9 +5,8 @@ right (no rebinding, no unbinding, nothing else)."""
 import base64
 
 import httpx
-from tests.conftest import ring  # the SDK's M0 helper
-
 from entelia import codec
+from tests.conftest import ring  # the SDK's M0 helper
 
 
 def test_data_read_and_exposure_credential(start_server):

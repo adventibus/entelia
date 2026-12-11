@@ -140,7 +140,8 @@ fn m0() -> InitialConfig {
 }
 
 const ROUNDS: u64 = 16;
-const CONFIG: EngineConfig = EngineConfig { checkpoint_interval_records: 4 };
+const CONFIG: EngineConfig =
+    EngineConfig { checkpoint_interval_records: 4, classifier: entelia_engine::scheduler::Classifier::NONE };
 const LEASE_MS: u64 = 60_000;
 
 type ChildEngine<'a> = Engine<Killing, &'a ManualClock, &'a RecordingNotifier, Fifo>;
@@ -202,7 +203,7 @@ fn workload(engine: &ChildEngine<'_>, clock: &ManualClock, acks: &Path, rounds: 
             "op": "acquire", "cre": named.as_ref().map(json::identity), "worker": worker,
             "lease_ms": lease_ms, "now": now
         }));
-        let request = AcquireRequest { worker: worker.into(), executor: named, lease_ms };
+        let request = AcquireRequest { classes: None, worker: worker.into(), executor: named, lease_ms };
         let Some(a) = engine.acquire(&request).unwrap() else {
             acks.done(json!({"none": true}));
             continue;
@@ -456,7 +457,7 @@ fn crash(dir: &Path, kill: &str, sigkill: Option<(usize, Duration)>) -> Run {
         assert!(engine.revoke(&right.executor).unwrap());
     }
     let a = engine
-        .acquire(&AcquireRequest { worker: "next".into(), executor: None, lease_ms: None })
+        .acquire(&AcquireRequest { classes: None, worker: "next".into(), executor: None, lease_ms: None })
         .unwrap()
         .expect("an executable executor");
     let steps = vec![LocalStep::Comp { data: a.view.data.checked_add(&p(&["after"])).unwrap() }];

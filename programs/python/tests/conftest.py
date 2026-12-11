@@ -9,6 +9,5 @@ REPO = HERE.parents[2]
 sys.path[:0] = [str(HERE), str(REPO / "sdk" / "python"), str(REPO / "sdk" / "python" / "src"),
                 str(REPO / "programs" / "python" / "src")]
 
-from tests.conftest import *  # noqa: E402, F403 — the SDK's fixtures and hooks
-
 from deployment import deployment  # noqa: E402, F401
+from tests.conftest import *  # noqa: E402, F403 — the SDK's fixtures and hooks

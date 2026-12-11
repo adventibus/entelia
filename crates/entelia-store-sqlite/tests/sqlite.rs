@@ -5,7 +5,15 @@ use entelia_engine::store::{Meta, ReadTx, Store, StoreFault, TxError, WriteTx};
 use entelia_store_sqlite::SqliteStore;
 
 fn meta(generation: u64) -> Meta {
-    Meta { format: 1, generation, journal_length: 0, next_right: 0, next_seq: 0, m0: vec![1, 2] }
+    Meta {
+        classifier: String::new(),
+        format: 1,
+        generation,
+        journal_length: 0,
+        next_right: 0,
+        next_seq: 0,
+        m0: vec![1, 2],
+    }
 }
 
 fn generation(store: &SqliteStore) -> Option<u64> {
@@ -22,14 +30,14 @@ fn another_schema_version_is_refused_unchanged() {
     drop(store);
 
     let raw = rusqlite::Connection::open(&path).unwrap();
-    raw.execute_batch("PRAGMA user_version = 2").unwrap();
+    raw.execute_batch("PRAGMA user_version = 3").unwrap();
     drop(raw);
-    let error = SqliteStore::open(&path).err().expect("version 2 is refused");
-    assert!(error.0.contains("schema version 2"), "{error}");
+    let error = SqliteStore::open(&path).err().expect("version 3 is refused");
+    assert!(error.0.contains("schema version 3"), "{error}");
     let raw = rusqlite::Connection::open(&path).unwrap();
     let version: i64 = raw.query_row("PRAGMA user_version", [], |row| row.get(0)).unwrap();
-    assert_eq!(version, 2, "refusing changed nothing");
-    raw.execute_batch("PRAGMA user_version = 1").unwrap();
+    assert_eq!(version, 3, "refusing changed nothing");
+    raw.execute_batch("PRAGMA user_version = 2").unwrap();
     drop(raw);
     assert_eq!(generation(&SqliteStore::open(&path).unwrap()), Some(4));
 }

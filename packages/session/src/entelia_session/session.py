@@ -33,13 +33,10 @@ import re
 from typing import Any
 
 from entelia import Endpoint, Idle, handle, on_input, transition
-
-from . import adapters as A
-from . import protocol as P
-from .agent import Agent, AgentState
-from .base import Std, StdState, free, json_input
-from .registry import Registry, RegistryState
-from .services import InteractionState, UserInteraction
+from entelia_std import adapters as A
+from entelia_std import protocol as P
+from entelia_std.base import Std, StdState, free, json_input
+from entelia_std.packages import program
 
 SESSION_ID = re.compile(r"^[a-z0-9]{8,32}$")
 PRINCIPAL = re.compile(r"^(?!\.{1,2}$)[A-Za-z0-9._@+-]{1,128}$")  # one path segment, not . or ..
@@ -161,7 +158,8 @@ class SessionProvider(Std):
         p = s.pending.pop(sid)
         principal = p["principal"]
         allowed = [n for n in NAMES if A.allow(principal, "use:" + n)]
-        q_ui = tx.spawn(UserInteraction, lambda ends: InteractionState(parent=ends.spawn))
+        ui = program("std.ui")  # other packages' types, by name (platform-design.md §3.2)
+        q_ui = tx.spawn(ui, lambda ends: ui().initial(parent=P.ref(ends.spawn)))
         table, moved = [], []
         for name in allowed:
             if name in ("workspace", "auth"):  # made for this session: moved, never duplicated
@@ -175,7 +173,8 @@ class SessionProvider(Std):
             f = tx.dup(q_ui if name == "ui" else s.grants[name])
             table.append([name, P.ref(f), "dup"])
             moved.append(f)
-        q_r = tx.spawn(Registry, RegistryState(D=table))
+        registry = program("std.registry")
+        q_r = tx.spawn(registry, registry().initial(D=table))
         for e in moved:
             tx.xfer(e, q_r)
         for name in ("workspace", "auth"):  # an end not granted is given back to its service
@@ -301,7 +300,8 @@ class UserSession(Std):
     def dispatch(self, tx: Any, key: str, r: dict) -> None:
         """A new Agent whose environment is a new end to ``R``, and the task, in one commit."""
         f = tx.dup(tx.state.r)
-        q_a = tx.spawn(Agent, AgentState(env=P.endpoint_env(P.ref(f))))
+        agent = program("std.agent")
+        q_a = tx.spawn(agent, agent().initial(env=P.endpoint_env(P.ref(f))))
         tx.xfer(f, q_a)
         r["status"] = "dispatched"
         self.send_call(tx, q_a, {"op": "task", "text": r["text"]}, request=key)

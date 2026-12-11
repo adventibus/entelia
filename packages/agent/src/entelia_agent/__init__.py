@@ -13,9 +13,8 @@ from __future__ import annotations
 from typing import Any
 
 from entelia import Endpoint, transition
-
-from . import protocol as P
-from .base import Std, StdState, free
+from entelia_std import protocol as P
+from entelia_std.base import Std, StdState, free
 
 
 class AgentState(StdState):

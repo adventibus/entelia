@@ -636,7 +636,12 @@ impl<'a, S: Store> Run<'a, S> {
     fn acquire(&mut self, executor: Option<Cre>, w: u8) -> Result<(), TestCaseError> {
         let (worker, lease_ms) = Self::worker(w);
         let dem = self.oracle.executable_dem();
-        let e = self.engine.acquire(&AcquireRequest { worker: worker.clone(), executor, lease_ms });
+        let e = self.engine.acquire(&AcquireRequest {
+            classes: None,
+            worker: worker.clone(),
+            executor,
+            lease_ms,
+        });
         let cre = match (&e, executor) {
             (Ok(Some(a)), None) => {
                 // P-10: an offered executor is a member of Executable_DEM.
@@ -1117,7 +1122,7 @@ fn engine_agrees_with_the_oracle_when_transactions_run_twice() {
 #[test]
 fn engine_agrees_with_the_oracle_with_checkpoints() {
     for interval in [1, 3] {
-        let config = EngineConfig { checkpoint_interval_records: interval };
+        let config = EngineConfig { checkpoint_interval_records: interval, ..EngineConfig::default() };
         let cases = setting("ENTELIA_DIFF_CASES", 12).div_ceil(2);
         run_cases(&format!("checkpoints every {interval}"), cases, |m0, acts| {
             history_with(SqliteStore::memory().unwrap(), m0, &acts, config)

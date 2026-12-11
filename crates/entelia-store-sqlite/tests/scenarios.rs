@@ -200,6 +200,7 @@ fn replay(path: &str) -> usize {
         match t["op"].as_str().unwrap() {
             "acquire" => {
                 let e = engine.acquire(&AcquireRequest {
+                    classes: None,
                     worker: worker(),
                     executor: Some(cre()),
                     lease_ms: None,

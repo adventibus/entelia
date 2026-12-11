@@ -14,12 +14,11 @@ import sys
 
 import httpx
 import pytest
-
-from deployment import PYTHONPATH, until
+from deployment import until
+from entelia_core.admin import AdminUser
+from entelia_core.registry import Registry
+from entelia_model import Model
 from entelia_std import checks
-from entelia_std.admin import AdminUser
-from entelia_std.registry import Registry
-from entelia_std.services import Model
 from entelia_std.standard import init_ref, state_of
 
 
@@ -51,7 +50,7 @@ def system(start_server, tmp_path):
     cfg.write_text(json.dumps({"lease_ms": 2000}))
     workers = [subprocess.Popen([sys.executable, "-m", "entelia_std", "worker", server.url,
                                  str(server.dir / "worker.token"), str(cfg), f"w{i}"],
-                                env={**os.environ, "PYTHONPATH": PYTHONPATH},
+                                env=os.environ,
                                 stdout=open(tmp_path / f"w{i}.log", "ab"), stderr=subprocess.STDOUT)
                for i in range(2)]
     (server.dir / "aliases" / "admin").write_text("admin-alias")

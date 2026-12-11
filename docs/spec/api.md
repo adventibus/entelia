@@ -120,7 +120,11 @@ reader's endpoint), `{"op":"spawn","actor","child","init","chan","sign"}`,
 
 ### 3.1 `POST /v1/engine/acquire` — DEM acquire [F, D6, D12; I offers]
 
-Request `{worker, executor?, lease_ms?, wait_ms?}`.
+Request `{worker, executor?, lease_ms?, wait_ms?, types?}`.
+
+- `types` (1 to 64 texts of 1 to 256 bytes): offer only executors of these program types
+  (engine.md §7.1, with the server's classifier: the `"type"` of the SDK's typed state). Ignored with
+  `executor`. A scheduling hint, not an authorization.
 
 - Without `executor`: the Engine offers an executor of `Executable_DEM` (executable, no right) by
   its offer policy ([`engine.md`](engine.md) §7) and acquires it in the same transaction. If none
