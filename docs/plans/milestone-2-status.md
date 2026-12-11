@@ -13,8 +13,8 @@ and every decision listed there remains open to change.
 
 - **Server additions G1 and G2** (`user-api.md` §2). G1: `GET /v1/external/{alias}/data` on the
   alias credential, plus the read accessor `Engine::exposed_data`, a read transaction that leaves
-  semantics unchanged. G2: an optional `exposure_token_file`, whose credential is accepted on the
-  exposure operations only. Both are documented in `api.md` and `openapi.yaml`.
+  semantics unchanged. G2: an optional `exposure_token_file` (narrowed after review,
+  below). Both are documented in `api.md` and `openapi.yaml`.
 - **`programs/python` (`entelia-std`):**
   - the protocol and the program base;
   - the Tool record with the read, idempotent and non-repeatable invocation rules (H_NR through the
@@ -31,7 +31,7 @@ and every decision listed there remains open to change.
   - the pure, step-local Agent with a model-driven tool loop;
   - the gateway (identity provider, short-lived ingress assertions, `Visible` filtering, no Admin
     API);
-  - the Worker runtime (current right, alias binding) and a standard `M0`.
+  - the Worker runtime (current right, alias binding).
 - **Tests** (`programs/python/tests`). Each runs a real server, Worker processes and the gateway,
   and the history is checked on the oracle:
   - 5-a: the whole flow through every service; a retry with the same key changes nothing, and a
@@ -59,7 +59,7 @@ and every decision listed there remains open to change.
 
 ### Added the same day
 
-- **Bootstrap through Root** (Phase 1). `standard.bootstrap_m0()` is `M0 = {u, Root}`. The
+- **Bootstrap through Root** (Phase 1). `standard.m0()` is `M0 = {u, Root}`. The
   administrator's User executor `std.admin` is exposed as `admin`; its keyed calls go through its
   ends, and their answers are kept in its data. `standard.configure()` is the administrator's calls:
   - Root's `create` (C11.1, the E1 environment) makes each service;
@@ -67,7 +67,8 @@ and every decision listed there remains open to change.
     Workspace's root scope and the Auth admin end to it (a scoped end is moved, never duplicated);
   - the stages are awaited in order, since a channel's messages have no order.
 
-  The full user flow runs on this configuration as well as on the static `M0`.
+  The full user flow runs on this configuration. (The first, static `M0` with every service
+  written into it was removed after review.)
 - **Registry protocols** (Phase 2, SEL5): `resolve` with upstream forwarding (budget,
   `Fwd = ⊥`, refusals passed back, concurrent forwards), `grantAdmin`, `register` of a transferred
   end, `list`.
@@ -133,7 +134,77 @@ and every decision listed there remains open to change.
   The asserted alternation (API-only, SDK, API-only, each continuing from the other's state) is
   unchanged.
 
-### Not implemented
+## 2026-12-11 — review corrections (PR #47 review)
 
-User screens (product UI; the directive excludes speculative screens). Resource limits for the
-sandbox are the deployment's (cgroups), outside bubblewrap.
+The implementation was reviewed against the Core and SEL contracts, not the PR description. G1 is
+approved as a read-only committed-data observation interface.
+
+- **BoundAuthorized** (SEL7.3). `U` now commits an input only if the assertion verifies to `u`,
+  `Allow(u, session:<op>)` holds, and `u = u₀` or a recorded delegation covers the operation.
+  Principal authentication alone no longer admits. Delegation is implemented: `delegate {to,
+  scope}` from `u₀` only, scope ⊆ {`task`, `respond`}; a delegate's entries record their requester
+  `by`; a delegated response carries its responder. The gateway checks `Allow` first (`403`) and
+  shows a session to its principal and its delegates only.
+- **Prompt identity** (SEL10). A prompt's external identity is its identity channel's name, never
+  reused (CEM G3), not an array position. A response for a prompt not in the record — dropped by a
+  restore — or already answered is refused (`unknown_prompt`).
+- **G2 authority narrowed.** The exposure credential's only operation is `PUT
+  /v1/exposure/{alias}` `{executor, worker, right}`. It binds only under the executor's current
+  right, never rebinds an alias bound to another executor, never unbinds, never lists. Admin
+  exposure routes take the admin token only. The gateway holds no exposure credential: G1 answers
+  `404` for an unbound alias, and the gateway trusts an alias only for the User executor of that
+  session. Trust assumption: `user-api.md` §2.2.
+- **Checkers say what they check** (`programs.md` §15):
+  - `ingress` checks `Allow` and the delegation rule on every new entry, that a delegation is
+    added only with `u₀`'s `delegate` entry of that commit, and dispatch grounding: one call
+    carrying the accepted request, to an Agent of the session's `R`;
+  - `table_granted` checks completeness and the provenance of each entry, not just soundness;
+  - assertion verification is not checkable from committed data (the assertion is never
+    committed), and is shown by the negative end-to-end tests.
+- **Acceptance scenarios completed:**
+  - negative authorization: a user without `session:task` is refused at the gateway and by `U`;
+    another principal's credential is refused on a session; a delegate's task and delegation are
+    refused; a third user sees nothing;
+  - delegation: a delegate answers a prompt and the answer carries the delegate;
+  - stale response after restore: a response for a prompt the restore dropped is refused, and the
+    re-asked prompt has a new identity.
+- **Removed:** the prompt index ids, the gateway's exposure listing and token, the exposure token
+  on `/v1/admin/exposure`, the static `M0`, `spawn_named`, and `docs/spec/core-protocol.md`.
+- **Documents reconciled** with the package as built: `programs.md` (structure, requests,
+  checkers, and §16, the Phase 0 design not implemented), `user-api.md`, `api.md`, `openapi.yaml`,
+  `security.md`, `integration-review.md`.
+
+## 2026-12-11 — SDK developer experience and runtime integration
+
+From the SDK review. No Engine change; no SEL concept in the SDK.
+
+- **Activation context and lifecycle hooks** (`sdk.md` §6.1). `entelia.worker.current()` gives
+  the read-only activation context: executor, worker, right, commit count, ended, stopping.
+  `Worker.on_activation` runs before the first commit; its failure is the activation's failure,
+  and the right is released with the failure hint. `Worker.on_activation_end` always runs before
+  release. `entelia-std`'s runtime now uses only these: no private method is overridden, the
+  per-right cache is dropped at the end of the activation, and configuration is per Worker.
+- **Exposed programs**: `StandardProgram.exposed(x)`, per executor. The SDK never rests an
+  exposed executor (K4); this replaces each program's own `rest` override.
+- **Typed spawn**: `spawn_typed` takes a state function of the new channel's parent end, and
+  `Execution.next_name(after)` names a later allocation, so no program counts steps.
+- **Clients**: `ExternalClient.data(alias)` (G1), `ExposureClient.claim(...)` (G2), and
+  `errors.Ended`.
+- **Payload**: immutable (`copy` and `deepcopy` return it), and `size` counts beyond `len()`'s
+  bound.
+- **Not done**: performance work. Nothing was measured on real SEL work, so nothing was
+  optimized. Tutorials: the SDK and `entelia-std` READMEs give the entry points; full tutorials
+  are future work.
+
+## Remaining limitations
+
+- **Phase 0 design not implemented**, each optional for the contracts: `programs.md` §16.
+- **External hypotheses** stay hypotheses: Auth's assertion verification, $H_W$, $H_K$, $H_S$
+  (met by `bwrap` on Linux, not by `local`), $H_{\mathrm{MCP}}$, the vault. None is
+  Engine-enforced. `security.md` §2 lists the obligations.
+- **No exactly-once, no external rollback.** A non-repeatable call whose activation is lost is
+  `uncertain`; restore undoes no external effect (K4). The tests show this; nothing claims more.
+- **Scheduling**: a failed exposed executor is offered again on a new input, or after
+  `idle_offer_interval_ms` (60 s by default). This is the Milestone 1 `fair` policy, unchanged.
+- **User screens and the Entelia App**: unchanged until the user-facing Gateway contracts are
+  complete. Sandbox resource limits are the deployment's (cgroups), outside bubblewrap.

@@ -47,7 +47,7 @@ alias no other executor has. It cannot take over another session's alias, remove
 executor it does not run. Which alias a program binds is the program's (`alias_of`): a Worker
 running a faulty program could bind a free alias such as another session's future
 `session.<id>`; the gateway therefore checks, from the alias's committed data, that the executor
-is a User executor of that session and principal before using it (§3, `Visible`).
+is a User executor of that session and principal before using it (§3).
 
 ## 3. Gateway API (v1)
 

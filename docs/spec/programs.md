@@ -1,343 +1,321 @@
 # Production Core and SEL programs
 
-**Status:** Phase 0 draft of [`plans/milestone-2.md`](../plans/milestone-2.md) (integration gate,
-condition 4), for maintainer approval. Formal baseline `entelia-formal` `v0.1.1` (`157f1ae`):
-`core.md` C3–C7, C9, C11 and `sel.md` SEL1–SEL19. Review and decisions D1–D10:
-[`integration-review.md`](integration-review.md). Security obligations: [`security.md`](security.md).
-User-facing integration: [`user-api.md`](user-api.md). Supersedes [`core-protocol.md`](core-protocol.md).
+**Status:** the implementation specification of `entelia-std` as built (PR #47), for maintainer
+approval. Formal baseline `entelia-formal` `v0.1.1` (`157f1ae`): `core.md` C3–C7, C9, C11 and
+`sel.md` SEL1–SEL19. Review and decisions D1–D10: [`integration-review.md`](integration-review.md).
+Security obligations: [`security.md`](security.md). User-facing integration:
+[`user-api.md`](user-api.md). What the Phase 0 design had and this implementation does not: §16.
 
 Labels: **[F]** formal (cited, never restated as a new rule), **[I]** implementation choice.
 
 ## 1. Package architecture [I, D1]
 
 One Python distribution, `entelia-std`, in `programs/python/`, depending only on the SDK
-distribution `entelia` (Level 2 `StandardProgram`, the Worker runtime, `codec`, `wire`). It knows
-no Worker identity, no physical placement and nothing of `entelia-app`.
+distribution `entelia` (Level 2 `StandardProgram`, the Worker runtime and its hooks, `codec`,
+`wire`, the clients). It knows no Worker identity, no physical placement and nothing of
+`entelia-app`. The SDK contains no SEL concept; everything below is ordinary programs.
 
-| Package | Content | Formal |
+| Module | Content | Formal |
 |---|---|---|
-| `entelia_std.protocol` | the message envelope, requests and results of every standard program, endpoint references, keys | C3.4, C3.5, C6.1, SEL3 |
-| `entelia_std.base` | the shared program parts: RegistryRef and environment acceptance, the caller (keys, outstanding calls), the service (intake, acceptance, replies), the Tool record | C6.1, SEL3, SEL4 |
-| `entelia_std.core` | `Registry` (Generic Registry; Root is an instance), `Provider` (Generic Provider), `User` (C11.1), `bootstrap` (`M0` of C7) | C4–C7, C11 |
-| `entelia_std.sel` | standard registry protocols (in `Registry`), `ConfiguredProvider`, `SessionProvider`, `UserExecutor`, `AuthService`, `UserInteraction`, `Workspace`, `Sandbox`, described `ToolService` (Model, native, MCP), `Agent`, `standard` (SEL18 configuration) | SEL2–SEL19 |
-| `entelia_std.sel.adapters` | external interfaces ($\mathcal F$): `Authenticator` (Auth), `Policy` (Allow), `CredentialVault`, `Model`, `McpClient`, `Storage`, `Runtime`, `Harness`; one local implementation of each | C3.7 |
+| `entelia_std.protocol` | the message envelope, replies, keys, endpoint references, environment values | C3.4, C3.5, C6.1, SEL3 |
+| `entelia_std.base` | `Std`: the shared parts of every program — environment acceptance and member notice, the caller (keys, outstanding calls), the service (intake, acceptance, keyed replies), work queue; `TYPES` | C6.1, SEL3, SEL5.4 |
+| `entelia_std.tool` | `ToolService`: the Tool record and effect classes | SEL4 T0–T3 |
+| `entelia_std.registry` | `Registry` (`std.registry`): the Generic Registry with the SEL5 protocols; Root is an instance | C5, SEL5, SEL8 |
+| `entelia_std.provider` | `ConfiguredProvider` (`std.provider`) | C4.1, SEL6 |
+| `entelia_std.admin` | `AdminUser` (`std.admin`): the administrator's User executor `u` | C11.1 |
+| `entelia_std.session` | `SessionProvider` (`std.sessions`), `UserSession` (`std.session`, the User executor `U`) | SEL7 |
+| `entelia_std.services` | `Model`, `Workspace`, `Sandbox`, `Mcp`, `Auth`, `UserInteraction` | SEL9–SEL12, SEL15, SEL16 |
+| `entelia_std.agent` | `Agent` (`std.agent`): the pure Agent | SEL13, SEL14 |
+| `entelia_std.adapters` | the external functions ($\mathcal F$): assertions, policy (`Allow`), vault, storage, sandbox runtimes (`local`, `bwrap`), MCP stdio client, scripted models, the Claude model adapter | C3.7, SEL9, SEL12, SEL16 |
+| `entelia_std.runtime` | `StdWorker`, `serve`: the Worker-side obligations (§1.1) | H_NR, K4 |
+| `entelia_std.standard` | `PROGRAMS`, `m0()` (`{u, Root}`), `configure()` (the operator's calls), `state_of`, the demonstration model script | C7, SEL18 |
 | `entelia_std.gateway` | the user-facing gateway ([`user-api.md`](user-api.md)); outside the model, never commits | K4, SEL7.3, SEL21.4 |
-| `entelia_std.checks` | contract checkers over committed histories (T0–T3, W0–W3, I0–I4, A1–A2, R-1, R-3, SEL-14, `TableGranted`), used by tests and demos through admin inspection | SEL20–SEL22 |
+| `entelia_std.checks` | contract checkers over committed histories (§15) | SEL20–SEL22 |
 
-**Independence.** Every program is an ordinary Standard Program (C9): a developer can replace any
-of them with one written in any language that speaks §3. Interoperability rests on §3 only; the
-Python classes are one implementation.
+**Independence.** Every program is an ordinary Standard Program (C9): any of them can be replaced
+by one written in any language that speaks §2. Interoperability rests on §2 only.
 
-**Hosting.** `entelia_std.serve(engine, programs, adapters)` returns an SDK `Worker` hosting the
-given programs with their adapters bound. Which Worker hosts which type is deployment
-configuration; nothing in the programs depends on it.
+### 1.1 Hosting [I]
 
-## 2. SDK interfaces for independently developed programs [I]
+`entelia_std.serve(engine, token, programs, cfg)` returns a `StdWorker`, an SDK `Worker` whose
+lifecycle hooks (`sdk.md` §6.1) carry the two Worker-side obligations:
 
-The library adds no execution model: a standard program is a `StandardProgram` whose state is a
-map, with these reusable parts.
+- **the current right** (H_NR): programs read the right's identity from the SDK's activation
+  context (`runtime.current_right()`); the per-right invocation cache (`runtime.once`) is dropped
+  when the activation ends;
+- **exposure of run-time executors** (G2): in `on_activation`, a program whose state names an alias
+  (`alias_of`) is bound to it with the exposure credential under the executor's current right; a
+  failure is the activation's failure (the right is released with the failure hint).
 
-| Part | What it gives a program | Contract it carries |
-|---|---|---|
-| `Env` | RegistryRef `Self` / `Endpoint(e)` / `Pending(h)` in data; the acceptance handler for `env(d)`; `rest` while pending | C6.1 child's side |
-| `Caller` | `call(ex, ep, q) → κ` with κ from a counter in data; outstanding calls `(ep, κ) → q`; `on_reply` matching a reply to its own call only | SEL3 caller discipline (key uniqueness on a channel, restores included) |
-| `Service` | intake of `call(κ, q)` through any owned end, `accept(view, x, end, q)` as $\operatorname{Acc}$, work queue, reply writing with the request echoed | C3.4 X1 / SEL3 keyed grounding: an ok-reply only from a commit after an accepted read of its call through the same end |
-| `ToolRecord` | `rec[(end, κ)]` with `intent(q)` / `done(q, r)`, the $H_{\mathrm{NR}}$ rule (§6.2), repeated replies from the record | SEL4 T0–T3 |
-| `Requester` | provision, receive the handover end, deliver `env` once (inheritance, Self, framing, substitution) | C6.1 E3, H1–H2 |
-| `Outbox` | committed items keyed by request key, with their observers | SEL7.3 egress, SEL21.4 |
+Configuration (`cfg`: policy, adapters, secrets files) is per Worker. Which Worker hosts which type
+is deployment configuration; nothing in the programs depends on it.
+
+### 1.2 Program parts [I]
+
+A standard program is a `Std` (a `StandardProgram` whose state is a map). Its fixed fields:
+`env` (RegistryRef: `null` = Self, `{"endpoint": d}`, `{"pending": h}`), `ctr` (the caller's key
+counter), `calls` (outstanding calls `{via, key, req, …}`), `work` (accepted requests), `member`.
+A subclass gives `accept(view, x, via, req)` ($\operatorname{Acc}$: `None` or a refusal reason),
+`serve` (the transition for one work item), `on_reply`, `on_message`, `on_input`, `step`. Exposed
+programs set `EXPOSED = True`; the SDK never rests them (K4). Children are spawned with the SDK's
+`spawn_typed`, whose state may be a function of the new channel's parent end (`InitLinked`).
 
 A program written without these parts is equally standard if its committed histories meet the
-contracts; `entelia_std.checks` checks them on any program's history.
+contracts; `entelia_std.checks` checks them on any history.
 
-## 3. Protocol and encoding [I, D2, D3]
+## 2. Protocol and encoding [I, D2, D3]
 
 Program data and messages are deterministic CBOR (`architecture.md` §3.7). Every message is a map
 with a text field `"p"`. An endpoint reference is `Endpoint.to_json()` (`{"chan": name, "sign":
-"+"|"-"}` with the actual, canonical name); naming an endpoint transfers nothing (C3.3), so a
-message naming an endpoint it hands over is written in the commit that transfers it.
+"+"|"-"}`, the actual, canonical name); naming an endpoint transfers nothing (C3.3), so a message
+naming an endpoint it hands over is written in the commit that transfers it.
 
-### 3.1 Envelope
+### 2.1 Envelope
 
 | Message | Meaning | Formal |
 |---|---|---|
-| `{"p":"call","key":κ,"req":q}` | a request `q` with the caller's key κ (text or integer) | SEL3 `call(κ,q)`; C3.1 request |
-| `{"p":"reply","key":κ,"req":q,"out":o}` | the answer to the call with key κ; `o` is `{"ok": r}`, `{"refused": why}` or `{"uncertain": null}` | SEL3 `reply(κ,out)`; C3.4 `ans(v) = (call(κ,q), ok(r) | refused)` |
-| `{"p":"stop"}` | the writer asks the reader to end itself | C3.5 X2 |
+| `{"p":"call","key":κ,"req":q}` | a request `q` with the caller's key κ | SEL3 `call(κ,q)`; C3.1 |
+| `{"p":"reply","key":κ,"req":q,"out":o}` | the answer to the call with key κ, echoing its request; `o` is `{"ok": r}`, `{"refused": why}` or `{"uncertain": null}` | SEL3; C3.4 X1 |
 | `{"p":"env","ep":d}` | environment delivery on a handover end | C6.1 E3 |
-| `{"p":"member"}`, `{"p":"leave"}` | member notice / leave notice through the environment endpoint | SEL5.4 |
-| `{"p":"give","ep":e,"as":role}` | a notice naming an endpoint transferred in the same commit, with the role it is given for (`"workspace"`, `"delegation"`, …) | C3.3 (a name, no authority) |
-| `{"p":"offer"/"consent"/"moved","mig":μ,"ep":ē}` | member migration between registries | SEL5.5 |
-| `{"p":"prompt",...}`, `{"p":"respond",...}` | User Interaction delegation (§10) | SEL10 |
+| `{"p":"member"}`, `{"p":"leave"}` | member notice / leave notice through the environment end | SEL5.4 |
+| `{"p":"give","ep":e,"as":role}` | a notice naming an endpoint transferred in the same commit | C3.3 |
+| `{"p":"offer"/"consent"/"moved","mu":μ,"ep":ē}` | member migration between registries | SEL5.5 |
+| `{"p":"prompt","question":q}`, `{"p":"respond","answer":a,"principal":u}` | a question on its identity channel ι, and its response | SEL10 |
 
-`q` is a map with a text field `"op"`. **A reply carries the request it answers**: Core's `ans` is a
-function of the reply alone (X1), and SEL's association by key holds on the history (SEL-4).
-**Refusals are not ok-replies**: keyed grounding and X1 constrain only `ok`; `refused` and
-`uncertain` carry no claim. An ok-result that names an endpoint transfers it to the caller in the
-replying commit, over the end the call was read through.
+`q` is a map with a text field `"op"`. Refusals and `uncertain` are not ok-replies and carry no
+claim. An ok-result that names an endpoint transfers it to the caller in the replying commit.
 
-### 3.2 Keys, retries and conflicts
+### 2.2 Keys, retries and conflicts
 
-- **Key uniqueness (SEL3).** A conforming caller never reuses a key on a channel. `Caller` keys are
-  integers from a counter in the caller's committed data; a restore rolls the counter back with
-  the writes it numbered, so uniqueness holds of every retained journal.
-- **External keys** come from the client through the gateway (text, `[A-Za-z0-9._:-]{1,128}`)
-  and are scoped to one User executor (SEL7.3, I2).
-- **Retry** with the same key and an equal request: a Tool repeats its recorded result (T1) or,
-  for an open intent in another activation, answers `uncertain` (T3); the User executor exposes the
-  recorded status and dispatches nothing (I2).
-- **Conflict**: the same key with a different request is refused (`{"refused":"conflict"}`) and
-  changes no record (T0, I2).
-- **After `uncertain`** a caller that still wants the effect retries with a **new** key; the library
-  never retries a non-repeatable call under the old key.
+- **Key uniqueness (SEL3).** Keys are integers from `ctr` in the caller's committed data; a restore
+  rolls the counter back with the writes it numbered.
+- **External keys** come from the client through the gateway (`[A-Za-z0-9._:-]{1,128}`), scoped to
+  one User executor (SEL7.3 I2).
+- **Retry** with the same key and request: a Tool repeats its recorded result (T1) or, for an open
+  intent under another right, answers `uncertain` (T3); the User executor exposes the recorded
+  status and dispatches nothing (I2). The same key with another request: `refused: conflict` at a
+  Tool; recorded as a conflict and nothing else at `U`.
+- **After `uncertain`** a caller that still wants the effect retries under a **new** key.
 
-### 3.3 Requests of the standard programs
+### 2.3 Requests
 
 | Program | `op` | Arguments | ok-result | Formal |
 |---|---|---|---|---|
-| Registry | `create` | `name, type, def, desc?` | `{}` | C5.1 Create (E0/E1), SEL5.2 |
-| | `register` | `name, ep, desc?` (the endpoint transferred with the call) | `{}` | C5.1, SEL5.2 |
-| | `unregister` | `name` | `{}` | C5.1 |
-| | `lookup` | `name` | `{"ep": g}` | C5.2(3) fresh binding |
+| Registry | `lookup` | `name` | `{"ep": g}` (by `dup`, or `derive` for scoped services) | C5.2(3) |
 | | `resolve` | `name, budget` | `{"ep": g}` | SEL5.3 |
-| | `list` | `filter` (`{"prefix"?, "kind"?}`) | `{"entries": [[n, δ or null]…]}` | SEL8 D1 |
-| | `members` | — | `{"members": [ref…]}` | SEL5.2 |
-| | `grantAdmin` | — | `{"ep": e}` | SEL5.2, SEL-14 |
-| | `migrateOut` | `ep, via` | `{}` | SEL5.5 |
-| Provider, configured provider | `prov` | `type, def` | `{"ep": g}` (handover) | C4.1, SEL6 |
-| Tool (any) | `invoke` | `operation, input` | `{"result": r}` | SEL4, SEL15 |
-| Workspace | `invoke` (`read`, `write`, `list`, `stat`, `delete`), `narrow`, `attach` | `path, data` / `scope` | result / `{"ep": ē}` / `{"credential": k}` | SEL11, SEL15 |
-| Sandbox | `invoke` (`run`) | `argv, cwd` | `{"exit", "stdout", "stderr"}` | SEL12 |
-| Auth Service | `authenticate`, `authorize`, `validateDelegation`, `acquireCredential`, `resolveAuthorization`, `refreshCredential` | as SEL9 | as SEL9 | SEL9 |
-| User Interaction | `ask` | `question, responders, observers` | `{"answer": r, "by": u}` | SEL10 |
-| Agent | `task` | `input` | `{"result": r}` | SEL13 A2 |
-| Session Provider (external input) | `createSession` | `assertion, session` | — (no answer; external) | SEL7.2 |
-| User executor (external input) | `task`, `respond`, `delegate`, `list`, `lookup` | `key, assertion, …` | recorded in the outbox | SEL7.3 |
+| | `list` | `filter` (equalities on the description) | `{"entries": [[n, δ or null]…]}` | SEL8 D1 |
+| | `register` (admin) | `name, ep, desc?, mode?` | `{}` | C5.1, SEL5.2 |
+| | `create` (admin) | `name, type, init, desc?, move?, mig?` (`"$self"`, `"$grant:<n>"` in `init`) | `{}` | C5.1 E1, C11.1 |
+| | `grantAdmin` (admin) | — | `{"ep": e}` | SEL5.2, SEL-14 |
+| | `migrateOut` (admin) | `ep, to` | `{}` | SEL5.5 |
+| Configured provider | `prov` | `type, def` (`"$self"`, `"$grant:<n>"`, `"$handover"`) | `{"ep": g}` (the handover) | C4.1, SEL6 |
+| Model | `infer` | `transcript` | the next action | SEL16 |
+| Workspace | `read`, `list`, `stat`, `write`; `narrow`, `derive`; `attach` | `path`, `text` / `prefix, mode` / — | `{"text"}`, `{"names"}`, `{}` / `{"ep": ē}` / `{"root", "prefix", "mode"}` (the credential) | SEL11, SEL12 |
+| Sandbox | `run` (non-repeatable) | `argv, ws` (a Workspace end transferred with the call; the Sandbox attaches it) | `{"exit", "stdout", "stderr"}` | SEL12 |
+| MCP | `list`; `invoke` (deduplicated) | — / `operation, input, cred?` | `{"tools"}` / `{"content"}` | SEL15 |
+| Auth | `session` (admin end), `derive`; `acquireCredential` | `principal` / — / `resource` | `{"ep": ē}` / `{"cred": ι}` | SEL9 |
+| User Interaction | `ask` | `question` | `{"answer": a, "by": u}` | SEL10 |
+| Agent | `task` | `text` | `{"text": answer}` | SEL13 A2 |
+| Session Provider (external input) | `createSession` | `assertion, session` | — (external) | SEL7.2 |
+| User executor (external input) | `task`, `respond`, `delegate` | `key, assertion, …` | recorded in `U`'s data | SEL7.3 |
 
-Descriptions δ are maps `{"kind", "interface", "text", "operations"?}`; `operations` maps an
-operation name to `{"input": schema, "output": schema}` in the restricted JSON-schema subset of
-`entelia_std.protocol.schema` (types, required fields, enums) [I].
+Descriptions δ are maps chosen by the registrant (`kind`, `text`, …); `list` filters by equality on
+their fields.
 
-## 4. Core library [F: C4–C7, C11]
+## 3. Core [F: C4–C7, C11]
 
-### 4.1 Generic Provider (`Provider`)
+### 3.1 Registry, Root
 
-- **State:** `policy` parameters (allowed types and their initial states, grants by name), the
-  pending work, RegistryRef (if it uses one).
-- **Provisioning commit** exactly C4.1: `comp; spawn` (the spawn end kept), for each grant `k`
-  `dup` across `k` then `xfer` of the new end over `q`, and for a channel request `dup` across `q`,
-  `xfer` of `g` over `ρ`, and the reply `ok {"ep": g}`. Every `xfer` moves an endpoint allocated
-  earlier in the same commit (V-0).
-- **Refusal:** a commit that reads, computes and replies `refused`; it transfers nothing.
-- **External requests** (`ρ = ext`): the request is external input; no handover; E0–E2 only.
-- **Environment clause:** E0, E2 or E3 by the policy, recorded in $s_0$ under canonical names.
+- **State:** `D` (`[name, end, mode]`, distinct names), `admins` (`Mgmt`), `desc` (`Δ`),
+  `members` (`M`), `mig` (`MigAllow`), migration `offers`/`consents`, RegistryRef.
+- **Allow** at intake: `lookup`, `resolve`, `list` through any end; `register`, `create`,
+  `grantAdmin`, `migrateOut` only through an end in `admins`; effect conditions at the transition.
+- **Lookup** is a `dup` across `D(n)` (or a `derive` call to a scoped service) and the `xfer` of the
+  new end over the request's end, with the reply in the same commit.
+- **Root** is a `Registry` whose only admin end is `e₀⁻`; RegistryRef Self.
+- **R-2.** The registry never returns, closes or transfers a designated endpoint.
 
-### 4.2 Generic Registry (`Registry`), Root
+### 3.2 Environments (C6.1)
 
-- **State:** `D` (name → owned endpoint, distinct names), `Res`, RegistryRef, the provider part,
-  pending work, and the SEL5.2 fields (§5) — empty or off for the Core instance.
-- **Allow** at intake (a parameter: per op, the ends it is accepted through); effect conditions at
-  the transition (C5.1 "when conditions are evaluated"); failed work is refused.
-- **Lookup** is a `dup` across `D(n)` and the `xfer` of the new end over the request's end, with the
-  reply in the same commit (C5.2(3)).
-- **Root** (C5.1, C11.2): `Allow_r` admits `create`, `register`, `unregister` only through `e₀⁻`,
-  `lookup`, `resolve`, `list` through any end; `Res = {e₀⁻}`; RegistryRef `Self`; `Mgmt = {e₀⁻}`.
-- **R-2.** The standard registry never returns, closes or transfers a designated endpoint; it has
-  no ending path. A deployment that needs one writes an extension (C5.1 R-2 scope).
+`Std` accepts `env(d)` on its handover end when its RegistryRef is `Pending(h)`, records
+`Endpoint(d)` and writes its `member` notice in that commit. A pending child does nothing else
+until then.
 
-### 4.3 Environments
+### 3.3 Administrator `u` and bootstrap (C7, C11.1)
 
-`Env` implements C6.1's acceptance clause; `Requester` implements the E3 delivery rows and keeps
-H1–H2 (it holds `g` until it delivers, and writes exactly one `env` on `g`). A child created with
-`Pending(h)` rests until its delivery arrives (C6.1 "Rest").
+- **`u`** (`AdminUser`, exposed as `admin`): external inputs `{"op":"call","key","to","req"}` make
+  a keyed call on a named end (Root's `e₀⁺` first; ends returned in ok-replies are kept by key);
+  `{"op":"deliver","to","registry"}` gives a provisioned child its registry by inheritance (E3).
+  Replies are recorded in `results` under the administrator's key (observed with G1).
+- **`M0`** (`standard.m0()`): executors `u`, Root; channel `e₀` with `e₀⁺` at `u`, `e₀⁻` at Root;
+  exposure `{"admin": u}`. Everything else is created by `configure()`'s calls through Root.
 
-### 4.4 User (C11.1) and bootstrap (C7)
+## 4. Standard registry protocols [F: SEL5, SEL8]
 
-- **User `u`:** exposed under the alias `admin`; its external inputs are `{"op":"send","to":"root",
-  "key", "req": q}`: a call on `e₀⁺` with the administrator's key; the replies it reads go to its
-  outbox (G1 makes them observable). It never transfers `e₀⁺` and never rests while it may get
-  input. `H_admin` is the deployment's control of the `admin` alias credential (`architecture.md`
-  §3.11).
-- **`M0`** (`entelia_std.core.bootstrap.m0()`): executors `u`, `Root`; channel `e₀` with `e₀⁺` at
-  `u`, `e₀⁻` at Root, empty payloads; exposure `{"admin": u}`. Written to the JSON
-  `entelia-server init --initial` takes (`api.md` §6).
+- **Admin ends** (SEL5.2): `grantAdmin` dups across the request's end and records the registry's
+  new end in `admins`.
+- **Descriptions and listing** (SEL8): `list` replies with every `(n, Δ(n))` of the committed table
+  matching the filter — sound and complete. Listing grants nothing.
+- **Resolution** (SEL5.3): local first; otherwise, with `budget > 0` and an owned `Endpoint(d)`
+  environment, one forward `resolve(n, budget−1)` through `d`, matched by key; the upstream end is
+  passed down by `xfer`. `Fwd = ⊥` is `budget = 0`.
+- **Member records** (SEL5.4): added on reading `member` through `d̄`, or by Attach; removed on
+  `leave`, on Detach, or when the registry no longer owns `d̄`.
+- **Member migration** (SEL5.5): `migrateOut(ep, to)` → `offer(μ, ē)` (μ allocated in that commit)
+  → `consent` by the target under `mig` → Detach + Transfer (accepted requests and forwards
+  answered, every record of `ē` removed, `moved`) → Attach. Offers through ends outside `mig` are
+  ignored. Registries write no member notices, so no registry is migrated.
 
-## 5. Standard registry protocols [F: SEL5, SEL8]
+## 5. Tool [F: SEL4, SEL15]
 
-One program with Core's part (D4). Parameters: `Allow` per op, `Fwd(view, end, name)`,
-`MigAllow(view, end)`, `Mgmt₀`.
+`record` entries `{via, key, req, st, out, x}` with `st ∈ {intent, done, uncertain}`, never removed
+(T0); replies only from the record (T1). Effect classes (`EFFECTS`, per operation) [I, D8]:
 
-- **Admin ends** (SEL5.2): `register`, `unregister`, `create`, `members`, `grantAdmin`,
-  `migrateOut` only through an end in `Mgmt`. `grantAdmin` dups across the request's end and adds
-  the registry's new end to `Mgmt`. **Effect obligation:** every change of `D`, `Δ`, `Mgmt`, `M` is
-  an accepted request's effect in that commit or one of (m1)–(m3).
-- **Descriptions and listing** (SEL8): `Δ` alongside `D`; `list` replies with every `(n, Δ⊥(n))` of
-  the committed table at the end of the replying commit that matches the filter — sound and complete
-  (D1). Listing grants nothing.
-- **Resolution** (SEL5.3): local first (a local refusal is final); otherwise, with `budget > 0`, an
-  `Endpoint(d)` environment it owns and `Fwd`, **one** forward `call(κ', resolve(n, budget−1))`
-  through `d` in the commit that reads the request, `F[κ'] = (end, κ)`; an upstream ok-reply for
-  κ' ∈ `F` passes its endpoint down by `xfer` over the requester's end; replies for keys not in `F`
-  are ignored. Never more than `budget` forwards per request; no completion claimed (SEL-11 (a)).
-- **Member records** (SEL5.4): added on reading `member` through `d̄`; removed by (m1), (m2) on
-  `leave`, or Detach. Standard programs that accept an environment write `member` after acceptance
-  and `leave` before giving up `d`.
-- **Member migration** (SEL5.5): `migrateOut` → `offer(μ, ē)` with μ the name of a channel allocated
-  (and closed) in that commit → `consent` by the target under `MigAllow` → Detach + Transfer in one
-  commit after answering every accepted request of the member → `moved` → Attach. A registry member
-  (its description's `kind` is `"registry"`) is refused.
+- **read / idempotent:** invoked in the commit that reads the call; `done` and the reply in that
+  commit.
+- **deduplicated:** as idempotent, with the idempotency key `sha256([type, via, key])`, fixed by the
+  call; MCP `tools/call` carries it in `_meta.idempotencyKey`.
+- **non-repeatable** ($H_{\mathrm{NR}}$): a transition records `intent` with the right `x` it runs
+  under; a later commit under the same `x` invokes at most once (`runtime.once`) and records `done`.
+  Under any other right the open intent is answered `uncertain` and never invoked.
+- **scope / bind:** the service makes a new end across the caller's (`dup`), records its scope or
+  principal before any message can arrive on it, and replies with it, in one commit.
+- **interaction:** User Interaction (§9).
 
-## 6. Tool [F: SEL4, SEL15]
+## 6. Configured provisioning [F: SEL6]
 
-### 6.1 Record and contract
+`ConfiguredProvider(grants, types)`: `prov(τ, def)` is accepted iff `τ ∈ types` and every
+`"$grant:<n>"` in `def` names a grant (`Ok`). One commit: `dup` of each named grant, the child
+spawned by `spawn_typed` in `init_τ(def, N)` with `"$self"`, `"$grant:<n>"`, `"$handover"` replaced
+by its actual initial ends (`InitLinked`), `xfer` of the grant ends to the child, `dup` of the
+handover `g` across the spawn end, `xfer` of `g` to the requester, reply `ok {"ep": g}`. A child
+that uses an environment starts `Pending(h)` (E3); the requester delivers it (`deliver`, §3.3).
 
-`rec[(end, κ)] ∈ {intent(q), done(q, r)}`, never removed (T0). A commit introduces `done` only on
-an `(s, q, s', r) ∈ F_T` it computed (T2; for the non-repeatable class, from an `intent(q)` in its
-view), writes `reply ok r` only from the record (T1), and `uncertain` only for an open intent (T3).
-Repeated calls with the same key and request get the recorded reply; with another request,
-`refused: conflict`.
+## 7. Session Provider and User executor [F: SEL7]
 
-### 6.2 Invocation rule ($H_{\mathrm{NR}}$) [I, D8]
+### 7.1 Session Provider (`std.sessions`)
 
-- **read-only, idempotent:** invoke in the commit that reads the call; record `done` and reply in
-  that commit.
-- **deduplicated:** as idempotent, passing the idempotency key `(spawn channel name, end, κ)` —
-  the spawn channel's name is the Tool's creation identity, never reallocated (G3).
-- **non-repeatable:** commit 1 reads the call and records `intent(q)` together with the right `x`
-  of that commit (`ex.x`, an allocation-name component visible to programs, K3.1). A later commit
-  invokes the external function **only if** its own right is that `x` (same activation, rights are
-  never reissued, D-2) and records `done`. Any other activation that finds the intent open answers
-  `uncertain` (T3) and never invokes (H_NR items 3–4). At most one invocation per introducing
-  commit: the program invokes while computing exactly one commit, and an activation whose commit
-  fails is over.
-- **Asynchronous pattern** (SEL17, optional): an adapter may return a durable reference instead of
-  a result; it is committed in `s`, and any later activation completes it by observing the
-  reference.
+- **Data:** `grants` (name → its own end to each standard service), `sessions` (id → status,
+  principal), pending creations.
+- **Entry:** external input `createSession {assertion, session}`. The assertion is verified in
+  Compute (`Auth`) and `Allow(u, createSession)` by policy; otherwise nothing but a count is
+  committed (refused) or the session is recorded `denied`.
+- **Creation:** keyed calls obtain a Workspace end narrowed to `/users/<u>` and an Auth end bound to
+  `u`; then one commit spawns the session's User Interaction service `UI`, its registry `R` with the
+  table of exactly the names `u` is allowed (`TableGranted`: each a new end to the named service, the
+  narrowed Workspace and bound Auth ends, the end to `UI`), and `U` holding `e⁺` toward `R` and the
+  end toward `UI`; transfers `R`'s and `UI`'s ends and `U`'s own spawn end to `U`. It keeps none of
+  the session's ends.
 
-### 6.3 Described Tools
+### 7.2 User executor `U` (`std.session`)
 
-A Tool's description declares its operations with input and output schemas (SEL15). The service
-accepts only calls of a declared operation whose input satisfies $\mathrm{In}_o$ and introduces
-only results satisfying $\mathrm{Out}_o$ (description soundness (i), (ii)); a result that fails
-$\mathrm{Out}_o$ is not recorded, and the call is answered `uncertain` if an intent is open,
-otherwise `refused`. Model, native tools, MCP and Sandbox are described Tools with different
-adapters (SEL18).
+- **Data:** `principal` (`u₀`), `session`, `alias`, `delegations` (`Del`: `[u, σ]`, σ ⊆
+  {`task`, `respond`}), `requests` (key → `{op, by, digest, status, out, …}`), `conflicts`,
+  `prompts` (`{iota, question, answer, by}`), `refused`, `r`, `ui`.
+- **Ingress (BoundAuthorized):** an input is committed only if its assertion verifies to `u`
+  (`Auth(k) = (u, c)`), `Allow(u, session:<op>)`, and `u = u₀` or a recorded delegation `(u, σ)`
+  has `op ∈ σ`. Otherwise only the `refused` count changes; the assertion is never committed.
+  `delegate {to, scope}` is admitted only from `u₀` and adds the delegation in that commit (I4).
+- **Record (I0–I2):** an entry per key, recording its requester `by`; statuses advance
+  `accepted → dispatched → done` and never go back; a repeated key with an equal request changes
+  nothing; with another request it is recorded as a conflict.
+- **Dispatch (I1):** a `task` is dispatched, in the commit that changes it to `dispatched`, as one
+  call to a new Agent spawned with a new end to `R` as its environment; its reply makes it `done`.
+- **Prompts:** a `prompt` read through an end from `UI` is recorded with its channel ι. Its
+  external identity is ι's name (`alloc.x.n.i`), never reused, restores included (CEM G3). A
+  `respond` names it; a response for a name not in the record (dropped by a restore) or already
+  answered is recorded `refused: unknown_prompt`. An accepted response is sent through ι with its
+  responder.
+- **Exposure:** the Worker hosting `U` binds `session.<id>` with the exposure credential under `U`'s
+  current right (§1.1). `U` is exposed and never rests (K4).
 
-## 7. Configured provisioning [F: SEL6]
+## 8. Auth and credential mediation [F: SEL9]
 
-`ConfiguredProvider(types, init, ok)`: `prov(τ, def)` is accepted iff `τ ∈ types` and
-`ok(view, τ, def, G)`; the child's initial state is `init[τ](def, N)` built from the names the
-commit allocates (`InitLinked`): its spawn end, its access ends in grant order, its handover end.
-The environment is E3 (`Pending(h)`) for children that use one (Agents), none for services.
-Grants are the provider's own endpoints chosen by name from its configuration.
+A Tool. `session(principal)` through an admin end, and `derive` through a bound end, make a new end
+bound to that principal (bind class). `acquireCredential(resource)` checks
+`Allow(u, credential:<resource>)` and returns a **reference** ι from the vault; the secret stays in
+the vault, outside committed data. The MCP adapter's Worker resolves ι, outside the model.
 
-## 8. Session Provider and User executor [F: SEL7]
+## 9. User Interaction [F: SEL10]
 
-### 8.1 Session Provider
+`ask(question)` records `intent` with identity ι, a channel made by `dup` across the service's end
+toward `U` in that commit, and writes `prompt` on ι. A `respond` read through ι resolves the
+pending intent once (`done`, `{"answer", "by"}`, reply to the asker); responses through any other
+end, or for a resolved ι, change nothing. The delegated path is `U`'s: the response it sends was
+committed by `U` under BoundAuthorized (§7.2).
 
-- **Data:** `D_SP` (name → its own endpoint), `Δ_SP`, the User Provider endpoint, `Fwd` and
-  `Allow` configuration names; fixed at creation (SEL7.2).
-- **Entry:** external input `createSession {assertion, session}` (the gateway's) or a channel call.
-  The assertion is verified in Compute by the `Authenticator` adapter ($\operatorname{Auth}$) and
-  `Allow(u, c, createSession)` by the `Policy` adapter; otherwise the input is dropped.
-- **Provisioning commit:** `A(u, c, Λ)` = allowed names whose endpoint it owns; spawn `R` (a
-  standard registry with E0, `Mgmt₀ = {e⁻}`) with one grant per distinct endpoint of `A` and the
-  table `T(n) = f_{D_SP(n)}` (`TableGranted`, `AdminInitial`).
-- **Initialization steps 2–6** as SEL7.2: request a User executor from the User Provider with
-  `u₀ = u`, the session id and RegistryRef `Pending`; deliver `U`'s environment by substitution
-  across `e⁺`; transfer `e⁺` to `U`; transfer `g` over itself to `U`; keep nothing.
+## 10. Workspace, attachment, Sandbox [F: SEL11, SEL12]
 
-### 8.2 User executor `U`
+- **Workspace:** scopes `[end, prefix, mode]`, `mode ∈ {r, rw}`; operations and `attach` only
+  through an end with a recorded scope (fail-closed); `narrow`/`derive` make new scoped ends within
+  the caller's scope. Storage is a local directory (`root`) ($H_W$).
+- **Attachment:** `attach` returns a credential for the end's scope; the Sandbox uses only such
+  credentials ($H_K$).
+- **Sandbox:** `run` executes `argv` over a copy of the attached scope, non-repeatable. Runtime
+  `local`: a scratch directory, **not** an isolation boundary; runtime `bwrap`: bubblewrap with
+  every namespace unshared, read-only system directories, the copy at `/work` ($H_S$ on Linux).
 
-- **Data:** `u₀`, session id, delegations `Del`, the ingress record `key → Accepted(q) |
-  Dispatched(q, receipt)`, routes `target → endpoint`, outstanding calls, the outbox, its admin end,
-  RegistryRef.
-- **Ingress** (I0–I2): an input is admitted only with `BoundAuthorized_{u₀,Del}` evaluated by the
-  adapters on the assertion; the committed record keeps the verified principal and the request,
-  **never the assertion** ([`security.md`](security.md) §2). A repeated key with an equal request
-  commits nothing new; with a different request it records nothing and the gateway reports a
-  conflict from the unchanged record (I2).
-- **Dispatch** (I1, I3, I4): a target not yet routed is resolved by a keyed `resolve` call to `R`;
-  the route is added only from that reply; then one dispatch write per key, in the commit that
-  changes `Accepted` to `Dispatched`. `task` provisions an Agent through the resolved provider (E3,
-  inheritance from `R`) and sends `task` to it; `respond` writes through the recorded delegation
-  end of the User Interaction service; `lookup`/`list` are calls to `R`.
-- **Egress:** replies it reads are recorded in the outbox under the original key with observers
-  `{u₀} ∪ {u : (u, σ) ∈ Del, read ∈ σ}`; prompts from User Interaction services likewise.
-  Observation is the gateway's read of this committed data ([`user-api.md`](user-api.md) §3).
-- **Exposure:** the Worker hosting `U` binds the alias `session.<id>` to `U` on its first
-  acquisition, with the exposure credential (G2). `U` never rests while it may receive input (K4).
+## 11. Model and MCP [F: SEL15, SEL16]
 
-## 9. Auth Service and credential mediation [F: SEL9]
+- **Model:** a read-only Tool; `infer(transcript)` returns the next action. Scripts (`echo`,
+  `summarize`) for tests; `script: claude` calls Claude through the Anthropic SDK with one client
+  tool `use` (service, operation, input), the credential from the Worker's environment.
+- **MCP:** `list` (`tools/list`) and `invoke` (`tools/call`, deduplicated) over stdio. A call needing
+  credentials carries a reference ι, resolved by the adapter's Worker.
 
-A Tool (read-only for `authenticate`/`authorize`/`validateDelegation`; non-repeatable for
-`acquireCredential`, `resolveAuthorization`, `refreshCredential`). Results are SEL2's relations
-evaluated by the adapters. `acquireCredential(u, r, σ)` returns a **reference** ι registered in the
-`CredentialVault` adapter; the secret stays in the vault. Consumers follow SEL9's linking
-discipline: authenticate the credential carried by the request they serve, then authorize with the
-returned `(u, c)`. A consumer that needs the secret (the MCP adapter's Worker) resolves ι in the
-vault, outside the model.
+## 12. Agent [F: SEL13, SEL14]
 
-## 10. User Interaction [F: SEL10]
+- **State:** `task`, `transcript`, `tools` (name → end looked up in the environment), `action`,
+  `waiting`.
+- **Pure** (SEL14): no external input; every model inference, file, command, MCP call and user
+  question is a keyed call to a service looked up through its environment registry; replies are
+  appended to the transcript (A1–A3). A step after `uncertain` asks again under a new key.
+- **Harness:** ask the Model for the next action; a tool action names a service, an operation and
+  its input (a Workspace scope to attach is narrowed first and transferred with the call); a final
+  action answers the task.
 
-A Tool, non-repeatable class, whose "invocation" is accepted input. `ask(q, A, Obs)` records
-`intent` with identity ι = the name of a channel allocated and closed in that commit, and writes a
-`prompt {iota, question, observers}` through every delegation end it holds for a User executor of a
-responder. A `respond {iota, answer, by}` read through a delegation end, from a `U` that committed it
-under `BoundAuthorized` for `by ∈ A`, resolves a pending ι once (`done`, then `reply ok` to the
-asker); later responses get the recorded resolution or are refused. Delegation ends are granted at
-the service's creation by its provider (the session's `U` holds the other end).
+## 13. Standard configuration [F: SEL18]
 
-## 11. Workspace, attachment, Sandbox [F: SEL11, SEL12]
+`standard.configure(workspace_root, mcp_command, model_script)` returns the administrator's calls
+to Root, in two stages, each awaited (a channel's messages are a multiset): `create` the services
+(`model`, `workspace`, `sandbox`, `mcp`, `auth`), then the Session Provider with a new end to each
+service, the Workspace root scope and the Auth admin end moved to it. Its Worker exposes it as
+`sessions`. Secrets stay in files the Worker configuration names, never in the calls.
 
-- **Workspace service:** a Tool with a scope record `end → scope`; scopes are `(prefix, mode)`
-  with `mode ∈ {r, rw}`, `σ' ⊑ σ` iff `σ'.prefix` extends `σ.prefix` and `σ'.mode ≤ σ.mode`;
-  `within(o, σ)` checks path and mode (scope compatibility holds by construction). Initial scope
-  `{h ↦ σ₀}` on the handover end (`InitLinked`). `narrow(σ')` dups across the caller's end and
-  records the new service end's scope (W1); operations and `attach` only through an end with a
-  recorded scope (W2, W3, fail-closed). Storage is the `Storage` adapter ($H_W$).
-- **Attachment:** `attach(σ')` issues a credential `k` for `(w, σ')` from the `Storage` adapter as a
-  Tool result; a Sandbox configures its runtime only with credentials read in such replies
-  ($H_K$).
-- **Sandbox:** a described Tool whose `run` executes in the `Runtime` adapter configured with its
-  attached credentials. The local runtime runs commands in a scratch directory with the attached
-  workspace prefix mapped in; **it is not an isolation boundary** ($H_S$ is not met by it, and
-  nothing claims it).
+## 14. Deployment [I]
 
-## 12. Model and MCP [F: SEL15, SEL16, SEL18]
-
-- **Model:** a described read-only Tool; operation `complete {messages} → {text}`; the adapter is
-  the `Model` interface; the library ships `ScriptedModel` (deterministic, for tests). A long-lived
-  Model service is invoked by keyed calls over a kept binding (SEL16).
-- **MCP adapter:** a described Tool whose operations are the MCP server's advertised tools
-  (`tools/list` at the service's creation, recorded as its description) and whose results are
-  `tools/call` results ($H_{\mathrm{MCP}}$); the `McpClient` speaks MCP over stdio. A call needing
-  credentials carries a reference ι; the adapter's Worker resolves it in the vault.
-
-## 13. Agent [F: SEL13, SEL14, SEL17]
-
-- **State:** work state `h` (transcript, plan, pending calls), program data `x` (RegistryRef,
-  pending inputs, caller keys).
-- **Contract:** every commit is advancing (one harness step `(h, ι) ↦ (h', o)` with `o` exactly its
-  outputs) or stuttering (`h' = h`) (A1); a task reply only from an advancing commit whose step
-  outputs it (A2); calls by the caller discipline (A3).
-- **Pure** (SEL14): no external input type; the harness makes no external call — model inference,
-  files, commands, user questions and credentials are keyed calls to services resolved through the
-  environment; their replies are the next step's inputs ($P_{\mathrm{step}}$, D9).
-- **Default harness:** a tool loop driven by the Model service: each step sends the transcript to
-  the Model, and the model's structured answer is either a tool call (`{"call": name, "operation",
-  "input"}`) or a final answer. Any harness meeting the adapter interface may replace it.
-
-## 14. Standard configuration [F: SEL18]
-
-`entelia_std.sel.standard.configure(admin_client, spec)` builds the configuration from `{u, Root}` by
-ordinary commits through `u`: Root creates the providers and long-lived services named in `spec`
-(E1); an installer provider looks up the names the Session Provider needs and provisions it with
-those grants and `D_SP`; the Session Provider's Worker exposes it as `sessions`. The `spec` is a
-deployment file (types, names, descriptions, policies), never committed secrets.
+`python -m entelia_std worker <engine> <token file> <config> <name>` runs a `StdWorker`;
+`python -m entelia_std gateway <config> <port>` runs the gateway.
 
 ## 15. Verification [I]
 
-Focused tests per program on a real server (SDK harness), the contract checkers of
-`entelia_std.checks` applied to the committed histories after every scenario, the existing
-independent history verification of Milestone 1, and the end-to-end acceptance scenarios of
-[`milestone-2.md`](../plans/milestone-2.md). No refinement proof of the implementation is claimed.
+Focused tests per program on a real server (the SDK harness, every history replayed on the
+oracle), end-to-end scenarios ([`milestone-2.md`](../plans/milestone-2.md)), and the checkers of
+`entelia_std.checks` on every committed history at the end of each scenario:
+
+| Checker | What it checks | Not checked (why) |
+|---|---|---|
+| `tool_records` | T0–T2: entries never removed, `done`/`uncertain` never change, the request kept, non-repeatable operations entered as intents | that a result is in $\mathcal F_T$ (external) |
+| `ingress` | I0–I2, I4 on `U`'s record: entries never removed, request and requester never change, status only advances, answers never change; a new entry recorded with `Allow` for its requester, as `u₀` or under a delegation recorded before it covering its operation; a delegation added only with `u₀`'s `delegate` entry of that commit and never removed; a dispatch is one call carrying the accepted request, to an Agent of this session's `R`; `u₀` and alias constant | that the assertion verified (`Auth(k)`): the assertion is never committed, by design; shown by the negative e2e tests |
+| `table_granted` | `TableGranted`: `R`'s names are exactly those `u₀` is allowed; each entry an end `R` owns leading to a service of that name, `ui` to the session's own | — |
+| `member_records` | SEL-12: every recorded member has the registry as its parent | — |
+| `acyclic` | SEL-A (optional): no parent cycle | — |
+| `confinement` | SEL-21 on this configuration: no channel joins sessions of two principals; Workspace scopes and Auth bindings reachable from a session are its principal's | other paths of authority outside these programs |
+
+No refinement proof of the implementation is claimed.
+
+## 16. Phase 0 design not implemented
+
+The Phase 0 draft of this document specified more than the SEL needs for the acceptance
+scenarios. Not implemented, each optional for the formal contracts (a registry or service may
+refuse an operation it does not offer):
+
+- Registry `unregister` and `members` requests; Stop (C3.5) handling;
+- a separate Core Generic Provider program (`ConfiguredProvider` is the only provider);
+- the User executor's `lookup` and `list` inputs, and target resolution by `resolve` calls to `R`
+  (a task's target is always a new Agent under `R`);
+- Auth `authenticate`, `authorize`, `validateDelegation`, `resolveAuthorization`,
+  `refreshCredential` (the session's Auth end is bound at creation);
+- described-Tool schemas (SEL15 description soundness): descriptions are free-form maps;
+- User Interaction `responders`/`observers` arguments: the responder set is the session's
+  principal and its delegates, the observers the same.

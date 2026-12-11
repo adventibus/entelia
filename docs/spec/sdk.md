@@ -36,7 +36,9 @@ class Payload:                      # immutable finite multiset of bytes (K2.1)
     def __le__(self, other: Payload) -> bool              # sub-multiset
     def count(self, m: Msg) -> int
     def __iter__(self) -> Iterator[Msg]                   # each occurrence, canonical order
-    def __eq__, __hash__, __len__
+    def __eq__, __hash__, __len__                          # len: OverflowError above sys.maxsize
+    size: int                                              # the number of occurrences, unbounded
+    # attributes cannot be set or deleted; copy/deepcopy return the value itself
 
 @dataclass(frozen=True) class Init:  k: int                          # channel name init(k)
 @dataclass(frozen=True) class Alloc: x: int; n: int; i: int          # channel name alloc(x, n, i)
@@ -111,8 +113,10 @@ class Execution:
     def xfer(self, ep: Endpoint, via: Endpoint) -> None
     def close(self, chan: ChannelName) -> None
     def term(self) -> None               # also checks n == 0 and that the initial view is closed
-    def spawn_typed(self, program: StandardProgram | type[StandardProgram], state: object,
+    def spawn_typed(self, program: StandardProgram | type[StandardProgram],
+                    state: object | Callable[[Endpoint], object],
                     sign: Sign = "+", chan: ChannelName | None = None) -> Endpoint   # §4.4
+    def next_name(self, after: int = 0) -> Alloc  # the name of the allocation `after` steps later
     # helpers, each exactly the listed steps
     def send(self, ep: Endpoint, value: Payload) -> None              # comp(data + value); write(ep, value)
 ```
@@ -170,6 +174,7 @@ class StandardProgram(Generic[X]):
     def handle(self, view: View, x: X, event: Event) -> X                 # one x' with H(Λ, x, e, x')
     def transition(self, view: View, x: X) -> Transition[X] | None        # one (ô, x') ∈ T, or none
     def rest(self, view: View, x: X) -> bool                              # Rest(Λ, x)
+    def exposed(self, x: X) -> bool                    # default False; True: never rest (K4)
 
     # graphs (C9.2) and optional properties (C9.2, C9.4 P-2, P-6)
     handler_graph: ClassVar[Graph | None] = None           # Rh ⊆ S × S; None: not declared
@@ -316,7 +321,10 @@ A Level 2 activation repeats translated commits while each is a step; a rest or 
 
 ### 4.4 Typed spawn
 
-A transition's fragment spawns with `Execution.spawn_typed(program, state, sign=…, chan=…)`. With
+A transition's fragment spawns with `Execution.spawn_typed(program, state, sign=…, chan=…)`.
+`chan` defaults to `next_name(after=1)` (the name the spawn's allocation gets). `state` may be a
+function of the new channel's parent end, `Endpoint(chan, sign)`, for a child whose initial state
+names its own spawn end (SEL6 `InitLinked`); no program needs to count steps. With
 `v = {⟨τ', enc'(state)⟩}` of program type `τ'` and `d` the current data, it appends exactly
 `comp(d + v)` and `spawn(v, chan, sign)` (D3: a spawn copies a part of the private data without
 consuming it); the final `comp` of §4.3 then replaces the data by the parent's typed state. C9.3 clause 4 (Lean
@@ -394,7 +402,9 @@ class EngineClient:
     def pending_inputs(self, right: Right) -> list[Input]
     def post_output(self, right: Right, key: str, output: bytes) -> bool   # stored
 
-class ExternalClient:   # submit(alias, bytes) -> id; status(alias, id); outputs(alias, after)
+class ExternalClient:   # submit(alias, bytes) -> id; status(alias, id); outputs(alias, after);
+                        # data(alias) -> {generation, journal_length, data: Payload}  (G1)
+class ExposureClient:   # claim(alias, executor, worker, right)  (G2, the exposure token)
 class AdminClient:      # revoke, restore, set_exposure, delete_exposure, exposure, journal, executors,
                         # channels, rights(worker=None), executable, snapshot(prefix=None)
 ```
@@ -436,6 +446,31 @@ class Worker:
     def run(self) -> None                 # until stop(); handles SIGINT/SIGTERM gracefully
     def stop(self) -> None                # finish running activations, then return
 ```
+
+### 6.1 Activation context and lifecycle hooks [I]
+
+```python
+class ActivationContext:                  # read-only properties of the running activation
+    executor: str; worker: str; right: int
+    n: int                                # the number of the next commit under this right
+    ended: bool; stopping: bool
+def current() -> ActivationContext | None # None outside an activation
+
+class Worker:
+    def on_activation(self, program, data: Payload) -> None   # before the first commit
+    def on_activation_end(self) -> None                       # always, before release
+```
+
+- `on_activation` raising is the activation's failure: nothing is committed, the right is released
+  with the failure hint. Use it for per-right setup that must hold before any commit (for example
+  binding an alias under the current right).
+- `on_activation_end` runs whatever happened (normal return, failure, lost right), with
+  `current()` still set; for per-right cleanup.
+- An exposed executor (`StandardProgram.exposed(x)`) is never rested by the runtime (K4: an exposed
+  executor whose rest recorded its view is offered again only on a new input or after the idle
+  offer interval). A rest with a pending input it can decode is refused, as before.
+
+### 6.2 Dispatch and lifecycle
 
 - **Dispatch** by the type decoded from the data (K3 step 3). Unknown type or undecodable data →
   release with a `retry_after_ms` hint ([`worker.md`](worker.md) §4.6).

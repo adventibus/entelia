@@ -57,7 +57,7 @@ cannot tell a secret from data. So the obligation lies with the programs and the
 | Area | What the implementation does | What is **not** claimed |
 |---|---|---|
 | $H_{\mathcal F_T}$ effect classes | each Tool declares one class; a service with mixed operations takes the most demanding | correctness of the external function |
-| $H_{\mathrm{NR}}$ | invocation only in the introducing activation (`programs.md` §6.2) | that an invocation under way when the right is lost did not happen |
+| $H_{\mathrm{NR}}$ | invocation only in the introducing activation (`programs.md` §5) | that an invocation under way when the right is lost did not happen |
 | Deduplicated class | idempotency key `(spawn channel, end, κ)` passed to the external service | that the service honours it ($H_{\mathcal F_T}$) |
 | Uncertain outcome | the Tool answers `uncertain` for an open intent; callers retry with a new key | exactly-once; that the earlier effect did or did not happen |
 | Restore | journal semantics only; the gateway shows the retained state; a result observed before a restore may disappear | undo of any external effect, workspace content, issued credential or sandbox runtime (SEL11, SEL12) |
