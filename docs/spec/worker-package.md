@@ -198,6 +198,10 @@ typed spawn: `comp(d + v); spawn(v)`. The Engine sees a spawn of a typed state, 
 | Hosting loads only the hosted packages' code; acquire by type | implemented |
 | Declarative initialization from descriptors; spawn by type name; verification against the code | implemented |
 | Metadata-only packages (`ENTELIA_CATALOG`) | implemented, as a directory list |
+| One schema checker for descriptors and provider policies; fixed vocabulary, unknown keywords refused at any depth; whole-object schemas for cross-field rules | **planned** (next; today unknown keywords are ignored) |
+| Program constructors (`construct(params)`): deterministic, effect-free, InitLinked and the codec round trip kept | **planned** (next; today programmatic initialization overrides fields of `initial()`) |
+| Metadata compatibility (manifest and descriptor format) separate from execution compatibility (`sdk`, only for the Worker running the code) | **planned** (next; today a metadata-only package is checked against the reader's SDK) |
+| Worker configuration and backends: connectivity, adapters, secret resolution; executors select backends; no fallback; resource identity, not address | **planned** (`entelia-sel` `sel-target.md` §6.0) |
 | Tested: a Worker without a type's code creates it in a non-Root registry; another executor discovers and calls it; its Worker is replaced and the executor continues | `entelia-sel` `tests/test_third_party.py` |
 | Package catalog (artifact digests, versions, types, state schema versions) | **not implemented** |
 | Installer: install, uninstall, artifact retention, restore checks | **not implemented** |
