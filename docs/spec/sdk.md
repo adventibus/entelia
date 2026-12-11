@@ -667,7 +667,7 @@ this repository's suites and for program repositories alike:
 
 Programs are distributed as ordinary Python distributions: one entry point per program type in
 the group `entelia.programs`, and a manifest `entelia.yaml` beside the package's module
-(`apiVersion: entelia.io/v1`, `kind: ExecutorPackage`: `metadata.name`/`version`, `programs`
+(`apiVersion: entelia.adventibus.com/v1`, `kind: ExecutorPackage`: `metadata.name`/`version`, `programs`
 `[{type, entrypoint}]`, `provides`, `requires`, `permissions` (requested, not granted), `runtime`
 `{language, worker?}`). Nothing lists programs: what is installed is what the environment's
 distributions declare. The SDK knows nothing of what any package does.

@@ -11,7 +11,7 @@ what they do: what is installed is what the environment's distributions declare.
   ``"module:function"``); packages hosted together must agree on it. Without one, the SDK's
   ``Worker`` runs them.
 
-Manifest (``apiVersion: entelia.io/v1``, ``kind: ExecutorPackage``)::
+Manifest (``apiVersion: entelia.adventibus.com/v1``, ``kind: ExecutorPackage``)::
 
     metadata: {name: example/counter, version: 0.1.0}
     programs: [{type: example.counter, entrypoint: "example_counter:Counter"}]
@@ -61,7 +61,7 @@ def _manifest(module: str) -> dict[str, Any]:
     if not path.is_file():
         raise PackageError(f"{module}: no entelia.yaml")
     m = yaml.safe_load(path.read_text())
-    if not isinstance(m, dict) or m.get("apiVersion") != "entelia.io/v1" or m.get("kind") != "ExecutorPackage":
+    if not isinstance(m, dict) or m.get("apiVersion") != "entelia.adventibus.com/v1" or m.get("kind") != "ExecutorPackage":
         raise PackageError(f"{path}: not an ExecutorPackage manifest")
     return m
 

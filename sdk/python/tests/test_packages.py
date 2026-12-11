@@ -50,7 +50,7 @@ def write_package(root: Path, module: str, name: str, programs: dict[str, str], 
         f"\n{v.split(':')[1]} = counter({t!r})\n" for t, v in programs.items()) + textwrap.dedent(code))
     runtime = f'{{language: python, worker: "{worker}"}}' if worker else "{language: python}"
     (pkg / "entelia.yaml").write_text(textwrap.dedent(f"""\
-        apiVersion: entelia.io/v1
+        apiVersion: entelia.adventibus.com/v1
         kind: ExecutorPackage
         metadata: {{name: {name}, version: 0.1.0}}
         programs: [{", ".join(f'{{type: {t}, entrypoint: "{v}"}}' for t, v in programs.items())}]

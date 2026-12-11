@@ -63,7 +63,7 @@ is the logical state.
 ### 3.1 Manifest
 
 ```yaml
-apiVersion: entelia.io/v1
+apiVersion: entelia.adventibus.com/v1
 kind: ExecutorPackage            # or SkillPackage (§7.2)
 metadata: {name: entelia/workspace, version: 0.1.0}
 compatibility: {protocol: sel/v1, sdk: ">=0.1"}
