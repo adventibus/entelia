@@ -31,14 +31,14 @@ from . import codec
 from .errors import ProgramError
 from .execution import Execution
 from .program import NOT_DECODED, ChannelEvent, ExternalEvent, StandardProgram, StateAfter, Transition
-from .rules import Ctl, Idle, _Rule, handle, initial, invariant, on_input, transition
+from .rules import ABSENT, Ctl, Fragment, Idle, Keyed, _Derived, _Rule, derived, handle, initial, invariant, on_input, transition
 from .schema import Message, State, _Bad, field
 from .transaction import ChildEnds, Guard, HandlerContext, Transaction
 from .wire import View
 
 __all__ = [
-    "ChildEnds", "Idle", "Message", "Program", "State", "Transaction", "field", "handle", "initial", "invariant",
-    "on_input", "transition",
+    "ABSENT", "ChildEnds", "Fragment", "Idle", "Keyed", "Message", "Program", "State", "Transaction", "derived",
+    "field", "handle", "initial", "invariant", "on_input", "transition",
 ]
 
 
@@ -59,6 +59,9 @@ class Program(StandardProgram[S], Generic[S]):
 
     State: ClassVar[type]
     control_field: ClassVar[str | None] = None
+    control_function: ClassVar[Callable[[Any], Ctl] | None] = None  # control = derived(f)
+    fragments: ClassVar[tuple[type, ...]] = ()  # Fragment classes, in rule order after the program's own
+    keyed: ClassVar[tuple[Keyed, ...]] = ()  # the keyed machines (sdk.md §7.5)
     idle: Any = None  # Idle, a method ``idle(self, state) -> Idle``, or None (the default)
 
     _rules: ClassVar[list[_Rule]]
@@ -73,8 +76,14 @@ class Program(StandardProgram[S], Generic[S]):
                 if isinstance(arg, type):
                     cls.State = arg
         if "control" in cls.__dict__ and isinstance(cls.__dict__["control"], str):
-            cls.control_field = cls.__dict__["control"]
+            cls.control_field, cls.control_function = cls.__dict__["control"], None
             del cls.control  # the method StandardProgram.control applies
+        elif "control" in cls.__dict__ and isinstance(cls.__dict__["control"], _Derived):
+            cls.control_field, cls.control_function = None, staticmethod(cls.__dict__["control"].function)
+            del cls.control
+        inherited = [k.__name__ for k in cls.__mro__ if k is not Fragment and issubclass(k, Fragment)]
+        if inherited:
+            raise TypeError(f"{cls.__name__}: fragments are listed in 'fragments', not inherited: {inherited}")
         rules, invariants, initials, seen = [], [], [], set()
         for klass in cls.__mro__:
             for name, member in klass.__dict__.items():
@@ -90,10 +99,37 @@ class Program(StandardProgram[S], Generic[S]):
                     initials.append(name)
                 else:
                     rules.append(mark)
+        for frag in cls.fragments:  # after the program's own rules, in the order listed
+            if not (isinstance(frag, type) and issubclass(frag, Fragment)):
+                raise TypeError(f"{cls.__name__}: {frag!r} in 'fragments' is not a Fragment")
+            missing = [n for n in frag.needs if not callable(getattr(cls, n, None))]
+            if missing:
+                raise TypeError(f"{cls.__name__}: fragment {frag.__name__} needs {missing}")
+            for klass in frag.__mro__:
+                if klass in (Fragment, object):
+                    continue
+                for name, member in klass.__dict__.items():
+                    mark = getattr(member, "_entelia_rule", None)
+                    if isinstance(mark, _Rule):
+                        if name in seen:
+                            raise TypeError(f"{cls.__name__}: rule {name!r} of {frag.__name__} is defined twice")
+                        seen.add(name)
+                        rules.append(dataclasses.replace(mark, owner=frag))
+        fields = set(cls.State.field_schemas()) if hasattr(cls, "State") and hasattr(cls.State, "field_schemas") else None
+        for frag in cls.fragments:
+            if fields is not None and not set(frag.writes) <= fields:
+                raise TypeError(f"{cls.__name__}: fragment {frag.__name__} writes {sorted(set(frag.writes) - fields)}, "
+                                "not fields of the state")
+        names = [k.field for k in cls.keyed]
+        for r in rules:
+            unknown = [n for n, _ in r.moves if n not in names]
+            if unknown:
+                raise TypeError(f"{cls.__name__}.{r.name}: moves {unknown}, not keyed machines")
         cls._rules, cls._invariants, cls._initials = rules, invariants, initials
-        if cls.control_field is None and any(r.source is not None or r.target is not None for r in rules):
-            raise TypeError(f"{cls.__name__}: source/target need a control field (control = '…')")
-        if cls.control_field is not None:
+        controlled = cls.control_field is not None or cls.control_function is not None
+        if not controlled and any(r.source is not None or r.target is not None for r in rules):
+            raise TypeError(f"{cls.__name__}: source/target need a control (control = '…' or derived(f))")
+        if controlled:
             hs = [r for r in rules if r.kind != "transition"]
             ts = [r for r in rules if r.kind == "transition"]
             cls.handler_graph = staticmethod(cls._graph(hs))  # a function, not a method
@@ -130,6 +166,8 @@ class Program(StandardProgram[S], Generic[S]):
         return self.State.from_value(v)
 
     def control(self, x: Any) -> Ctl:
+        if self.control_function is not None:
+            return self.control_function(x)
         return getattr(x, self.control_field) if self.control_field else None
 
     def initial(self, **params: Any) -> Any:
@@ -207,7 +245,7 @@ class Program(StandardProgram[S], Generic[S]):
         r, msg = found
         # the handler works on a copy, so its target is checked against the state before it ran
         ctx = HandlerContext(copy.deepcopy(x), view, getattr(event, "ep", None), getattr(event, "input_id", None))
-        getattr(self, r.name)(ctx, msg)
+        self._body(r)(ctx, msg)
         return self._settle(r, x, ctx.state)
 
     def transition(self, view: View, x: Any) -> Transition | None:
@@ -220,16 +258,72 @@ class Program(StandardProgram[S], Generic[S]):
 
             def fragment(ex: Execution, r: _Rule = r) -> None:
                 tx = Transaction(ex, copy.deepcopy(x))
-                getattr(self, r.name)(tx)
+                self._body(r)(tx)
                 result["state"] = self._settle(r, x, tx.state)
 
-            return Transition(StateAfter(lambda ex: result["state"]), fragment)
+            return Transition(StateAfter(lambda ex: result["state"]), fragment, rule=self._name(r))
         return None
+
+    def rule_of(self, view: View, x: Any, event: Any) -> str | None:
+        found = self._match(view, x, event)
+        return self._name(found[0]) if found else None
+
+    def _body(self, r: _Rule) -> Callable:
+        """The rule's function, bound to the program: a fragment's rule runs with the program as
+        ``self``; the program's own is looked up by name (a subclass's redefinition is the rule)."""
+        if r.owner is None:
+            return getattr(self, r.name)
+        f = next(k.__dict__[r.name] for k in r.owner.__mro__ if r.name in k.__dict__)
+        return f.__get__(self)
+
+    @staticmethod
+    def _name(r: _Rule) -> str:
+        return f"{r.owner.__name__}.{r.name}" if r.owner is not None else r.name
+
+    @classmethod
+    def describe(cls) -> dict[str, Any]:
+        """The program's construction, for review (sdk.md §7.5): its control, keyed machines (each
+        with the edges its rules declare), fragments with their write scopes, and its rules in the
+        order a transition is chosen and a handler matched."""
+        def show(v: Any) -> Any:
+            return sorted(map(repr, v)) if v is not None else None
+        control = ({"field": cls.control_field} if cls.control_field else
+                   {"derived": cls.control_function.__name__} if cls.control_function else None)
+        keyed = {k.field: {"status": k.status, "edges": sorted({(repr(a), repr(b)) for r in cls._rules
+                                                                 for a, b in r.edges(k.field)})} for k in cls.keyed}
+        rules = [{"kind": r.kind, "rule": cls._name(r),
+                  "message": getattr(r.message, "__name__", None) if r.message is not None else None,
+                  "source": show(r.source), "target": show(r.target),
+                  "moves": {n: sorted((repr(a), repr(b)) for a, b in e) for n, e in r.moves}} for r in cls._rules]
+        return {"type": getattr(cls, "type", cls.__name__), "control": control, "keyed": keyed,
+                "fragments": [{"fragment": f.__name__, "writes": list(f.writes), "needs": list(f.needs)}
+                              for f in cls.fragments],
+                "rules": rules}
 
     def _settle(self, r: _Rule, before: Any, after: Any) -> Any:
         """Applies the rule's target to the control field, and checks the body kept to it."""
         if not isinstance(after, self.State):
             raise ProgramError(f"{self.type}.{r.name}: the state became {after!r}")
+        name = f"{self.type}.{self._name(r)}"
+        if r.owner is not None:  # the fragment's write scope
+            changed = [f for f in self.State.field_schemas() if getattr(before, f) != getattr(after, f)]
+            outside = [f for f in changed if f not in r.owner.writes]
+            if outside:
+                raise ProgramError(f"{name}: changes {outside}, outside its fragment's writes {list(r.owner.writes)}")
+        for k in self.keyed:  # every entry whose status changed took an edge the rule declares
+            sb, sa = k.statuses(before), k.statuses(after)
+            allowed = r.edges(k.field)
+            for key in [*sb, *(q for q in sa if q not in sb)]:
+                a, b = sb.get(key, ABSENT), sa.get(key, ABSENT)
+                if a != b and (a, b) not in allowed:
+                    raise ProgramError(f"{name}: moves {k.field}[{key!r}] {a!r} -> {b!r}, not an edge it declares")
+        if self.control_function is not None:  # a projection: checked, never set
+            s0, s1 = self.control(before), self.control(after)
+            if r.target is None and s1 != s0:
+                raise ProgramError(f"{name}: changes the control state {s0!r} -> {s1!r} without a target")
+            if r.target is not None and s1 not in r.target:
+                raise ProgramError(f"{name}: reaches {s1!r}, not a target in {sorted(r.target, key=repr)}")
+            return after
         if self.control_field is None:
             return after
         s0, s1 = self.control(before), self.control(after)

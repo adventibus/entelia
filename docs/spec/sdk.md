@@ -650,6 +650,45 @@ and invariants are enforced; declared programs run on a server, replayed on the 
 The standard Agent System (`entelia-sel`) is written with the Program API, and its suite
 (end-to-end scenarios, contract checkers, oracle) is the larger check.
 
+### 7.5 Construction: keyed machines, fragments, derived control [I]
+
+Declarations for programs whose control is more than one field. Each compiles into the same C9
+program: the control `control(x)`, the graphs `R_h`, `R_t` and the checks of every rule's
+successor state. None adds an execution rule, a scheduler or a runtime.
+
+- **Keyed machines.** `keyed = (Keyed("steps", status="st"), …)`: one control state per entry of a
+  map field (or of a list field, entries identified by `key=`). An entry the field lacks has
+  status `ABSENT`. A rule declares the edges it may take, `moves={"steps": [("waiting", "sent"),
+  (ABSENT, "waiting")]}`. After the rule's body, every entry whose status changed, appeared or
+  disappeared must have taken one of those edges. A rule may move any number of entries (a Stop, a
+  failure cleanup). A rule that declares no moves changes no status. Statuses are hashable values.
+- **Fragments.** A `Fragment` is a group of rules and helpers with `writes`, the state fields its
+  rules may change, and `needs`, the program methods they call. A program lists its fragments,
+  `fragments = (Caller, Intake, …)`. Its rules are its own, then each fragment's, in that order,
+  and the first enabled transition in this order is taken. A fragment cannot be a base class of a
+  program, so changing inheritance cannot add or reorder rules. A rule of a fragment that changes a
+  field outside `writes` is refused. A fragment's rules run with the program as `self`. Two rules
+  with one name are refused.
+- **Derived control.** `control = derived(f)`: the control state is `f(x)`, a projection. The SDK
+  cannot invert it, so it never sets it. With a `target`, the body's successor must project into
+  it. Without one, it must project onto the same control state. A field control (`control =
+  "phase"`) keeps its meaning: the SDK applies a single target. The two are separate mechanisms.
+- **Trace.** `translate(…, trace=True)` fills `Commit.rules`: the handler of each event taken,
+  then the transition (a fragment's rules as `Fragment.rule`).
+- **`Program.describe()`**: the control, the keyed machines with the edges their rules declare,
+  the fragments with their scopes, and the rules in their order. It is for review, not a claim that
+  any edge is taken.
+
+Not provided: hierarchical states, a workflow engine, effects as `await`. A check over a view —
+for example, that the ends a state names are owned — is a condition on the observation a commit
+was built on and on the execution built from it. It says nothing about other executors' current
+states, messages that arrived after the observation, or external systems. It is added with the
+first program that needs it.
+
+`tests/test_construction.py`: entries admitted, reserved and moved together; undeclared moves
+(added, skipped, removed) refused; write scopes; fragments listed, not inherited; needs; rule order
+by the list; a derived control checked, never set; the trace; `describe`.
+
 ## 8. Testing programs — `entelia.testing`
 
 Programs are tested against a real server started by the test (`entelia-server serve` on a
