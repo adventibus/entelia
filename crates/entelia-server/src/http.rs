@@ -14,7 +14,7 @@ use axum::http::{HeaderMap, StatusCode, header};
 use axum::middleware::{Next, from_fn_with_state};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post, put};
-use axum::{Json, Router};
+use axum::{Extension, Json, Router};
 use entelia_engine::clock::SystemClock;
 use entelia_engine::engine::{
     AcquireRequest, Activation, CommitRequest, Engine, EngineError, HeartbeatRequest, InputStatus, Outcome,
@@ -39,7 +39,9 @@ pub struct App {
     pub engine: Arc<ServerEngine>,
     pub config: Config,
     pub waiters: Waiters,
-    pub worker_token: String,
+    /// The Worker credentials (api.md §2.1): the `worker_token_file` token, for every class and
+    /// Worker name, then the scoped ones of `worker_credentials_file`.
+    pub workers: Vec<WorkerCredential>,
     pub admin_token: String,
     /// Accepted on the exposure operations only (api.md §4).
     pub exposure_token: Option<String>,
@@ -51,6 +53,48 @@ pub struct App {
     /// Set at a shutdown signal: waiting acquires answer `204` at once, so the shutdown does not
     /// wait for them.
     pub draining: AtomicBool,
+}
+
+/// A Worker credential (api.md §2.1). `name: None` and `classes: None` is the unscoped token.
+#[derive(Clone, Debug)]
+pub struct WorkerCredential {
+    pub name: Option<String>,
+    pub token: String,
+    pub classes: Option<Vec<String>>,
+}
+
+impl WorkerCredential {
+    /// Whether this credential may act as the Worker named `worker`: its name, or `name/…`.
+    fn names(&self, worker: &str) -> bool {
+        match &self.name {
+            None => true,
+            Some(n) => worker == n || worker.strip_prefix(n.as_str()).is_some_and(|r| r.starts_with('/')),
+        }
+    }
+
+    /// The Worker name of a request, checked against the credential.
+    fn worker(&self, text: &str) -> Result<String> {
+        let w = worker(text)?;
+        if self.names(&w) {
+            Ok(w)
+        } else {
+            Err(ApiError::new(
+                StatusCode::FORBIDDEN,
+                "forbidden",
+                "this credential does not act as that Worker",
+            ))
+        }
+    }
+
+    /// The classes an offer may list: the request's `types` within the credential's scope.
+    /// `Some(vec![])`: nothing may be offered.
+    fn offer_classes(&self, types: Option<Vec<String>>) -> Option<Vec<String>> {
+        match (types, &self.classes) {
+            (t, None) => t,
+            (None, Some(a)) => Some(a.clone()),
+            (Some(t), Some(a)) => Some(t.into_iter().filter(|c| a.contains(c)).collect()),
+        }
+    }
 }
 
 impl App {
@@ -250,11 +294,18 @@ fn require(headers: &HeaderMap, expected: &str) -> Result<()> {
     }
 }
 
-/// The worker plane's token, checked before the request is read any further.
-async fn worker_auth(State(app): State<Arc<App>>, request: Request, next: Next) -> Response {
-    match require(request.headers(), &app.worker_token) {
-        Ok(()) => next.run(request).await,
-        Err(e) => e.into_response(),
+/// The worker plane's credential, checked before the request is read any further; the handler
+/// gets it to check the Worker name and the classes (api.md §2.1).
+async fn worker_auth(State(app): State<Arc<App>>, mut request: Request, next: Next) -> Response {
+    let given = bearer(request.headers()).map(str::to_string);
+    let found = given
+        .and_then(|g| app.workers.iter().find(|c| !c.token.is_empty() && same_token(&g, &c.token)).cloned());
+    match found {
+        Some(c) => {
+            request.extensions_mut().insert(Arc::new(c));
+            next.run(request).await
+        }
+        None => ApiError::unauthorized().into_response(),
     }
 }
 
@@ -421,7 +472,11 @@ const MAX_TYPE_BYTES: usize = 256;
 
 /// §3.1. Without `executor`, a long-poll: the offer is retried when a notice arrives and at least
 /// every `acquire.recheck_ms`, until `wait_ms` has passed (engine.md §15).
-async fn acquire(State(app): State<Arc<App>>, Body(b): Body<AcquireBody>) -> Result<Response> {
+async fn acquire(
+    State(app): State<Arc<App>>,
+    Extension(cred): Extension<Arc<WorkerCredential>>,
+    Body(b): Body<AcquireBody>,
+) -> Result<Response> {
     let lease_ms = match b.lease_ms {
         Some(ms) => Some(lease(&app, ms)?),
         None if app.config.lease.allow_unleased => None,
@@ -432,11 +487,26 @@ async fn acquire(State(app): State<Arc<App>>, Body(b): Body<AcquireBody>) -> Res
         return Err(ApiError::malformed(format!("wait_ms: at most {}", app.config.acquire.max_wait_ms)));
     }
     let request = AcquireRequest {
-        worker: worker(&b.worker)?,
+        worker: cred.worker(&b.worker)?,
         executor: b.executor.as_deref().map(executor).transpose()?,
         lease_ms,
-        classes: types(b.types)?,
+        classes: cred.offer_classes(types(b.types)?),
     };
+    if request.classes.as_ref().is_some_and(Vec::is_empty) {
+        return Ok(StatusCode::NO_CONTENT.into_response()); // nothing in this credential's scope
+    }
+    if let (Some(cre), Some(allowed)) = (request.executor, cred.classes.clone()) {
+        // A named acquire is checked against the scope too: the class is the executor's type,
+        // which never changes, so the check holds at the acquire.
+        let class = app.call(move |e| e.offer_class(&cre)).await?;
+        if !class.is_some_and(|c| allowed.contains(&c)) {
+            return Err(ApiError::new(
+                StatusCode::FORBIDDEN,
+                "forbidden",
+                "an executor outside this credential's classes",
+            ));
+        }
+    }
     let named = request.executor.is_some();
     let deadline = Instant::now() + Duration::from_millis(wait_ms);
     let recheck = Duration::from_millis(app.config.acquire.recheck_ms);
@@ -489,10 +559,14 @@ struct CommitBody {
 }
 
 /// §3.2.
-async fn commit(State(app): State<Arc<App>>, Body(b): Body<CommitBody>) -> Result<Json<Value>> {
+async fn commit(
+    State(app): State<Arc<App>>,
+    Extension(cred): Extension<Arc<WorkerCredential>>,
+    Body(b): Body<CommitBody>,
+) -> Result<Json<Value>> {
     let request = CommitRequest {
         executor: executor(&b.executor)?,
-        worker: worker(&b.worker)?,
+        worker: cred.worker(&b.worker)?,
         x: b.right,
         n: b.n,
         steps: b
@@ -529,13 +603,17 @@ struct ReleaseBody {
 }
 
 /// §3.3.
-async fn release(State(app): State<Arc<App>>, Body(b): Body<ReleaseBody>) -> Result<StatusCode> {
+async fn release(
+    State(app): State<Arc<App>>,
+    Extension(cred): Extension<Arc<WorkerCredential>>,
+    Body(b): Body<ReleaseBody>,
+) -> Result<StatusCode> {
     if b.retry_after_ms.is_some_and(|ms| ms > 86_400_000) {
         return Err(ApiError::malformed("retry_after_ms: at most 86400000"));
     }
     let request = ReleaseRequest {
         executor: executor(&b.executor)?,
-        worker: worker(&b.worker)?,
+        worker: cred.worker(&b.worker)?,
         x: b.right,
         retry_after_ms: b.retry_after_ms,
     };
@@ -559,9 +637,13 @@ struct HeartbeatBody {
 }
 
 /// §3.4.
-async fn heartbeat(State(app): State<Arc<App>>, Body(b): Body<HeartbeatBody>) -> Result<Json<Value>> {
+async fn heartbeat(
+    State(app): State<Arc<App>>,
+    Extension(cred): Extension<Arc<WorkerCredential>>,
+    Body(b): Body<HeartbeatBody>,
+) -> Result<Json<Value>> {
     let request = HeartbeatRequest {
-        worker: worker(&b.worker)?,
+        worker: cred.worker(&b.worker)?,
         lease_ms: lease(&app, b.lease_ms)?,
         rights: b.rights.iter().map(|r| Ok((executor(&r.executor)?, r.right))).collect::<Result<_>>()?,
     };
@@ -576,8 +658,12 @@ struct WorkerQuery {
 }
 
 /// §3.4a.
-async fn worker_rights(State(app): State<Arc<App>>, Q(q): Q<WorkerQuery>) -> Result<Json<Value>> {
-    let w = worker(&q.worker)?;
+async fn worker_rights(
+    State(app): State<Arc<App>>,
+    Extension(cred): Extension<Arc<WorkerCredential>>,
+    Q(q): Q<WorkerQuery>,
+) -> Result<Json<Value>> {
+    let w = cred.worker(&q.worker)?;
     let rights = app.call(move |e| e.rights_of(&w)).await?;
     let rights: Vec<Value> = rights
         .iter()
@@ -615,8 +701,12 @@ struct HeldQuery {
 }
 
 /// §3.6.
-async fn pending_inputs(State(app): State<Arc<App>>, Q(q): Q<HeldQuery>) -> Result<Json<Value>> {
-    let (cre, w, x) = (executor(&q.executor)?, worker(&q.worker)?, q.right);
+async fn pending_inputs(
+    State(app): State<Arc<App>>,
+    Extension(cred): Extension<Arc<WorkerCredential>>,
+    Q(q): Q<HeldQuery>,
+) -> Result<Json<Value>> {
+    let (cre, w, x) = (executor(&q.executor)?, cred.worker(&q.worker)?, q.right);
     let inputs = app.call(move |e| e.pending_inputs(&cre, &w, x)).await?;
     let inputs: Vec<Value> = inputs
         .iter()
@@ -636,13 +726,17 @@ struct OutputBody {
 }
 
 /// §3.7.
-async fn post_output(State(app): State<Arc<App>>, Body(b): Body<OutputBody>) -> Result<Json<Value>> {
+async fn post_output(
+    State(app): State<Arc<App>>,
+    Extension(cred): Extension<Arc<WorkerCredential>>,
+    Body(b): Body<OutputBody>,
+) -> Result<Json<Value>> {
     if !(1..=256).contains(&b.key.chars().count()) {
         return Err(ApiError::malformed("key: 1 to 256 characters"));
     }
     let request = OutputRequest {
         executor: executor(&b.executor)?,
-        worker: worker(&b.worker)?,
+        worker: cred.worker(&b.worker)?,
         x: b.right,
         key: b.key,
         body: wire::parse_bytes(&b.output).map_err(ApiError::malformed)?,

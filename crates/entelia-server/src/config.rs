@@ -46,6 +46,11 @@ pub struct ServerConfig {
     /// Optional: a credential accepted only on the exposure operations (`/v1/admin/exposure`);
     /// it cannot revoke, restore or inspect. Created with a random token if set and missing.
     pub exposure_token_file: Option<PathBuf>,
+    /// Optional: scoped Worker credentials (api.md §2.1), a JSON file
+    /// `{"credentials": [{"name", "token_file", "classes"?}]}`. Each credential acquires only
+    /// executors of its `classes` (all, if absent) and acts only as Workers named `name` or
+    /// `name/…`. The `worker_token_file` token stays a credential for every class and name.
+    pub worker_credentials_file: Option<PathBuf>,
 }
 
 impl Default for ServerConfig {
@@ -57,6 +62,7 @@ impl Default for ServerConfig {
             admin_token_file: "./admin.token".into(),
             external_token_dir: "./aliases".into(),
             exposure_token_file: None,
+            worker_credentials_file: None,
         }
     }
 }

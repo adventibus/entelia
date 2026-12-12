@@ -39,9 +39,21 @@ long-lived special right (K4).
   `401`). With `exposure_token_file` set, a third token (created likewise) is accepted on
   `PUT /v1/exposure/{alias}` only (§4). The token is checked before the request is read further: an unauthenticated request
   gets `401` whatever its body or parameters.
+- **Scoped Worker credentials [I]:** with `worker_credentials_file` set, further credentials are
+  accepted on `/v1/engine/*`, each with a `name` and, optionally, `classes` (offer classes,
+  engine.md §7.1; with the `typed-state` classifier, program types). A scoped credential acts only
+  as Workers named `name` or `name/…` (names are distinct and contain no `/`, so no two
+  credentials act as the same Worker); since a right is held by the Worker that acquired it,
+  another credential's Workers cannot commit, release, renew or read inputs under it. With
+  `classes`, an offer lists only executors of those classes (the request's `types` narrowed to
+  them) and a named acquire of another class is refused. Both refusals are `403 forbidden`, a
+  refused premise; nothing happened. The `worker_token_file` token stays a credential for every
+  Worker name and class. This is access control on the API, not a program contract: it limits
+  which Worker may realize which executors and adds no state, step or rule of the model
+  (`architecture.md` §3.11).
 - **Errors:** status code plus a body `{"error": <code>, "message": <text>, ...details}`. The codes
-  are those of [`engine.md`](engine.md) §17 plus `malformed`, `unauthorized`, `too_large`. Each
-  code has one class (engine.md §17): refused (`4xx` premises, `400 malformed`, `401
+  are those of [`engine.md`](engine.md) §17 plus `malformed`, `unauthorized`, `forbidden`, `too_large`. Each
+  code has one class (engine.md §17): refused (`4xx` premises, `400 malformed`, `403 forbidden`, `401
   unauthorized`), invalid right (`409 stale_right`), representation limit (`422
   limit_exceeded`, `413 too_large`), resource exhausted (`503 rights_exhausted`), unavailable
   (`503 store_unavailable`), uncertain (`503 outcome_unknown`), defect (`500

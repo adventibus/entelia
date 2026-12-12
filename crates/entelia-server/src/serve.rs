@@ -98,12 +98,74 @@ fn write_private(path: &Path, text: &str) -> std::io::Result<()> {
     options.open(path)?.write_all(text.as_bytes())
 }
 
+/// The scoped Worker credentials of `path` (api.md §2.1): names distinct, without `/` (so no
+/// credential's Workers are another's), each token from its own file; classes need a classifier.
+fn worker_credentials(
+    path: &std::path::Path,
+    classifier: &str,
+) -> Result<Vec<crate::http::WorkerCredential>, String> {
+    #[derive(serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct File {
+        credentials: Vec<Entry>,
+    }
+    #[derive(serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Entry {
+        name: String,
+        token_file: std::path::PathBuf,
+        classes: Option<Vec<String>>,
+    }
+    let text = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let file: File = serde_json::from_str(&text).map_err(|e| format!("{}: {e}", path.display()))?;
+    let mut names = std::collections::BTreeSet::new();
+    let mut out = Vec::new();
+    for c in file.credentials {
+        if c.name.is_empty()
+            || c.name.contains('/')
+            || c.name.chars().count() > 64
+            || !names.insert(c.name.clone())
+        {
+            return Err(format!(
+                "{}: credential name {:?}: 1 to 64 characters, no '/', distinct",
+                path.display(),
+                c.name
+            ));
+        }
+        if c.classes.is_some() && classifier == "none" {
+            return Err(format!(
+                "{}: credential {:?} has classes, but acquire.classifier is \"none\"",
+                path.display(),
+                c.name
+            ));
+        }
+        let token_file = if c.token_file.is_relative() {
+            path.parent().unwrap_or(std::path::Path::new(".")).join(&c.token_file)
+        } else {
+            c.token_file
+        };
+        out.push(crate::http::WorkerCredential {
+            name: Some(c.name),
+            token: token(&token_file)?,
+            classes: c.classes,
+        });
+    }
+    Ok(out)
+}
+
 /// Builds the application: opens the Engine, reads the tokens, applies the start rule for
 /// unleased rights (`engine.md` §11), before any request is accepted.
 pub fn build(config: Config) -> Result<Arc<App>, String> {
+    let mut workers = vec![crate::http::WorkerCredential {
+        name: None,
+        token: token(&config.server.worker_token_file)?,
+        classes: None,
+    }];
+    if let Some(path) = &config.server.worker_credentials_file {
+        workers.extend(worker_credentials(path, &config.acquire.classifier)?);
+    }
     let waiters = Waiters::default();
     let engine = open_engine(&config, waiters.clone())?;
-    let worker_token = token(&config.server.worker_token_file)?;
     let admin_token = token(&config.server.admin_token_file)?;
     let exposure_token = config.server.exposure_token_file.as_deref().map(token).transpose()?;
     start_rule(&engine, config.lease.unleased_on_start)?;
@@ -112,7 +174,7 @@ pub fn build(config: Config) -> Result<Arc<App>, String> {
         external_token_dir: config.server.external_token_dir.clone(),
         config,
         waiters,
-        worker_token,
+        workers,
         admin_token,
         exposure_token,
         stopped: AtomicBool::new(false),

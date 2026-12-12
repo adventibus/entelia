@@ -579,6 +579,12 @@ impl<S: Store, C: Clock, N: Notifier, P: Scheduler> Engine<S, C, N, P> {
     }
 
     /// The rights a Worker holds (§11: finding an acquired right whose response was lost).
+    /// The offer class of a live executor (engine.md §7.1): physical metadata, `None` without a
+    /// classifier. Read by the server to check a Worker credential's scope (api.md §2.1).
+    pub fn offer_class(&self, executor: &Cre) -> Result<Option<String>, EngineError> {
+        self.read(|tx| Ok(tx.executor(executor)?.ok_or(EngineError::NotLive)?.class))
+    }
+
     pub fn rights_of(&self, worker: &str) -> Result<Vec<RightSummary>, EngineError> {
         self.read(|tx| Ok(tx.rights_of_worker(worker)?.into_iter().map(summary).collect()))
     }

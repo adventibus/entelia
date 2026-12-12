@@ -41,6 +41,7 @@ paths:
         '204': {description: 'Nothing offered within `wait_ms` (only without `executor`).'}
         '400': {$ref: '#/components/responses/Malformed'}
         '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Error'}
         '404': {$ref: '#/components/responses/Error'}
         '409': {$ref: '#/components/responses/Error'}
         '503': {$ref: '#/components/responses/Unavailable'}
@@ -63,6 +64,7 @@ paths:
               schema: {$ref: '#/components/schemas/CommitResult'}
         '400': {$ref: '#/components/responses/Malformed'}
         '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Error'}
         '409':
           description: '`stale_right`. Does not tell whether an earlier attempt of the same (right, n) was applied; see commitOutcome.'
           content:
@@ -100,6 +102,7 @@ paths:
         '204': {description: Released.}
         '400': {$ref: '#/components/responses/Malformed'}
         '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Error'}
         '409': {$ref: '#/components/responses/Error'}
         '503': {$ref: '#/components/responses/Unavailable'}
 
@@ -128,6 +131,7 @@ paths:
                     items: {$ref: '#/components/schemas/RightRef'}
         '400': {$ref: '#/components/responses/Malformed'}
         '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Error'}
         '503': {$ref: '#/components/responses/Unavailable'}
 
   /v1/engine/rights:
@@ -152,6 +156,7 @@ paths:
                     items: {$ref: '#/components/schemas/RightSummary'}
         '400': {$ref: '#/components/responses/Malformed'}
         '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Error'}
         '503': {$ref: '#/components/responses/Unavailable'}
 
   /v1/engine/commits/{right}/{n}:
@@ -196,6 +201,7 @@ paths:
                     items: {$ref: '#/components/schemas/PendingInput'}
         '400': {$ref: '#/components/responses/Malformed'}
         '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Error'}
         '409': {$ref: '#/components/responses/Error'}
         '503': {$ref: '#/components/responses/Unavailable'}
 
@@ -222,6 +228,7 @@ paths:
                   stored: {type: boolean}
         '400': {$ref: '#/components/responses/Malformed'}
         '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Error'}
         '409': {$ref: '#/components/responses/Error'}
         '503': {$ref: '#/components/responses/Unavailable'}
 
@@ -997,7 +1004,7 @@ components:
       properties:
         error:
           type: string
-          enum: [malformed, unauthorized, too_large, not_live, right_held, not_executable, stale_right,
+          enum: [malformed, unauthorized, forbidden, too_large, not_live, right_held, not_executable, stale_right,
                  illegal_step, limit_exceeded, bad_prefix, generation_changed, unknown_alias, unknown_input, alias_in_use,
                  rights_exhausted, realization_failed, store_unavailable, outcome_unknown]
         message: {type: string}
