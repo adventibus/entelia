@@ -184,7 +184,9 @@ class _Record(_Codec):
     def encode(self, v: Any) -> codec.Value:
         if type(v) is not self.cls:
             raise _Bad(f"{v!r} is not a {self.cls.__name__}")
-        out = {name: c.encode(getattr(v, name)) for name, c in self.fields().items()}
+        omit = self.cls._omitted()
+        out = {name: c.encode(getattr(v, name)) for name, c in self.fields().items()
+               if name not in omit or getattr(v, name) != omit[name]}
         tag = self.cls._tag_entry()
         if tag is not None:
             out[tag[0]] = tag[1]
@@ -204,9 +206,13 @@ class _Record(_Codec):
             raise _Bad(f"unknown fields {sorted(keys - set(fields))}")
         required = {f.name for f in dataclasses.fields(self.cls)
                     if f.default is dataclasses.MISSING and f.default_factory is dataclasses.MISSING}
-        if not self.cls._lenient and keys != set(fields) or not required <= keys:
+        omit = self.cls._omitted()
+        if not self.cls._lenient and keys != set(fields) - (set(omit) - keys) or not required <= keys:
             raise _Bad("missing fields")
-        return self.cls(**{name: fields[name].decode(v[name]) for name in keys})
+        out = self.cls(**{name: fields[name].decode(v[name]) for name in keys})
+        if any(name in keys and getattr(out, name) == omit[name] for name in omit):
+            raise _Bad("a defaulted field present with its default (not canonical)")
+        return out
 
 
 @functools.cache
@@ -313,6 +319,23 @@ class _Record_Base:
         return None
 
     @classmethod
+    def _omitted(cls) -> dict[str, Any]:
+        """The fields encoded only when they differ from their default, with their defaults."""
+        names = getattr(cls, "omit_defaults", ())
+        if not names:
+            return {}
+        cached = cls.__dict__.get("_omitted_defaults")
+        if cached is None:
+            fs = {f.name: f for f in dataclasses.fields(cls)}
+            unknown = [n for n in names if n not in fs]
+            if unknown:
+                raise TypeError(f"{cls.__name__}.omit_defaults names no field: {unknown}")
+            cached = {n: fs[n].default if fs[n].default is not dataclasses.MISSING else fs[n].default_factory()
+                      for n in names}
+            setattr(cls, "_omitted_defaults", cached)
+        return cached
+
+    @classmethod
     def field_schemas(cls) -> dict[str, dict]:
         """Each field's ``value_schema``: what its encoded value may be."""
         hints = typing.get_type_hints(cls)
@@ -336,7 +359,14 @@ class _Record_Base:
 
 class State(_Record_Base):
     """A program's state ``x``: a dataclass of supported field types (sdk.md §7.2). Its encoding is
-    the map of its fields, decoded strictly: exactly these fields, each of its type."""
+    the map of its fields, decoded strictly: exactly these fields, each of its type.
+
+    ``omit_defaults`` names fields encoded only when they differ from their default (each needs
+    one): absent, a field decodes to its default; present with its default, the encoding is not
+    canonical and is refused. A library's bookkeeping fields so stay out of the encoding of every
+    initial state, and so out of a package's initialization descriptor (worker-package.md §5)."""
+
+    omit_defaults: ClassVar[tuple[str, ...]] = ()
 
 
 class Message(_Record_Base):

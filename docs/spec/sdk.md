@@ -694,6 +694,14 @@ first program that needs it.
 (added, skipped, removed) refused; write scopes; fragments listed, not inherited; needs; rule order
 by the list; a derived control checked, never set; the trace; `describe`.
 
+**Defaulted fields** (Python SDK; the TypeScript SDK follows). `State.omit_defaults` names
+fields encoded only when they differ from their default: absent, such a field decodes to its
+default; present with its default, the encoding is not canonical and is refused, so encoding
+stays a bijection (`enc(dec(b)) = b`). A library's bookkeeping fields (the SEL's `ctr`, `calls`,
+`work`, …) so stay out of every initial state and of every package's initialization descriptor:
+the library can change them without changing a package's descriptor. An observer that reads raw
+states fills them in from the type's `State` (or treats an absent one as its default).
+
 **Invariant reads.** `@invariant(reads=(field, …))` declares the only fields an invariant reads.
 The SDK enforces it: the predicate sees a view of the state that refuses every other field
 (`ProgramError`). A creator may then rely on it: an invariant that reads no field a creator may

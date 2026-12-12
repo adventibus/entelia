@@ -314,3 +314,18 @@ def test_an_invariant_sees_only_the_fields_it_declares():
     assert Good.invariant_reads("small") == ("a",)
     with pytest.raises(ProgramError, match="reads 'b'"):
         Bad().invariant(S())
+
+
+def test_defaulted_fields_stay_out_of_the_encoding_and_round_trip():
+    from entelia.program import NOT_DECODED
+
+    class S(State):
+        omit_defaults = ("book",)
+        a: int = 0
+        book: list = []
+
+    assert S().to_value() == {"a": 0}
+    assert S(book=[1]).to_value() == {"a": 0, "book": [1]}
+    assert S.from_value({"a": 2}) == S(a=2) and S.from_value({"a": 2, "book": [1]}) == S(a=2, book=[1])
+    assert S.from_value({"a": 2, "book": []}) is NOT_DECODED  # its default present: not canonical
+    assert S.from_value({"book": [1]}) is NOT_DECODED  # a field without omission is still required
