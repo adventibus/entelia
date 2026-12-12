@@ -107,6 +107,20 @@ class ActivationContext:
     def stopping(self) -> bool:
         return self._act.stopping
 
+    @property
+    def lease_ms(self) -> int:
+        """The lease the Worker acquires and renews with."""
+        return self._act._worker.lease_ms
+
+    @property
+    def lease_left_ms(self) -> float:
+        """A lower bound on the time the right's lease has left at the Engine: the lease counted
+        from the send time of the last acquire or renewal that succeeded (worker.md §3), on this
+        host's monotonic clock. The Engine's lease ends no earlier, up to the two clocks' rates.
+        Negative once that bound has passed."""
+        a = self._act
+        return a._worker.lease_ms - (time.monotonic() - a.renewed) * 1000
+
 
 _current: contextvars.ContextVar[ActivationContext | None] = contextvars.ContextVar("entelia_activation", default=None)
 

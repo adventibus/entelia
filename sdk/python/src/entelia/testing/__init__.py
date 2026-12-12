@@ -31,6 +31,14 @@ from entelia.client import AdminClient, EngineClient, ExternalClient
 from entelia.errors import EnteliaError
 
 ORACLE_TIMEOUT_S = 300  # the history check at teardown (a release build): seconds at most for the longest tests
+# The oracle runs with at most ORACLE_MEM_MB of memory, so a runaway check fails its test instead
+# of exhausting the host (measured: 330 MB for a 4 MB history, 620 MB for 65 MB; a looping test's
+# 155 MB history took over 13 GB). A history over ORACLE_MAX_HISTORY_MB is not checked at all: the
+# test fails at once, as one that records this much is looping. Both can be raised by environment
+# variables of the same names.
+ORACLE_MAX_HISTORY_MB = int(os.environ.get("ORACLE_MAX_HISTORY_MB", "128"))
+ORACLE_MEM_MB = int(os.environ.get("ORACLE_MEM_MB", "4096"))
+_ORACLE_STACK_MB = 1024  # the checker thread's reserved stack (oracle-check.rs), counted by RLIMIT_AS
 RESPONSE_HOOKS: list[Callable[[httpx.Response], None]] = []
 HOOK_FAILURES: list[str] = []  # also failures a Worker thread caught: each test's teardown asserts none
 ORACLE_CHECKS: list[dict[str, Any]] = []
@@ -345,12 +353,24 @@ def check_history(server: Server, oracle_bin: Path) -> list[str]:
     server.stop_recorder()  # the log is complete: nothing is in flight or written any more
     (server.dir / "facts.json").write_text(json.dumps({"outcomes": outcomes, "unleased_on_start": server.unleased_on_start}))
     (server.dir / "m0.check.json").write_text(json.dumps(server.m0))
+    size_mb = Path(server.recorder.path).stat().st_size / 2**20
+    if size_mb > ORACLE_MAX_HISTORY_MB:
+        return [f"{name}: oracle: not checked: the history is {size_mb:.0f} MB, over {ORACLE_MAX_HISTORY_MB} MB "
+                f"(ORACLE_MAX_HISTORY_MB); a test that records this much is probably looping"]
+
+    def limit() -> None:  # in the child, before exec: its address space, the checker's stack included
+        import resource
+        cap = (ORACLE_MEM_MB + _ORACLE_STACK_MB) * 2**20
+        resource.setrlimit(resource.RLIMIT_AS, (cap, cap))
+
     try:
         out = subprocess.run([str(oracle_bin), str(server.dir / "m0.check.json"), str(server.recorder.path),
                               str(server.dir / "facts.json")], capture_output=True, text=True, check=False,
-                             timeout=ORACLE_TIMEOUT_S)
+                             timeout=ORACLE_TIMEOUT_S, preexec_fn=limit if os.name == "posix" else None)
     except subprocess.TimeoutExpired:
         return [f"{name}: oracle: inconclusive, no verdict within {ORACLE_TIMEOUT_S} s"]
+    if out.returncode != 0 and not out.stdout.strip():
+        return [f"{name}: oracle: failed (exit {out.returncode}; ORACLE_MEM_MB={ORACLE_MEM_MB}): {out.stderr[-2000:]}"]
     try:
         report = json.loads(out.stdout)
     except ValueError:
