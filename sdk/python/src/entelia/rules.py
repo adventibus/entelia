@@ -175,10 +175,38 @@ class Fragment:
     needs: tuple[str, ...] = ()
 
 
-def invariant(f: Callable) -> Callable:
-    """``Inv``: a predicate on the state, checked on every state the SDK writes (C9 P-6)."""
-    f._entelia_rule = "invariant"  # type: ignore[attr-defined]
-    return f
+def invariant(f: Callable | None = None, *, reads: tuple[str, ...] | None = None) -> Any:
+    """``Inv``: a predicate on the state, checked on every state the SDK writes (C9 P-6).
+
+    ``reads`` (optional) names the only state fields the predicate reads. The SDK enforces it:
+    the predicate is evaluated on a view of the state that refuses every other field
+    (``ProgramError``). A creator may rely on it, for example to know that an invariant reading
+    only fields every initial state sets alike holds for every initial state."""
+    def mark(g: Callable) -> Callable:
+        g._entelia_rule = "invariant"  # type: ignore[attr-defined]
+        g._entelia_reads = tuple(reads) if reads is not None else None  # type: ignore[attr-defined]
+        return g
+    return mark(f) if f is not None else mark
+
+
+class ReadView:
+    """A state restricted to the fields an invariant declares it reads."""
+
+    __slots__ = ("_x", "_reads", "_name")
+
+    def __init__(self, x: Any, reads: tuple[str, ...], name: str) -> None:
+        object.__setattr__(self, "_x", x)
+        object.__setattr__(self, "_reads", reads)
+        object.__setattr__(self, "_name", name)
+
+    def __getattr__(self, field: str) -> Any:
+        if field not in self._reads:
+            from .errors import ProgramError
+            raise ProgramError(f"invariant {self._name} reads {field!r}, not among its declared reads {list(self._reads)}")
+        return getattr(self._x, field)
+
+    def __setattr__(self, field: str, value: Any) -> None:
+        raise AttributeError("an invariant does not change the state")
 
 
 def initial(f: Callable) -> Callable:

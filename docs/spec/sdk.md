@@ -694,6 +694,12 @@ first program that needs it.
 (added, skipped, removed) refused; write scopes; fragments listed, not inherited; needs; rule order
 by the list; a derived control checked, never set; the trace; `describe`.
 
+**Invariant reads.** `@invariant(reads=(field, …))` declares the only fields an invariant reads.
+The SDK enforces it: the predicate sees a view of the state that refuses every other field
+(`ProgramError`). A creator may then rely on it: an invariant that reads no field a creator may
+set holds for every initial state built from parameters exactly when it holds for the default
+one, so the type can still ship an initialization descriptor (worker-package.md §5).
+
 ## 8. Testing programs — `entelia.testing`
 
 Programs are tested against a real server started by the test (`entelia-server serve` on a

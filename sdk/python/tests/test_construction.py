@@ -285,3 +285,32 @@ def test_own_places_the_programs_rules_in_the_order():
 
     assert run(P(), JobsState()).states[-1].log == ["fragment"]
     assert [r["rule"] for r in P.describe()["rules"]] == ["Before.before", "mine"]
+
+
+def test_an_invariant_sees_only_the_fields_it_declares():
+    from entelia import invariant
+
+    class S(State):
+        a: int = 0
+        b: int = 0
+
+    class Good(Program[S]):
+        type = "test.reads_good"
+        State = S
+
+        @invariant(reads=("a",))
+        def small(self, s: S) -> bool:
+            return s.a < 10
+
+    class Bad(Program[S]):
+        type = "test.reads_bad"
+        State = S
+
+        @invariant(reads=("a",))
+        def sneaky(self, s: S) -> bool:
+            return s.b == 0
+
+    assert Good().invariant(S(a=1, b=5)) and not Good().invariant(S(a=11))
+    assert Good.invariant_reads("small") == ("a",)
+    with pytest.raises(ProgramError, match="reads 'b'"):
+        Bad().invariant(S())

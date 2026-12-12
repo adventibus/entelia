@@ -31,7 +31,7 @@ from . import codec
 from .errors import ProgramError
 from .execution import Execution
 from .program import NOT_DECODED, ChannelEvent, ExternalEvent, StandardProgram, StateAfter, Transition
-from .rules import ABSENT, OWN, Ctl, Fragment, Idle, Keyed, _Derived, _Rule, derived, handle, initial, invariant, on_input, transition
+from .rules import ABSENT, OWN, Ctl, ReadView, Fragment, Idle, Keyed, _Derived, _Rule, derived, handle, initial, invariant, on_input, transition
 from .schema import Message, State, _Bad, field
 from .transaction import ChildEnds, Guard, HandlerContext, Transaction
 from .wire import View
@@ -197,7 +197,18 @@ class Program(StandardProgram[S], Generic[S]):
         return all(getattr(self, name)(x) for name in self._initials)
 
     def invariant(self, x: Any) -> bool:
-        return all(getattr(self, name)(x) for name in self._invariants)
+        return all(self.invariant_holds(name, x) for name in self._invariants)
+
+    def invariant_holds(self, name: str, x: Any) -> bool:
+        """One invariant on ``x``; one that declares its reads sees only those fields."""
+        f = getattr(self, name)
+        reads = getattr(f, "_entelia_reads", None)
+        return f(ReadView(x, reads, name) if reads is not None else x)
+
+    @classmethod
+    def invariant_reads(cls, name: str) -> tuple[str, ...] | None:
+        """The fields invariant ``name`` declares it reads, or ``None`` (any)."""
+        return getattr(getattr(cls, name), "_entelia_reads", None)
 
     @property
     def takes_input(self) -> bool:
