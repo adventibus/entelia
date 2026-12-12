@@ -664,7 +664,8 @@ successor state. None adds an execution rule, a scheduler or a runtime.
   failure cleanup). A rule that declares no moves changes no status. Statuses are hashable values.
 - **Fragments.** A `Fragment` is a group of rules and helpers with `writes`, the state fields its
   rules may change, and `needs`, the program methods they call. A program lists its fragments,
-  `fragments = (Caller, Intake, …)`. Its rules are its own, then each fragment's, in that order,
+  `fragments = (Caller, Intake, …)`. Its rules are its own, then each fragment's, in that order
+  (`OWN` in the list places its own rules elsewhere, e.g. after a fragment that sends answers),
   and the first enabled transition in this order is taken. A fragment cannot be a base class of a
   program, so changing inheritance cannot add or reorder rules. A rule of a fragment that changes a
   field outside `writes` is refused. A fragment's rules run with the program as `self`. Two rules

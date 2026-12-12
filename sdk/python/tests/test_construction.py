@@ -6,7 +6,7 @@ from __future__ import annotations
 
 import pytest
 
-from entelia import ABSENT, Fragment, Keyed, Message, Program, State, derived, handle, transition
+from entelia import ABSENT, OWN, Fragment, Keyed, Message, Program, State, derived, handle, transition
 from entelia.errors import ProgramError
 from entelia.program import translate
 from entelia.wire import Endpoint, Init, Payload, View
@@ -265,3 +265,23 @@ def test_the_trace_records_the_selection_made_once():
         if not trace:
             untraced = counted
     assert counted == untraced and c.rules == ["ask"]
+
+
+def test_own_places_the_programs_rules_in_the_order():
+    class Before(Fragment):
+        writes = ("log",)
+
+        @transition(when=lambda g: not g.state.log)
+        def before(self, tx):
+            tx.state.log.append("fragment")
+
+    class P(Program[JobsState]):
+        type = "t.own"
+        fragments = (Before, OWN)
+
+        @transition(when=lambda g: not g.state.log)
+        def mine(self, tx):
+            tx.state.log.append("own")
+
+    assert run(P(), JobsState()).states[-1].log == ["fragment"]
+    assert [r["rule"] for r in P.describe()["rules"]] == ["Before.before", "mine"]

@@ -10,7 +10,7 @@ from typing import Any
 
 from .errors import ProgramError
 
-__all__ = ["ABSENT", "Fragment", "Idle", "Keyed", "derived", "handle", "initial", "invariant", "on_input",
+__all__ = ["ABSENT", "OWN", "Fragment", "Idle", "Keyed", "derived", "handle", "initial", "invariant", "on_input",
            "transition"]
 
 # ---- handlers and transitions (sdk.md §7.1, §7.3) -------------------------------------------------
@@ -155,6 +155,14 @@ def derived(function: Callable[[Any], Ctl]) -> Any:
     A rule's ``target`` is then checked, never applied: the state its body builds must project into
     it (or, without a target, onto the same control state)."""
     return _Derived(function)
+
+
+class _Own:
+    def __repr__(self) -> str:
+        return "OWN"
+
+
+OWN: Any = _Own()  # in a program's ``fragments``: where its own rules go in the order (default: first)
 
 
 class Fragment:

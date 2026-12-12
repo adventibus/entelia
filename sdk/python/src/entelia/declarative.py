@@ -31,13 +31,13 @@ from . import codec
 from .errors import ProgramError
 from .execution import Execution
 from .program import NOT_DECODED, ChannelEvent, ExternalEvent, StandardProgram, StateAfter, Transition
-from .rules import ABSENT, Ctl, Fragment, Idle, Keyed, _Derived, _Rule, derived, handle, initial, invariant, on_input, transition
+from .rules import ABSENT, OWN, Ctl, Fragment, Idle, Keyed, _Derived, _Rule, derived, handle, initial, invariant, on_input, transition
 from .schema import Message, State, _Bad, field
 from .transaction import ChildEnds, Guard, HandlerContext, Transaction
 from .wire import View
 
 __all__ = [
-    "ABSENT", "ChildEnds", "Fragment", "Idle", "Keyed", "Message", "Program", "State", "Transaction", "derived",
+    "ABSENT", "OWN", "ChildEnds", "Fragment", "Idle", "Keyed", "Message", "Program", "State", "Transaction", "derived",
     "field", "handle", "initial", "invariant", "on_input", "transition",
 ]
 
@@ -99,7 +99,13 @@ class Program(StandardProgram[S], Generic[S]):
                     initials.append(name)
                 else:
                     rules.append(mark)
-        for frag in cls.fragments:  # after the program's own rules, in the order listed
+        if list(cls.fragments).count(OWN) > 1:
+            raise TypeError(f"{cls.__name__}: OWN appears more than once in 'fragments'")
+        own, rules = rules, []
+        for frag in (cls.fragments if OWN in cls.fragments else (OWN, *cls.fragments)):  # the listed order
+            if frag is OWN:
+                rules.extend(own)
+                continue
             if not (isinstance(frag, type) and issubclass(frag, Fragment)):
                 raise TypeError(f"{cls.__name__}: {frag!r} in 'fragments' is not a Fragment")
             missing = [n for n in frag.needs if not callable(getattr(cls, n, None))]
@@ -117,6 +123,8 @@ class Program(StandardProgram[S], Generic[S]):
                         rules.append(dataclasses.replace(mark, owner=frag))
         fields = set(cls.State.field_schemas()) if hasattr(cls, "State") and hasattr(cls.State, "field_schemas") else None
         for frag in cls.fragments:
+            if frag is OWN:
+                continue
             if fields is not None and not set(frag.writes) <= fields:
                 raise TypeError(f"{cls.__name__}: fragment {frag.__name__} writes {sorted(set(frag.writes) - fields)}, "
                                 "not fields of the state")
@@ -296,7 +304,8 @@ class Program(StandardProgram[S], Generic[S]):
                   "source": show(r.source), "target": show(r.target),
                   "moves": {n: sorted((repr(a), repr(b)) for a, b in e) for n, e in r.moves}} for r in cls._rules]
         return {"type": getattr(cls, "type", cls.__name__), "control": control, "keyed": keyed,
-                "fragments": [{"fragment": f.__name__, "writes": list(f.writes), "needs": list(f.needs)}
+                "fragments": [{"fragment": "OWN"} if f is OWN else
+                              {"fragment": f.__name__, "writes": list(f.writes), "needs": list(f.needs)}
                               for f in cls.fragments],
                 "rules": rules}
 
