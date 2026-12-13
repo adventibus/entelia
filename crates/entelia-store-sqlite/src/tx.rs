@@ -11,7 +11,7 @@ use entelia_engine::store::{
 use entelia_engine::{ChannelName, Cre};
 use rusqlite::{Connection, ErrorCode, OptionalExtension, Row, params};
 
-use crate::keys;
+use crate::{chunks, keys};
 
 pub struct SqliteTx<'c> {
     conn: &'c Connection,
@@ -194,7 +194,7 @@ fn right_row(
     })
 }
 
-type RawRecord = (i64, i64, String, Vec<u8>, Option<Vec<u8>>);
+type RawRecord = (i64, i64, String, (i64, Vec<u8>), Option<Vec<u8>>);
 
 const INPUT: &str = "id, alias, cre, body, submitted, taken_idx, taken_generation";
 
@@ -332,10 +332,11 @@ impl ReadTx for SqliteTx<'_> {
 
     fn records(&self, from: u64, to: u64) -> Result<Vec<RecordRow>, StoreFault> {
         self.op(|c| {
-            let query = "SELECT idx, generation, actor, steps, decl FROM record
+            let query = "SELECT idx, generation, actor, steps, decl, steps_form FROM record
                          WHERE idx >= ?1 AND idx <= ?2 ORDER BY idx";
             let raw = |row: &Row<'_>| -> Raw<RawRecord> {
-                Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?))
+                let form: i64 = row.get(5)?;
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?, (form, row.get(3)?), row.get(4)?))
             };
             // No record has an index of 2^63 or more; an upper bound there selects up to the end.
             let Some(from) = lookup(from) else { return Ok(Vec::new()) };
@@ -345,7 +346,7 @@ impl ReadTx for SqliteTx<'_> {
                     index: uint(index)?,
                     generation: uint(generation)?,
                     actor: keys::parse_cre(&actor)?,
-                    steps,
+                    steps: chunks::get(c, steps.0, steps.1)?,
                     decl,
                 })
             })
@@ -682,19 +683,27 @@ impl WriteTx for SqliteTx<'_> {
             if int(r.index)? != last + 1 {
                 return Err(misuse(format!("append_record at {} after record {last}", r.index)));
             }
-            let query =
-                "INSERT INTO record (idx, generation, actor, steps, decl) VALUES (?1, ?2, ?3, ?4, ?5)";
+            let (form, steps) = chunks::put(c, &r.steps)?;
+            let query = "INSERT INTO record (idx, generation, actor, steps, decl, steps_form)
+                         VALUES (?1, ?2, ?3, ?4, ?5, ?6)";
             execute(
                 c,
                 query,
-                params![int(r.index)?, int(r.generation)?, keys::cre(&r.actor), r.steps, r.decl],
+                params![int(r.index)?, int(r.generation)?, keys::cre(&r.actor), steps, r.decl, form],
             )
             .map(drop)
         })
     }
 
     fn truncate_records(&mut self, i: u64) -> Result<(), StoreFault> {
-        self.op(|c| execute(c, "DELETE FROM record WHERE idx > ?1", [bound(i)]).map(drop))
+        self.op(|c| {
+            let query = "SELECT steps_form, steps FROM record WHERE idx > ?1 AND steps_form = 1";
+            let raw = |row: &Row<'_>| -> Raw<(i64, Vec<u8>)> { Ok((row.get(0)?, row.get(1)?)) };
+            for (form, stored) in all(c, query, [bound(i)], raw, Ok)? {
+                chunks::release(c, form, &stored)?;
+            }
+            execute(c, "DELETE FROM record WHERE idx > ?1", [bound(i)]).map(drop)
+        })
     }
 
     fn put_receipt(&mut self, r: &Receipt) -> Result<(), StoreFault> {

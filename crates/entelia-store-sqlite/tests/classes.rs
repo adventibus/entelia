@@ -148,7 +148,9 @@ fn a_version_1_store_is_upgraded_and_classified() {
     // The schema of version 1: no classifier, no class, no class index.
     let raw = rusqlite::Connection::open(&path).unwrap();
     raw.execute_batch(
-        "DROP INDEX executor_offer_class;
+        "DROP TABLE chunk;
+         ALTER TABLE record DROP COLUMN steps_form;
+         DROP INDEX executor_offer_class;
          ALTER TABLE executor DROP COLUMN class;
          ALTER TABLE meta DROP COLUMN classifier;
          PRAGMA user_version = 1;",
@@ -162,7 +164,7 @@ fn a_version_1_store_is_upgraded_and_classified() {
     drop(engine);
     let raw = rusqlite::Connection::open(&path).unwrap();
     let version: i64 = raw.query_row("PRAGMA user_version", [], |row| row.get(0)).unwrap();
-    assert_eq!(version, 2);
+    assert_eq!(version, 3);
     // The copy taken before the upgrade is still version 1, and a version-1 build could open it.
     let copies: Vec<_> = std::fs::read_dir(dir.path())
         .unwrap()

@@ -25,8 +25,8 @@ Applied on every connection:
 | `wal_autocheckpoint` | default (1000 pages) | bounds the WAL file |
 | `trusted_schema` | `OFF` | no functions from the schema |
 
-`PRAGMA user_version` holds the schema version (`2`). Opening a version-1 store upgrades it in one
-transaction (§4.1); any other value is refused.
+`PRAGMA user_version` holds the schema version (`3`). Opening a version-1 or version-2 store
+upgrades it, one transaction per version (§4.1); any other value is refused.
 `PRAGMA application_id` counts decided indeterminate commits (§3) and has no other meaning.
 `create` writes the schema to a temporary file beside the store (with a rollback journal, so the
 closed file is complete), links it into place and syncs the directory, so a failed or concurrent
@@ -70,7 +70,7 @@ implicitly at `open`.
 - The single writer is this backend's way to satisfy the contract. The Engine does not know it and
   must not depend on it ([`engine.md`](engine.md) §10).
 
-## 4. Schema (version 2)
+## 4. Schema (version 3)
 
 Keys are stored as text whose byte order is the contract's key order (`ORDER BY` serves the
 ordered operations and ties of `offer_candidates`): a variant digit, then each number zero-padded
@@ -198,7 +198,45 @@ right; `put_executor` is `INSERT … ON CONFLICT (cre) DO UPDATE` of every colum
 `checkpoint_at_or_before(i)` is `ORDER BY idx DESC LIMIT 1` on the primary key.
 
 
-### 4.1 Upgrade from version 1
+### 4.2 Chunked steps (version 3)
+
+A record's `steps` (the encoded realized steps, engine.md §1.3) are stored physically in one of
+two forms, given by `record.steps_form`:
+
+- `0`: the bytes themselves. This is used for steps under 4 KiB and for every record written
+  before version 3.
+- `1`: a manifest of `chunk` ids, 8 bytes each, big-endian. The bytes are cut into
+  content-defined chunks:
+  - The cut points come from a gear rolling hash: a chunk ends where the hash's 12 high bits are
+    clear.
+  - Chunks are at least 1 KiB and at most 16 KiB, about 4 KiB on average.
+  - Each distinct chunk is stored once in `chunk (id, h, refs, bytes)`, found through `h` (a
+    64-bit FNV-1a, used only as an index key) and then matched on its bytes. `refs` counts the
+    manifest entries that use it.
+
+**Why.** Every step that carries data records the actor's whole data (`Comp.data`, `Write.d0`,
+`Read.u`). An executor whose data grows therefore makes the journal grow with the square of its
+length. Consecutive records share almost all their bytes, and content-defined cut points keep a
+change from moving the chunks around it. The space a record takes is then about the size of what
+changed.
+
+**Contract.** The form is below the `Store` contract and is lossless: `records` returns exactly the
+bytes `append_record` was given. The logical journal does not change, nor do replay, restore, the
+`/v1/admin/journal` rendering or `verify`.
+
+**Truncation.** `truncate_records(i)` lowers the `refs` of every chunk a removed record uses,
+deleting a chunk at zero, in the same transaction. Backup (`VACUUM INTO`) copies both tables.
+
+**Logical size.** This reduces the store's size, not the logical journal. Readers of
+`/v1/admin/journal` still receive every step's whole data.
+
+### 4.1 Upgrade from versions 1 and 2
+
+Version 3 adds `record.steps_form` (default `0`) and the `chunk` table (§4.2). Opening a version-2
+store adds them in one `BEGIN IMMEDIATE` transaction; existing records keep their bytes, and new
+records are chunked. The copy taken before an upgrade is named `<store>.v<old>-<seconds>`.
+
+Version 2 (from version 1, below):
 
 Version 2 adds offer classes (engine.md §7.1): `meta.classifier`, `executor.class` and the index
 `executor_offer_class`. Opening a version-1 store adds them in one `BEGIN IMMEDIATE` transaction

@@ -1,4 +1,4 @@
-//! Connection settings (`store-sqlite.md` §2), schema version 2 (§4) and the upgrade from 1.
+//! Connection settings (`store-sqlite.md` §2), schema version 3 (§4) and the upgrades from 1 and 2.
 
 use std::path::Path;
 
@@ -7,7 +7,7 @@ use rusqlite::{Connection, OpenFlags};
 use crate::OpenError;
 
 /// `PRAGMA user_version` of this schema.
-pub const VERSION: i64 = 2;
+pub const VERSION: i64 = 3;
 
 /// Opens a connection to a file store with the settings of §2.
 pub fn connect(path: &Path, flags: OpenFlags) -> Result<Connection, OpenError> {
@@ -44,16 +44,31 @@ pub fn version(conn: &Connection) -> Result<i64, OpenError> {
 
 pub fn upgrade(conn: &Connection) -> Result<(), OpenError> {
     if version(conn)? == 1 {
-        conn.execute_batch(
+        upgrade_1(conn)?;
+    }
+    if version(conn)? == 2 {
+        // §4.2: chunked steps; existing records stay as they are (`steps_form = 0`).
+        conn.execute_batch(&format!(
             "BEGIN IMMEDIATE;
+             ALTER TABLE record ADD COLUMN steps_form INTEGER NOT NULL DEFAULT 0 CHECK (steps_form IN (0, 1));
+             {CHUNK}
+             PRAGMA user_version = 3;
+             COMMIT;"
+        ))?;
+    }
+    Ok(())
+}
+
+fn upgrade_1(conn: &Connection) -> Result<(), OpenError> {
+    conn.execute_batch(
+        "BEGIN IMMEDIATE;
              ALTER TABLE meta ADD COLUMN classifier TEXT NOT NULL DEFAULT '';
              ALTER TABLE executor ADD COLUMN class TEXT;
              CREATE INDEX executor_offer_class ON executor (class, offer_key, cre)
                WHERE executable = 1 AND has_right = 0 AND not_before IS NULL AND class IS NOT NULL;
              PRAGMA user_version = 2;
              COMMIT;",
-        )?;
-    }
+    )?;
     Ok(())
 }
 
@@ -66,11 +81,22 @@ pub fn check_version(conn: &Connection) -> Result<(), OpenError> {
     Ok(())
 }
 
-/// Creates schema version 2 in one transaction.
+/// Creates schema version 3 in one transaction.
 pub fn create(conn: &Connection) -> Result<(), OpenError> {
-    conn.execute_batch(&format!("BEGIN IMMEDIATE; {SCHEMA} PRAGMA user_version = {VERSION}; COMMIT;"))?;
+    conn.execute_batch(&format!(
+        "BEGIN IMMEDIATE; {SCHEMA} {CHUNK} PRAGMA user_version = {VERSION}; COMMIT;"
+    ))?;
     Ok(())
 }
+
+/// Chunks of stored steps (§4.2), shared by every record that refers to them.
+const CHUNK: &str = "CREATE TABLE chunk (
+  id    INTEGER PRIMARY KEY,
+  h     INTEGER NOT NULL,
+  refs  INTEGER NOT NULL CHECK (refs > 0),
+  bytes BLOB    NOT NULL
+) STRICT;
+CREATE INDEX chunk_h ON chunk (h);";
 
 const SCHEMA: &str = r#"
 CREATE TABLE meta (
@@ -131,7 +157,8 @@ CREATE TABLE record (
   generation INTEGER NOT NULL,
   actor      TEXT    NOT NULL,
   steps      BLOB    NOT NULL,
-  decl       BLOB
+  decl       BLOB,
+  steps_form INTEGER NOT NULL DEFAULT 0 CHECK (steps_form IN (0, 1))
 ) STRICT;
 
 CREATE TABLE receipt (

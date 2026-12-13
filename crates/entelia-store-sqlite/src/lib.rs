@@ -5,6 +5,7 @@
 //! WAL readers and see the last commit before they start. Everything here is product-specific
 //! and invisible to the Engine.
 
+mod chunks;
 mod keys;
 mod schema;
 mod tx;
@@ -115,10 +116,11 @@ impl SqliteStore {
     /// Opens an existing store file; refuses another schema version.
     pub fn open(path: &Path) -> Result<Self, OpenError> {
         let conn = schema::connect(path, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
-        if schema::version(&conn)? == 1 {
-            // The way back to a version-1 build: a copy taken before the upgrade, while nothing
+        let old = schema::version(&conn)?;
+        if (1..schema::VERSION).contains(&old) {
+            // The way back to an older build: a copy taken before the upgrade, while nothing
             // has used the upgraded store yet (store-sqlite.md §4.1).
-            copy_into(&conn, &pre_upgrade_copy(path))?;
+            copy_into(&conn, &pre_upgrade_copy(path, old))?;
             schema::upgrade(&conn)?;
         }
         schema::check_version(&conn)?;
@@ -392,11 +394,11 @@ fn copy_into(conn: &Connection, dest: &Path) -> Result<(), OpenError> {
         .map_err(|e| OpenError(format!("cannot sync {}: {e}", dest.display())))
 }
 
-/// `<store>.v1-<seconds since the epoch>`: a new name for each upgrade attempt.
-fn pre_upgrade_copy(path: &Path) -> PathBuf {
+/// `<store>.v<old>-<seconds since the epoch>`: a new name for each upgrade attempt.
+fn pre_upgrade_copy(path: &Path, old: i64) -> PathBuf {
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
     let mut name = path.as_os_str().to_owned();
-    name.push(format!(".v1-{now}"));
+    name.push(format!(".v{old}-{now}"));
     PathBuf::from(name)
 }
 
