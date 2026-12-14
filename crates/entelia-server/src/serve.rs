@@ -65,6 +65,11 @@ pub fn open_engine(config: &Config, waiters: Waiters) -> Result<ServerEngine, St
         .ok_or_else(|| format!("unknown classifier {:?}", config.acquire.classifier))?;
     let engine_config =
         EngineConfig { checkpoint_interval_records: config.checkpoint.interval_records, classifier };
+    // files of an archive interrupted before its transaction (store-sqlite.md §4.3)
+    let collected = store.collect_archive().map_err(|e| format!("the store's archive: {e}"))?;
+    if collected > 0 {
+        tracing::info!(files = collected, "removed unreferenced archive files");
+    }
     Engine::open_with(store, SystemClock, waiters, scheduler(config), engine_config)
         .map_err(|e| format!("cannot open the Engine: {e:?}"))
 }
@@ -211,11 +216,45 @@ pub async fn reaper(app: Arc<App>) {
     }
 }
 
+/// The archiver (`store-sqlite.md` §4.3): every `archive.interval_ms`, moves the records at or
+/// below the latest checkpoint into segment files, `archive.segment_records` at most each. It
+/// never stops the server: a failure is logged and tried again at the next interval.
+pub async fn archiver(app: Arc<App>) {
+    let each = app.config.archive.segment_records;
+    let mut interval = tokio::time::interval(Duration::from_millis(app.config.archive.interval_ms));
+    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+        interval.tick().await;
+        let engine = Arc::clone(&app.engine);
+        let done = tokio::task::spawn_blocking(move || -> Result<(u64, u64), String> {
+            use entelia_engine::store::{ReadTx, Store};
+            let store = engine.store();
+            let sealed = store
+                .read(|tx| tx.checkpoint_at_or_before(u64::MAX))
+                .map_err(|e| format!("{e:?}"))?
+                .map_or(0, |c| c.index);
+            let (mut segments, mut last) = (0, 0);
+            while let Some((_, hi)) = store.archive(sealed, each).map_err(|e| e.0)? {
+                (segments, last) = (segments + 1, hi);
+            }
+            Ok((segments, last))
+        })
+        .await;
+        match done {
+            Ok(Ok((0, _))) => {}
+            Ok(Ok((segments, last))) => tracing::info!(segments, through = last, "archived"),
+            Ok(Err(e)) => tracing::warn!(error = %e, "archiver"),
+            Err(e) => tracing::warn!(error = %e, "archiver"),
+        }
+    }
+}
+
 /// Serves on `listener` until ctrl-c, SIGTERM or a corrupt store. Waiting acquires end at once
 /// (`204`); requests in progress finish. After a corrupt store it returns an error, so the process
 /// exits with a failure status.
 pub async fn serve(app: Arc<App>, listener: tokio::net::TcpListener) -> std::io::Result<()> {
     let reaper = tokio::spawn(reaper(Arc::clone(&app)));
+    let archiver = (app.config.archive.segment_records > 0).then(|| tokio::spawn(archiver(Arc::clone(&app))));
     let stopping = Arc::clone(&app);
     let shutdown = async move {
         tokio::select! {
@@ -226,6 +265,9 @@ pub async fn serve(app: Arc<App>, listener: tokio::net::TcpListener) -> std::io:
     };
     let result = axum::serve(listener, router(Arc::clone(&app))).with_graceful_shutdown(shutdown).await;
     reaper.abort();
+    if let Some(archiver) = archiver {
+        archiver.abort();
+    }
     result?;
     if app.stopped.load(std::sync::atomic::Ordering::SeqCst) {
         return Err(std::io::Error::other(

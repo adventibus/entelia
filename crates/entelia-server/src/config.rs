@@ -15,6 +15,7 @@ pub struct Config {
     pub scheduler: SchedulerConfig,
     pub acquire: AcquireConfig,
     pub checkpoint: CheckpointConfig,
+    pub archive: ArchiveConfig,
     pub log: LogConfig,
 }
 
@@ -131,6 +132,22 @@ impl Default for AcquireConfig {
     }
 }
 
+/// Archival of the journal's oldest records into segment files (`store-sqlite.md` §4.3): every
+/// `interval_ms`, the records at or below the latest checkpoint go to segments of at most
+/// `segment_records`. `0`: off.
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields, default)]
+pub struct ArchiveConfig {
+    pub segment_records: u64,
+    pub interval_ms: u64,
+}
+
+impl Default for ArchiveConfig {
+    fn default() -> Self {
+        Self { segment_records: 0, interval_ms: 600_000 }
+    }
+}
+
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields, default)]
 pub struct CheckpointConfig {
@@ -209,6 +226,9 @@ impl Config {
                 LEASE_BOUNDS.0, lease.min_ms, lease.max_ms, LEASE_BOUNDS.1
             ));
         }
+        if self.archive.segment_records > 0 && self.archive.interval_ms == 0 {
+            return fail("archive.interval_ms: must be at least 1".into());
+        }
         if lease.reaper_interval_ms == 0 {
             return fail("lease.reaper_interval_ms: must be at least 1".into());
         }
@@ -278,6 +298,10 @@ classifier = "typed-state"
 
 [checkpoint]
 interval_records = 10000
+
+[archive]
+segment_records = 0
+interval_ms = 600000
 
 [log]
 level = "info"

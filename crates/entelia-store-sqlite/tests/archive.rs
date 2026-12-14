@@ -156,6 +156,7 @@ fn a_missing_or_changed_segment_is_an_error_and_leftovers_are_collected() {
     std::fs::write(archive.join("seg-00000000000000000041-00000000000000000060-1"), b"partial").unwrap();
     std::fs::write(archive.join("seg-x.tmp"), b"partial").unwrap();
     assert_eq!(engine.store().collect_archive().unwrap(), 2);
+    assert_eq!(engine.store().check_archive().unwrap(), 2);
     engine.verify().unwrap();
 
     // A changed byte, then a missing file: verify, restore and outcome fail; nothing reads as empty.
@@ -165,7 +166,8 @@ fn a_missing_or_changed_segment_is_an_error_and_leftovers_are_collected() {
     bad[100] ^= 1;
     std::fs::write(target, &bad).unwrap();
     assert!(engine.verify().is_err());
-    assert!(engine.store().collect_archive().is_err(), "a changed file is reported, never collected");
+    assert!(engine.store().check_archive().is_err(), "a changed file is reported");
+    assert_eq!(engine.store().collect_archive().unwrap(), 0, "and never collected");
     std::fs::remove_file(target).unwrap();
     assert!(engine.verify().is_err());
     assert!(engine.restore(10).is_err());

@@ -256,11 +256,9 @@ impl SqliteStore {
         }
     }
 
-    /// Removes the archive's files that no segment row names (an archive interrupted before its
-    /// transaction), and checks that every named file is present with its checksum. Returns the
-    /// files removed.
-    pub fn collect_archive(&self) -> Result<usize, ArchiveError> {
-        let _one = self.archiving.lock().unwrap_or_else(|p| p.into_inner());
+    /// Checks every segment file a row names, whole: present, its checksum its row's, every
+    /// record its hash. Returns the number of files checked.
+    pub fn check_archive(&self) -> Result<usize, ArchiveError> {
         let Some(dir) = self.path.as_deref().map(archive_dir) else { return Ok(0) };
         let named = self.read(|tx: &SqliteTx<'_>| tx.segment_files()).map_err(archive_error)?;
         for (lo, file, sha) in &named {
@@ -268,6 +266,15 @@ impl SqliteStore {
                 return Err(ArchiveError(format!("{file}: its checksum is not its row's")));
             }
         }
+        Ok(named.len())
+    }
+
+    /// Removes the archive's files that no segment row names: archives interrupted before their
+    /// transaction. Returns the files removed.
+    pub fn collect_archive(&self) -> Result<usize, ArchiveError> {
+        let _one = self.archiving.lock().unwrap_or_else(|p| p.into_inner());
+        let Some(dir) = self.path.as_deref().map(archive_dir) else { return Ok(0) };
+        let named = self.read(|tx: &SqliteTx<'_>| tx.segment_files()).map_err(archive_error)?;
         let names: Vec<String> = named.into_iter().map(|(_, f, _)| f).collect();
         let stale = segments::unreferenced(&dir, &names).map_err(archive_error)?;
         for path in &stale {

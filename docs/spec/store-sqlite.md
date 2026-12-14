@@ -262,8 +262,8 @@ unchanged.
   `lo − 1` (empty) when the segment lies wholly past `i`. A row is never deleted, so a file that
   a row, or a backup's copy of the rows, ever named is never removed. Later records are appended
   after `i` as rows, and archived again later into new files.
-- **`collect_archive()`.** It checks every named file whole and removes the files no row names:
-  archives interrupted before their transaction.
+- **`check_archive()`** checks every named file whole. **`collect_archive()`** removes the files
+  no row names: archives interrupted before their transaction.
 - **Backup.** `backup` copies the files the copy's rows name into `<dest>.archive/`, synced. The
   copy then verifies on its own.
 - **Space.** Deleted rows leave free pages in the database file: it does not shrink without

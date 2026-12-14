@@ -126,8 +126,25 @@ fn ok(output: &Output) -> String {
 
 #[test]
 fn init_serve_backup_under_load_verify_and_restart() {
+    backup_under_load(false);
+}
+
+/// The same with the archiver on (`store-sqlite.md` §4.3): records below each checkpoint move to
+/// segment files while Workers commit and backups run; every backup carries the segments it
+/// names, and verifies and restarts with them.
+#[test]
+fn backup_under_load_with_the_archiver_running() {
+    backup_under_load(true);
+}
+
+fn backup_under_load(archiving: bool) {
     let dir = workdir();
     let d = dir.path();
+    if archiving {
+        let mut config = std::fs::read_to_string(d.join("server.toml")).unwrap();
+        config.push_str("\n[archive]\nsegment_records = 20\ninterval_ms = 100\n");
+        std::fs::write(d.join("server.toml"), config).unwrap();
+    }
     assert!(
         ok(&run(d, &["init", "--initial", "m0.json", "--config", "server.toml"])).contains("initialized")
     );
@@ -193,6 +210,8 @@ fn init_serve_backup_under_load_verify_and_restart() {
     assert!(total > 30, "the load made progress: {total}");
     let journal_length = server.admin("snapshot")["journal"].as_array().unwrap().len() as u64;
     assert_eq!(journal_length, total);
+    let archived = std::fs::read_dir(d.join("state.db.archive")).map(|d| d.count()).unwrap_or(0);
+    assert_eq!(archived > 0, archiving, "segment files: {archived}");
 
     // SIGTERM: a clean stop.
     let server = Arc::into_inner(server).unwrap();
@@ -207,6 +226,13 @@ fn init_serve_backup_under_load_verify_and_restart() {
         let copy = d.join(format!("{name}.dir"));
         std::fs::create_dir(&copy).unwrap();
         std::fs::copy(d.join(name), copy.join("state.db")).unwrap();
+        if let Ok(files) = std::fs::read_dir(d.join(format!("{name}.archive"))) {
+            std::fs::create_dir(copy.join("state.db.archive")).unwrap();
+            for f in files {
+                let f = f.unwrap().path();
+                std::fs::copy(&f, copy.join("state.db.archive").join(f.file_name().unwrap())).unwrap();
+            }
+        }
         let config = common::config_in(&copy);
         let engine = entelia_server::serve::open_engine(&config, Default::default()).unwrap();
         let (_, length) = engine.position().unwrap();

@@ -108,7 +108,8 @@ fn run(args: Args) -> Result<(), String> {
         "verify" => {
             let engine: ServerEngine = serve::open_engine(&config, Waiters::default())?;
             engine.verify().map_err(|e| format!("verify failed: {e:?}"))?;
-            println!("verified {}", config.store.path.display());
+            let segments = engine.store().check_archive().map_err(|e| format!("verify failed: {e}"))?;
+            println!("verified {} ({segments} archived segments checked whole)", config.store.path.display());
             Ok(())
         }
         "backup" => {
@@ -122,8 +123,10 @@ fn run(args: Args) -> Result<(), String> {
                 store: entelia_server::config::StoreConfig { path: dest.into(), ..config.store },
                 ..config
             };
-            let verified = serve::open_engine(&copy, Waiters::default())
-                .and_then(|engine: ServerEngine| engine.verify().map_err(|e| format!("{e:?}")));
+            let verified = serve::open_engine(&copy, Waiters::default()).and_then(|engine: ServerEngine| {
+                engine.verify().map_err(|e| format!("{e:?}"))?;
+                engine.store().check_archive().map(drop).map_err(|e| e.0)
+            });
             if let Err(e) = verified {
                 remove_store(Path::new(dest));
                 return Err(format!("the backup does not verify (removed): {e}"));
@@ -135,13 +138,16 @@ fn run(args: Args) -> Result<(), String> {
     }
 }
 
-/// Removes a store file and SQLite's companion files.
+/// Removes a store file, SQLite's companion files and its archive.
 fn remove_store(path: &Path) {
     for suffix in ["", "-wal", "-shm", "-journal"] {
         let mut name = path.as_os_str().to_owned();
         name.push(suffix);
         let _ = std::fs::remove_file(PathBuf::from(name));
     }
+    let mut archive = path.as_os_str().to_owned();
+    archive.push(".archive");
+    let _ = std::fs::remove_dir_all(PathBuf::from(archive));
 }
 
 fn main() -> ExitCode {

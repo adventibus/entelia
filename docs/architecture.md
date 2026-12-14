@@ -471,6 +471,10 @@ classifier = "typed-state"         # offer classes for `types` (engine.md §7.1)
 [checkpoint]
 interval_records = 10000           # 0 = none; measured in Phase 5
 
+[archive]                          # store-sqlite.md §4.3: records below the latest checkpoint
+segment_records = 0                # into segment files of at most this many; 0 = off
+interval_ms = 600000
+
 [log]
 level = "info"
 format = "json"
