@@ -887,8 +887,11 @@ impl<S: Store, C: Clock, N: Notifier, P: Scheduler> Engine<S, C, N, P> {
         Ok(index - last >= interval)
     }
 
-    /// Writes a checkpoint of the materialized state at the current journal length, in its own
-    /// write transaction (§9). Nothing is written at length 0 (`M0` serves) or if one exists there.
+    /// Writes a checkpoint of the materialized state at the current journal length (§9). Nothing
+    /// is written at length 0 (`M0` serves) or if one exists there. The state is read in a read
+    /// transaction and encoded outside any transaction; a short write transaction installs it
+    /// only if the journal it was read from is still there (same generation, not truncated
+    /// below it): commits never wait for the encoding (history-lifecycle.md §3).
     pub fn checkpoint(&self) -> Result<(), EngineError> {
         use std::sync::atomic::Ordering;
         let written = self.write_checkpoint();
@@ -908,10 +911,11 @@ impl<S: Store, C: Clock, N: Notifier, P: Scheduler> Engine<S, C, N, P> {
     }
 
     fn write_checkpoint(&self) -> Result<(), EngineError> {
-        self.write(|tx| {
-            let index = meta(tx)?.journal_length;
+        let read = self.read(|tx| {
+            let meta = meta(tx)?;
+            let index = meta.journal_length;
             if index == 0 || tx.checkpoint_at_or_before(index)?.is_some_and(|c| c.index == index) {
-                return Ok(());
+                return Ok(None);
             }
             let mut state = MemoryResources::default();
             let mut decls = BTreeMap::new();
@@ -925,7 +929,18 @@ impl<S: Store, C: Clock, N: Notifier, P: Scheduler> Engine<S, C, N, P> {
                 let c = channel(&row)?;
                 state.channels.insert(c.name, c);
             }
-            tx.put_checkpoint(&CheckpointRow { index, state: encode_checkpoint(&state, &decls) })?;
+            Ok(Some((meta.generation, index, state, decls)))
+        })?;
+        let Some((generation, index, state, decls)) = read else { return Ok(()) };
+        let row = CheckpointRow { index, state: encode_checkpoint(&state, &decls) };
+        drop((state, decls));
+        self.write(|tx| {
+            let now = meta(tx)?;
+            let present = tx.checkpoint_at_or_before(index)?.is_some_and(|c| c.index == index);
+            if now.generation != generation || now.journal_length < index || present {
+                return Ok(()); // restored or truncated meanwhile, or written by another: nothing to do
+            }
+            tx.put_checkpoint(&row)?;
             Ok(())
         })
     }
@@ -938,7 +953,7 @@ impl<S: Store, C: Clock, N: Notifier, P: Scheduler> Engine<S, C, N, P> {
             let meta = meta(tx)?;
             let failed = |what: String| Err(EngineError::VerifyFailed(what));
             // Checkpoints: none beyond the journal, and each equal to the replay at its index.
-            let mut checkpoints = BTreeMap::new();
+            let mut checkpoints = BTreeSet::new();
             let mut below = u64::MAX;
             while let Some(c) = tx.checkpoint_at_or_before(below)? {
                 if c.index > meta.journal_length || c.index == 0 {
@@ -948,21 +963,30 @@ impl<S: Store, C: Clock, N: Notifier, P: Scheduler> Engine<S, C, N, P> {
                     ));
                 }
                 below = c.index - 1;
-                checkpoints.insert(c.index, c.state);
+                checkpoints.insert(c.index);
             }
             let mut mismatch = None;
+            let mut fault = None;
             let (state, decls) =
                 replay_from_m0(tx, &meta, meta.journal_length, &mut |index, state, decls| {
-                    if let Some(bytes) = checkpoints.get(&index) {
-                        let declared: BTreeMap<Cre, Context> =
-                            decls.iter().filter_map(|(c, d)| d.clone().map(|d| (*c, d))).collect();
-                        if mismatch.is_none()
-                            && decode_checkpoint(bytes).ok() != Some((state.clone(), declared))
-                        {
-                            mismatch = Some(index);
+                    if mismatch.is_none() && fault.is_none() && checkpoints.contains(&index) {
+                        // one checkpoint in memory at a time, read when the replay reaches it
+                        match tx.checkpoint_at_or_before(index) {
+                            Ok(Some(c)) if c.index == index => {
+                                let declared: BTreeMap<Cre, Context> =
+                                    decls.iter().filter_map(|(c, d)| d.clone().map(|d| (*c, d))).collect();
+                                if decode_checkpoint(&c.state).ok() != Some((state.clone(), declared)) {
+                                    mismatch = Some(index);
+                                }
+                            }
+                            Ok(_) => mismatch = Some(index),
+                            Err(e) => fault = Some(e),
                         }
                     }
                 })?;
+            if let Some(e) = fault {
+                return Err(e.into());
+            }
             if let Some(index) = mismatch {
                 return failed(format!("the checkpoint at {index} differs from the replay"));
             }
@@ -1003,10 +1027,15 @@ impl<S: Store, C: Clock, N: Notifier, P: Scheduler> Engine<S, C, N, P> {
             if !tx.records(meta.journal_length.saturating_add(1), u64::MAX)?.is_empty() {
                 return failed("records beyond journal_length".into());
             }
-            if let Some(row) =
-                tx.records(1, meta.journal_length)?.iter().find(|r| r.generation > meta.generation)
-            {
-                return failed(format!("record {} of a later generation", row.index));
+            let mut later = None;
+            each_record(tx, 1, meta.journal_length, |r| {
+                if later.is_none() && r.generation > meta.generation {
+                    later = Some(r.index);
+                }
+                Ok(())
+            })?;
+            if let Some(index) = later {
+                return failed(format!("record {index} of a later generation"));
             }
             for right in tx.all_rights()? {
                 // The right's commits so far have receipts; its next one has none.
@@ -1090,6 +1119,32 @@ fn summary(r: RightRow) -> RightSummary {
         observed_at: r.observed_at,
         lease_expires: r.lease_expires,
     }
+}
+
+/// Records read at a time by replay and verification: their memory is this many records, whatever
+/// the journal's length (history-lifecycle.md §2).
+pub const RECORD_BATCH: u64 = 256;
+
+/// Calls `each` on the records `from ..= to` in ascending order, reading at most `RECORD_BATCH` at a
+/// time, all inside the caller's transaction (one snapshot). Stops at the first error.
+fn each_record<T: ReadTx + ?Sized>(
+    tx: &T,
+    from: u64,
+    to: u64,
+    mut each: impl FnMut(&RecordRow) -> Result<(), EngineError>,
+) -> Result<(), EngineError> {
+    let mut next = from;
+    while next <= to {
+        let last = next.saturating_add(RECORD_BATCH - 1).min(to);
+        for row in tx.records(next, last)? {
+            each(&row)?;
+        }
+        if last == u64::MAX {
+            break;
+        }
+        next = last + 1;
+    }
+    Ok(())
 }
 
 /// Records `from ..` (1-based), at most `limit`.
@@ -1255,11 +1310,12 @@ fn replay<T: ReadTx + ?Sized>(
     prefix: u64,
     at: &mut AtRecord<'_>,
 ) -> Result<Rebuilt, EngineError> {
-    let rows = if prefix == from { Vec::new() } else { tx.records(from + 1, prefix)? };
-    if rows.len() as u64 != prefix - from {
-        return Err(corrupt("the journal has gaps"));
-    }
-    for row in &rows {
+    let mut expected = from + 1;
+    each_record(tx, from + 1, prefix, |row| {
+        if row.index != expected {
+            return Err(corrupt("the journal has gaps"));
+        }
+        expected += 1;
         let record = record(row)?;
         replay_record(&mut state, &record, row.index)
             .map_err(|e| EngineError::Corrupt(format!("record {} does not replay: {e:?}", row.index)))?;
@@ -1273,6 +1329,10 @@ fn replay<T: ReadTx + ?Sized>(
             decls.remove(&record.actor);
         }
         at(row.index, &state, &decls);
+        Ok(())
+    })?;
+    if expected != prefix + 1 {
+        return Err(corrupt("the journal has gaps"));
     }
     Ok((state, decls))
 }

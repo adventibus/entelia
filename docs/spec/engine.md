@@ -297,6 +297,8 @@ right ends (D-5); `Issued` is unchanged.
 Result: `(generation = η + 1, journal_length = i)`. After the transaction the Engine notifies
 (§15). The restore is one write transaction, ordered against every other transition (§10); its
 duration is proportional to the records replayed since the checkpoint and the size of the state.
+Replay reads the records in batches of `RECORD_BATCH` inside the transaction, so its memory is a
+batch and the state, whatever the number of records (`verify` likewise, one checkpoint at a time).
 
 ---
 
@@ -589,8 +591,11 @@ owners and payloads, and each executor's `decl`. It is derived data, valid while
 are retained. Since a restore keeps the prefix it restores to, a checkpoint at `c ≤ i` survives
 `restore(i)`; checkpoints after `i` are dropped (§3.6).
 
-`checkpoint()` writes one in its own write transaction from the materialized state, at the
-current journal length (none at length 0, where `M0` serves, and none where one exists). The
+`checkpoint()` writes one of the materialized state at the current journal length (none at length
+0, where `M0` serves, and none where one exists). It reads the state in a read transaction, encodes
+it outside any transaction, and installs it in a short write transaction only if the generation is
+the one it read and the journal still reaches that index; otherwise (a restore came between) it
+writes nothing, which is not a failure. Commits never wait for the encoding. The
 Engine calls it after a commit when `|J|` has grown by `checkpoint_interval_records`
 (`EngineConfig`, §16; default 10 000, from the Phase 5 measurements) records since the last
 checkpoint at or before it; `0` means never, and

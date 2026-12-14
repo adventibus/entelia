@@ -1,7 +1,7 @@
 //! Chunked steps (`store-sqlite.md` §4.2): lossless, shared across records, released on
 //! truncation, and readable next to records written before version 3.
 
-use entelia_engine::store::{ReadTx, RecordRow, Store, StoreFault, WriteTx};
+use entelia_engine::store::{ReadTx, RecordRow, Store, WriteTx};
 use entelia_engine::{Cre, Identity};
 use entelia_store_sqlite::SqliteStore;
 
@@ -24,11 +24,11 @@ fn row(index: u64, steps: Vec<u8>) -> RecordRow {
 }
 
 fn append(store: &SqliteStore, r: RecordRow) {
-    store.write(|tx| Ok::<_, StoreFault>(tx.append_record(&r)?)).unwrap();
+    store.write(|tx| tx.append_record(&r)).unwrap();
 }
 
 fn all(store: &SqliteStore) -> Vec<RecordRow> {
-    store.read(|tx| Ok::<_, StoreFault>(tx.records(0, u64::MAX)?)).unwrap()
+    store.read(|tx| tx.records(0, u64::MAX)).unwrap()
 }
 
 fn sizes(path: &std::path::Path) -> (i64, i64) {
@@ -76,10 +76,10 @@ fn truncation_releases_chunks_no_remaining_record_uses() {
         }
         sizes(&other)
     };
-    store.write(|tx| Ok::<_, StoreFault>(tx.truncate_records(10)?)).unwrap();
+    store.write(|tx| tx.truncate_records(10)).unwrap();
     assert_eq!(sizes(&path), at_10, "the chunks left are exactly those of records 1..=10");
     assert_eq!(all(&store), (1..=10).map(|i| row(i, steps(i))).collect::<Vec<_>>());
-    store.write(|tx| Ok::<_, StoreFault>(tx.truncate_records(0)?)).unwrap();
+    store.write(|tx| tx.truncate_records(0)).unwrap();
     assert_eq!(sizes(&path), (0, 0));
 }
 
@@ -130,7 +130,7 @@ fn raw_cre(cre: &Cre) -> String {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("probe.db");
     let store = SqliteStore::create(&path).unwrap();
-    append(&store, RecordRow { index: 1, generation: 1, actor: cre.clone(), steps: vec![], decl: None });
+    append(&store, RecordRow { index: 1, generation: 1, actor: *cre, steps: vec![], decl: None });
     drop(store);
     rusqlite::Connection::open(&path)
         .unwrap()

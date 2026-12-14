@@ -1,0 +1,137 @@
+# History lifecycle: bounded memory, archival and retention
+
+**Status:** planned 2026-12-14. Part of the Phase I gate (entelia-app
+`docs/plans/implementation-directive.md` F.1). It supersedes "Retention (later)" in
+[`journal-storage.md`](journal-storage.md).
+
+Constraints:
+- No Formal change and no new Engine primitive.
+- The Engine keeps program data opaque.
+- Every step below changes the physical representation only. The exception is §6, which changes
+  the restore contract and waits for approval.
+
+## 1. What grows today (entelia 07d286b, SQLite store)
+
+| Table | Grows by | Removed today |
+|---|---|---|
+| record (+ chunk) | one per commit | only by a restore's truncation |
+| receipt | one per commit | never |
+| checkpoint | one per `checkpoint_interval_records` (10,000) | only after a restore point |
+| input | one per external input | never (taken ones stay, for their status) |
+| output | one per posted output | never |
+| exposure | one per alias | with its executor? (to check) |
+| chunk | per distinct payload chunk | when its last record goes |
+
+Replay, `verify` and restore read `records(from, to)` into one `Vec`, so memory grows with the
+range. A checkpoint encodes the whole state inside the write transaction.
+
+## 2. Bounded-memory reading (no contract change) — implemented
+
+Replay (restore, `state_at`) and `verify` read the journal `RECORD_BATCH` (256) records at a time
+with the existing `records(from, to)`, all inside one read transaction, so every batch comes from
+the same snapshot. They check the indexes are consecutive across batches: a missing record is a
+gap, never a shorter history. `verify` keeps only checkpoint indexes and reads each checkpoint
+when the replay reaches it. Peak memory is one batch, one checkpoint and the state being rebuilt.
+
+Still whole-journal: `snapshot()`, the logical snapshot of the oracle and of the admin endpoint
+`GET /snapshot` without `prefix`. It is a test and inspection surface; for a large journal it is
+replaced by a paged export (records from an index, at most a limit, as `records_from` already
+pages them).
+
+Tests (`entelia-store-sqlite/tests/checkpoints.rs`):
+- `replay_across_record_batches_is_the_whole_replay`: restores at and around the batch boundaries
+  equal checkpointed restores, and a record removed from the second batch is a gap.
+- Still needed: a peak-memory measurement independent of N (§7 harness).
+
+## 3. Checkpoints off the write path (no contract change) — implemented
+
+1. Read the state at index `i` in a read transaction.
+2. Encode, compress and checksum it outside any transaction.
+3. Install it in a short write transaction. The write checks that the generation is unchanged and
+   that `i ≤ journal_length`; otherwise it drops the checkpoint and does not retry it now.
+
+Test: `a_checkpoint_read_before_a_restore_is_never_installed`.
+
+A failed or abandoned checkpoint never delays commits: the existing failure counter stays, with
+backoff. Only the checkpoints a supported restore needs are kept: the latest, plus those inside
+the restore horizon (§6). Under full history (§5), old ones go to the archive with their segment.
+
+## 4. Encoding (no contract change)
+
+- Chunk deduplication stays. Its I/O is measured per commit:
+  - SQL statements;
+  - encode and decode time;
+  - cache hits;
+  - WAL growth;
+  - writer wait.
+- Block compression (zstd) of chunk bytes, with a format flag per chunk. Adopted only if the
+  measured saving and cost justify it.
+- Binary delta only if dedup plus compression measurably leave a large share.
+- Logical records read back byte-identical (the existing chunk tests, plus compressed variants).
+
+## 5. Lossless archival of sealed segments (no contract change)
+
+- The journal is divided into segments of consecutive records.
+- **Sealing:** a segment is sealed once it lies wholly below the latest checkpoint.
+- **Archival** of a sealed segment, in order:
+  1. Write an immutable segment file (header, records, zstd blocks, SHA-256 per block and for
+     the whole) to a local directory or an object store. The Engine knows only "put bytes,
+     get bytes".
+  2. Read it back and verify it against the live records.
+  3. In one write transaction, replace the segment's record rows with one `segment` row: range,
+     generations, encoding version, checksum, location.
+- `records`/`records_batch` over an archived range read the segment file. The logical journal is
+  unchanged, so replay, `verify`, export, restore to any prefix, receipts and `outcome()` still
+  hold.
+- An archived range is never reported `rolled_back` for want of rows. `outcome()` uses the
+  segment row's generation range.
+- **Truncation** (restore) to a point inside an archived segment marks the segment's valid end;
+  the file stays immutable. A later segment starts at the new journal end.
+- **Crash safety:** a segment row is written only after its file is durable and verified. A file
+  with no row is garbage; it is collected later.
+- **Chunk GC:** chunk reference counts drop in the transaction that removes the archived rows.
+- Archives are part of backup. `entelia-server backup` copies the store and lists the segments it
+  needs; `verify` checks their checksums.
+
+Tests:
+- Restore to every prefix of a history whose older half is archived: same states as before.
+- `outcome()` of an archived commit.
+- Crashes injected between the archival steps.
+- A missing or corrupt segment is reported, never read as an empty history.
+
+## 6. Bounded retention (changes the restore contract: needs approval)
+
+Permanently deleting a prefix makes restores before a point impossible. That is a new contract,
+specified separately and approved before implementation. It must state:
+
+- the earliest supported restore point, and what restore, `verify` and export answer before it;
+- receipts older than the point (`outcome()` there: a distinct "beyond retention" answer, never
+  `rolled_back`);
+- input and output rows older than the point (status queries answer "beyond retention");
+- that right identifiers, generations and identities are never reused or renumbered;
+- external artifacts: what a state restorable within the horizon refers to must still exist
+  (Workspace retention, package artifacts in the lock).
+
+This is the I0′ line. Until it is approved, the system keeps full history, archived.
+
+## 7. Measurements (before and after each step)
+
+Per workload:
+- commit latency p50, p95 and p99, and writer wait;
+- bytes per record, active and archived;
+- receipt, input and output rows;
+- replay and restore time;
+- peak memory;
+- checkpoint, archive and GC cost.
+
+The workloads are those of directive F.4: 10,000 turns, 10,000 sessions, 1,000,000 records, and
+increasing concurrency.
+
+## 8. Order
+
+1. Bounded reading (§2).
+2. Snapshot checkpoints (§3).
+3. Metrics and measurement harness (§7).
+4. Compression, if justified (§4).
+5. Segment archival (§5).
+6. The retention specification for approval (§6).
