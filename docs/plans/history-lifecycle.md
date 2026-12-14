@@ -178,6 +178,27 @@ Archival, first run (the same 2,000 turns, everything below the final checkpoint
   `entelia-server verify` checking the archive whole, and `VACUUM` or incremental vacuum to give
   the freed pages back.
 
+### The history checker on a long history (2026-12-14)
+
+The SEL 200-turn conversation (T0′ and I0′ in place) records 643 MB of history: 4,249 commits,
+each step carrying its actor's whole data, and a final snapshot that repeats the journal.
+
+| `oracle-check` change | peak memory | time |
+|---|---|---|
+| before | over 10 GB (killed) | — |
+| the journal as shared chunks: a search clone copies one pointer per 64 records | 5.6 GB | 90 s |
+| operations shared, not cloned per search node | 4.8 GB | 92 s |
+| the log read line by line; each request moved into its operation | 4.2 GB | 92 s |
+| each commit's steps parsed once, when the history is read | 3.9 GB | 92 s |
+| the snapshot's journal compared record by record | 3.3 GB | 93 s |
+
+Every row returns the same verdict (pass). The cause was the depth-first search. It is as
+deep as the history has operations, and it kept a clone of the oracle's state wherever it had
+a choice. Each clone copied the journal, so memory was depth × journal length. The guard on
+history size (128 MB, "probably looping") stays the default. A test that records a long history
+on purpose declares its size with the marker `oracle_history_mb(n)`, and the 4 GB memory cap
+still applies to it.
+
 ## 8. Order
 
 1. Bounded reading (§2).

@@ -5,7 +5,7 @@
 //! plays a faulty server.
 
 use entelia_test_oracle::Oracle;
-use entelia_test_oracle::check::{Acquired, Answer, Checker, CommitAnswer, Inference, Kind, Op, Verdict};
+use entelia_test_oracle::check::{Acquired, Answer, Checker, CommitAnswer, Inference, Kind, Op, Verdict, parse_steps};
 use serde_json::{Value, json};
 
 /// `gen:0` and `gen:1`, joined by `init(0)` (`+` at `gen:0`, `-` at `gen:1`).
@@ -72,7 +72,7 @@ impl History {
             worker: worker.into(),
             x,
             n,
-            steps,
+            steps: parse_steps(&steps),
             answer: Answer::Known(answer),
         });
     }
@@ -85,7 +85,7 @@ impl History {
             worker: worker.into(),
             x,
             n,
-            steps,
+            steps: parse_steps(&steps),
             answer: Answer::Known(CommitAnswer::Applied { record, generation, view: Answer::Known(view) }),
         });
     }
@@ -201,7 +201,7 @@ fn a_commit_after_its_release_fails() {
         worker: "w".into(),
         x,
         n: 0,
-        steps: send_a(),
+        steps: parse_steps(&send_a()),
         answer: Answer::Known(CommitAnswer::Applied { record: 1, generation: 0, view: Answer::Known(view) }),
     });
     let snapshot = other.snapshot();
@@ -219,7 +219,7 @@ fn a_stale_right_answer_needs_an_end_it_never_invents() {
         worker: "w".into(),
         x,
         n: 0,
-        steps: send_a(),
+        steps: parse_steps(&send_a()),
         answer: Answer::Known(CommitAnswer::Refused {
             code: "stale_right".into(),
             index: None,
@@ -239,7 +239,7 @@ fn a_stale_right_answer_needs_an_end_it_never_invents() {
         worker: "w".into(),
         x,
         n: 0,
-        steps: send_a(),
+        steps: parse_steps(&send_a()),
         answer: Answer::Known(CommitAnswer::Refused {
             code: "stale_right".into(),
             index: None,
@@ -322,7 +322,7 @@ fn a_restore_ends_every_right_and_outcomes_report_rolled_back() {
         worker: "w".into(),
         x,
         n: 1,
-        steps: json!([]),
+        steps: parse_steps(&json!([])),
         answer: Answer::Known(CommitAnswer::Refused {
             code: "stale_right".into(),
             index: None,
@@ -483,7 +483,7 @@ fn the_memo_tells_apart_states_that_differ_only_in_receipts() {
         worker: "w".into(),
         x,
         n: 0,
-        steps: send_a(),
+        steps: parse_steps(&send_a()),
         answer: Answer::Unknown,
     });
     h.push(Kind::Restore { prefix: 0, expected: None, answer: Answer::Known(Some((g, l))), changed: None });

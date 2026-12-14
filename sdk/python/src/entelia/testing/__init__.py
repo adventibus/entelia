@@ -35,7 +35,8 @@ ORACLE_TIMEOUT_S = 300  # the history check at teardown (a release build): secon
 # of exhausting the host (measured: 330 MB for a 4 MB history, 620 MB for 65 MB; a looping test's
 # 155 MB history took over 13 GB). A history over ORACLE_MAX_HISTORY_MB is not checked at all: the
 # test fails at once, as one that records this much is looping. Both can be raised by environment
-# variables of the same names.
+# variables of the same names. A test that records a long history on purpose declares its size
+# with the marker ``oracle_history_mb(n)``; the memory cap still applies to it.
 ORACLE_MAX_HISTORY_MB = int(os.environ.get("ORACLE_MAX_HISTORY_MB", "128"))
 ORACLE_MEM_MB = int(os.environ.get("ORACLE_MEM_MB", "4096"))
 _ORACLE_STACK_MB = 1024  # the checker thread's reserved stack (oracle-check.rs), counted by RLIMIT_AS
@@ -273,13 +274,15 @@ class Server:
 
 
 @pytest.fixture
-def start_server(server_bin: Path, oracle_bin: Path, tmp_path: Path):
+def start_server(server_bin: Path, oracle_bin: Path, tmp_path: Path, request: pytest.FixtureRequest):
     """``start_server(m0, config, oracle=True)``: a new store from ``m0`` and a server over it.
     Config keys are ``"section.key"`` strings, e.g. ``{"scheduler.idle_offer_interval_ms": 500}``.
     With ``oracle`` (the default), the server runs behind the recorder and its history is checked
     when the test ends (verification.md §8b)."""
     servers: list[Server] = []
     HOOK_FAILURES.clear()
+    declared = request.node.get_closest_marker("oracle_history_mb")
+    max_history_mb = int(declared.args[0]) if declared else ORACLE_MAX_HISTORY_MB
 
     def start(m0: dict[str, Any], config: dict[str, Any] | None = None, *, oracle: bool = True) -> Server:
         d = tmp_path / f"server{len(servers)}"
@@ -313,7 +316,7 @@ def start_server(server_bin: Path, oracle_bin: Path, tmp_path: Path):
     failures = []
     for server in servers:
         if server.recorder is not None:
-            failures += check_history(server, oracle_bin)
+            failures += check_history(server, oracle_bin, max_history_mb)
         for c in server.clients:
             c.close()
         try:
@@ -332,7 +335,7 @@ def start_server(server_bin: Path, oracle_bin: Path, tmp_path: Path):
     assert not failures, failures
 
 
-def check_history(server: Server, oracle_bin: Path) -> list[str]:
+def check_history(server: Server, oracle_bin: Path, max_history_mb: int = ORACLE_MAX_HISTORY_MB) -> list[str]:
     """``oracle-check`` on the recorded history (verification.md §8). The final snapshot is taken
     through the recorder, so it is part of the history. Commits whose answer was lost are settled
     by their outcome, asked of the server directly. A failure and an inconclusive check both fail
@@ -357,9 +360,10 @@ def check_history(server: Server, oracle_bin: Path) -> list[str]:
     (server.dir / "facts.json").write_text(json.dumps({"outcomes": outcomes, "unleased_on_start": server.unleased_on_start}))
     (server.dir / "m0.check.json").write_text(json.dumps(server.m0))
     size_mb = Path(server.recorder.path).stat().st_size / 2**20
-    if size_mb > ORACLE_MAX_HISTORY_MB:
-        return [f"{name}: oracle: not checked: the history is {size_mb:.0f} MB, over {ORACLE_MAX_HISTORY_MB} MB "
-                f"(ORACLE_MAX_HISTORY_MB); a test that records this much is probably looping"]
+    if size_mb > max_history_mb:
+        return [f"{name}: oracle: not checked: the history is {size_mb:.0f} MB, over {max_history_mb} MB "
+                f"(ORACLE_MAX_HISTORY_MB, or the test's oracle_history_mb); a test that records this much "
+                f"is probably looping"]
 
     def limit() -> None:  # in the child, before exec: its address space, the checker's stack included
         import resource

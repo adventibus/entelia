@@ -40,10 +40,12 @@
 //!   pass.
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::sync::Arc;
 use std::hash::{DefaultHasher, Hash, Hasher};
 
 use serde_json::{Value, json};
 
+use crate::dem::LStep;
 use crate::{Oracle, Rejection};
 
 /// One recorded operation, as the checker reads it.
@@ -83,7 +85,7 @@ pub enum Kind {
         worker: String,
         x: u64,
         n: u64,
-        steps: Value,
+        steps: Arc<Vec<LStep>>, // parsed once, when the history is read
         answer: Answer<CommitAnswer>,
     },
     Release {
@@ -207,7 +209,7 @@ struct State {
 }
 
 pub struct Checker {
-    ops: Vec<Op>,
+    ops: Arc<[Op]>, // shared: a search frame borrows its operation, never copies it
     keys: Vec<u64>,
     budget: u64,
     nodes: u64,
@@ -233,7 +235,7 @@ impl Checker {
             })
             .collect();
         Checker {
-            ops,
+            ops: ops.into(),
             keys,
             budget: DEFAULT_BUDGET,
             nodes: 0,
@@ -307,10 +309,11 @@ impl Checker {
         let mut state = Some(state);
         let last = candidates.len().saturating_sub(1);
         for (k, i) in candidates.into_iter().enumerate() {
-            let op = self.ops[i].clone();
+            let ops = Arc::clone(&self.ops);
+            let op = &ops[i];
             let here = if k == last { state.take() } else { state.clone() };
             let Some(here) = here else { break };
-            for next in self.apply(here, &op, count) {
+            for next in self.apply(here, op, count) {
                 let mut placed = placed.to_vec();
                 placed[i] = true;
                 if let Some(found) = self.search(next, &placed, count + 1, key ^ self.keys[i])? {
@@ -360,7 +363,7 @@ impl Checker {
                 Answer::Known(CommitAnswer::NotApplied) => Ok(vec![s]),
                 Answer::Known(CommitAnswer::Refused { code, index, premise }) => {
                     let (index, premise) = (*index, premise.clone());
-                    expect_with_expiries(s, op, |o| match o.clone().commit(executor, worker, *x, *n, steps) {
+                    expect_with_expiries(s, op, |o| match o.clone().commit_steps(executor, worker, *x, *n, steps) {
                         Err(Rejection::StaleRight) if code == "stale_right" => Ok(()),
                         // Held in the oracle: the server's refusal needs the right ended first
                         // (it checks the right before the steps, api.md §3.2).
@@ -384,7 +387,7 @@ impl Checker {
                     not.inferred.push(Inference::Lost { op: op.id, happened: false });
                     out.push(not);
                     let mut yes = s;
-                    if yes.oracle.clone().commit(executor, worker, *x, *n, steps).is_ok() {
+                    if yes.oracle.clone().commit_steps(executor, worker, *x, *n, steps).is_ok() {
                         let (record, generation) = (yes.oracle.journal_len() + 1, yes.oracle.generation());
                         if let Ok(mut y) = commit_applied(
                             yes.clone(),
@@ -504,10 +507,10 @@ impl Checker {
             })
             .map(|s| vec![s]),
             Kind::Snapshot { snapshot } => expect_with_expiries(s, op, |o| {
-                let mine = o.snapshot();
-                if mine == *snapshot {
+                if o.snapshot_is(snapshot) {
                     return Ok(());
                 }
+                let mine = o.snapshot(); // built whole only to say how they differ
                 let theirs = snapshot["rights"].as_object();
                 let extra = mine["rights"]
                     .as_object()
@@ -761,14 +764,14 @@ fn commit_applied(
     worker: &str,
     x: u64,
     n: u64,
-    steps: &Value,
+    steps: &[LStep],
     record: u64,
     generation: u64,
     view: &Answer<Option<Value>>,
 ) -> Result<State, String> {
     let after = s
         .oracle
-        .commit(executor, worker, x, n, steps)
+        .commit_steps(executor, worker, x, n, steps)
         .map_err(|r| format!("the oracle refuses the commit: {r:?}"))?;
     let got = (s.oracle.journal_len(), s.oracle.generation());
     if got != (record, generation) {
@@ -871,13 +874,31 @@ impl Rejection {
 /// **Facts:** `{"outcomes": {"x/n": outcome}, "unleased_on_start": "revoke" | "keep"}`.
 ///
 /// Returns the operations, and what made the evidence insufficient (empty if nothing did).
+/// A commit's steps in the JSON form of `api.md` §2.3, parsed (panics on a malformed step).
+pub fn parse_steps(steps: &Value) -> Arc<Vec<LStep>> {
+    Arc::new(steps.as_array().map(|a| a.iter().map(LStep::from_json).collect()).unwrap_or_default())
+}
+
 pub fn read_history(log: &str, facts: &Value) -> (Vec<Op>, Vec<String>) {
+    read_history_lines(log.lines().map(|line| Ok(line.to_string())), facts)
+}
+
+/// `read_history` over the log's lines as they are read: the log is never held whole, and each
+/// request and answer moves into its operation (a long history is several hundred MB).
+pub fn read_history_lines(
+    lines: impl Iterator<Item = std::io::Result<String>>,
+    facts: &Value,
+) -> (Vec<Op>, Vec<String>) {
     let mut sent: BTreeMap<u64, (f64, Value)> = BTreeMap::new();
     let mut ended: BTreeMap<u64, (f64, Value)> = BTreeMap::new();
     let mut marks: Vec<(f64, String)> = vec![];
     let mut problems = vec![];
-    for (i, line) in log.lines().enumerate() {
-        let Ok(v) = serde_json::from_str::<Value>(line) else {
+    for (i, line) in lines.enumerate() {
+        let Ok(line) = line else {
+            problems.push(format!("log line {}: unreadable", i + 1));
+            continue;
+        };
+        let Ok(mut v) = serde_json::from_str::<Value>(&line) else {
             problems.push(format!("log line {}: not JSON", i + 1));
             continue;
         };
@@ -886,7 +907,7 @@ pub fn read_history(log: &str, facts: &Value) -> (Vec<Op>, Vec<String>) {
             marks.push((t, m.to_string()));
         } else if let Some(id) = v["id"].as_u64() {
             if v.get("send").is_some() {
-                sent.insert(id, (t, v["send"].clone()));
+                sent.insert(id, (t, v["send"].take()));
             } else {
                 ended.insert(id, (t, v));
             }
@@ -926,17 +947,17 @@ pub fn read_history(log: &str, facts: &Value) -> (Vec<Op>, Vec<String>) {
             }
         }
     }
-    for (id, (t_send, request)) in sent {
-        let (recv, answer) = match ended.get(&id) {
+    for (id, (t_send, mut request)) in sent {
+        let (recv, answer) = match ended.remove(&id) {
             Some((t, e)) if e.get("error").is_some() => {
                 if e["error"] == "not_sent" {
                     continue; // never reached the server
                 }
                 // Lost: it took effect, if at all, before the server stopped.
-                let bound = downs.iter().copied().find(|d| *d >= t_send).unwrap_or(*t);
+                let bound = downs.iter().copied().find(|d| *d >= t_send).unwrap_or(t);
                 (bound.max(t_send), None)
             }
-            Some((t, e)) => (*t, Some(e.clone())),
+            Some((t, e)) => (t, Some(e)),
             None => {
                 let bound = downs.iter().copied().find(|d| *d >= t_send);
                 match bound {
@@ -947,7 +968,8 @@ pub fn read_history(log: &str, facts: &Value) -> (Vec<Op>, Vec<String>) {
                 }
             }
         };
-        let kind = classify(&request, answer.as_ref(), facts, &mut problems, id);
+        let steps = request["body"]["steps"].take(); // moved, never copied: the commit's data
+        let kind = classify(&request, steps, answer, facts, &mut problems, id);
         ops.push(Op { id, send: t_send, recv, kind });
     }
     (ops, problems)
@@ -960,7 +982,8 @@ fn s(v: &Value) -> String {
 /// One request and its answer (`None`: lost) as an operation.
 fn classify(
     request: &Value,
-    answer: Option<&Value>,
+    steps: Value,
+    answer: Option<Value>,
     facts: &Value,
     problems: &mut Vec<String>,
     id: u64,
@@ -968,8 +991,8 @@ fn classify(
     let path = request["path"].as_str().unwrap_or_default();
     let method = request["method"].as_str().unwrap_or_default();
     let body = &request["body"];
-    let status = answer.and_then(|a| a["status"].as_u64());
-    let reply = answer.map(|a| &a["answer"]);
+    let status = answer.as_ref().and_then(|a| a["status"].as_u64());
+    let reply = answer.as_ref().map(|a| &a["answer"]);
     let code = reply.and_then(|r| r["error"].as_str()).map(str::to_string);
     // A 5xx answer leaves the outcome open; a 4xx that is no DEM refusal changed nothing.
     let lost = status.is_none_or(|s| s >= 500);
@@ -1043,7 +1066,7 @@ fn classify(
             } else {
                 return other(&format!("refused: {code:?}"));
             };
-            Kind::Commit { executor, worker, x, n, steps: body["steps"].clone(), answer }
+            Kind::Commit { executor, worker, x, n, steps: parse_steps(&steps), answer }
         }
         ("POST", "/v1/engine/release") => {
             let answer = match (lost, status) {
