@@ -3,7 +3,8 @@
 //! acquires among many executors. Results are recorded in `docs/measurements/phase-5.md`.
 //!
 //! `cargo run --release -p entelia-store-sqlite --example measure [-- [quick] [section…]]`, where a
-//! section is a number 1–5; none selects all.
+//! section is a number 1–6; none selects all. Section 6 (history growth, `history-lifecycle.md`
+//! §7) takes `ENTELIA_MEASURE_TURNS` (default 2 000) and `ENTELIA_MEASURE_TURN_BYTES` (200).
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -127,7 +128,8 @@ fn main() {
         .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
         .unwrap_or_else(|_| "unknown".into());
     println!("store directory on a {filesystem} filesystem");
-    let all: [fn(&tempfile::TempDir, bool, u64); 5] = [section1, section2, section3, section4, section5];
+    let all: [fn(&tempfile::TempDir, bool, u64); 6] =
+        [section1, section2, section3, section4, section5, section6];
     for (k, run) in (1..).zip(all) {
         if want(k) {
             run(&dir, quick, scale);
@@ -262,6 +264,128 @@ fn section5(dir: &tempfile::TempDir, quick: bool, _scale: u64) {
         let restore = t.elapsed();
         println!("| {n} | {} | {} | {} |", ms(write), size / 1024, ms(restore));
     }
+}
+
+/// The process's peak resident memory so far (KiB), from `/proc/self/status`; 0 elsewhere.
+fn peak_kib() -> u64 {
+    std::fs::read_to_string("/proc/self/status")
+        .ok()
+        .and_then(|s| s.lines().find(|l| l.starts_with("VmHWM:")).map(str::to_string))
+        .and_then(|l| l.split_whitespace().nth(1).and_then(|v| v.parse().ok()))
+        .unwrap_or(0)
+}
+
+/// Bytes of the store's files (database and WAL) under `dir`.
+fn store_bytes(dir: &std::path::Path) -> u64 {
+    std::fs::read_dir(dir).unwrap().filter_map(|e| e.ok()?.metadata().ok()).map(|m| m.len()).sum()
+}
+
+fn env_u64(name: &str, default: u64) -> u64 {
+    std::env::var(name).ok().and_then(|v| v.parse().ok()).unwrap_or(default)
+}
+
+fn section6(dir: &tempfile::TempDir, quick: bool, scale: u64) {
+    // 6. History growth: one executor whose data grows every turn, as an Agent's transcript does;
+    // each commit carries the whole data (a `comp`), so the logical journal grows quadratically.
+    let turns = env_u64("ENTELIA_MEASURE_TURNS", 2_000) / if quick { scale } else { 1 };
+    let each = env_u64("ENTELIA_MEASURE_TURN_BYTES", 200) as usize;
+    let at = dir.path().join("history").tap_mkdir();
+    let engine = open(&at, &ring(2, 0), 0);
+    println!("\n## History growth: {turns} turns of one executor, {each} bytes more data each turn\n");
+    println!(
+        "| turns | commit p50 ms | commit p99 ms | data KiB | logical journal MiB | store MiB | store B/record |"
+    );
+    println!("|---|---|---|---|---|---|---|");
+    let window = (turns / 10).max(1);
+    let (mut samples, mut logical, mut data) = (Vec::new(), 0u64, Payload::default());
+    for turn in 0..turns {
+        let a = engine
+            .acquire(&AcquireRequest {
+                classes: None,
+                worker: "w".into(),
+                executor: Some(entelia_engine::Identity::Gen(0)),
+                lease_ms: Some(60_000),
+            })
+            .unwrap()
+            .expect("offered");
+        // varied words, as text is: a periodic filler would hide the chunk boundaries
+        const WORDS: [&str; 16] = [
+            "the", "file", "was", "read", "and", "its", "summary", "lists", "three", "changes", "to", "make",
+            "before", "tests", "run", "again",
+        ];
+        let mut entry = format!("{{\"turn\":{turn},\"text\":\"");
+        let mut r = turn.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+        while entry.len() < each.saturating_sub(2) {
+            r ^= r << 13;
+            r ^= r >> 7;
+            r ^= r << 17;
+            entry.push_str(WORDS[(r % 16) as usize]);
+            entry.push(' ');
+        }
+        entry.truncate(each.saturating_sub(2));
+        entry.push_str("\"}");
+        let next = a.view.data.checked_add(&p(&entry)).unwrap();
+        logical += entry.len() as u64 * (turn + 1);
+        data = next.clone();
+        let commit = CommitRequest {
+            executor: a.executor,
+            worker: "w".into(),
+            x: a.x,
+            n: 0,
+            steps: vec![LocalStep::Comp { data: next }],
+            inputs: vec![],
+        };
+        let t = Instant::now();
+        engine.commit(&commit).unwrap();
+        samples.push(t.elapsed());
+        engine
+            .release(&ReleaseRequest {
+                executor: a.executor,
+                worker: "w".into(),
+                x: a.x,
+                retry_after_ms: None,
+            })
+            .unwrap();
+        if (turn + 1) % window == 0 {
+            samples.sort();
+            let bytes = store_bytes(&at);
+            println!(
+                "| {} | {} | {} | {} | {:.1} | {:.1} | {} |",
+                turn + 1,
+                ms(percentile(&samples, 0.5)),
+                ms(percentile(&samples, 0.99)),
+                (turn + 1) * each as u64 / 1024,
+                logical as f64 / (1 << 20) as f64,
+                bytes as f64 / (1 << 20) as f64,
+                bytes / (turn + 1)
+            );
+            samples.clear();
+        }
+    }
+    drop(data);
+    let before = peak_kib();
+    let t = Instant::now();
+    engine.verify().unwrap();
+    let verify = t.elapsed();
+    let t = Instant::now();
+    engine.checkpoint().unwrap();
+    let checkpoint = t.elapsed();
+    let t = Instant::now();
+    engine.restore(turns - 1).unwrap();
+    let near = t.elapsed();
+    let t = Instant::now();
+    engine.restore(turns / 2).unwrap();
+    let half = t.elapsed();
+    println!(
+        "\nverify {} ms; checkpoint {} ms; restore to |J| − 1 (from the checkpoint before it: none) {} ms; \
+         restore to |J|/2 {} ms; peak RSS {} MiB before verify, {} MiB after",
+        ms(verify),
+        ms(checkpoint),
+        ms(near),
+        ms(half),
+        before / 1024,
+        peak_kib() / 1024
+    );
 }
 
 trait TapMkdir {

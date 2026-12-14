@@ -27,8 +27,9 @@ range. A checkpoint encodes the whole state inside the write transaction.
 
 ## 2. Bounded-memory reading (no contract change) — implemented
 
-Replay (restore, `state_at`) and `verify` read the journal `RECORD_BATCH` (256) records at a time
-with the existing `records(from, to)`, all inside one read transaction, so every batch comes from
+Replay (restore, `state_at`) and `verify` read the journal in batches with the existing
+`records(from, to)`: at most `RECORD_BATCH` (256) records, fewer when the last batch's records were
+large (aiming at `BATCH_BYTES`, 8 MiB, and at least one record), all inside one read transaction, so every batch comes from
 the same snapshot. They check the indexes are consecutive across batches: a missing record is a
 gap, never a shorter history. `verify` keeps only checkpoint indexes and reads each checkpoint
 when the replay reaches it. Peak memory is one batch, one checkpoint and the state being rebuilt.
@@ -123,6 +124,35 @@ Per workload:
 - replay and restore time;
 - peak memory;
 - checkpoint, archive and GC cost.
+
+Harness: `cargo run --release -p entelia-store-sqlite --example measure 6` (history growth: one
+executor whose data grows `ENTELIA_MEASURE_TURN_BYTES` each turn, a whole-data `comp` every turn).
+First run (2026-12-14; 2,000 turns of 200 B; SQLite with WAL, ext4 SSD; the store size includes
+the WAL):
+
+| turns | commit p50 / p99 ms | data | logical journal | store | store per record |
+|---|---|---|---|---|---|
+| 200 | 1.24 / 3.15 | 39 KiB | 3.8 MiB | 6.4 MiB | 33.5 KB |
+| 1,000 | 2.59 / 5.21 | 195 KiB | 95.5 MiB | 15.9 MiB | 16.6 KB |
+| 2,000 | 4.41 / 7.47 | 390 KiB | 381.7 MiB | 36.0 MiB | 18.9 KB |
+
+At 2,000 turns:
+- `verify` took 600 ms.
+- A checkpoint took 3 ms.
+- Restore from `M0` to 1,999 took 501 ms, and to 1,000 took 257 ms.
+- Peak memory was 33 MiB after `verify`, against 14 MiB before it. With count-only batches it
+  was 102 MiB, the case the byte bound was added for.
+
+Read:
+- Deduplication keeps the store about 10× below the logical journal. It still grows by about
+  18 KB per record for 200 B of new content: the changed chunks (4 KiB average) plus each
+  record's list of chunk references for the whole data.
+- Commit latency grows with the state's size, since every commit chunks and hashes the whole
+  data.
+- Both point at the program side as well: bounded working state, with old turns as external
+  references, matters more than the encoding.
+- Measuring compression (§4) is next. A periodic filler text (an earlier run) defeats
+  content-defined boundaries: 28 KB per record instead of 18.
 
 The workloads are those of directive F.4: 10,000 turns, 10,000 sessions, 1,000,000 records, and
 increasing concurrency.

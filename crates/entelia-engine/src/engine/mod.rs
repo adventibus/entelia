@@ -1121,28 +1121,39 @@ fn summary(r: RightRow) -> RightSummary {
     }
 }
 
-/// Records read at a time by replay and verification: their memory is this many records, whatever
-/// the journal's length (history-lifecycle.md §2).
+/// Records read at a time by replay and verification, at most: their memory is this many records,
+/// and about `BATCH_BYTES` once records are large, whatever the journal's length
+/// (history-lifecycle.md §2).
 pub const RECORD_BATCH: u64 = 256;
+/// The bytes of steps a batch aims at: the next batch is sized from the last one's records.
+pub const BATCH_BYTES: u64 = 8 << 20;
 
-/// Calls `each` on the records `from ..= to` in ascending order, reading at most `RECORD_BATCH` at a
-/// time, all inside the caller's transaction (one snapshot). Stops at the first error.
+/// Calls `each` on the records `from ..= to` in ascending order, a batch at a time, all inside the
+/// caller's transaction (one snapshot). A batch is at most `RECORD_BATCH` records, fewer when the
+/// last batch's records were large (at least one). Stops at the first error.
 fn each_record<T: ReadTx + ?Sized>(
     tx: &T,
     from: u64,
     to: u64,
     mut each: impl FnMut(&RecordRow) -> Result<(), EngineError>,
 ) -> Result<(), EngineError> {
-    let mut next = from;
+    let (mut next, mut batch) = (from, RECORD_BATCH);
     while next <= to {
-        let last = next.saturating_add(RECORD_BATCH - 1).min(to);
-        for row in tx.records(next, last)? {
+        let last = next.saturating_add(batch - 1).min(to);
+        let rows = tx.records(next, last)?;
+        let bytes: u64 = rows.iter().map(|r| r.steps.len() as u64).sum();
+        let count = rows.len() as u64;
+        for row in rows {
             each(&row)?;
         }
         if last == u64::MAX {
             break;
         }
         next = last + 1;
+        if count > 0 {
+            let average = (bytes / count).max(1);
+            batch = (BATCH_BYTES / average).clamp(1, RECORD_BATCH);
+        }
     }
     Ok(())
 }
