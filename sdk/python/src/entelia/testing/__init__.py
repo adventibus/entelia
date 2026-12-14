@@ -190,8 +190,10 @@ class Server:
                        timeout=30).raise_for_status()
 
     def start_recorder(self) -> None:
-        self.recorder_port, self.recorder_control = free_port(), free_port()
+        """The recorder on the ports it had (a restart: clients keep their URL), else on ports it
+        binds itself (0) and reports in its ready file."""
         ready = Path(f"{self.recorder.path}.ready")
+        ready.unlink(missing_ok=True)
         with open(self.dir / "recorder.err", "ab") as err:
             self.recorder_process = subprocess.Popen(
                 [sys.executable, "-m", "entelia.testing.recorder", str(self.recorder_port),
@@ -201,6 +203,7 @@ class Server:
             assert self.recorder_process.poll() is None, (self.dir / "recorder.err").read_text()
             assert time.monotonic() < deadline, "the recorder did not start"
             time.sleep(0.02)
+        self.recorder_port, self.recorder_control = (int(p) for p in ready.read_text().split())
 
     def stop_recorder(self) -> None:
         if self.recorder_process is not None and self.recorder_process.poll() is None:

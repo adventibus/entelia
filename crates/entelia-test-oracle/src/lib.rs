@@ -19,6 +19,7 @@ pub mod em;
 pub mod values;
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
 use serde_json::{Map, Value, json};
 
@@ -195,7 +196,7 @@ impl Oracle {
             self.journal.push(Record {
                 generation: self.eta,
                 cre,
-                steps: vec![],
+                steps: Arc::new(vec![]),
                 decl: Some(right.view.clone()),
             });
             self.rights.insert(cre, Right { n: n + 1, ..right.clone() });
@@ -226,7 +227,7 @@ impl Oracle {
         let next = em::exec(&self.m, a, &w).expect("Realize: w is an execution of a");
         assert_eq!(ids.exec.get(&a), Some(&cre), "E3 commit: Id_J(a) = cre");
         self.m = next;
-        self.journal.push(Record { generation: self.eta, cre, steps: w, decl: None });
+        self.journal.push(Record { generation: self.eta, cre, steps: Arc::new(w), decl: None });
         let result = match after {
             None => {
                 self.rights.remove(&cre);

@@ -27,8 +27,8 @@ Log lines (JSON):
 
 ``t`` is in milliseconds of the wall clock, the clock the server's leases use.
 
-Run: ``python recorder.py <port> <control port> <upstream URL> <log>``. It writes ``<log>.ready``
-once listening.
+Run: ``python recorder.py <port> <control port> <upstream URL> <log>`` (a port of 0: one the system
+chooses). Once listening it writes ``<log>.ready``: the two ports bound, ``"<port> <control port>"``.
 """
 
 from __future__ import annotations
@@ -164,6 +164,7 @@ class Proxy:
         with self.lock:
             if self.server is None:
                 self.server = ThreadingHTTPServer(("127.0.0.1", self.port), self.handler)
+                self.port = self.server.server_address[1]  # port 0: the one bound, kept for reopening
                 self.server.daemon_threads = True
                 threading.Thread(target=self.server.serve_forever, daemon=True).start()
 
@@ -204,7 +205,11 @@ def main() -> None:
         os._exit(0)
 
     signal.signal(signal.SIGTERM, stop)
-    Path(f"{path}.ready").touch()
+    # the ports bound (0 asks the system for free ones: no window in which another process takes
+    # a port chosen for us), written whole before the file appears
+    tmp = Path(f"{path}.ready.part")
+    tmp.write_text(f"{proxy.port} {marks.server_address[1]}")
+    os.replace(tmp, f"{path}.ready")
     marks.serve_forever()
 
 

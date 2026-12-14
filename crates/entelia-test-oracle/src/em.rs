@@ -9,6 +9,7 @@
 //! read off a label.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
 use serde_json::{Value, json};
 
@@ -240,7 +241,7 @@ pub fn exec(m: &Machine, a: Label, w: &[TStep]) -> Option<Machine> {
 pub struct Record {
     pub generation: u64,
     pub cre: Reference,
-    pub steps: Vec<TStep>,
+    pub steps: Arc<Vec<TStep>>,
     pub decl: Option<View>,
 }
 

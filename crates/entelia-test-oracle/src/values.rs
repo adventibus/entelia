@@ -5,6 +5,7 @@
 //! Canonical orders (`engine.md` §1.2) are the derived `Ord` of each type, as noted on it.
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 use serde_json::{Value, json};
 
@@ -15,12 +16,12 @@ use crate::base64;
 /// equal multisets are equal maps. `Vec<u8>` orders lexicographically with a proper prefix
 /// first, which is the canonical message order.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct Payload(BTreeMap<Vec<u8>, u64>);
+pub struct Payload(Arc<BTreeMap<Vec<u8>, u64>>);
 
 impl Payload {
     /// `0`, the empty multiset.
     pub fn zero() -> Payload {
-        Payload(BTreeMap::new())
+        Payload(Arc::new(BTreeMap::new()))
     }
 
     /// `d = 0`.
@@ -30,11 +31,11 @@ impl Payload {
 
     /// `d + d'`, multiset union (counts add).
     pub fn plus(&self, other: &Payload) -> Payload {
-        let mut sum = self.0.clone();
-        for (msg, count) in &other.0 {
+        let mut sum = (*self.0).clone();
+        for (msg, count) in other.0.iter() {
             *sum.entry(msg.clone()).or_insert(0) += count;
         }
-        Payload(sum)
+        Payload(Arc::new(sum))
     }
 
     /// `∃ d0. self = d0 + v`. In a free commutative monoid this holds exactly when every
@@ -59,7 +60,7 @@ impl Payload {
                 .expect("payload: msg is base64");
             let count = item["count"].as_u64().expect("payload: count is a number");
             assert!(count >= 1, "payload: count must be at least 1");
-            sum = sum.plus(&Payload(BTreeMap::from([(msg, count)])));
+            sum = sum.plus(&Payload(Arc::new(BTreeMap::from([(msg, count)]))));
         }
         sum
     }
