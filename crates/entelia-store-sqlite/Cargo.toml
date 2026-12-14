@@ -10,6 +10,8 @@ publish.workspace = true
 [dependencies]
 entelia-engine = { path = "../entelia-engine" }
 rusqlite = { version = "0.43", features = ["bundled"] }
+sha2 = "0.10"
+zstd = "0.13"
 
 [dev-dependencies]
 entelia-engine = { path = "../entelia-engine", features = ["store-conformance"] }

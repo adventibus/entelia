@@ -1,4 +1,4 @@
-//! Connection settings (`store-sqlite.md` §2), schema version 3 (§4) and the upgrades from 1 and 2.
+//! Connection settings (`store-sqlite.md` §2), schema version 4 (§4) and the upgrades from 1–3.
 
 use std::path::Path;
 
@@ -7,7 +7,7 @@ use rusqlite::{Connection, OpenFlags};
 use crate::OpenError;
 
 /// `PRAGMA user_version` of this schema.
-pub const VERSION: i64 = 3;
+pub const VERSION: i64 = 4;
 
 /// Opens a connection to a file store with the settings of §2.
 pub fn connect(path: &Path, flags: OpenFlags) -> Result<Connection, OpenError> {
@@ -56,6 +56,10 @@ pub fn upgrade(conn: &Connection) -> Result<(), OpenError> {
              COMMIT;"
         ))?;
     }
+    if version(conn)? == 3 {
+        // §4.3: archived segments; nothing is archived yet.
+        conn.execute_batch(&format!("BEGIN IMMEDIATE; {SEGMENT} PRAGMA user_version = 4; COMMIT;"))?;
+    }
     Ok(())
 }
 
@@ -81,10 +85,10 @@ pub fn check_version(conn: &Connection) -> Result<(), OpenError> {
     Ok(())
 }
 
-/// Creates schema version 3 in one transaction.
+/// Creates schema version 4 in one transaction.
 pub fn create(conn: &Connection) -> Result<(), OpenError> {
     conn.execute_batch(&format!(
-        "BEGIN IMMEDIATE; {SCHEMA} {CHUNK} PRAGMA user_version = {VERSION}; COMMIT;"
+        "BEGIN IMMEDIATE; {SCHEMA} {CHUNK} {SEGMENT} PRAGMA user_version = {VERSION}; COMMIT;"
     ))?;
     Ok(())
 }
@@ -97,6 +101,19 @@ const CHUNK: &str = "CREATE TABLE chunk (
   bytes BLOB    NOT NULL
 ) STRICT;
 CREATE INDEX chunk_h ON chunk (h);";
+
+/// Archived segments (§4.3): records `lo ..= hi` are in `file` (under `<store>.archive`), not in
+/// `record`. A truncation lowers `hi` (to `lo - 1` when it removes them all); a row is never
+/// deleted, so a file a row named stays.
+const SEGMENT: &str = "CREATE TABLE segment (
+  id      INTEGER PRIMARY KEY,
+  lo      INTEGER NOT NULL CHECK (lo > 0),
+  hi      INTEGER NOT NULL CHECK (hi >= lo - 1),
+  written INTEGER NOT NULL,
+  file    TEXT    NOT NULL UNIQUE,
+  sha256  BLOB    NOT NULL
+) STRICT;
+CREATE INDEX segment_lo ON segment (lo);";
 
 const SCHEMA: &str = r#"
 CREATE TABLE meta (

@@ -70,7 +70,7 @@ implicitly at `open`.
 - The single writer is this backend's way to satisfy the contract. The Engine does not know it and
   must not depend on it ([`engine.md`](engine.md) §10).
 
-## 4. Schema (version 3)
+## 4. Schema (version 4)
 
 Keys are stored as text whose byte order is the contract's key order (`ORDER BY` serves the
 ordered operations and ties of `offer_candidates`): a variant digit, then each number zero-padded
@@ -230,9 +230,49 @@ deleting a chunk at zero, in the same transaction. Backup (`VACUUM INTO`) copies
 **Logical size.** This reduces the store's size, not the logical journal. Readers of
 `/v1/admin/journal` still receive every step's whole data.
 
-### 4.1 Upgrade from versions 1 and 2
+### 4.3 Archived segments (version 4)
 
-Version 3 adds `record.steps_form` (default `0`) and the `chunk` table (§4.2). Opening a version-2
+The oldest records may be moved, losslessly, out of `record` into immutable **segment files** in
+`<store>.archive/` (history-lifecycle.md §5). `segment (id, lo, hi, written, file, sha256)` names
+each one: the records `lo ..= hi` are in `file`. The other tables, receipts included, are
+unchanged.
+
+- **Reading.** `records(from, to)` reads the archived part of the range from the files, then the
+  rows. Every archived index is below every row's. Each record is checked against its SHA-256 as
+  it is read. A missing, short or changed file is `Corrupt`, never a shorter history: `verify`,
+  restore and `outcome()` fail rather than read a record as absent (never `rolled_back` for want
+  of a file).
+- **The file.** Blocks of up to 64 consecutive records (or about 32 MiB), each a zstd frame, so
+  the repetition between successive records compresses and a read decompresses only its blocks.
+  Then a table (each record's block, its place in the block, its SHA-256) and a footer (`lo`, the
+  count, the SHA-256 of the whole file). Layout: `segments.rs`.
+- **`SqliteStore::archive(upto, max)`.** It moves up to `max` records from the first one still
+  in `record`, none past `upto`. The caller passes a sealed bound: at or below its latest
+  checkpoint, so restores to recent prefixes do not read files. The steps:
+  1. List the range's `(index, generation)` pairs.
+  2. Write the file a block at a time. Memory is one block.
+  3. Sync it, rename it into place, and sync the directory.
+  4. Check every block against the hashes.
+  5. In one write transaction, if the rows are unchanged, insert the segment's row and delete
+     the rows, releasing their chunks (§4.2).
+
+  If a truncation came between, the rows have changed: nothing is installed and the file is
+  removed. A crash leaves the rows, perhaps with an unreferenced file.
+- **Truncation.** `truncate_records(i)` lowers `hi` of each segment past `i`: to `i`, or to
+  `lo − 1` (empty) when the segment lies wholly past `i`. A row is never deleted, so a file that
+  a row, or a backup's copy of the rows, ever named is never removed. Later records are appended
+  after `i` as rows, and archived again later into new files.
+- **`collect_archive()`.** It checks every named file whole and removes the files no row names:
+  archives interrupted before their transaction.
+- **Backup.** `backup` copies the files the copy's rows name into `<dest>.archive/`, synced. The
+  copy then verifies on its own.
+- **Space.** Deleted rows leave free pages in the database file: it does not shrink without
+  `VACUUM`. The archive, not the file size, is what bounds the live tables.
+
+### 4.1 Upgrade from versions 1, 2 and 3
+
+Version 4 adds the `segment` table (§4.3); opening a version-3 store adds it in one `BEGIN
+IMMEDIATE` transaction, nothing archived. Version 3 adds `record.steps_form` (default `0`) and the `chunk` table (§4.2). Opening a version-2
 store adds them in one `BEGIN IMMEDIATE` transaction; existing records keep their bytes, and new
 records are chunked. The copy taken before an upgrade is named `<store>.v<old>-<seconds>`.
 

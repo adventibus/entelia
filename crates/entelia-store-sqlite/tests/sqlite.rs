@@ -30,14 +30,14 @@ fn another_schema_version_is_refused_unchanged() {
     drop(store);
 
     let raw = rusqlite::Connection::open(&path).unwrap();
-    raw.execute_batch("PRAGMA user_version = 4").unwrap();
+    raw.execute_batch("PRAGMA user_version = 5").unwrap();
     drop(raw);
-    let error = SqliteStore::open(&path).err().expect("version 4 is refused");
-    assert!(error.0.contains("schema version 4"), "{error}");
+    let error = SqliteStore::open(&path).err().expect("version 5 is refused");
+    assert!(error.0.contains("schema version 5"), "{error}");
     let raw = rusqlite::Connection::open(&path).unwrap();
     let version: i64 = raw.query_row("PRAGMA user_version", [], |row| row.get(0)).unwrap();
-    assert_eq!(version, 4, "refusing changed nothing");
-    raw.execute_batch("PRAGMA user_version = 3").unwrap();
+    assert_eq!(version, 5, "refusing changed nothing");
+    raw.execute_batch("PRAGMA user_version = 4").unwrap();
     drop(raw);
     assert_eq!(generation(&SqliteStore::open(&path).unwrap()), Some(4));
 }

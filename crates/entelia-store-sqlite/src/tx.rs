@@ -11,6 +11,7 @@ use entelia_engine::store::{
 use entelia_engine::{ChannelName, Cre};
 use rusqlite::{Connection, ErrorCode, OptionalExtension, Row, params};
 
+use crate::segments::{self, Archived};
 use crate::{chunks, keys};
 
 pub struct SqliteTx<'c> {
@@ -21,6 +22,91 @@ pub struct SqliteTx<'c> {
 impl<'c> SqliteTx<'c> {
     pub(crate) fn new(conn: &'c Connection) -> Self {
         Self { conn, fault: RefCell::new(None) }
+    }
+
+    /// `(index, generation)` of up to `max` records from the first one still in `record`, none
+    /// past `upto`: what an archive would move (§4.3); empty if there are none.
+    pub(crate) fn archive_range(&self, upto: u64, max: u64) -> Result<Vec<(u64, u64)>, StoreFault> {
+        self.op(|c| {
+            let first: Option<i64> =
+                c.query_row("SELECT min(idx) FROM record", [], |r| r.get(0)).map_err(sql)?;
+            let Some(first) = first else { return Ok(Vec::new()) };
+            let lo = uint(first)?;
+            let hi = upto.min(lo.saturating_add(max.max(1) - 1));
+            if hi < lo {
+                return Ok(Vec::new());
+            }
+            let query = "SELECT idx, generation FROM record WHERE idx >= ?1 AND idx <= ?2 ORDER BY idx";
+            let raw = |row: &Row<'_>| -> Raw<(i64, i64)> { Ok((row.get(0)?, row.get(1)?)) };
+            let rows = all(c, query, params![int(lo)?, int(hi)?], raw, |(i, g)| Ok((uint(i)?, uint(g)?)))?;
+            if rows.iter().zip(lo..).any(|((i, _), expected)| *i != expected) {
+                return Err(StoreFault::corrupt("the journal has gaps"));
+            }
+            Ok(rows)
+        })
+    }
+
+    /// The records `from ..= to` still in `record`, as archived.
+    pub(crate) fn archived_rows(&self, from: u64, to: u64) -> Result<Vec<Archived>, StoreFault> {
+        self.op(|c| {
+            let query = "SELECT idx, generation, actor, steps, decl, steps_form FROM record
+                         WHERE idx >= ?1 AND idx <= ?2 ORDER BY idx";
+            let raw = |row: &Row<'_>| -> Raw<RawRecord> {
+                let form: i64 = row.get(5)?;
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?, (form, row.get(3)?), row.get(4)?))
+            };
+            all(c, query, params![int(from)?, int(to)?], raw, |(index, generation, actor, steps, decl)| {
+                Ok(Archived {
+                    index: uint(index)?,
+                    generation: uint(generation)?,
+                    actor,
+                    steps: chunks::get(c, steps.0, steps.1)?,
+                    decl,
+                })
+            })
+        })
+    }
+
+    /// Replaces the rows `range` names by the segment `file`'s row, if those rows are still there
+    /// with the same generations (no truncation came between); false otherwise, changing nothing.
+    pub(crate) fn install_segment(
+        &mut self,
+        range: &[(u64, u64)],
+        file: &str,
+        sha256: &[u8; 32],
+    ) -> Result<bool, StoreFault> {
+        self.op(|c| {
+            let (Some(first), Some(last)) = (range.first(), range.last()) else { return Ok(false) };
+            let (lo, hi) = (int(first.0)?, int(last.0)?);
+            let query = "SELECT idx, generation FROM record WHERE idx >= ?1 AND idx <= ?2 ORDER BY idx";
+            let raw = |row: &Row<'_>| -> Raw<(i64, i64)> { Ok((row.get(0)?, row.get(1)?)) };
+            let now = all(c, query, params![lo, hi], raw, |(i, g)| Ok((uint(i)?, uint(g)?)))?;
+            if now != range {
+                return Ok(false);
+            }
+            let query =
+                "SELECT steps_form, steps FROM record WHERE idx >= ?1 AND idx <= ?2 AND steps_form = 1";
+            let raw = |row: &Row<'_>| -> Raw<(i64, Vec<u8>)> { Ok((row.get(0)?, row.get(1)?)) };
+            for (form, stored) in all(c, query, params![lo, hi], raw, Ok)? {
+                chunks::release(c, form, &stored)?;
+            }
+            execute(c, "DELETE FROM record WHERE idx >= ?1 AND idx <= ?2", params![lo, hi])?;
+            let query = "INSERT INTO segment (lo, hi, written, file, sha256) VALUES (?1, ?2, ?2, ?3, ?4)";
+            execute(c, query, params![lo, hi, file, sha256.as_slice()])?;
+            Ok(true)
+        })
+    }
+
+    /// The segments' rows: `(lo, file, sha256)`.
+    pub(crate) fn segment_files(&self) -> Result<Vec<(u64, String, Vec<u8>)>, StoreFault> {
+        self.op(|c| {
+            let raw = |row: &Row<'_>| -> Raw<(i64, String, Vec<u8>)> {
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+            };
+            all(c, "SELECT lo, file, sha256 FROM segment ORDER BY lo", [], raw, |(lo, f, s)| {
+                Ok((uint(lo)?, f, s))
+            })
+        })
     }
 
     pub(crate) fn fault(&self) -> Option<StoreFault> {
@@ -332,6 +418,32 @@ impl ReadTx for SqliteTx<'_> {
 
     fn records(&self, from: u64, to: u64) -> Result<Vec<RecordRow>, StoreFault> {
         self.op(|c| {
+            // Archived records first (every archived index is below every row's, §4.3).
+            let mut out = Vec::new();
+            if let (Some(lo), true) = (lookup(from), from <= to) {
+                let query =
+                    "SELECT lo, hi, file FROM segment WHERE hi >= lo AND hi >= ?1 AND lo <= ?2 ORDER BY lo";
+                let raw = |row: &Row<'_>| -> Raw<(i64, i64, String)> {
+                    Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+                };
+                let found = all(c, query, params![lo, bound(to)], raw, Ok)?;
+                if !found.is_empty() {
+                    let dir =
+                        segments::dir(c).ok_or_else(|| StoreFault::corrupt("archived segments in memory"))?;
+                    for (lo, hi, file) in found {
+                        let (lo, hi) = (uint(lo)?, uint(hi)?);
+                        for r in segments::read(&dir.join(&file), lo, from, to.min(hi))? {
+                            out.push(RecordRow {
+                                index: r.index,
+                                generation: r.generation,
+                                actor: keys::parse_cre(&r.actor)?,
+                                steps: r.steps,
+                                decl: r.decl,
+                            });
+                        }
+                    }
+                }
+            }
             let query = "SELECT idx, generation, actor, steps, decl, steps_form FROM record
                          WHERE idx >= ?1 AND idx <= ?2 ORDER BY idx";
             let raw = |row: &Row<'_>| -> Raw<RawRecord> {
@@ -341,7 +453,7 @@ impl ReadTx for SqliteTx<'_> {
             // No record has an index of 2^63 or more; an upper bound there selects up to the end.
             let Some(from) = lookup(from) else { return Ok(Vec::new()) };
             let to = bound(to);
-            all(c, query, params![from, to], raw, |(index, generation, actor, steps, decl)| {
+            out.extend(all(c, query, params![from, to], raw, |(index, generation, actor, steps, decl)| {
                 Ok(RecordRow {
                     index: uint(index)?,
                     generation: uint(generation)?,
@@ -349,7 +461,8 @@ impl ReadTx for SqliteTx<'_> {
                     steps: chunks::get(c, steps.0, steps.1)?,
                     decl,
                 })
-            })
+            })?);
+            Ok(out)
         })
     }
 
@@ -678,8 +791,10 @@ impl WriteTx for SqliteTx<'_> {
 
     fn append_record(&mut self, r: &RecordRow) -> Result<(), StoreFault> {
         self.op(|c| {
-            let last: i64 =
-                c.query_row("SELECT coalesce(max(idx), 0) FROM record", [], |row| row.get(0)).map_err(sql)?;
+            // the last record, in `record` or else in an archived segment (§4.3)
+            let query = "SELECT max(coalesce((SELECT max(idx) FROM record), 0),
+                                coalesce((SELECT max(hi) FROM segment WHERE hi >= lo), 0))";
+            let last: i64 = c.query_row(query, [], |row| row.get(0)).map_err(sql)?;
             if int(r.index)? != last + 1 {
                 return Err(misuse(format!("append_record at {} after record {last}", r.index)));
             }
@@ -702,7 +817,10 @@ impl WriteTx for SqliteTx<'_> {
             for (form, stored) in all(c, query, [bound(i)], raw, Ok)? {
                 chunks::release(c, form, &stored)?;
             }
-            execute(c, "DELETE FROM record WHERE idx > ?1", [bound(i)]).map(drop)
+            execute(c, "DELETE FROM record WHERE idx > ?1", [bound(i)])?;
+            // archived records past `i`: their segment's valid end falls; its row and file stay
+            let query = "UPDATE segment SET hi = CASE WHEN ?1 < lo THEN lo - 1 ELSE ?1 END WHERE hi > ?1";
+            execute(c, query, [bound(i)]).map(drop)
         })
     }
 

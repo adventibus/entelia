@@ -376,6 +376,26 @@ fn section6(dir: &tempfile::TempDir, quick: bool, scale: u64) {
     let t = Instant::now();
     engine.checkpoint().unwrap();
     let checkpoint = t.elapsed();
+    // Archive everything below the checkpoint (history-lifecycle.md §5), then read it again.
+    let t = Instant::now();
+    let mut segments = 0;
+    while engine.store().archive(turns, 1024).unwrap().is_some() {
+        segments += 1;
+    }
+    let archiving = t.elapsed();
+    let archived: u64 = std::fs::read_dir(at.join("state.db.archive"))
+        .map(|d| d.filter_map(|e| e.ok()?.metadata().ok()).map(|m| m.len()).sum())
+        .unwrap_or(0);
+    let t = Instant::now();
+    engine.verify().unwrap();
+    let verify_archived = t.elapsed();
+    println!(
+        "\narchived {segments} segments in {} ms: {:.1} MiB of files for {:.1} MiB logical; verify over them {} ms",
+        ms(archiving),
+        archived as f64 / (1 << 20) as f64,
+        logical as f64 / (1 << 20) as f64,
+        ms(verify_archived)
+    );
     let t = Instant::now();
     engine.restore(turns - 1).unwrap();
     let near = t.elapsed();

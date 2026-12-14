@@ -70,7 +70,7 @@ the restore horizon (§6). Under full history (§5), old ones go to the archive 
 - Binary delta only if dedup plus compression measurably leave a large share.
 - Logical records read back byte-identical (the existing chunk tests, plus compressed variants).
 
-## 5. Lossless archival of sealed segments (no contract change)
+## 5. Lossless archival of sealed segments (no contract change) — implemented in the SQLite store
 
 - The journal is divided into segments of consecutive records.
 - **Sealing:** a segment is sealed once it lies wholly below the latest checkpoint.
@@ -165,6 +165,18 @@ Read:
 
 The workloads are those of directive F.4: 10,000 turns, 10,000 sessions, 1,000,000 records, and
 increasing concurrency.
+
+Archival, first run (the same 2,000 turns, everything below the final checkpoint):
+- 2 segments were written in 823 ms.
+- The segment files took 4.6 MiB, for a live chunked store of 36 MiB and a logical journal of
+  381.7 MiB. The synthetic text flatters this.
+- `verify` read the archived journal in 983 ms, against 608 ms live: the cost of decompressing.
+- Peak memory reached about 100 MiB after `verify`. A 64-record block of large records is
+  decompressed for each replay batch that falls in it. Smaller blocks, or a cache of one block,
+  would lower it. To measure on real stores.
+- Not yet done: the server running archival (configuration and a background task),
+  `entelia-server verify` checking the archive whole, and `VACUUM` or incremental vacuum to give
+  the freed pages back.
 
 ## 8. Order
 

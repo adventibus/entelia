@@ -91,7 +91,7 @@ fn a_version_2_store_keeps_its_records_and_chunks_the_new_ones() {
     // Version 2: no chunk table, no steps_form; a record stored whole.
     let raw = rusqlite::Connection::open(&path).unwrap();
     raw.execute_batch(
-        "DROP TABLE chunk; ALTER TABLE record DROP COLUMN steps_form; PRAGMA user_version = 2;",
+        "DROP TABLE segment; DROP TABLE chunk; ALTER TABLE record DROP COLUMN steps_form; PRAGMA user_version = 2;",
     )
     .unwrap();
     raw.execute(

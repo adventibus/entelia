@@ -8,6 +8,7 @@
 mod chunks;
 mod keys;
 mod schema;
+mod segments;
 mod tx;
 
 use std::path::{Path, PathBuf};
@@ -48,6 +49,24 @@ pub struct SqliteStore {
     /// A commit returned `Indeterminate` and its outcome is not yet decided. Until it is, no read
     /// or write transaction runs (store.md §3, guarantee 2; store-sqlite.md §3).
     undecided: AtomicBool,
+    /// Held while a segment is archived or unreferenced files are collected (§4.3).
+    archiving: Mutex<()>,
+}
+
+/// Archiving or collecting segments failed; nothing named a partial file.
+#[derive(Debug)]
+pub struct ArchiveError(pub String);
+
+impl std::fmt::Display for ArchiveError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for ArchiveError {}
+
+fn archive_error<E: std::fmt::Debug>(e: E) -> ArchiveError {
+    ArchiveError(format!("{e:?}"))
 }
 
 struct Writer {
@@ -135,6 +154,7 @@ impl SqliteStore {
             }),
             path: Some(path.to_path_buf()),
             undecided: AtomicBool::new(false),
+            archiving: Mutex::new(()),
         })
     }
 
@@ -148,7 +168,27 @@ impl SqliteStore {
         }
         let conn = schema::connect(source, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
         schema::check_version(&conn)?;
-        copy_into(&conn, dest)
+        copy_into(&conn, dest)?;
+        // The segments the copy names (§4.3): immutable, and never removed while a row names them.
+        let copy = Connection::open_with_flags(dest, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        let files: Vec<String> = copy
+            .prepare("SELECT file FROM segment")?
+            .query_map([], |r| r.get(0))?
+            .collect::<Result<_, _>>()?;
+        if !files.is_empty() {
+            let (from, to) = (archive_dir(source), archive_dir(dest));
+            std::fs::create_dir_all(&to).map_err(|e| OpenError(format!("{}: {e}", to.display())))?;
+            for file in files {
+                let target = to.join(&file);
+                std::fs::copy(from.join(&file), &target)
+                    .and_then(|_| std::fs::File::open(&target)?.sync_all())
+                    .map_err(|e| OpenError(format!("segment {file}: {e}")))?;
+            }
+            std::fs::File::open(&to)
+                .and_then(|d| d.sync_all())
+                .map_err(|e| OpenError(format!("{}: {e}", to.display())))?;
+        }
+        Ok(())
     }
 
     /// A store in memory, for tests: the same schema and code paths on one connection.
@@ -161,7 +201,79 @@ impl SqliteStore {
             readers: None,
             path: None,
             undecided: AtomicBool::new(false),
+            archiving: Mutex::new(()),
         })
+    }
+
+    /// Archives the oldest records still in the store (§4.3): up to `max_records` from the first
+    /// one, none past `upto` (the caller's sealed bound: at or below its latest checkpoint).
+    /// The segment file is written, synced and read back before one write transaction replaces
+    /// the rows by the segment's row; a truncation in between leaves the rows and the file is
+    /// removed. Returns the range archived, or none. The logical journal does not change.
+    pub fn archive(&self, upto: u64, max_records: u64) -> Result<Option<(u64, u64)>, ArchiveError> {
+        let _one = self.archiving.lock().unwrap_or_else(|p| p.into_inner());
+        let Some(dir) = self.path.as_deref().map(archive_dir) else { return Ok(None) };
+        let range =
+            self.read(|tx: &SqliteTx<'_>| tx.archive_range(upto, max_records)).map_err(archive_error)?;
+        let (Some(&(lo, _)), Some(&(hi, _))) = (range.first(), range.last()) else { return Ok(None) };
+        let unique =
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
+        let name = format!("seg-{lo:020}-{hi:020}-{unique}");
+        // Written a block at a time: memory is one block, whatever the segment's length.
+        let mut writer = segments::Writer::create(&dir, &name).map_err(archive_error)?;
+        let mut at = lo;
+        while at <= hi {
+            let last = (at + segments::BLOCK_RECORDS - 1).min(hi);
+            let block = self.read(|tx: &SqliteTx<'_>| tx.archived_rows(at, last)).map_err(archive_error);
+            let written = block.and_then(|rows| {
+                let same: Vec<_> = rows.iter().map(|r| (r.index, r.generation)).collect();
+                if same.as_slice() != &range[(at - lo) as usize..=(last - lo) as usize] {
+                    return Err(ArchiveError("the records changed while they were archived".into()));
+                }
+                writer.block(&rows).map_err(archive_error)
+            });
+            if let Err(e) = written {
+                writer.abandon();
+                return Err(e);
+            }
+            at = last + 1;
+        }
+        let (file, sha) = writer.finish().map_err(archive_error)?;
+        let installed = segments::check(&file, lo).map_err(archive_error).and_then(|checked| {
+            if checked != sha {
+                return Err(ArchiveError(format!("{name} does not read back as written")));
+            }
+            self.write(|tx: &mut SqliteTx<'_>| tx.install_segment(&range, &name, &sha)).map_err(archive_error)
+        });
+        match installed {
+            Ok(true) => Ok(Some((lo, hi))),
+            Ok(false) => {
+                let _ = std::fs::remove_file(&file);
+                Ok(None)
+            }
+            // An undecided commit may have named the file: it is collected only once no row does.
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Removes the archive's files that no segment row names (an archive interrupted before its
+    /// transaction), and checks that every named file is present with its checksum. Returns the
+    /// files removed.
+    pub fn collect_archive(&self) -> Result<usize, ArchiveError> {
+        let _one = self.archiving.lock().unwrap_or_else(|p| p.into_inner());
+        let Some(dir) = self.path.as_deref().map(archive_dir) else { return Ok(0) };
+        let named = self.read(|tx: &SqliteTx<'_>| tx.segment_files()).map_err(archive_error)?;
+        for (lo, file, sha) in &named {
+            if segments::check(&dir.join(file), *lo).map_err(archive_error)?.as_slice() != sha.as_slice() {
+                return Err(ArchiveError(format!("{file}: its checksum is not its row's")));
+            }
+        }
+        let names: Vec<String> = named.into_iter().map(|(_, f, _)| f).collect();
+        let stale = segments::unreferenced(&dir, &names).map_err(archive_error)?;
+        for path in &stale {
+            std::fs::remove_file(path).map_err(archive_error)?;
+        }
+        Ok(stale.len())
     }
 
     /// The database file, or `None` in memory.
@@ -392,6 +504,13 @@ fn copy_into(conn: &Connection, dest: &Path) -> Result<(), OpenError> {
     sync(dest)
         .and_then(|()| if cfg!(unix) { sync(dir) } else { Ok(()) })
         .map_err(|e| OpenError(format!("cannot sync {}: {e}", dest.display())))
+}
+
+/// `<store>.archive`: the directory of a file store's archived segments (§4.3).
+fn archive_dir(path: &Path) -> PathBuf {
+    let mut name = path.as_os_str().to_owned();
+    name.push(".archive");
+    PathBuf::from(name)
 }
 
 /// `<store>.v<old>-<seconds since the epoch>`: a new name for each upgrade attempt.
