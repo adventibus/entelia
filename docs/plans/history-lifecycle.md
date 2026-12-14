@@ -151,7 +151,16 @@ Read:
   data.
 - Both point at the program side as well: bounded working state, with old turns as external
   references, matters more than the encoding.
-- Measuring compression (§4) is next. A periodic filler text (an earlier run) defeats
+- Compression, measured on the chunks of that store (1,000 records left after the last restore):
+  2,029 chunks, 8.6 MiB, about 2 new chunks per record.
+  - Each chunk compressed alone: zlib-6 4.5×, zstd-3 4.1×.
+  - All chunks as one zstd stream: 116×. This is the redundancy between chunks that only a delta
+    or a shared dictionary removes.
+  - The 16-word vocabulary of the synthetic text inflates both figures. The decision waits for the
+    same measurement on a real Agent store (the reference deployment's).
+- The database file was 32 MiB for 8.6 MiB of chunks: free pages after the restores' truncation
+  (no `VACUUM`) plus the 5 MiB WAL. Space reclamation is part of archival and GC (§5).
+- Measuring compression (§4) on real stores is next. A periodic filler text (an earlier run) defeats
   content-defined boundaries: 28 KB per record instead of 18.
 
 The workloads are those of directive F.4: 10,000 turns, 10,000 sessions, 1,000,000 records, and

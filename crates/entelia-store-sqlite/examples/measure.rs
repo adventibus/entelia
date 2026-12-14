@@ -128,12 +128,18 @@ fn main() {
         .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
         .unwrap_or_else(|_| "unknown".into());
     println!("store directory on a {filesystem} filesystem");
+    if std::env::var_os("ENTELIA_MEASURE_KEEP").is_some() {
+        println!("stores kept in {}", dir.path().display());
+    }
     let all: [fn(&tempfile::TempDir, bool, u64); 6] =
         [section1, section2, section3, section4, section5, section6];
     for (k, run) in (1..).zip(all) {
         if want(k) {
             run(&dir, quick, scale);
         }
+    }
+    if std::env::var_os("ENTELIA_MEASURE_KEEP").is_some() {
+        let _ = dir.keep(); // for inspecting the stores afterwards
     }
 }
 
