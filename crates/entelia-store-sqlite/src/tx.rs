@@ -416,10 +416,11 @@ impl ReadTx for SqliteTx<'_> {
         })
     }
 
-    fn records(&self, from: u64, to: u64) -> Result<Vec<RecordRow>, StoreFault> {
+    fn records_within(&self, from: u64, to: u64, budget: u64) -> Result<Vec<RecordRow>, StoreFault> {
         self.op(|c| {
             // Archived records first (every archived index is below every row's, §4.3).
             let mut out = Vec::new();
+            let mut read = 0u64;
             if let (Some(lo), true) = (lookup(from), from <= to) {
                 let query =
                     "SELECT lo, hi, file FROM segment WHERE hi >= lo AND hi >= ?1 AND lo <= ?2 ORDER BY lo";
@@ -432,14 +433,19 @@ impl ReadTx for SqliteTx<'_> {
                         segments::dir(c).ok_or_else(|| StoreFault::corrupt("archived segments in memory"))?;
                     for (lo, hi, file) in found {
                         let (lo, hi) = (uint(lo)?, uint(hi)?);
-                        for r in segments::read(&dir.join(&file), lo, from, to.min(hi))? {
-                            out.push(RecordRow {
+                        for r in segments::read(&dir.join(&file), lo, from, to.min(hi), budget - read)? {
+                            let row = RecordRow {
                                 index: r.index,
                                 generation: r.generation,
                                 actor: keys::parse_cre(&r.actor)?,
                                 steps: r.steps,
                                 decl: r.decl,
-                            });
+                            };
+                            read = read.saturating_add(row.bytes());
+                            out.push(row);
+                        }
+                        if !out.is_empty() && read >= budget {
+                            return Ok(out);
                         }
                     }
                 }
@@ -453,15 +459,22 @@ impl ReadTx for SqliteTx<'_> {
             // No record has an index of 2^63 or more; an upper bound there selects up to the end.
             let Some(from) = lookup(from) else { return Ok(Vec::new()) };
             let to = bound(to);
-            out.extend(all(c, query, params![from, to], raw, |(index, generation, actor, steps, decl)| {
-                Ok(RecordRow {
+            // Row by row, so that no more than the budget (and one record) is ever held.
+            let mut statement = c.prepare_cached(query).map_err(sql)?;
+            let mut rows = statement.query_map(params![from, to], raw).map_err(sql)?;
+            while out.is_empty() || read < budget {
+                let Some(row) = rows.next() else { break };
+                let (index, generation, actor, steps, decl) = row.map_err(sql)?;
+                let row = RecordRow {
                     index: uint(index)?,
                     generation: uint(generation)?,
                     actor: keys::parse_cre(&actor)?,
                     steps: chunks::get(c, steps.0, steps.1)?,
                     decl,
-                })
-            })?);
+                };
+                read = read.saturating_add(row.bytes());
+                out.push(row);
+            }
             Ok(out)
         })
     }

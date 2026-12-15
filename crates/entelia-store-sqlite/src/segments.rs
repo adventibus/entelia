@@ -201,9 +201,11 @@ fn footer(f: &mut File, file: &Path, lo: u64) -> Result<(u64, u64), StoreFault> 
     Ok((table, count))
 }
 
-/// Reads the records `from ..= to` of the segment file `file`, checking each against its hash.
-/// `lo` is the segment's first index, as its row names it.
-pub fn read(file: &Path, lo: u64, from: u64, to: u64) -> Result<Vec<Archived>, StoreFault> {
+/// Reads the records `from ..= to` of the segment file `file`, checking each against its hash,
+/// ending with the first record that brings the bytes read (steps and declaration) to `budget` or
+/// more. Besides the records, one block is decoded at a time. `lo` is the segment's first index,
+/// as its row names it.
+pub fn read(file: &Path, lo: u64, from: u64, to: u64, budget: u64) -> Result<Vec<Archived>, StoreFault> {
     let mut f = File::open(file).map_err(|e| corrupt(file, format!("cannot be opened: {e}")))?;
     let (table, count) = footer(&mut f, file, lo)?;
     if count == 0 {
@@ -218,8 +220,12 @@ pub fn read(file: &Path, lo: u64, from: u64, to: u64) -> Result<Vec<Archived>, S
         .and_then(|_| f.read_exact(&mut entries))
         .map_err(|e| corrupt(file, e))?;
     let mut out = Vec::new();
+    let mut read = 0u64;
     let mut block: Option<(u64, Vec<u8>)> = None;
     for (k, entry) in entries.chunks(ENTRY as usize).enumerate() {
+        if !out.is_empty() && read >= budget {
+            break;
+        }
         let index = from + k as u64;
         let (at, length, offset, size) =
             (u64_at(entry, 0), u64_at(entry, 8), u64_at(entry, 16), u64_at(entry, 24));
@@ -248,6 +254,7 @@ pub fn read(file: &Path, lo: u64, from: u64, to: u64) -> Result<Vec<Archived>, S
         if record.index != index {
             return Err(corrupt(file, format!("record {} is in the place of {index}", record.index)));
         }
+        read = read.saturating_add((record.steps.len() + record.decl.as_ref().map_or(0, Vec::len)) as u64);
         out.push(record);
     }
     Ok(out)
@@ -309,9 +316,10 @@ pub fn check(file: &Path, lo: u64) -> Result<[u8; 32], StoreFault> {
     let (_, count) = footer(&mut f, file, lo)?;
     let mut at = lo;
     while at < lo + count {
+        // A block's records at most, and about 8 MiB of them: each is checked, then dropped.
         let last = (at + BLOCK_RECORDS - 1).min(lo + count - 1);
-        read(file, lo, at, last)?;
-        at = last + 1;
+        let checked = read(file, lo, at, last, 8 << 20)?;
+        at = checked.last().map_or(last, |r| r.index) + 1;
     }
     Ok(actual)
 }
@@ -368,11 +376,19 @@ mod tests {
         let records: Vec<_> = (10..30).map(|i| record(i, (i as usize) * 37, i % 2 == 0)).collect();
         let (file, whole) = write(dir.path(), "seg-a", &records, 6).unwrap();
         assert_eq!(check(&file, 10).unwrap(), whole);
-        assert_eq!(read(&file, 10, 0, u64::MAX).unwrap(), records);
-        assert_eq!(read(&file, 10, 15, 17).unwrap(), records[5..8]);
-        assert_eq!(read(&file, 10, 16, 23).unwrap(), records[6..14], "across blocks");
-        assert!(read(&file, 10, 30, 40).unwrap().is_empty());
-        assert!(read(&file, 11, 0, u64::MAX).is_err(), "a row naming another first index");
+        assert_eq!(read(&file, 10, 0, u64::MAX, u64::MAX).unwrap(), records);
+        assert_eq!(read(&file, 10, 15, 17, u64::MAX).unwrap(), records[5..8]);
+        assert_eq!(read(&file, 10, 16, 23, u64::MAX).unwrap(), records[6..14], "across blocks");
+        assert!(read(&file, 10, 30, 40, u64::MAX).unwrap().is_empty());
+        let size = |r: &Archived| (r.steps.len() + r.decl.as_ref().map_or(0, Vec::len)) as u64;
+        let budget = size(&records[0]) + size(&records[1]) + 1;
+        assert_eq!(
+            read(&file, 10, 0, u64::MAX, budget).unwrap(),
+            records[..3],
+            "ends with the record reaching the budget"
+        );
+        assert_eq!(read(&file, 10, 0, u64::MAX, 1).unwrap(), records[..1], "at least one record");
+        assert!(read(&file, 11, 0, u64::MAX, u64::MAX).is_err(), "a row naming another first index");
         let bytes = std::fs::read(&file).unwrap();
         for at in [MAGIC.len() + 3, bytes.len() / 2, bytes.len() - FOOTER as usize - 5, bytes.len() - 1] {
             let mut bad = bytes.clone();
@@ -380,13 +396,13 @@ mod tests {
             std::fs::write(&file, &bad).unwrap();
             assert!(check(&file, 10).is_err(), "byte {at}: the check finds it");
             assert!(
-                read(&file, 10, 0, u64::MAX).is_err() || at >= bytes.len() - 32,
+                read(&file, 10, 0, u64::MAX, u64::MAX).is_err() || at >= bytes.len() - 32,
                 "byte {at}: a read finds it"
             );
         }
         std::fs::remove_file(&file).unwrap();
         assert!(
-            read(&file, 10, 0, u64::MAX).is_err(),
+            read(&file, 10, 0, u64::MAX, u64::MAX).is_err(),
             "a missing segment is an error, never an empty history"
         );
         assert!(write(dir.path(), "seg-b", &records, 64).is_ok());
@@ -418,6 +434,6 @@ mod tests {
         let (file, _) = write(dir.path(), "seg-r", &records, BLOCK_RECORDS as usize).unwrap();
         let stored = std::fs::metadata(&file).unwrap().len() as usize;
         assert!(stored * 20 < logical, "{stored} bytes for {logical}");
-        assert_eq!(read(&file, 1, 1, 128).unwrap(), records);
+        assert_eq!(read(&file, 1, 1, 128, u64::MAX).unwrap(), records);
     }
 }

@@ -77,6 +77,13 @@ pub struct RecordRow {
     pub decl: Option<Vec<u8>>,
 }
 
+impl RecordRow {
+    /// The bytes a read holds for this record: its steps and its declaration.
+    pub fn bytes(&self) -> u64 {
+        (self.steps.len() + self.decl.as_ref().map_or(0, Vec::len)) as u64
+    }
+}
+
 /// `(x, n) → (record index, generation)`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Receipt {
@@ -189,7 +196,14 @@ pub trait ReadTx {
     /// `(cre, x)` of every right with `lease_expires ≤ now`.
     fn expired_rights(&self, now: u64) -> Result<Vec<(Cre, u64)>, StoreFault>;
     /// Records with `from ≤ index ≤ to`, ascending.
-    fn records(&self, from: u64, to: u64) -> Result<Vec<RecordRow>, StoreFault>;
+    fn records(&self, from: u64, to: u64) -> Result<Vec<RecordRow>, StoreFault> {
+        self.records_within(from, to, u64::MAX)
+    }
+    /// Records with `from ≤ index ≤ to`, ascending, ending with the first record that brings the
+    /// bytes read (`steps` and `decl`, as `RecordRow::bytes` counts them) to `budget` or more: at
+    /// most `budget` bytes plus one record, and at least one record when one is in the range. A
+    /// shorter answer is not the end of the range; read on from the last index plus one.
+    fn records_within(&self, from: u64, to: u64, budget: u64) -> Result<Vec<RecordRow>, StoreFault>;
     fn receipt(&self, x: u64, n: u64) -> Result<Option<Receipt>, StoreFault>;
     fn checkpoint_at_or_before(&self, index: u64) -> Result<Option<CheckpointRow>, StoreFault>;
     /// Up to `limit` executors that are executable, hold no right, and have `not_before` absent

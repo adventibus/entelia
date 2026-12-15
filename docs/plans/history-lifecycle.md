@@ -27,17 +27,23 @@ range. A checkpoint encodes the whole state inside the write transaction.
 
 ## 2. Bounded-memory reading (no contract change) — implemented
 
-Replay (restore, `state_at`) and `verify` read the journal in batches with the existing
-`records(from, to)`: at most `RECORD_BATCH` (256) records, fewer when the last batch's records were
-large (aiming at `BATCH_BYTES`, 8 MiB, and at least one record), all inside one read transaction, so every batch comes from
-the same snapshot. They check the indexes are consecutive across batches: a missing record is a
+Replay (restore, `state_at`) and `verify` read the journal in batches with
+`records_within(from, to, budget)`: at most `RECORD_BATCH` (256) records, and the store stops on
+the bytes it has actually read (steps and declaration), ending with the first record that brings
+them to `BATCH_BYTES` (8 MiB) or more, never before one record. A batch is therefore at most
+8 MiB plus one record, whatever the sizes of the records before it (an estimate from the last
+batch, as first built, could be exceeded by a large record after small ones). Live rows are read
+one at a time from the statement; archived records one decoded block at a time. All batches are
+inside one read transaction, so every batch comes from the same snapshot. They check the indexes are consecutive across batches: a missing record is a
 gap, never a shorter history. `verify` keeps only checkpoint indexes and reads each checkpoint
 when the replay reaches it. Peak memory is one batch, one checkpoint and the state being rebuilt.
 
-Still whole-journal: `snapshot()`, the logical snapshot of the oracle and of the admin endpoint
-`GET /snapshot` without `prefix`. It is a test and inspection surface; for a large journal it is
-replaced by a paged export (records from an index, at most a limit, as `records_from` already
-pages them).
+The admin reads are bounded the same way. A `/v1/admin/journal` page is at most `limit` records
+and at most `PAGE_BYTES` (16 MiB) plus one record: a page may be shorter than its limit, and the
+reader goes on from its last index plus one. `GET /v1/admin/snapshot` without `prefix` carries the
+whole journal only up to `SNAPSHOT_BYTES` (64 MiB); beyond it the answer is `413 too_large`,
+after reading at most that plus one record, and the journal is read by pages. `Engine::snapshot()`
+stays whole for tests and the oracle.
 
 Tests (`entelia-store-sqlite/tests/checkpoints.rs`):
 - `replay_across_record_batches_is_the_whole_replay`: restores at and around the batch boundaries

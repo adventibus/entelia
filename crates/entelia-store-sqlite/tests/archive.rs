@@ -10,6 +10,7 @@ use entelia_engine::engine::{
 };
 use entelia_engine::notify::RecordingNotifier;
 use entelia_engine::scheduler::Fifo;
+use entelia_engine::store::{ReadTx, RecordRow, Store};
 use entelia_engine::{ChannelName, Endpoint, Identity, LocalStep, Payload, Sign};
 use entelia_store_sqlite::SqliteStore;
 
@@ -108,6 +109,29 @@ fn an_archived_history_reads_restores_and_answers_as_the_same_history_unarchived
     assert_eq!(archived.store().archive(160, 25).unwrap(), None, "nothing more below the bound");
     archived.verify().unwrap();
     assert_eq!(archived.snapshot().unwrap(), plain.snapshot().unwrap());
+    // Read by byte budgets, across files and into the live rows: the same records, each answer
+    // ending with the record that reaches its budget.
+    let whole = |store: &SqliteStore| store.read(|tx| tx.records(1, u64::MAX)).unwrap();
+    assert_eq!(whole(archived.store()), whole(plain.store()));
+    for budget in [1, 300, 5_000, 1 << 20] {
+        let (mut paged, mut next) = (Vec::<RecordRow>::new(), 1);
+        loop {
+            let page = archived.store().read(|tx| tx.records_within(next, u64::MAX, budget)).unwrap();
+            let Some(last) = page.last() else { break };
+            let before: u64 = page[..page.len() - 1].iter().map(RecordRow::bytes).sum();
+            assert!(before < budget, "only the last record of an answer reaches the budget");
+            next = last.index + 1;
+            paged.extend(page);
+        }
+        assert_eq!(paged, whole(plain.store()), "budget {budget}");
+    }
+    let total: u64 = whole(plain.store()).iter().map(RecordRow::bytes).sum();
+    assert_eq!(archived.snapshot_within(total).unwrap(), Some(plain.snapshot().unwrap()));
+    assert_eq!(
+        archived.snapshot_within(total - 1).unwrap(),
+        None,
+        "a journal over the budget is read by pages"
+    );
     for (x, n) in [rights[0], rights[99], rights[170]] {
         let (a, b) = (archived.outcome(x, n).unwrap(), plain.outcome(x, n).unwrap());
         assert_eq!(a, b);

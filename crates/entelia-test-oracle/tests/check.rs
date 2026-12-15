@@ -5,7 +5,9 @@
 //! plays a faulty server.
 
 use entelia_test_oracle::Oracle;
-use entelia_test_oracle::check::{Acquired, Answer, Checker, CommitAnswer, Inference, Kind, Op, Verdict, parse_steps};
+use entelia_test_oracle::check::{
+    Acquired, Answer, Checker, CommitAnswer, Inference, Kind, Op, Verdict, parse_steps,
+};
 use serde_json::{Value, json};
 
 /// `gen:0` and `gen:1`, joined by `init(0)` (`+` at `gen:0`, `-` at `gen:1`).

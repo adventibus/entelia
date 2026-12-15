@@ -775,11 +775,21 @@ impl<S: Store, C: Clock, N: Notifier, P: Scheduler> Engine<S, C, N, P> {
 
     /// The logical snapshot (§14).
     pub fn snapshot(&self) -> Result<LogicalSnapshot, EngineError> {
+        Ok(self.snapshot_within(u64::MAX)?.expect("no journal is longer than u64::MAX bytes"))
+    }
+
+    /// The logical snapshot (§14) when its journal is at most `budget` bytes (`RecordRow::bytes`);
+    /// `None` when it is longer, after reading at most `budget` bytes plus one record.
+    pub fn snapshot_within(&self, budget: u64) -> Result<Option<LogicalSnapshot>, EngineError> {
         self.read(|tx| {
             let meta = meta(tx)?;
-            let journal = tx.records(1, meta.journal_length)?.iter().map(record).collect::<Result<_, _>>()?;
+            let rows = tx.records_within(1, meta.journal_length, budget.saturating_add(1))?;
+            if rows.iter().map(RecordRow::bytes).sum::<u64>() > budget {
+                return Ok(None);
+            }
+            let journal = rows.iter().map(record).collect::<Result<_, _>>()?;
             let state = state(tx)?;
-            Ok(LogicalSnapshot {
+            Ok(Some(LogicalSnapshot {
                 generation: meta.generation,
                 journal,
                 executors: state.executors,
@@ -787,7 +797,7 @@ impl<S: Store, C: Clock, N: Notifier, P: Scheduler> Engine<S, C, N, P> {
                 rights: state.rights.into_iter().map(|(r, _)| r).collect(),
                 issued: meta.next_right,
                 executable: state.executable,
-            })
+            }))
         })
     }
 
@@ -1121,44 +1131,44 @@ fn summary(r: RightRow) -> RightSummary {
     }
 }
 
-/// Records read at a time by replay and verification, at most: their memory is this many records,
-/// and about `BATCH_BYTES` once records are large, whatever the journal's length
-/// (history-lifecycle.md §2).
+/// Records read at a time by replay and verification, at most (history-lifecycle.md §2).
 pub const RECORD_BATCH: u64 = 256;
-/// The bytes of steps a batch aims at: the next batch is sized from the last one's records.
+/// The bytes a batch holds, at most, plus one record: the store stops reading on the bytes it has
+/// actually read (`ReadTx::records_within`), whatever the sizes of the records before.
 pub const BATCH_BYTES: u64 = 8 << 20;
+/// The bytes of records one `/v1/admin/journal` page holds, at most, plus one record: a page can
+/// be shorter than its `limit`; the reader goes on from its last index plus one.
+pub const PAGE_BYTES: u64 = 16 << 20;
+/// The journal bytes a whole logical snapshot may carry; a longer journal is read by pages.
+pub const SNAPSHOT_BYTES: u64 = 64 << 20;
 
 /// Calls `each` on the records `from ..= to` in ascending order, a batch at a time, all inside the
-/// caller's transaction (one snapshot). A batch is at most `RECORD_BATCH` records, fewer when the
-/// last batch's records were large (at least one). Stops at the first error.
+/// caller's transaction (one snapshot). A batch is at most `RECORD_BATCH` records and at most
+/// `BATCH_BYTES` plus one record (at least one). Stops at the first error.
 fn each_record<T: ReadTx + ?Sized>(
     tx: &T,
     from: u64,
     to: u64,
     mut each: impl FnMut(&RecordRow) -> Result<(), EngineError>,
 ) -> Result<(), EngineError> {
-    let (mut next, mut batch) = (from, RECORD_BATCH);
+    let mut next = from;
     while next <= to {
-        let last = next.saturating_add(batch - 1).min(to);
-        let rows = tx.records(next, last)?;
-        let bytes: u64 = rows.iter().map(|r| r.steps.len() as u64).sum();
-        let count = rows.len() as u64;
+        let last = next.saturating_add(RECORD_BATCH - 1).min(to);
+        let rows = tx.records_within(next, last, BATCH_BYTES)?;
+        // An empty range goes on after it; a short batch goes on after its last record.
+        let end = rows.last().map_or(last, |r| r.index);
         for row in rows {
             each(&row)?;
         }
-        if last == u64::MAX {
+        if end == u64::MAX {
             break;
         }
-        next = last + 1;
-        if count > 0 {
-            let average = (bytes / count).max(1);
-            batch = (BATCH_BYTES / average).clamp(1, RECORD_BATCH);
-        }
+        next = end + 1;
     }
     Ok(())
 }
 
-/// Records `from ..` (1-based), at most `limit`.
+/// Records `from ..` (1-based), at most `limit` and at most `PAGE_BYTES` plus one record.
 fn records_from<T: ReadTx + ?Sized>(
     tx: &T,
     from: u64,
@@ -1166,7 +1176,7 @@ fn records_from<T: ReadTx + ?Sized>(
 ) -> Result<Vec<(u64, Record)>, EngineError> {
     let from = from.max(1);
     let to = from.saturating_add(u64::from(limit)).saturating_sub(1);
-    let rows = if limit == 0 { Vec::new() } else { tx.records(from, to)? };
+    let rows = if limit == 0 { Vec::new() } else { tx.records_within(from, to, PAGE_BYTES)? };
     Ok(rows.iter().map(|row| Ok((row.index, record(row)?))).collect::<Result<_, StoreFault>>()?)
 }
 

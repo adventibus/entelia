@@ -990,7 +990,11 @@ struct SnapshotQuery {
 /// The logical snapshot, or with `prefix` the executors and channels after `J≤prefix`.
 async fn snapshot(State(app): State<Arc<App>>, Q(q): Q<SnapshotQuery>) -> Result<Json<Value>> {
     let Some(prefix) = q.prefix else {
-        let s = app.call(|e| e.snapshot()).await?;
+        let budget = entelia_engine::engine::SNAPSHOT_BYTES;
+        let Some(s) = app.call(move |e| e.snapshot_within(budget)).await? else {
+            let message = format!("the journal is over {budget} bytes: read it with /v1/admin/journal");
+            return Err(ApiError::new(StatusCode::PAYLOAD_TOO_LARGE, "too_large", &message));
+        };
         return Ok(Json(wire::snapshot(&s)));
     };
     let s = app.call(move |e| e.state_at(prefix)).await?;

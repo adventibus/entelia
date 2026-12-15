@@ -646,6 +646,14 @@ pub fn sc09_journal<H: Harness>(h: &H) {
         assert!(tx.records(3, 2)?.is_empty());
         assert!(tx.records(4, 9)?.is_empty());
         assert_eq!(tx.records(2, 2)?, vec![record(2)]);
+        // A byte budget ends the answer with the record that reaches it, and never before one.
+        for (budget, read) in
+            [(0, &[1][..]), (1, &[1]), (5, &[1]), (6, &[1, 2]), (10, &[1, 2]), (11, &[1, 2, 3])]
+        {
+            assert_eq!(indexes(tx.records_within(1, 3, budget)?), read, "budget {budget}");
+        }
+        assert_eq!(indexes(tx.records_within(2, 3, 1)?), [2]);
+        assert!(tx.records_within(4, 9, 1)?.is_empty());
         Ok(())
     });
     write(&store, |tx| tx.truncate_records(1));

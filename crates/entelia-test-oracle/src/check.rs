@@ -40,8 +40,8 @@
 //!   pass.
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
-use std::sync::Arc;
 use std::hash::{DefaultHasher, Hash, Hasher};
+use std::sync::Arc;
 
 use serde_json::{Value, json};
 
@@ -363,21 +363,23 @@ impl Checker {
                 Answer::Known(CommitAnswer::NotApplied) => Ok(vec![s]),
                 Answer::Known(CommitAnswer::Refused { code, index, premise }) => {
                     let (index, premise) = (*index, premise.clone());
-                    expect_with_expiries(s, op, |o| match o.clone().commit_steps(executor, worker, *x, *n, steps) {
-                        Err(Rejection::StaleRight) if code == "stale_right" => Ok(()),
-                        // Held in the oracle: the server's refusal needs the right ended first
-                        // (it checks the right before the steps, api.md §3.2).
-                        _ if code == "stale_right" => Err(Need::End(executor.clone())),
-                        Err(Rejection::IllegalStep { index: i, premise: p })
-                            if code == "illegal_step"
-                                && index == Some(i as u64)
-                                && premise.as_deref() == Some(p.as_str()) =>
-                        {
-                            Ok(())
+                    expect_with_expiries(s, op, |o| {
+                        match o.clone().commit_steps(executor, worker, *x, *n, steps) {
+                            Err(Rejection::StaleRight) if code == "stale_right" => Ok(()),
+                            // Held in the oracle: the server's refusal needs the right ended first
+                            // (it checks the right before the steps, api.md §3.2).
+                            _ if code == "stale_right" => Err(Need::End(executor.clone())),
+                            Err(Rejection::IllegalStep { index: i, premise: p })
+                                if code == "illegal_step"
+                                    && index == Some(i as u64)
+                                    && premise.as_deref() == Some(p.as_str()) =>
+                            {
+                                Ok(())
+                            }
+                            other => Err(Need::No(format!(
+                                "the oracle gives {other:?}, the server {code} {index:?} {premise:?}"
+                            ))),
                         }
-                        other => Err(Need::No(format!(
-                            "the oracle gives {other:?}, the server {code} {index:?} {premise:?}"
-                        ))),
                     })
                     .map(|s| vec![s])
                 }
