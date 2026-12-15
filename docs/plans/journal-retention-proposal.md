@@ -1,7 +1,8 @@
 # Proposal: bounded journal retention (a restore horizon)
 
-**Status:** proposed 2026-12-14, awaiting approval. It changes the restore, `verify`, `state_at`,
-`outcome()` and input/output status contracts, so nothing is implemented. It extends
+**Status:** proposed 2026-12-14; **approved 2026-12-15** by the production directive F.6
+(`entelia-app` `docs/plans/implementation-directive.md`), with the conditions of §10. It changes
+the restore, `verify`, `state_at`, `outcome()` and input/output status contracts. It extends
 [`history-lifecycle.md`](history-lifecycle.md) §6. Until it is approved, the system keeps full
 history, archived ([`../spec/store-sqlite.md`](../spec/store-sqlite.md) §4.3).
 
@@ -125,3 +126,33 @@ store-format version.
 - A crash at each step of §7 leaves the store either before or after it (the files collected).
 - A backup taken before retention restores the full history.
 - Identities, generations and `x` stay monotone across retention and a later restore.
+
+## 10. Decisions (2026-12-15) and the conditions they add
+
+1. **Approved, with an explicit restore-horizon and verification contract.** Lossless archival
+   stays the default. The contract:
+   - **Abstraction.** Retention is stated as a refinement, not only as a subset of transitions.
+     The abstract state keeps the whole `(M0, J, η)`. The retained store
+     `(B_H, J>H, η, H, base_digest)` is related to it by
+     `B_H = Replay(M0, J≤H) ∧ J>H = drop H J`. Every operation the Engine still offers, at or
+     above `H`, gives the answer it gives on the abstract state. Every operation below `H` answers
+     `beyond_retention`, an answer the abstract machine never gives, so it is visible and never
+     mistaken for another.
+   - **Horizon guard.** `H ≤ min j_r` over the live rights `r`, where `j_r` is the journal
+     position the right's activation observed (its `observed_at`). The arrivals of D4 for a
+     live activation are then all above `H`. With no live right, the bound is the latest
+     checkpoint.
+   - **The base** holds what a checkpoint holds: the executors and their data, the channels
+     with their owners and payloads, the last declarations, the generation, the absolute index
+     `H`, `next_right` and the allocation counters. Identities are never reused across it.
+2. **Outputs:** kept until an explicit acknowledgement by their reader (an API addition). A
+   time-to-live is allowed only for outputs a deployment declares non-authoritative (streams).
+3. **Automatic retention** is an operator-enabled policy ("keep the last N records or D days").
+   It may be enabled only after the retention checkpoint, receipts, inputs and outputs,
+   artifact dependencies, backups and crash-safe reclamation are verified (§9). Until then the
+   operation is manual only.
+4. **The oracle** is extended to start from a base: its histories carry the base state and
+   index, and it checks the retained journal from there.
+5. **Clients.** `beyond_retention` from `outcome()` never makes a Worker or client resend the
+   commit as new: the SDK treats it as "the activation is over". It ends the activation, and the
+   Engine re-offers the executor from its committed state.
