@@ -130,6 +130,14 @@ pub enum Kind {
         expected: Option<u64>,
         answer: Answer<Option<(u64, u64)>>,
         changed: Option<u64>,
+        /// Refused as `beyond_retention`: a forgotten point (D13).
+        forgotten: bool,
+    },
+    /// The Engine's `forget(before)` (engine.md §3.7): a known `Some(h)` is the horizon after it,
+    /// a known `None` the refusal `bad_prefix`.
+    Forget {
+        before: u64,
+        answer: Answer<Option<u64>>,
     },
     Outcome {
         x: u64,
@@ -203,6 +211,8 @@ struct State {
     /// `(x, n) → (record, generation)` of applied commits: the outcome contract (`api.md` §3.5).
     receipts: BTreeMap<(u64, u64), (u64, u64)>,
     leases: BTreeMap<u64, Lease>,
+    /// Receipts of rights below it were reclaimed by a forget (engine.md §3.7 step 4).
+    x_floor: u64,
     /// The linearization point reached (ms).
     now: f64,
     inferred: Vec<Inference>,
@@ -254,6 +264,7 @@ impl Checker {
             oracle,
             receipts: BTreeMap::new(),
             leases: BTreeMap::new(),
+            x_floor: 0,
             now: f64::MIN,
             inferred: vec![],
         };
@@ -542,7 +553,37 @@ impl Checker {
                     }
                 }
             }
-            Kind::Restore { prefix, expected, answer, changed } => match answer {
+            Kind::Forget { before, answer } => match answer {
+                Answer::Known(Some(horizon)) => {
+                    let mut s = s;
+                    match forget(&mut s, *before) {
+                        Err(r) => Err(format!("the oracle refuses the forget: {r:?}")),
+                        Ok(()) if s.oracle.horizon() == *horizon => Ok(vec![s]),
+                        Ok(()) => Err(format!(
+                            "the horizon is {} by the oracle, {horizon} by the server",
+                            s.oracle.horizon()
+                        )),
+                    }
+                }
+                Answer::Known(None) => match forget(&mut s.clone(), *before) {
+                    Err(Rejection::BadPrefix) => Ok(vec![s]),
+                    other => Err(format!(
+                        "the server refused the forget as bad_prefix, the oracle gives {other:?}"
+                    )),
+                },
+                Answer::Unknown => {
+                    let mut not = s.clone();
+                    not.inferred.push(Inference::Lost { op: op.id, happened: false });
+                    let mut out = vec![not];
+                    let mut yes = s;
+                    if forget(&mut yes, *before).is_ok() {
+                        yes.inferred.push(Inference::Lost { op: op.id, happened: true });
+                        out.push(yes);
+                    }
+                    Ok(out)
+                }
+            },
+            Kind::Restore { prefix, expected, answer, changed, forgotten } => match answer {
                 _ if expected.is_some_and(|g| g != s.oracle.generation()) => match (answer, changed) {
                     // The guard fails at this point: the restore does nothing here.
                     (Answer::Unknown, _) => {
@@ -574,10 +615,10 @@ impl Checker {
                             ))
                         }
                     }),
-                Answer::Known(None) => match s.oracle.clone().restore(*prefix) {
-                    Err(Rejection::BadPrefix) => Ok(vec![s]),
-                    other => Err(format!(
-                        "the server refused the restore as bad_prefix, the oracle gives {other:?}"
+                Answer::Known(None) => match (s.oracle.clone().restore(*prefix), forgotten) {
+                    (Err(Rejection::BadPrefix), false) | (Err(Rejection::Forgotten), true) => Ok(vec![s]),
+                    (other, _) => Err(format!(
+                        "the server refused the restore (forgotten: {forgotten}), the oracle gives {other:?}"
                     )),
                 },
                 Answer::Unknown => {
@@ -794,13 +835,37 @@ fn commit_applied(
 /// `api.md` §3.5 on the oracle's state: applied (in the retained journal), rolled back, or not
 /// applied, `possible` iff the right `x` is held at a number `≤ n`.
 fn outcome(s: &State, x: u64, n: u64) -> Value {
-    if let Some(&(record, generation)) = s.receipts.get(&(x, n)) {
+    let horizon = s.oracle.horizon();
+    let held = s.oracle.rights().iter().any(|(_, _, r, _)| *r == x);
+    let beyond = json!({"status": "beyond_retention", "horizon": horizon});
+    if let Some(&(record, generation)) = s.receipts.get(&(x, n)).filter(|_| x >= s.x_floor) {
+        // engine.md §8: a forgotten record is answered for a held right only
+        if record < horizon + 1 && !held {
+            return beyond;
+        }
         let status =
             if s.oracle.record_generation(record) == Some(generation) { "applied" } else { "rolled_back" };
         return json!({"status": status, "record": record, "generation": generation});
     }
+    if x < s.x_floor {
+        return beyond;
+    }
     let possible = s.oracle.rights().iter().any(|(_, _, r, m)| *r == x && *m <= n);
     json!({"status": "not_applied", "possible": possible})
+}
+
+/// The Engine's forget on the checker's state: the oracle's path of D13 forgets, and the receipt
+/// floor of engine.md §3.7 step 4 (the least right held or with a receipt above the horizon).
+fn forget(s: &mut State, before: u64) -> Result<(), Rejection> {
+    let previous = s.oracle.horizon();
+    s.oracle.forget_before(before)?;
+    if before > previous {
+        let held = s.oracle.rights().into_iter().map(|(_, _, x, _)| x);
+        let above = s.receipts.iter().filter(|(_, (r, _))| *r > before).map(|((x, _), _)| *x);
+        let floor = held.chain(above).min().unwrap_or(s.oracle.issued_count() as u64);
+        s.x_floor = s.x_floor.max(floor);
+    }
+    Ok(())
 }
 
 fn fingerprint(s: &State) -> u64 {
@@ -813,6 +878,7 @@ fn fingerprint(s: &State) -> u64 {
     (o.journal_len(), o.generation(), o.rights(), o.issued_count()).hash(&mut h);
     (1..=o.journal_len()).map(|i| o.record_generation(i)).for_each(|g| g.hash(&mut h));
     s.receipts.hash(&mut h);
+    (o.horizon(), s.x_floor).hash(&mut h);
     s.now.to_bits().hash(&mut h);
     for (x, l) in &s.leases {
         (x, l.earliest_end.map(f64::to_bits)).hash(&mut h);
@@ -860,6 +926,7 @@ impl Rejection {
             Rejection::StaleRight => "stale_right",
             Rejection::IllegalStep { .. } => "illegal_step",
             Rejection::BadPrefix => "bad_prefix",
+            Rejection::Forgotten => "beyond_retention",
         }
     }
 }
@@ -1169,6 +1236,7 @@ fn classify(
             let prefix = body["prefix"].as_u64().unwrap_or(u64::MAX);
             let expected = body["expected_generation"].as_u64();
             let mut changed = None;
+            let mut forgotten = false;
             let answer = match (lost, status, reply) {
                 (true, _, _) => Answer::Unknown,
                 (_, Some(200), Some(r)) => Answer::Known(Some((
@@ -1176,13 +1244,27 @@ fn classify(
                     r["journal_length"].as_u64().unwrap_or(u64::MAX),
                 ))),
                 _ if code.as_deref() == Some("bad_prefix") => Answer::Known(None),
+                _ if code.as_deref() == Some("beyond_retention") => {
+                    forgotten = true;
+                    Answer::Known(None)
+                }
                 (_, _, Some(r)) if code.as_deref() == Some("generation_changed") => {
                     changed = Some(r["generation"].as_u64().unwrap_or(u64::MAX));
                     Answer::Known(None)
                 }
                 _ => return other(&format!("refused: {code:?}")),
             };
-            Kind::Restore { prefix, expected, answer, changed }
+            Kind::Restore { prefix, expected, answer, changed, forgotten }
+        }
+        ("POST", "/v1/admin/forget") => {
+            let before = body["before"].as_u64().unwrap_or(u64::MAX);
+            let answer = match (lost, status, reply) {
+                (true, _, _) => Answer::Unknown,
+                (_, Some(200), Some(r)) => Answer::Known(Some(r["horizon"].as_u64().unwrap_or(u64::MAX))),
+                _ if code.as_deref() == Some("bad_prefix") => Answer::Known(None),
+                _ => return other(&format!("refused: {code:?}")),
+            };
+            Kind::Forget { before, answer }
         }
         ("GET", p) if p.starts_with("/v1/engine/commits/") && status == Some(200) => {
             let parts: Vec<&str> = p.trim_start_matches("/v1/engine/commits/").split('/').collect();

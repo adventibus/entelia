@@ -45,7 +45,7 @@ the Engine ([`engine.md`](engine.md) §1.3); a backend stores and returns them e
 | **Checkpoint** | `index: u64` | `state: bytes` | physical, derived |
 | **Exposure** | `alias: text` | `cre: Cre` (unique) | physical |
 | **Input** | `id: u64` | `alias: text`, `cre: Cre`, `body: bytes`, `submitted: u64`, `taken: (index, generation)?` | physical |
-| **Output** | `(cre, key: text)` | `seq: u64` (unique, increasing), `body: bytes`, `posted: u64` | physical |
+| **Output** | `(cre, key: text)` | `seq: u64` (unique, increasing), `body: bytes`, `posted: u64`, `acked: bool` | physical |
 
 `Cre` and `ChannelName` are structured keys ([`engine.md`](engine.md) §1.1); a backend may store
 them in any injective form.
@@ -78,6 +78,7 @@ Read operations (available in read and write transactions):
 | `exposures()` | every Exposure, ascending by `alias` |
 | `input(id)`, `pending_inputs(cre)` | Input; pending inputs of `cre` ascending by `id` |
 | `last_input_id()` | the greatest input id ever issued, `0` if none |
+| `min_receipt_x_after(h)` | the least `x` of a Receipt with `index > h`, or none |
 | `outputs(cre, after_seq, limit)` | Outputs ascending by `seq` |
 
 Write operations (write transactions only):
@@ -89,14 +90,14 @@ Write operations (write transactions only):
 | `clear_due_delays(now)` | `not_before := none` for every Executor with `not_before ≤ now` |
 | `put_channel(c)`, `delete_channel(name)` | upsert, delete |
 | `put_right(r)`, `delete_right(cre)`, `delete_all_rights()` | upsert, delete |
-| `append_record(r)` | insert at `index = journal_length + 1`; fails otherwise |
+| `append_record(r)` | insert at `index = journal_length + 1`, which is the last stored record plus one, or `horizon + 1` (Meta) when none is stored above the horizon; fails otherwise |
 | `truncate_records(i)` | delete Records with `index > i` |
 | `put_receipt(x, n, r)` | insert; fails if `(x, n)` exists |
 | `put_checkpoint(c)`, `delete_checkpoints_after(i)`, `delete_checkpoints_before(i)` | insert; delete those with `index > i`, `index < i` |
-| `forget_records(h)` | delete Records with `index ≤ h`; `records(from, to)` then returns none of them |
+| `forget_records(h)` | delete Records with `index ≤ h`; `records(from, to)` then returns none of them. The Engine writes `horizon = h` in Meta in the same transaction |
 | `delete_receipts_below(x)` | delete Receipts with `x' < x` |
 | `delete_inputs_taken_through(h)` | delete Inputs taken by a record `≤ h` |
-| `delete_outputs_through(cre, seq)` | delete Outputs of `cre` with `seq' ≤ seq`; returns how many |
+| `ack_outputs_through(cre, seq)` | acknowledge Outputs of `cre` with `seq' ≤ seq`: bodies deleted, no longer listed by `outputs`; the keys stay, so `insert_output_if_absent` still keeps the first per key; returns how many were newly acknowledged |
 | `replace_resources(executors, channels)` | delete every Executor and Channel, insert the given ones |
 | `put_exposure(alias, cre)`, `delete_exposure(alias)` | upsert by `alias`; fails if another alias already names `cre`; delete |
 | `insert_input(i)`, `put_input(i)` | insert with a new increasing `id`; update |
@@ -213,7 +214,7 @@ per backend.
 | SC-13 | Uniqueness: duplicate receipt `(x, n)`, duplicate right `x` and a second alias for one executor fail with `Corrupt`; `insert_output_if_absent` keeps the first |
 | SC-14 | `replace_resources` replaces all executors and channels and leaves rights, records, receipts, inputs and outputs untouched |
 | SC-15 | Input ids and output `seq` increase across transactions and across reopen, deletions included; `last_input_id` |
-| SC-16 | Forgetting: `forget_records(h)` removes exactly `≤ h`, appends continue at `journal_length + 1`, `truncate_records(i ≥ h)` works after it; `delete_checkpoints_before`, `delete_receipts_below`, `delete_inputs_taken_through` (pending inputs stay), `delete_outputs_through` delete exactly their ranges |
+| SC-16 | Forgetting: `forget_records(h)` removes exactly `≤ h`, appends continue at `journal_length + 1`, `truncate_records(i ≥ h)` works after it; `delete_checkpoints_before`, `delete_receipts_below`, `delete_inputs_taken_through` (pending inputs stay) delete exactly their ranges; `ack_outputs_through` hides exactly its range and a repeated key is still refused; `min_receipt_x_after` |
 
 Process-kill and power-loss tests are backend-specific (they need the backend's files); each
 backend document states its own ([`store-sqlite.md`](store-sqlite.md) §6).

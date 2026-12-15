@@ -173,9 +173,10 @@ impl From<EngineError> for ApiError {
             | EngineError::StaleRight
             | EngineError::GenerationChanged { .. }
             | EngineError::AliasInUse => S::CONFLICT,
-            EngineError::IllegalStep(_) | EngineError::LimitExceeded(_) | EngineError::BadPrefix => {
-                S::UNPROCESSABLE_ENTITY
-            }
+            EngineError::IllegalStep(_)
+            | EngineError::LimitExceeded(_)
+            | EngineError::BadPrefix
+            | EngineError::BeyondRetention { .. } => S::UNPROCESSABLE_ENTITY,
             EngineError::RealizationFailed { .. } => S::INTERNAL_SERVER_ERROR,
             EngineError::RightsExhausted
             | EngineError::StoreUnavailable(_)
@@ -199,6 +200,9 @@ impl From<EngineError> for ApiError {
             }
             EngineError::GenerationChanged { generation } => {
                 error.details = Some(json!({"generation": generation}));
+            }
+            EngineError::BeyondRetention { horizon } => {
+                error.details = Some(json!({"horizon": horizon}));
             }
             _ => {}
         }
@@ -427,11 +431,13 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/v1/external/{alias}/inputs", post(submit_input))
         .route("/v1/external/{alias}/inputs/{id}", get(input_status))
         .route("/v1/external/{alias}/outputs", get(read_outputs))
+        .route("/v1/external/{alias}/outputs/ack", post(ack_outputs))
         .route("/v1/external/{alias}/data", get(read_data))
         .route_layer(from_fn_with_state(Arc::clone(&app), alias_auth));
     let admin = Router::new()
         .route("/v1/admin/revoke", post(revoke))
         .route("/v1/admin/restore", post(restore))
+        .route("/v1/admin/forget", post(forget))
         .route("/v1/admin/executable", get(list_executable))
         .route("/v1/admin/journal", get(read_journal))
         .route("/v1/admin/executors", get(list_executors))
@@ -689,6 +695,7 @@ async fn commit_outcome(State(app): State<Arc<App>>, P((x, n)): P<(u64, u64)>) -
             json!({"status": "rolled_back", "record": record, "generation": generation})
         }
         Outcome::NotApplied { possible } => json!({"status": "not_applied", "possible": possible}),
+        Outcome::BeyondRetention { horizon } => json!({"status": "beyond_retention", "horizon": horizon}),
     }))
 }
 
@@ -773,6 +780,7 @@ async fn input_status(State(app): State<Arc<App>>, P((alias, id)): P<(String, u6
         InputStatus::RolledBack { record, generation } => {
             json!({"status": "rolled_back", "record": record, "generation": generation})
         }
+        InputStatus::BeyondRetention { horizon } => json!({"status": "beyond_retention", "horizon": horizon}),
     }))
 }
 
@@ -847,6 +855,43 @@ async fn restore(State(app): State<Arc<App>>, Body(b): Body<RestoreBody>) -> Res
     let r = app.call(move |e| e.restore_if(b.prefix, b.expected_generation)).await?;
     tracing::info!(prefix = b.prefix, generation = r.generation, "restored");
     Ok(Json(json!({"generation": r.generation, "journal_length": r.journal_length})))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ForgetBody {
+    before: u64,
+}
+
+/// §5: D13 forget as a horizon (engine.md §3.7). Irreversible.
+async fn forget(State(app): State<Arc<App>>, Body(b): Body<ForgetBody>) -> Result<Json<Value>> {
+    let r = app.call(move |e| e.forget(b.before)).await?;
+    tracing::info!(horizon = r.horizon, "forgot");
+    // Segment files the forget released (store-sqlite.md §4.4); a failure leaves them for the
+    // next collection and changes nothing logical.
+    let collected = app.call(|e| Ok(e.store().collect_archive())).await?;
+    match collected {
+        Ok(files) if files > 0 => tracing::info!(files, "removed released archive files"),
+        Ok(_) => {}
+        Err(error) => tracing::warn!(error = %error, "collecting released archive files"),
+    }
+    Ok(Json(json!({"horizon": r.horizon, "generation": r.generation, "journal_length": r.journal_length})))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AckBody {
+    through: u64,
+}
+
+/// §4: the reader acknowledges outputs `seq ≤ through`.
+async fn ack_outputs(
+    State(app): State<Arc<App>>,
+    P(alias): P<String>,
+    Body(b): Body<AckBody>,
+) -> Result<Json<Value>> {
+    let deleted = app.call(move |e| e.ack_outputs(&alias, b.through)).await?;
+    Ok(Json(json!({"deleted": deleted})))
 }
 
 async fn set_exposure(

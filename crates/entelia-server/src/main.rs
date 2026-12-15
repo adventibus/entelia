@@ -16,6 +16,7 @@ usage:
   entelia-server serve [--state <file>] [--config <file>]
   entelia-server verify [--state <file>] [--config <file>]
   entelia-server backup <destination> [--state <file>] [--config <file>]
+  entelia-server forget <before> [--state <file>] [--config <file>]
 
   --config  the configuration file (TOML); without it, every value is its default
   --state   the store file; overrides [store] path";
@@ -132,6 +133,21 @@ fn run(args: Args) -> Result<(), String> {
                 return Err(format!("the backup does not verify (removed): {e}"));
             }
             println!("backed up to {dest} (verified)");
+            Ok(())
+        }
+        "forget" => {
+            // D13 forget as a horizon (engine.md §3.7): irreversible; take a backup first.
+            let [before] = args.positional.as_slice() else {
+                return Err("forget needs one journal index".into());
+            };
+            let before: u64 = before.parse().map_err(|_| format!("not a journal index: {before}"))?;
+            let engine: ServerEngine = serve::open_engine(&config, Waiters::default())?;
+            let r = engine.forget(before).map_err(|e| format!("forget failed: {e:?}"))?;
+            let collected = engine.store().collect_archive().map_err(|e| format!("collect failed: {e}"))?;
+            println!(
+                "horizon {} (journal length {}, generation {}); {collected} archived segment files removed",
+                r.horizon, r.journal_length, r.generation
+            );
             Ok(())
         }
         other => Err(format!("unknown command {other}")),

@@ -69,6 +69,10 @@ impl<S: Store, C: Clock, N: Notifier, P: Scheduler> Engine<S, C, N, P> {
                     // the rows below are classified by `none`; another classifier reclassifies
                     // them when the Engine opens the store (§7.1)
                     classifier: Classifier::NONE.id.to_string(),
+                    horizon: 0,
+                    base_digest: Vec::new(),
+                    x_floor: 0,
+                    input_floor: 0,
                 };
                 for (cre, data) in &state.executors {
                     tx.put_executor(&new_executor(*cre, data, Classifier::NONE))?;
@@ -512,6 +516,10 @@ impl<S: Store, C: Clock, N: Notifier, P: Scheduler> Engine<S, C, N, P> {
             if prefix > meta.journal_length {
                 return Err(EngineError::BadPrefix);
             }
+            if prefix < meta.horizon {
+                // D13: a forgotten point is not restorable
+                return Err(EngineError::BeyondRetention { horizon: meta.horizon });
+            }
             let (state, decls) = rebuild(tx, &meta, prefix)?;
             let previous: BTreeMap<Cre, Option<u64>> =
                 tx.all_executors()?.into_iter().map(|row| (row.cre, row.offer_key)).collect();
@@ -559,13 +567,74 @@ impl<S: Store, C: Clock, N: Notifier, P: Scheduler> Engine<S, C, N, P> {
         Ok(result)
     }
 
+    /// D13 forget as a horizon (§3.7): every point below `before` is forgotten, if `before` is
+    /// above the current horizon. One write transaction; `BadPrefix` beyond the journal. The
+    /// records at or below the new horizon, the checkpoints below it, the receipts below
+    /// `x_floor` and the inputs those records took are deleted; the base is the checkpoint at it.
+    /// No EM state, right or issued identity changes (D-R1).
+    pub fn forget(&self, before: u64) -> Result<ForgetResult, EngineError> {
+        self.write(|tx| {
+            let mut meta = meta(tx)?;
+            if before > meta.journal_length {
+                return Err(EngineError::BadPrefix);
+            }
+            let result = |m: &Meta| ForgetResult {
+                horizon: m.horizon,
+                generation: m.generation,
+                journal_length: m.journal_length,
+            };
+            if before <= meta.horizon {
+                return Ok(result(&meta));
+            }
+            // The base: the checkpoint at the new horizon, written if absent (§9).
+            let base = match tx.checkpoint_at_or_before(before)? {
+                Some(c) if c.index == before => c,
+                _ => {
+                    let (state, decls) = rebuild(tx, &meta, before)?;
+                    let declared: BTreeMap<Cre, Context> =
+                        decls.into_iter().filter_map(|(c, d)| d.map(|d| (c, d))).collect();
+                    let row = CheckpointRow { index: before, state: encode_checkpoint(&state, &declared) };
+                    tx.put_checkpoint(&row)?;
+                    row
+                }
+            };
+            tx.forget_records(before)?;
+            tx.delete_checkpoints_before(before)?;
+            // Receipts: kept for every right that is held or has a commit above the horizon.
+            let mut x_floor = tx.min_receipt_x_after(before)?.unwrap_or(meta.next_right);
+            for right in tx.all_rights()? {
+                x_floor = x_floor.min(right.x);
+            }
+            let x_floor = x_floor.max(meta.x_floor);
+            tx.delete_receipts_below(x_floor)?;
+            let input_floor = tx.last_input_id()? + 1;
+            tx.delete_inputs_taken_through(before)?;
+            meta.horizon = before;
+            meta.base_digest = digest(&base.state);
+            meta.x_floor = x_floor;
+            meta.input_floor = input_floor;
+            tx.put_meta(&meta)?;
+            Ok(result(&meta))
+        })
+    }
+
     // ---- receipts and recovery (§8, §11) --------------------------------------------------------
 
     /// The outcome of commit `(x, n)`, in one read transaction (§8).
     pub fn outcome(&self, x: u64, n: u64) -> Result<Outcome, EngineError> {
         self.read(|tx| {
+            let meta = meta(tx)?;
+            let held = tx.right_by_x(x)?;
             if let Some(receipt) = tx.receipt(x, n)? {
                 let (record, generation) = (receipt.index, receipt.generation);
+                if record <= meta.horizon {
+                    // The record is forgotten. A held right has seen no restore since its
+                    // acquire (a restore ends every right), so its commits are all applied.
+                    return Ok(match held {
+                        Some(_) => Outcome::Applied { record, generation },
+                        None => Outcome::BeyondRetention { horizon: meta.horizon },
+                    });
+                }
                 let present = tx.records(record, record)?.first().is_some_and(|r| r.generation == generation);
                 return Ok(if present {
                     Outcome::Applied { record, generation }
@@ -573,7 +642,10 @@ impl<S: Store, C: Clock, N: Notifier, P: Scheduler> Engine<S, C, N, P> {
                     Outcome::RolledBack { record, generation }
                 });
             }
-            let possible = tx.right_by_x(x)?.is_some_and(|right| right.n <= n);
+            if x < meta.x_floor {
+                return Ok(Outcome::BeyondRetention { horizon: meta.horizon });
+            }
+            let possible = held.is_some_and(|right| right.n <= n);
             Ok(Outcome::NotApplied { possible })
         })
     }
@@ -711,8 +783,22 @@ impl<S: Store, C: Clock, N: Notifier, P: Scheduler> Engine<S, C, N, P> {
 
     pub fn input_status(&self, alias: &str, id: u64) -> Result<InputStatus, EngineError> {
         self.read(|tx| {
-            let input = tx.input(id)?.filter(|i| i.alias == alias).ok_or(EngineError::UnknownInput)?;
+            let meta = meta(tx)?;
+            let Some(input) = tx.input(id)? else {
+                // reclaimed by a forget, or never issued
+                return if id < meta.input_floor {
+                    Ok(InputStatus::BeyondRetention { horizon: meta.horizon })
+                } else {
+                    Err(EngineError::UnknownInput)
+                };
+            };
+            if input.alias != alias {
+                return Err(EngineError::UnknownInput);
+            }
             let Some((record, generation)) = input.taken else { return Ok(InputStatus::Pending) };
+            if record <= meta.horizon {
+                return Ok(InputStatus::BeyondRetention { horizon: meta.horizon });
+            }
             let present = tx.records(record, record)?.first().is_some_and(|r| r.generation == generation);
             Ok(if present {
                 InputStatus::Committed { record, generation }
@@ -756,6 +842,16 @@ impl<S: Store, C: Clock, N: Notifier, P: Scheduler> Engine<S, C, N, P> {
         })
     }
 
+    /// The reader of an exposed executor's outputs acknowledges those with `seq ≤ through`: their
+    /// bodies are deleted and they are listed no more (§13). Returns how many were newly
+    /// acknowledged.
+    pub fn ack_outputs(&self, alias: &str, through: u64) -> Result<u64, EngineError> {
+        self.write(|tx| {
+            let cre = tx.exposure(alias)?.ok_or(EngineError::UnknownAlias)?.cre;
+            Ok(tx.ack_outputs_through(&cre, through)?)
+        })
+    }
+
     /// The committed data of the executor an alias is bound to, with the generation and the
     /// journal length, in one read transaction: K4 egress by observing committed data (CEM K4).
     /// `None` when the executor has ended. A read: no transition, no effect on executability.
@@ -783,7 +879,7 @@ impl<S: Store, C: Clock, N: Notifier, P: Scheduler> Engine<S, C, N, P> {
     pub fn snapshot_within(&self, budget: u64) -> Result<Option<LogicalSnapshot>, EngineError> {
         self.read(|tx| {
             let meta = meta(tx)?;
-            let rows = tx.records_within(1, meta.journal_length, budget.saturating_add(1))?;
+            let rows = tx.records_within(meta.horizon + 1, meta.journal_length, budget.saturating_add(1))?;
             if rows.iter().map(RecordRow::bytes).sum::<u64>() > budget {
                 return Ok(None);
             }
@@ -797,6 +893,7 @@ impl<S: Store, C: Clock, N: Notifier, P: Scheduler> Engine<S, C, N, P> {
                 rights: state.rights.into_iter().map(|(r, _)| r).collect(),
                 issued: meta.next_right,
                 executable: state.executable,
+                horizon: meta.horizon,
             }))
         })
     }
@@ -837,6 +934,9 @@ impl<S: Store, C: Clock, N: Notifier, P: Scheduler> Engine<S, C, N, P> {
             if prefix > meta.journal_length {
                 return Err(EngineError::BadPrefix);
             }
+            if prefix < meta.horizon {
+                return Err(EngineError::BeyondRetention { horizon: meta.horizon });
+            }
             let (state, _) = rebuild(tx, &meta, prefix)?;
             let channels = state
                 .channels
@@ -863,6 +963,7 @@ impl<S: Store, C: Clock, N: Notifier, P: Scheduler> Engine<S, C, N, P> {
     pub fn journal_page(&self, from: u64, limit: u32) -> Result<JournalPage, EngineError> {
         self.read(|tx| {
             let m = meta(tx)?;
+            kept(&m, from)?;
             let records = records_from(tx, from, limit)?;
             Ok(JournalPage { generation: m.generation, journal_length: m.journal_length, records })
         })
@@ -878,7 +979,10 @@ impl<S: Store, C: Clock, N: Notifier, P: Scheduler> Engine<S, C, N, P> {
 
     /// Records `from ..` (1-based), at most `limit`.
     pub fn journal(&self, from: u64, limit: u32) -> Result<Vec<(u64, Record)>, EngineError> {
-        self.read(|tx| records_from(tx, from, limit))
+        self.read(|tx| {
+            kept(&meta(tx)?, from)?;
+            records_from(tx, from, limit)
+        })
     }
 
     /// `Executable_EM`: every executable executor, with or without a right.
@@ -966,7 +1070,7 @@ impl<S: Store, C: Clock, N: Notifier, P: Scheduler> Engine<S, C, N, P> {
             let mut checkpoints = BTreeSet::new();
             let mut below = u64::MAX;
             while let Some(c) = tx.checkpoint_at_or_before(below)? {
-                if c.index > meta.journal_length || c.index == 0 {
+                if c.index > meta.journal_length || c.index == 0 || c.index < meta.horizon {
                     return failed(format!(
                         "a checkpoint at {} of a journal of {}",
                         c.index, meta.journal_length
@@ -977,8 +1081,12 @@ impl<S: Store, C: Clock, N: Notifier, P: Scheduler> Engine<S, C, N, P> {
             }
             let mut mismatch = None;
             let mut fault = None;
+            if meta.horizon > 0 && !tx.records(1, meta.horizon)?.is_empty() {
+                return failed(format!("records at or below the horizon {}", meta.horizon));
+            }
+            let (initial, from) = start(tx, &meta)?;
             let (state, decls) =
-                replay_from_m0(tx, &meta, meta.journal_length, &mut |index, state, decls| {
+                replay(tx, initial, from, meta.journal_length, &mut |index, state, decls| {
                     if mismatch.is_none() && fault.is_none() && checkpoints.contains(&index) {
                         // one checkpoint in memory at a time, read when the replay reaches it
                         match tx.checkpoint_at_or_before(index) {
@@ -1038,7 +1146,7 @@ impl<S: Store, C: Clock, N: Notifier, P: Scheduler> Engine<S, C, N, P> {
                 return failed("records beyond journal_length".into());
             }
             let mut later = None;
-            each_record(tx, 1, meta.journal_length, |r| {
+            each_record(tx, meta.horizon + 1, meta.journal_length, |r| {
                 if later.is_none() && r.generation > meta.generation {
                     later = Some(r.index);
                 }
@@ -1180,6 +1288,41 @@ fn records_from<T: ReadTx + ?Sized>(
     Ok(rows.iter().map(|row| Ok((row.index, record(row)?))).collect::<Result<_, StoreFault>>()?)
 }
 
+/// Records from `from` are kept: with a horizon `H > 0`, `from > H` (engine.md §3.7).
+fn kept(meta: &Meta, from: u64) -> Result<(), EngineError> {
+    if meta.horizon > 0 && from <= meta.horizon {
+        return Err(EngineError::BeyondRetention { horizon: meta.horizon });
+    }
+    Ok(())
+}
+
+/// SHA-256 of a base checkpoint's stored bytes (engine.md §3.7).
+fn digest(state: &[u8]) -> Vec<u8> {
+    use sha2::{Digest, Sha256};
+    Sha256::digest(state).to_vec()
+}
+
+/// The start of every full replay: `M0` at `0`, or with a horizon the base at `H`, checked
+/// against its digest (§3.7, §11).
+fn start<T: ReadTx + ?Sized>(tx: &T, meta: &Meta) -> Result<(Rebuilt, u64), EngineError> {
+    if meta.horizon == 0 {
+        return Ok(((decode_state(&meta.m0)?, BTreeMap::new()), 0));
+    }
+    let base = tx
+        .checkpoint_at_or_before(meta.horizon)?
+        .filter(|c| c.index == meta.horizon)
+        .ok_or_else(|| corrupt("the base checkpoint is missing"))?;
+    if digest(&base.state) != meta.base_digest {
+        return Err(EngineError::VerifyFailed(format!(
+            "the base at {} differs from its digest",
+            meta.horizon
+        )));
+    }
+    let (state, decls) = decode_checkpoint(&base.state)
+        .map_err(|e| EngineError::Corrupt(format!("the base does not decode: {e:?}")))?;
+    Ok(((state, decls.into_iter().map(|(cre, d)| (cre, Some(d))).collect()), meta.horizon))
+}
+
 /// The materialized state as the snapshot and the inspection show it.
 struct State {
     executors: Vec<(Cre, crate::Payload)>,
@@ -1304,6 +1447,9 @@ type AtRecord<'a> = dyn FnMut(u64, &MemoryResources, &BTreeMap<Cre, Option<Conte
 fn rebuild<T: ReadTx + ?Sized>(tx: &T, meta: &Meta, prefix: u64) -> Result<Rebuilt, EngineError> {
     // From the latest checkpoint at or before the prefix (§9), or from M0.
     let Some(c) = tx.checkpoint_at_or_before(prefix)? else {
+        if meta.horizon > 0 {
+            return Err(corrupt("the base checkpoint is missing"));
+        }
         return replay_from_m0(tx, meta, prefix, &mut |_, _, _| {});
     };
     let (state, decls) = decode_checkpoint(&c.state)

@@ -338,8 +338,8 @@ oracle, which computes `Arr` literally, keeps the full journal ([`verification.m
    checkpoint at `H'`. Its digest (SHA-256 of its stored bytes) goes to meta.
 3. `forget_records(H')`: records `≤ H'` deleted, with their stored steps and archived segments
    that lie wholly at or below `H'` (store.md §2.2). `delete_checkpoints_before(H')`.
-4. **Receipts** [I]. `x_floor :=` the least `x` that is held, or has a receipt above `H'`, or
-   `next_right` if none; `delete_receipts_below(x_floor)`. Receipts of `x ≥ x_floor` stay.
+4. **Receipts** [I]. `x_floor :=` the least `x` that is held or has a receipt above `H'`
+   (`min_receipt_x_after`), or `next_right` if none, and never below the current `x_floor`; `delete_receipts_below(x_floor)`. Receipts of `x ≥ x_floor` stay.
 5. **Inputs** [I]. `input_floor := last_input_id() + 1`; `delete_inputs_taken_through(H')`.
    Pending inputs, and inputs taken above `H'`, stay.
 6. meta: `horizon := H'`, `base_digest`, `x_floor`, `input_floor`. `η`, `|J|`, `next_right`,
@@ -765,15 +765,15 @@ transition premise reads it, and no definition of the model refers to it.
 | `input_status(alias, id)` | `pending`; `committed (r, g)` if the journal holds `(r, g)`; `rolled_back (r, g)` otherwise — the receipt rule of §8; `beyond_retention` if `r ≤ H`, or if the input was reclaimed by a forget (`id < input_floor`, no row) |
 | `post_output(cre, worker, x, key, bytes)` | one write transaction: checks the right `(worker, x)` held and records the output, keeping the first per `(cre, key)` |
 | `outputs(alias, after, limit)` | outputs of the exposed executor in posting order |
-| `ack_outputs(alias, through)` | the reader acknowledges every output of the exposed executor with `seq ≤ through`; they are deleted. Returns the number deleted |
+| `ack_outputs(alias, through)` | the reader acknowledges every output of the exposed executor with `seq ≤ through`: their bodies are deleted and they are listed no more; their keys stay, so a repeated post of an acknowledged key is still not stored. Returns the number newly acknowledged |
 
 `post_output` is an interface contract of the outbox only: it says which outputs the outbox
 keeps and that a Worker without the right cannot add one. It is not a guarantee about external
 effects in general: a Worker may call other systems directly, the Engine cannot control those
 calls, and neither revoke nor restore undoes any effect (K4, D7).
 
-**Reclamation.** Outputs are kept until their reader acknowledges them; nothing else deletes
-them, restore and forget included. Inputs taken by records at or below the horizon are deleted by
+**Reclamation.** Output bodies are kept until their reader acknowledges them (the key, a few
+bytes, stays for deduplication); nothing else deletes them, restore and forget included. Inputs taken by records at or below the horizon are deleted by
 the forget (§3.7); pending inputs are never deleted. Receipts below `x_floor` likewise (§8).
 
 An input whose commit a restore removed stays `rolled_back`; it is not pending again (policy,

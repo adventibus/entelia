@@ -1,6 +1,6 @@
 //! The Store conformance suite (`store.md` §4), feature `store-conformance`. A backend's test
 //! crate implements [`Harness`] and expands [`store_conformance_tests!`](crate::store_conformance_tests),
-//! which generates one test per item SC-1 … SC-15.
+//! which generates one test per item SC-1 … SC-16.
 //!
 //! The suite checks the contract's observable behaviour only; costs (`store.md` §2.3) are
 //! measured by benchmarks, not here.
@@ -94,6 +94,10 @@ fn meta(generation: u64) -> Meta {
         next_seq: 3,
         m0: bytes(1, 40),
         classifier: "typed-state".into(),
+        horizon: 0,
+        base_digest: bytes(9, 32),
+        x_floor: 1,
+        input_floor: 4,
     }
 }
 
@@ -942,6 +946,112 @@ pub fn sc15_increasing_ids<H: Harness>(h: &H) {
     assert_eq!(rest.len(), 1);
 }
 
+/// SC-16: forgetting (engine.md §3.7). `forget_records(h)` removes exactly the records `≤ h`;
+/// with the horizon in Meta, appends continue after the journal and truncation works above it;
+/// the checkpoint, receipt, input and output reclamations touch exactly their ranges.
+pub fn sc16_forgetting<H: Harness>(h: &H) {
+    let store = h.fresh();
+    let indexes = |r: Vec<RecordRow>| r.into_iter().map(|r| r.index).collect::<Vec<_>>();
+    write(&store, |tx| {
+        for index in 1..=5 {
+            tx.append_record(&record(index))?;
+        }
+        tx.put_meta(&Meta { journal_length: 5, horizon: 0, ..meta(0) })
+    });
+    write(&store, |tx| {
+        tx.forget_records(3)?;
+        tx.put_meta(&Meta { journal_length: 5, horizon: 3, ..meta(0) })
+    });
+    assert_eq!(read(&store, |tx| tx.meta()).map(|m| m.horizon), Some(3));
+    assert_eq!(read(&store, |tx| tx.records(0, u64::MAX).map(indexes)), [4, 5]);
+    assert!(read(&store, |tx| tx.records(1, 3)).is_empty());
+    assert!(is_corrupt(&store.write(|tx| Ok::<_, TestError>(tx.append_record(&record(5))?))));
+    write(&store, |tx| tx.append_record(&record(6)));
+    // Truncation to the horizon, then appends from just above it.
+    write(&store, |tx| tx.truncate_records(3));
+    assert!(read(&store, |tx| tx.records(0, u64::MAX)).is_empty());
+    assert!(is_corrupt(&store.write(|tx| Ok::<_, TestError>(tx.append_record(&record(3))?))));
+    write(&store, |tx| tx.append_record(&RecordRow { generation: 2, ..record(4) }));
+    assert_eq!(read(&store, |tx| tx.records(0, u64::MAX).map(indexes)), [4]);
+    // Forgetting everything kept: appends continue after it.
+    write(&store, |tx| {
+        tx.forget_records(4)?;
+        tx.put_meta(&Meta { journal_length: 4, horizon: 4, ..meta(0) })
+    });
+    assert!(read(&store, |tx| tx.records(0, u64::MAX)).is_empty());
+    write(&store, |tx| tx.append_record(&record(5)));
+    assert_eq!(read(&store, |tx| tx.records(0, u64::MAX).map(indexes)), [5]);
+
+    // Checkpoints below an index.
+    write(&store, |tx| {
+        for index in [2, 4, 6] {
+            tx.put_checkpoint(&CheckpointRow { index, state: bytes(index as u8, 3) })?;
+        }
+        tx.delete_checkpoints_before(4)
+    });
+    let picked = |i| read(&store, |tx| tx.checkpoint_at_or_before(i)).map(|c| c.index);
+    assert_eq!([3, 4, 9].map(picked), [None, Some(4), Some(6)]);
+
+    // Receipts below a right, and the least right with a receipt above an index.
+    write(&store, |tx| {
+        for (x, n, index) in [(1, 0, 2), (2, 0, 3), (2, 1, 5), (3, 0, 4)] {
+            tx.put_receipt(&Receipt { x, n, index, generation: 1 })?;
+        }
+        Ok(())
+    });
+    assert_eq!(read(&store, |tx| tx.min_receipt_x_after(3)), Some(2));
+    assert_eq!(read(&store, |tx| tx.min_receipt_x_after(4)), Some(2));
+    assert_eq!(read(&store, |tx| tx.min_receipt_x_after(5)), None);
+    write(&store, |tx| tx.delete_receipts_below(2));
+    let receipts = |store: &H::Store| {
+        read(store, |tx| {
+            Ok([(1, 0), (2, 0), (2, 1), (3, 0)].map(|(x, n)| tx.receipt(x, n).ok().flatten().is_some()))
+        })
+    };
+    assert_eq!(receipts(&store), [false, true, true, true]);
+
+    // Inputs taken at or below an index; pending ones stay; ids never fall.
+    let ids = write(&store, |tx| {
+        let ids = [0, 1, 2, 3].map(|_| tx.insert_input(&new_input(g(0))));
+        let ids = ids.into_iter().collect::<Result<Vec<_>, _>>()?;
+        for (id, taken) in ids.iter().zip([Some(2), Some(5), None, Some(3)]) {
+            let mut row = tx.input(*id)?.expect("inserted");
+            row.taken = taken.map(|t| (t, 1));
+            tx.put_input(&row)?;
+        }
+        Ok(ids)
+    });
+    assert_eq!(read(&store, |tx| tx.last_input_id()), ids[3]);
+    write(&store, |tx| tx.delete_inputs_taken_through(3));
+    let present = read(&store, |tx| {
+        Ok(ids.iter().map(|id| tx.input(*id).ok().flatten().is_some()).collect::<Vec<_>>())
+    });
+    assert_eq!(present, [false, true, true, false]);
+    assert_eq!(read(&store, |tx| tx.last_input_id()), ids[3]);
+    let next = write(&store, |tx| tx.insert_input(&new_input(g(0))));
+    assert!(next > ids[3]);
+
+    // Outputs acknowledged through a seq: hidden, their keys still taken.
+    let seqs = write(&store, |tx| {
+        for key in ["a", "b", "c"] {
+            tx.insert_output_if_absent(&new_output(g(0), key))?;
+        }
+        tx.insert_output_if_absent(&new_output(g(1), "a"))?;
+        Ok(tx.outputs(&g(0), 0, 10)?.into_iter().map(|o| o.seq).collect::<Vec<_>>())
+    });
+    assert_eq!(write(&store, |tx| tx.ack_outputs_through(&g(0), seqs[1])), 2);
+    assert_eq!(write(&store, |tx| tx.ack_outputs_through(&g(0), seqs[1])), 0);
+    let keys =
+        |cre| read(&store, |tx| tx.outputs(&cre, 0, 10)).into_iter().map(|o| o.key).collect::<Vec<_>>();
+    assert_eq!(keys(g(0)), ["c"]);
+    assert_eq!(keys(g(1)), ["a"]);
+    assert!(!write(&store, |tx| tx.insert_output_if_absent(&new_output(g(0), "a"))));
+    assert!(write(&store, |tx| tx.insert_output_if_absent(&new_output(g(0), "d"))));
+    let store = h.reopen(store);
+    assert_eq!(receipts(&store), [false, true, true, true]);
+    assert_eq!(read(&store, |tx| tx.last_input_id()), next);
+}
+
 /// Generates one `#[test]` per conformance item for a harness expression.
 #[macro_export]
 macro_rules! store_conformance_tests {
@@ -1009,6 +1119,10 @@ macro_rules! store_conformance_tests {
         #[test]
         fn sc15_increasing_ids() {
             $crate::store_conformance::sc15_increasing_ids(&$harness)
+        }
+        #[test]
+        fn sc16_forgetting() {
+            $crate::store_conformance::sc16_forgetting(&$harness)
         }
     };
 }

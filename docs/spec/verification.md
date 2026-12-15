@@ -89,6 +89,13 @@ over its own types, written from the formal text and Lean, not from the Engine:
 - `Arr` and the D5 walk with `ρ` and `α` (the read residual computed as `u + α(p)`, not by
   subtraction), `TermCond`, `Upd^ρ`;
 - `Replay`, `Id_J`, `CId_J` (E4, E5); `restore` (E6);
+- the forgotten points `F` and `forget` (D13), with the restore refused at a forgotten point and
+  `F := F ∩ {f < i}`; the oracle keeps the whole journal (the abstract state), so its `Arr` stays
+  literal after a forget, and the Engine, which keeps only the base and the records above the
+  horizon (D-R6), is compared with it. The differential driver draws forgets among the
+  transitions and requires coverage of forgets between, to the current point and without effect,
+  of restores refused as `beyond_retention`, and of outcomes `beyond_retention`; the history
+  checker (§8b) replays recorded forgets and the receipt floor;
 - `context`, `lastDeclaredContext`, `Executable_EM`, `Executable_DEM` from the journal, recomputed from scratch
   after every transition (no incremental maintenance);
 - `Rel` (D4), used by property P-5.

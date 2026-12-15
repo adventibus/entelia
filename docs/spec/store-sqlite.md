@@ -25,7 +25,7 @@ Applied on every connection:
 | `wal_autocheckpoint` | default (1000 pages) | bounds the WAL file |
 | `trusted_schema` | `OFF` | no functions from the schema |
 
-`PRAGMA user_version` holds the schema version (`3`). Opening a version-1 or version-2 store
+`PRAGMA user_version` holds the schema version (`5`). Opening a store of version 1 to 4
 upgrades it, one transaction per version (§4.1); any other value is refused.
 `PRAGMA application_id` counts decided indeterminate commits (§3) and has no other meaning.
 `create` writes the schema to a temporary file beside the store (with a rollback journal, so the
@@ -70,7 +70,7 @@ implicitly at `open`.
 - The single writer is this backend's way to satisfy the contract. The Engine does not know it and
   must not depend on it ([`engine.md`](engine.md) §10).
 
-## 4. Schema (version 4)
+## 4. Schema (version 5)
 
 Keys are stored as text whose byte order is the contract's key order (`ORDER BY` serves the
 ordered operations and ties of `offer_candidates`): a variant digit, then each number zero-padded
@@ -260,7 +260,7 @@ unchanged.
   removed. A crash leaves the rows, perhaps with an unreferenced file.
 - **Truncation.** `truncate_records(i)` lowers `hi` of each segment past `i`: to `i`, or to
   `lo − 1` (empty) when the segment lies wholly past `i`. A row is never deleted, so a file that
-  a row, or a backup's copy of the rows, ever named is never removed. Later records are appended
+  a row, or a backup's copy of the rows, ever named is removed only after a forget (§4.4). Later records are appended
   after `i` as rows, and archived again later into new files.
 - **`check_archive()`** checks every named file whole. **`collect_archive()`** removes the files
   no row names: archives interrupted before their transaction.
@@ -269,7 +269,35 @@ unchanged.
 - **Space.** Deleted rows leave free pages in the database file: it does not shrink without
   `VACUUM`. The archive, not the file size, is what bounds the live tables.
 
-### 4.1 Upgrade from versions 1, 2 and 3
+### 4.4 The horizon (version 5)
+
+A forget (engine.md §3.7) deletes history in the same write transaction as it moves the horizon.
+Version 5 adds `meta.horizon`, `meta.base_digest`, `meta.x_floor`, `meta.input_floor`,
+`segment.kept_from`, `output.acked`, and the indexes `input_taken` (inputs by the record that
+took them) and `receipt_idx` (receipts by record).
+
+- **`forget_records(h)`.** Deletes the rows `≤ h`, releasing their chunks (§4.2). A segment
+  wholly at or below `h`, or emptied by a truncation (`hi < lo`), loses its row; its file is then
+  unreferenced, and `collect_archive()` removes it. A segment that straddles `h` keeps its row and
+  file, with `kept_from = h + 1`: reads start there. Its file stays whole until a later forget
+  passes its end.
+- **Appending.** The next index is one more than the last stored record, in `record` or a
+  segment, or than `meta.horizon` when none is stored above it.
+- **Reclamation.** `delete_receipts_below`, `delete_inputs_taken_through` delete rows;
+  `ack_outputs_through` clears an output's body and sets `acked`, keeping its key, so
+  `(cre, key)` stays unique. `last_input_id` reads `sqlite_sequence` (the table is
+  `AUTOINCREMENT`), which deletions do not lower.
+- **Space.** Deleted rows free pages for reuse; the file shrinks only with `VACUUM` (or a backup,
+  which is a `VACUUM INTO`).
+- **Backups and collection.** A backup copies the rows in one snapshot, then the files they name.
+  A forget followed by `collect_archive()` between the two removes a file the copy names: the
+  backup then fails (it never produces a copy that does not verify). Run the collection apart
+  from backups, or repeat the backup.
+
+### 4.1 Upgrade from versions 1, 2, 3 and 4
+
+Version 5 adds the horizon (§4.4); opening a version-4 store adds its columns and indexes in one
+`BEGIN IMMEDIATE` transaction: nothing forgotten, no output acknowledged.
 
 Version 4 adds the `segment` table (§4.3); opening a version-3 store adds it in one `BEGIN
 IMMEDIATE` transaction, nothing archived. Version 3 adds `record.steps_form` (default `0`) and the `chunk` table (§4.2). Opening a version-2

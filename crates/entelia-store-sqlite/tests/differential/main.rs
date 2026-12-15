@@ -117,6 +117,8 @@ enum Act {
     /// The clock moves exactly to the end of a held lease, which then expires (`lease_end ≤ now`).
     WaitToLeaseEnd(usize),
     Restore(u64),
+    /// D13 forget as a horizon (engine.md §3.7): `forget(before)`, at or above the horizon.
+    Forget(u64),
 }
 
 fn mutation() -> impl Strategy<Value = Mutation> {
@@ -145,6 +147,7 @@ fn act() -> impl Strategy<Value = Act> {
         1 => (0u64..400).prop_map(Act::Wait),
         1 => any::<usize>().prop_map(Act::WaitToLeaseEnd),
         1 => any::<u64>().prop_map(Act::Restore),
+        1 => any::<u64>().prop_map(Act::Forget),
     ]
 }
 
@@ -215,6 +218,11 @@ const REQUIRED: &[&str] = &[
     "restore_to_0",
     "restore_to_length",
     "restore_between",
+    "forget_between",
+    "forget_to_length",
+    "forget_nothing",
+    "reject:beyond_retention",
+    "outcome_beyond_retention",
     "name_reused_in_execution",
     "name_reused_then_io",
     "read_on_channel_allocated_in_execution",
@@ -242,6 +250,7 @@ fn code(e: &EngineError) -> Rejection {
         EngineError::NotExecutable => Rejection::NotExecutable,
         EngineError::StaleRight => Rejection::StaleRight,
         EngineError::BadPrefix => Rejection::BadPrefix,
+        EngineError::BeyondRetention { .. } => Rejection::Forgotten,
         EngineError::IllegalStep(s) => {
             Rejection::IllegalStep { index: s.index, premise: s.premise.code().into() }
         }
@@ -256,6 +265,7 @@ fn rejection_name(r: &Rejection) -> &'static str {
         Rejection::NotExecutable => "reject:not_executable",
         Rejection::StaleRight => "reject:stale_right",
         Rejection::BadPrefix => "reject:bad_prefix",
+        Rejection::Forgotten => "reject:beyond_retention",
         Rejection::IllegalStep { premise, .. } => match premise.as_str() {
             "endpoint_not_owned" => "reject:endpoint_not_owned",
             "data_mismatch" => "reject:data_mismatch",
@@ -443,13 +453,19 @@ impl<'a, S: Store> Run<'a, S> {
                 }
                 let ((x, n), (cre, worker, record, generation)) =
                     self.applied.iter().nth(k % self.applied.len()).map(|(xn, a)| (*xn, a.clone())).unwrap();
-                // P-4: the outcome names the record while it is retained, `rolled_back` after.
-                let journal = self.engine.snapshot().unwrap().journal;
-                let retained = journal.get(record as usize - 1).is_some_and(|r| r.generation == generation);
-                let expected = if retained {
-                    entelia_engine::engine::Outcome::Applied { record, generation }
+                // P-4: the outcome names the record while it is retained, `rolled_back` after; a
+                // forgotten record is `applied` for a held right, else beyond the retention.
+                use entelia_engine::engine::Outcome;
+                let horizon = self.oracle.horizon();
+                let retained = self.oracle.record_generation(record) == Some(generation);
+                let held = self.held.values().any(|h| h.x == x);
+                let expected = if record <= horizon && !held {
+                    count("outcome_beyond_retention");
+                    Outcome::BeyondRetention { horizon }
+                } else if retained {
+                    Outcome::Applied { record, generation }
                 } else {
-                    entelia_engine::engine::Outcome::RolledBack { record, generation }
+                    Outcome::RolledBack { record, generation }
                 };
                 check_eq!(self.engine.outcome(x, n).unwrap(), expected, "outcome of ({x}, {n})");
                 if !retained || generation < self.snapshot["generation"].as_u64().unwrap() {
@@ -586,7 +602,7 @@ impl<'a, S: Store> Run<'a, S> {
             }
             Act::Wait(ms) => self.wait(*ms)?,
             Act::Restore(seed) => {
-                let length = self.engine.snapshot().unwrap().journal.len() as u64;
+                let length = self.engine.position().unwrap().1;
                 let prefix = seed % (length + 2);
                 let e = self.engine.restore(prefix).map(|_| ()).map_err(|e| code(&e));
                 let o = self.oracle.restore(prefix);
@@ -601,8 +617,22 @@ impl<'a, S: Store> Run<'a, S> {
                         self.end_right(cre);
                     }
                 } else {
-                    count("reject:bad_prefix");
+                    count(rejection_name(&o.unwrap_err()));
                 }
+            }
+            Act::Forget(seed) => {
+                let length = self.engine.position().unwrap().1;
+                let horizon = self.oracle.horizon();
+                let before = horizon + seed % (length - horizon + 2);
+                let e = self.engine.forget(before).map(|r| r.horizon).map_err(|e| code(&e));
+                let o = self.oracle.forget_before(before).map(|()| self.oracle.horizon());
+                check_eq!(e, o, "forget before {before} of {length} (horizon {horizon})");
+                count(match e {
+                    Ok(h) if h == horizon => "forget_nothing",
+                    Ok(h) if h == length => "forget_to_length",
+                    Ok(_) => "forget_between",
+                    Err(_) => "reject:bad_prefix",
+                });
             }
         }
         Ok(())
@@ -900,7 +930,7 @@ impl<'a, S: Store> Run<'a, S> {
             }
         }
         // P-3 and P-5: rights.
-        let length = engine_snapshot.journal.len() as u64;
+        let length = engine_snapshot.horizon + engine_snapshot.journal.len() as u64;
         for r in &engine_snapshot.rights {
             ensure!(!self.ended.contains(&r.x), "ended right {} held again", r.x);
             ensure!(self.holder.get(&r.x) == Some(&r.executor), "right {} held by {:?}", r.x, r.executor);
@@ -919,7 +949,7 @@ impl<'a, S: Store> Run<'a, S> {
         );
         // P-8: allocation names and spawned identities never repeat.
         for (i, r) in engine_snapshot.journal.iter().enumerate() {
-            if !self.seen_records.insert((r.generation, i as u64 + 1)) {
+            if !self.seen_records.insert((r.generation, engine_snapshot.horizon + i as u64 + 1)) {
                 continue;
             }
             for s in &r.steps {
@@ -938,8 +968,11 @@ impl<'a, S: Store> Run<'a, S> {
                 }
             }
         }
-        // P-9: per channel end, initial + written − read over the retained journal = current.
-        self.accounting(&engine_snapshot)?;
+        // P-9: per channel end, initial + written − read over the retained journal = current;
+        // from M0, so while nothing is forgotten (after, `verify` checks the replay from the base).
+        if engine_snapshot.horizon == 0 {
+            self.accounting(&engine_snapshot)?;
+        }
         // P-7 (E-X1, E-X2): `Executable` changes only by a record or a restore. An executor
         // leaves it by its own empty commit (its context becomes its declared one), by ending, or
         // by a restore; it enters it as a new executor, by a commit of its own or of another

@@ -38,6 +38,7 @@ fn code(rejection: &Rejection) -> &'static str {
         Rejection::StaleRight => "stale_right",
         Rejection::IllegalStep { .. } => "illegal_step",
         Rejection::BadPrefix => "bad_prefix",
+        Rejection::Forgotten => "beyond_retention",
     }
 }
 

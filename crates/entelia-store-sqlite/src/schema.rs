@@ -1,4 +1,4 @@
-//! Connection settings (`store-sqlite.md` §2), schema version 4 (§4) and the upgrades from 1–3.
+//! Connection settings (`store-sqlite.md` §2), schema version 5 (§4) and the upgrades from 1–4.
 
 use std::path::Path;
 
@@ -7,7 +7,7 @@ use rusqlite::{Connection, OpenFlags};
 use crate::OpenError;
 
 /// `PRAGMA user_version` of this schema.
-pub const VERSION: i64 = 4;
+pub const VERSION: i64 = 5;
 
 /// Opens a connection to a file store with the settings of §2.
 pub fn connect(path: &Path, flags: OpenFlags) -> Result<Connection, OpenError> {
@@ -60,6 +60,10 @@ pub fn upgrade(conn: &Connection) -> Result<(), OpenError> {
         // §4.3: archived segments; nothing is archived yet.
         conn.execute_batch(&format!("BEGIN IMMEDIATE; {SEGMENT} PRAGMA user_version = 4; COMMIT;"))?;
     }
+    if version(conn)? == 4 {
+        // §4.4: the horizon; nothing is forgotten yet, no output acknowledged.
+        conn.execute_batch(&format!("BEGIN IMMEDIATE; {HORIZON} PRAGMA user_version = 5; COMMIT;"))?;
+    }
     Ok(())
 }
 
@@ -85,10 +89,10 @@ pub fn check_version(conn: &Connection) -> Result<(), OpenError> {
     Ok(())
 }
 
-/// Creates schema version 4 in one transaction.
+/// Creates schema version 5 in one transaction.
 pub fn create(conn: &Connection) -> Result<(), OpenError> {
     conn.execute_batch(&format!(
-        "BEGIN IMMEDIATE; {SCHEMA} {CHUNK} {SEGMENT} PRAGMA user_version = {VERSION}; COMMIT;"
+        "BEGIN IMMEDIATE; {SCHEMA} {CHUNK} {SEGMENT} {HORIZON} PRAGMA user_version = {VERSION}; COMMIT;"
     ))?;
     Ok(())
 }
@@ -114,6 +118,18 @@ const SEGMENT: &str = "CREATE TABLE segment (
   sha256  BLOB    NOT NULL
 ) STRICT;
 CREATE INDEX segment_lo ON segment (lo);";
+
+/// The horizon (§4.4, engine.md §3.7): the meta fields; the first kept index of an archived
+/// segment that straddles the horizon (`NULL`: its `lo`); acknowledged outputs; inputs by the
+/// record that took them.
+const HORIZON: &str = "ALTER TABLE meta ADD COLUMN horizon INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE meta ADD COLUMN base_digest BLOB NOT NULL DEFAULT x'';
+ALTER TABLE meta ADD COLUMN x_floor INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE meta ADD COLUMN input_floor INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE segment ADD COLUMN kept_from INTEGER;
+ALTER TABLE output ADD COLUMN acked INTEGER NOT NULL DEFAULT 0 CHECK (acked IN (0, 1));
+CREATE INDEX input_taken ON input (taken_idx) WHERE taken_idx IS NOT NULL;
+CREATE INDEX receipt_idx ON receipt (idx);";
 
 const SCHEMA: &str = r#"
 CREATE TABLE meta (

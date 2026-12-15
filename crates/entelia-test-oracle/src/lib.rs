@@ -41,8 +41,10 @@ pub enum Rejection {
     StaleRight,
     /// D6 commit premise 3: not `LExec_n` on the right's view. `index` is 1-based.
     IllegalStep { index: usize, premise: String },
-    /// E6 restore: `i > |J|`.
+    /// E6 restore: `i > |J|`; D13 forget: `i > |J|`.
     BadPrefix,
+    /// D13 restore: `i ∈ F`, a forgotten point (the API's `beyond_retention`).
+    Forgotten,
 }
 
 /// D1 / `Machine.lean` `Right`: `(w, x, n, Λ, j)`.
@@ -66,6 +68,9 @@ pub struct Oracle {
     eta: u64,
     rights: BTreeMap<Reference, Right>,
     issued: BTreeSet<u64>,
+    /// D13 `F`, the forgotten points. The journal is kept whole: the oracle is the abstract DEM,
+    /// whose state keeps `J` (a realization keeps less, D-R6).
+    forgotten: BTreeSet<u64>,
 }
 
 /// One journal record as the snapshot shows it (1-based index).
@@ -117,6 +122,7 @@ impl Oracle {
             eta: 0,
             rights: BTreeMap::new(),
             issued: BTreeSet::new(),
+            forgotten: BTreeSet::new(),
         };
         oracle.check_valid_e();
         oracle
@@ -293,12 +299,49 @@ impl Oracle {
         if prefix > self.journal.len() as u64 {
             return Err(Rejection::BadPrefix);
         }
+        if self.forgotten.contains(&prefix) {
+            return Err(Rejection::Forgotten);
+        }
+        // D13: `F := F ∩ {f < i}`
+        self.forgotten.retain(|f| *f < prefix);
         self.journal.truncate(prefix as usize);
         self.m = em::replay(&self.m0, &self.journal);
         self.eta += 1;
         self.rights.clear();
         self.check_valid_e();
         Ok(())
+    }
+
+    /// D13 forget: premise `i ≤ |J|` (`bad_prefix`); `F := F ∪ {i}`. Nothing else changes (D-R1).
+    pub fn forget(&mut self, i: u64) -> Result<(), Rejection> {
+        if i > self.journal.len() as u64 {
+            return Err(Rejection::BadPrefix);
+        }
+        self.forgotten.insert(i);
+        Ok(())
+    }
+
+    /// The Engine's `forget(before h)` (engine.md §3.7): the path `forget(H)`, …, `forget(h − 1)`
+    /// from the current horizon `H` (D-R5 `horizon_advance`), or nothing if `h ≤ H`.
+    pub fn forget_before(&mut self, h: u64) -> Result<(), Rejection> {
+        if h > self.journal.len() as u64 {
+            return Err(Rejection::BadPrefix);
+        }
+        for i in self.horizon()..h {
+            self.forget(i)?;
+        }
+        Ok(())
+    }
+
+    /// The horizon: the least point not forgotten (D-R5 `HorizonAt` when `F` is an initial
+    /// segment, as the Engine keeps it).
+    pub fn horizon(&self) -> u64 {
+        (0..).find(|f| !self.forgotten.contains(f)).expect("F is finite")
+    }
+
+    /// Whether point `i` is forgotten (`i ∈ F`).
+    pub fn is_forgotten(&self, i: u64) -> bool {
+        self.forgotten.contains(&i)
     }
 
     /// The right held for `cre`, as `(worker, x, n)`; `None` if it holds none.
@@ -358,7 +401,7 @@ impl Oracle {
     /// identity `Id_J`, channels by `CId_J`, both recomputed from the journal.
     pub fn snapshot(&self) -> Value {
         let mut snapshot = self.snapshot_but_journal();
-        snapshot["journal"] = self.journal.iter().enumerate().map(|(i0, j)| record_json(i0, j)).collect();
+        snapshot["journal"] = self.kept().map(|(i0, j)| record_json(i0, j)).collect();
         snapshot
     }
 
@@ -370,8 +413,14 @@ impl Oracle {
         let Some(journal) = theirs.get("journal").and_then(Value::as_array) else { return false };
         theirs.len() == mine.len() + 1
             && mine.iter().all(|(k, v)| theirs.get(k) == Some(v))
-            && journal.len() == self.journal.len()
-            && self.journal.iter().enumerate().zip(journal).all(|((i0, j), t)| record_json(i0, j) == *t)
+            && journal.len() == self.kept().count()
+            && self.kept().zip(journal).all(|((i0, j), t)| record_json(i0, j) == *t)
+    }
+
+    /// The records a horizon representation keeps (D-R6 `drop H J`), with their 0-based index.
+    fn kept(&self) -> impl Iterator<Item = (usize, &Record)> {
+        let h = self.horizon() as usize;
+        self.journal.iter().enumerate().skip(h)
     }
 
     fn snapshot_but_journal(&self) -> Value {
@@ -412,6 +461,7 @@ impl Oracle {
             "rights": rights,
             "issued": next,
             "executable": self.executable_em(),
+            "horizon": self.horizon(),
         })
     }
 }

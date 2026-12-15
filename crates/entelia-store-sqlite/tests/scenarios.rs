@@ -153,6 +153,7 @@ fn rejection(r: &Rejection) -> Value {
         Rejection::NotExecutable => json!({"error": "not_executable"}),
         Rejection::StaleRight => json!({"error": "stale_right"}),
         Rejection::BadPrefix => json!({"error": "bad_prefix"}),
+        Rejection::Forgotten => json!({"error": "beyond_retention"}),
         Rejection::IllegalStep { index, premise } => {
             json!({"error": "illegal_step", "index": index, "premise": premise})
         }
@@ -166,6 +167,7 @@ fn engine_rejection(e: &EngineError) -> Value {
         EngineError::NotExecutable => json!({"error": "not_executable"}),
         EngineError::StaleRight => json!({"error": "stale_right"}),
         EngineError::BadPrefix => json!({"error": "bad_prefix"}),
+        EngineError::BeyondRetention { .. } => json!({"error": "beyond_retention"}),
         EngineError::IllegalStep(s) => {
             json!({"error": "illegal_step", "index": s.index, "premise": s.premise.code()})
         }

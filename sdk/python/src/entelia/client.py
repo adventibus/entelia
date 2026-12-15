@@ -170,7 +170,8 @@ class ExternalClient:
         return self.http.request("POST", f"/v1/external/{alias}/inputs", body={"input": b64(body)}).json()["id"]
 
     def status(self, alias: str, id: int) -> dict[str, Any]:
-        """``{"status": "pending"}`` or ``{"status": "committed" | "rolled_back", "record", "generation"}``."""
+        """``{"status": "pending"}``, ``{"status": "committed" | "rolled_back", "record", "generation"}``
+        or ``{"status": "beyond_retention", "horizon"}``."""
         return self.http.request("GET", f"/v1/external/{alias}/inputs/{id}").json()
 
     def outputs(self, alias: str, after: int = 0, limit: int | None = None) -> list[dict[str, Any]]:
@@ -180,6 +181,11 @@ class ExternalClient:
             params["limit"] = limit
         outputs = self.http.request("GET", f"/v1/external/{alias}/outputs", params=params).json()["outputs"]
         return [{**o, "output": unb64(o["output"])} for o in outputs]
+
+    def ack(self, alias: str, through: int) -> int:
+        """Acknowledges the outputs with ``seq <= through``: their bodies are deleted and they are
+        listed no more (api.md §4); returns how many were newly acknowledged. Safe to repeat."""
+        return self.http.request("POST", f"/v1/external/{alias}/outputs/ack", body={"through": through}).json()["deleted"]
 
 
     def data(self, alias: str) -> dict[str, Any]:
@@ -233,6 +239,12 @@ class AdminClient:
             body["expected_generation"] = expected_generation
         r = self.http.request("POST", "/v1/admin/restore", body=body).json()
         return r["generation"], r["journal_length"]
+
+    def forget(self, before: int) -> int:
+        """Forgets every point below ``before`` (api.md §5): restores below it are refused from
+        then on, and the history at or below it is deleted. Irreversible; safe to repeat. Returns
+        the horizon."""
+        return self.http.request("POST", "/v1/admin/forget", body={"before": before}).json()["horizon"]
 
     def set_exposure(self, alias: str, executor: str) -> None:
         self.http.request("PUT", f"/v1/admin/exposure/{alias}", body={"executor": executor})

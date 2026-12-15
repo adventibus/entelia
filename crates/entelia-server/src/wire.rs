@@ -222,7 +222,7 @@ pub fn snapshot(s: &LogicalSnapshot) -> Value {
         .enumerate()
         .map(|(i, r)| {
             json!({
-                "index": i as u64 + 1,
+                "index": s.horizon + i as u64 + 1,
                 "generation": r.generation,
                 "actor": identity(&r.actor),
                 "steps": r.steps.iter().map(realized_step).collect::<Vec<_>>(),
@@ -248,6 +248,7 @@ pub fn snapshot(s: &LogicalSnapshot) -> Value {
         "rights": rights,
         "issued": s.issued,
         "executable": s.executable.iter().map(identity).collect::<Vec<_>>(),
+        "horizon": s.horizon,
     })
 }
 

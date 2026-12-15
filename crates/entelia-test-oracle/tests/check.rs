@@ -317,7 +317,13 @@ fn a_restore_ends_every_right_and_outcomes_report_rolled_back() {
     let x = h.acquire("gen:0", "w", None);
     h.commit("gen:0", "w", x, 0, send_a());
     h.reference.restore(0).expect("restore");
-    h.push(Kind::Restore { prefix: 0, expected: None, answer: Answer::Known(Some((1, 0))), changed: None });
+    h.push(Kind::Restore {
+        prefix: 0,
+        expected: None,
+        answer: Answer::Known(Some((1, 0))),
+        changed: None,
+        forgotten: false,
+    });
     h.push(Kind::Outcome { x, n: 0, answer: json!({"status": "rolled_back", "record": 1, "generation": 0}) });
     h.push(Kind::Commit {
         executor: "gen:0".into(),
@@ -488,7 +494,13 @@ fn the_memo_tells_apart_states_that_differ_only_in_receipts() {
         steps: parse_steps(&send_a()),
         answer: Answer::Unknown,
     });
-    h.push(Kind::Restore { prefix: 0, expected: None, answer: Answer::Known(Some((g, l))), changed: None });
+    h.push(Kind::Restore {
+        prefix: 0,
+        expected: None,
+        answer: Answer::Known(Some((g, l))),
+        changed: None,
+        forgotten: false,
+    });
     h.push(Kind::Outcome { x, n: 0, answer: json!({"status": "rolled_back", "record": 1, "generation": 0}) });
     h.snapshot();
     assert_eq!(passes(h.check()), vec![Inference::Lost { op: 1, happened: true }]);
@@ -498,7 +510,8 @@ fn the_memo_tells_apart_states_that_differ_only_in_receipts() {
 /// `generation_changed` naming the current generation, or nothing, is admitted.
 #[test]
 fn a_guarded_restore_applies_only_at_its_generation() {
-    let restore = |expected, answer, changed| Kind::Restore { prefix: 0, expected, answer, changed };
+    let restore =
+        |expected, answer, changed| Kind::Restore { prefix: 0, expected, answer, changed, forgotten: false };
     // Applied at 0, then refused at 0 with generation 1: passes.
     let mut h = History::new();
     h.reference.restore(0).expect("restore");

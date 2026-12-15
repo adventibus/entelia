@@ -555,8 +555,9 @@ class Worker:
 
     def _settle_commit(self, right: Right) -> str:
         """Asks the outcome of ``(x, n)`` until it is known: ``applied``, ``rolled_back``, ``over``
-        (never applied, never will be) or ``resend`` (not applied, the right still held); or
-        ``unknown`` when the Worker stops first."""
+        (never applied, never will be), ``beyond_retention`` (forgotten, not answerable: the
+        activation ends, the commit is never resent) or ``resend`` (not applied, the right still
+        held); or ``unknown`` when the Worker stops first."""
         for delay in self.backoff.delays():
             try:
                 o = self.client.outcome(right.x, right.n)

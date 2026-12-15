@@ -273,9 +273,10 @@ alias (`/v1/admin/exposure`, or `PUT /v1/exposure/{alias}` below).
 - `GET /v1/external/{alias}/outputs?after=<seq>&limit=` → `{outputs: [{seq, key, output,
   posted_ms}]}` in posting order.
 - `POST /v1/external/{alias}/outputs/ack` `{through}` → `200 {deleted}`: the reader acknowledges
-  the outputs with `seq ≤ through`, which are deleted (`engine.md` §13). Unacknowledged outputs are
-  kept, whatever restores and forgets happen. A later read after a deleted `seq` returns the kept
-  ones; a repeated acknowledgement deletes nothing more.
+  the outputs with `seq ≤ through`: their bodies are deleted and they are listed no more
+  (`engine.md` §13); `deleted` counts those newly acknowledged. Their keys stay, so a Worker that
+  posts an acknowledged key again is answered `stored: false`. Unacknowledged outputs are kept,
+  whatever restores and forgets happen.
 - `GET /v1/external/{alias}/data` → `200 {generation, journal_length, data}`: the committed data
   of the executor the alias is bound to, read in one transaction (K4 egress by observing committed
   data); `404 unknown_alias`; `410 ended` once the executor has ended. A read: no transition, no

@@ -78,6 +78,16 @@ class BadPrefix(EnteliaError):
     code = "bad_prefix"
 
 
+class BeyondRetention(EnteliaError):
+    """The point or record is below the horizon (a forgotten point); nothing was done."""
+
+    code = "beyond_retention"
+
+    @property
+    def horizon(self) -> int | None:
+        return (self.details or {}).get("horizon")
+
+
 class GenerationChanged(EnteliaError):
     """A guarded restore found another generation (``generation``); nothing was done."""
 
@@ -131,7 +141,7 @@ BY_CODE: dict[str, type[EnteliaError]] = {
     cls.code: cls
     for cls in [
         Malformed, Unauthorized, TooLarge, NotLive, RightHeld, NotExecutable, StaleRight,
-        IllegalStepError, LimitExceeded, BadPrefix, GenerationChanged, UnknownAlias, UnknownInput, AliasInUse, Ended, RealizationFailed,
+        IllegalStepError, LimitExceeded, BadPrefix, BeyondRetention, GenerationChanged, UnknownAlias, UnknownInput, AliasInUse, Ended, RealizationFailed,
         RightsExhausted, Unavailable, OutcomeUnknown,
     ]
 }

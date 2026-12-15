@@ -547,6 +547,10 @@ mod tests {
             next_right: 0,
             next_seq: 0,
             m0: vec![],
+            horizon: 0,
+            base_digest: vec![],
+            x_floor: 0,
+            input_floor: 0,
         }
     }
 
