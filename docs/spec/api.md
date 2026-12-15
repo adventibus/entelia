@@ -226,6 +226,11 @@ one stays held until an admin revoke, a restore or the start rule (`worker.md` �
 
 - `{"status": "applied", "record", "generation"}` — in the retained journal;
 - `{"status": "rolled_back", "record", "generation"}` — applied, then removed by a restore;
+- `{"status": "beyond_retention", "horizon"}` — the answer needs records or receipts a forget
+  deleted ([`engine.md`](engine.md) §3.7, §8). Known once, no longer answerable; never a sign that
+  the commit was not applied. A Worker does not resend the commit as new: it ends the activation
+  (releases the right if it still holds it), and the executor is offered again from its committed
+  state.
 - `{"status": "not_applied", "possible": bool}` — `possible` is true iff the right is held at a
   number `≤ n` now. For an issued right, `possible: false` is final: `(right, n)` can never be
   applied (the right is not held and is never reissued, D-2, D-3). A right not yet issued is also
@@ -261,10 +266,16 @@ alias (`/v1/admin/exposure`, or `PUT /v1/exposure/{alias}` below).
   (K4).
 - `GET /v1/external/{alias}/inputs/{id}` → `{"status": "pending"}` | `{"status": "committed",
   "record", "generation"}` | `{"status": "rolled_back", "record", "generation"}`. `committed`
-  confirms that the commit was applied, not that it is irreversible (K4). A rolled-back input is not
+  confirms that the commit was applied, not that it is irreversible (K4). `{"status":
+  "beyond_retention", "horizon"}`: the input was taken by a record a forget deleted, or reclaimed
+  with it; whether that record was later rolled back is no longer answerable. A rolled-back input is not
   offered again (policy, `architecture.md` §3.9); the client may resubmit.
 - `GET /v1/external/{alias}/outputs?after=<seq>&limit=` → `{outputs: [{seq, key, output,
   posted_ms}]}` in posting order.
+- `POST /v1/external/{alias}/outputs/ack` `{through}` → `200 {deleted}`: the reader acknowledges
+  the outputs with `seq ≤ through`, which are deleted (`engine.md` §13). Unacknowledged outputs are
+  kept, whatever restores and forgets happen. A later read after a deleted `seq` returns the kept
+  ones; a repeated acknowledgement deletes nothing more.
 - `GET /v1/external/{alias}/data` → `200 {generation, journal_length, data}`: the committed data
   of the executor the alias is bound to, read in one transaction (K4 egress by observing committed
   data); `404 unknown_alias`; `410 ended` once the executor has ended. A read: no transition, no
@@ -281,14 +292,15 @@ alias (`/v1/admin/exposure`, or `PUT /v1/exposure/{alias}` below).
 | Operation | Meaning | Formal |
 |---|---|---|
 | `POST /v1/admin/revoke` `{executor, right?}` → `204` | ends the executor's right, if any; with `right`, only if it is that one | D6 revoke |
-| `POST /v1/admin/restore` `{prefix, expected_generation?}` → `200 {generation, journal_length}` | with `expected_generation`, the generation is that one (`409 generation_changed {generation}`, checked in the restore's transaction); `0 ≤ prefix ≤ |J|` (`422 bad_prefix`); replays `M0` with the first `prefix` records, generation + 1, ends every right, keeps issued rights | D6 restore, E6 |
+| `POST /v1/admin/restore` `{prefix, expected_generation?}` → `200 {generation, journal_length}` | with `expected_generation`, the generation is that one (`409 generation_changed {generation}`, checked in the restore's transaction); `0 ≤ prefix ≤ |J|` (`422 bad_prefix`); replays `M0` with the first `prefix` records, generation + 1, ends every right, keeps issued rights; `prefix < horizon`: `422 beyond_retention {horizon}`, nothing happened | D6 restore, E6, D13 |
+| `POST /v1/admin/forget` `{before}` → `200 {horizon, generation, journal_length}` | moves the horizon to `before` if it is higher: every point below it is forgotten, the records at or below it, the receipts below `x_floor` and the inputs those records took are deleted; restores to points below the horizon are refused from then on ([`engine.md`](engine.md) §3.7). `before > |J|`: `422 bad_prefix`. A repeated request changes nothing more. **Irreversible**: only a backup taken before keeps the forgotten records | D13 forget, D-R5 |
 | `PUT /v1/admin/exposure/{alias}` `{executor}` / `DELETE` | bind / unbind an alias | K4 exposure (configuration) |
 | `GET /v1/admin/exposure` → `{generation, exposure: [{alias, executor}…]}` | every bound alias, ascending by alias, read in one transaction; an alias stays bound to an executor that ended | K4 exposure (configuration) |
 | `GET /v1/admin/executable` | `Executable_DEM` and executors executable with a right held | E12.3, D12 |
-| `GET /v1/admin/journal?from=&limit=` | records: index, generation, actor, realized steps, declared context; at most `limit` records and at most 16 MiB of steps and declarations plus one record, so a page can be shorter than `limit`: read on from its last index plus one | E3 |
+| `GET /v1/admin/journal?from=&limit=` | `from ≤ horizon` with `horizon > 0`: `422 beyond_retention {horizon}`; records: index, generation, actor, realized steps, declared context; at most `limit` records and at most 16 MiB of steps and declarations plus one record, so a page can be shorter than `limit`: read on from its last index plus one | E3 |
 | `GET /v1/admin/executors`, `/channels`, `/rights` | live executors (data, executable), channels (identity, owners, payloads), rights (all, or one worker's with `?worker=`), so an operator can find and revoke rights, unleased ones included | — |
 | `GET /v1/admin/snapshot` | the logical snapshot ([`engine.md`](engine.md) §14); `413 too_large` when its journal is over 64 MiB (read it by pages) | — |
-| `GET /v1/admin/snapshot?prefix=i` → `{generation, journal_length, prefix, executors, channels}` | the executors and channels of `Replay(M0, J≤i)`, as a restore to `i` would make them, written nowhere; the current generation and journal length; `0 ≤ i ≤ |J|` (`422 bad_prefix`). No rights, leases, `issued` or `executable`: the journal does not determine them. Records: `/v1/admin/journal` | E5 |
+| `GET /v1/admin/snapshot?prefix=i` → `{generation, journal_length, prefix, executors, channels}` | the executors and channels of `Replay(M0, J≤i)`, as a restore to `i` would make them, written nowhere; the current generation and journal length; `horizon ≤ i ≤ |J|` (`422 bad_prefix`, `422 beyond_retention {horizon}`). No rights, leases, `issued` or `executable`: the journal does not determine them. Records: `/v1/admin/journal` | E5 |
 
 Inspection is for operators and tests; it is never an observation for programs (D-O). Who may
 restore is the deployment's access control (E6).
@@ -311,7 +323,8 @@ bootstrap `{u, Root}` is one such `M0`, built after the integration gate
 | commit `[]` | D6 empty commit, D12, E12.3 | `DEMStep.commitEmpty` |
 | release | D6 release | `DEMStep.release` |
 | revoke, lease expiry | D6 revoke | `DEMStep.revoke` |
-| restore | D6 restore, E6 | `DEMStep.restore` |
+| restore | D6 restore, E6, D13 | `DEMStep.restore`, `Restorable` |
+| forget | D13 forget, D-R5 | `DEMStep.forget`, `horizon_advance` |
 | local steps | D3 | `LocalStep`, `LocalExecution`, `LocalExecutionAtCount` |
 | view | D2 | `LocalView` |
 | identities | E4.1 | `ExecutorIdentity` |

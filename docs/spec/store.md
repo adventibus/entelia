@@ -36,7 +36,7 @@ the Engine ([`engine.md`](engine.md) §1.3); a backend stores and returns them e
 
 | Entity | Key | Fields | Kind |
 |---|---|---|---|
-| **Meta** (one) | — | `format: u32`, `generation: u64`, `journal_length: u64`, `next_right: u64`, `next_seq: u64`, `m0: bytes` | EM/DEM state and physical counters |
+| **Meta** (one) | — | `format: u32`, `generation: u64`, `journal_length: u64`, `next_right: u64`, `next_seq: u64`, `m0: bytes`, `horizon: u64`, `base_digest: bytes`, `x_floor: u64`, `input_floor: u64` | EM/DEM state and physical counters; the horizon and its bookkeeping ([`engine.md`](engine.md) §3.7) |
 | **Executor** | `cre: Cre` | `data: bytes`, `decl: bytes?`, `executable: bool`, `offer_key: u64?` (set for every executable executor; §2.1 invariants), `not_before: u64?`, `sched_state: bytes`, `touched: bool`, `last_acquired: u64?`, `class: text?` (engine.md §7.1) | data: EM; decl, executable: derived; rest: physical (offer metadata, [`scheduler.md`](scheduler.md)) |
 | **Channel** | `name: ChannelName` | `ref: bytes`, `plus_owner: Cre`, `plus_h: bytes`, `minus_owner: Cre`, `minus_h: bytes` | EM |
 | **Right** | `cre: Cre` | `worker: text`, `x: u64` (unique), `n: u64`, `view: bytes`, `observed_at: u64`, `lease_expires: u64?` | DEM; lease physical |
@@ -51,7 +51,7 @@ the Engine ([`engine.md`](engine.md) §1.3); a backend stores and returns them e
 them in any injective form.
 
 Invariants the Engine maintains and a backend need not check (it may, as constraints):
-`journal_length` equals the number of records and records are `1..journal_length`; a right's
+records are `horizon+1..journal_length` (`1..journal_length` while `horizon = 0`); a right's
 `cre` is an executor; output `seq` values are unique; every executable executor has an `offer_key`.
 Offer keys may repeat; ties are ordered by `cre`.
 
@@ -77,6 +77,7 @@ Read operations (available in read and write transactions):
 | `exposure(alias)`, `exposure_of(cre)`, `exposed_count()` | Exposure lookups |
 | `exposures()` | every Exposure, ascending by `alias` |
 | `input(id)`, `pending_inputs(cre)` | Input; pending inputs of `cre` ascending by `id` |
+| `last_input_id()` | the greatest input id ever issued, `0` if none |
 | `outputs(cre, after_seq, limit)` | Outputs ascending by `seq` |
 
 Write operations (write transactions only):
@@ -91,7 +92,11 @@ Write operations (write transactions only):
 | `append_record(r)` | insert at `index = journal_length + 1`; fails otherwise |
 | `truncate_records(i)` | delete Records with `index > i` |
 | `put_receipt(x, n, r)` | insert; fails if `(x, n)` exists |
-| `put_checkpoint(c)`, `delete_checkpoints_after(i)` | insert, delete |
+| `put_checkpoint(c)`, `delete_checkpoints_after(i)`, `delete_checkpoints_before(i)` | insert; delete those with `index > i`, `index < i` |
+| `forget_records(h)` | delete Records with `index ≤ h`; `records(from, to)` then returns none of them |
+| `delete_receipts_below(x)` | delete Receipts with `x' < x` |
+| `delete_inputs_taken_through(h)` | delete Inputs taken by a record `≤ h` |
+| `delete_outputs_through(cre, seq)` | delete Outputs of `cre` with `seq' ≤ seq`; returns how many |
 | `replace_resources(executors, channels)` | delete every Executor and Channel, insert the given ones |
 | `put_exposure(alias, cre)`, `delete_exposure(alias)` | upsert by `alias`; fails if another alias already names `cre`; delete |
 | `insert_input(i)`, `put_input(i)` | insert with a new increasing `id`; update |
@@ -207,7 +212,8 @@ per backend.
 | SC-12 | `channels_of` returns channels owned at either end, both ends at once included; `right_by_x`; `expired_rights`; arguments of `2^63` or more find nothing or bound everything, never fail |
 | SC-13 | Uniqueness: duplicate receipt `(x, n)`, duplicate right `x` and a second alias for one executor fail with `Corrupt`; `insert_output_if_absent` keeps the first |
 | SC-14 | `replace_resources` replaces all executors and channels and leaves rights, records, receipts, inputs and outputs untouched |
-| SC-15 | Input ids and output `seq` increase across transactions and across reopen |
+| SC-15 | Input ids and output `seq` increase across transactions and across reopen, deletions included; `last_input_id` |
+| SC-16 | Forgetting: `forget_records(h)` removes exactly `≤ h`, appends continue at `journal_length + 1`, `truncate_records(i ≥ h)` works after it; `delete_checkpoints_before`, `delete_receipts_below`, `delete_inputs_taken_through` (pending inputs stay), `delete_outputs_through` delete exactly their ranges |
 
 Process-kill and power-loss tests are backend-specific (they need the backend's files); each
 backend document states its own ([`store-sqlite.md`](store-sqlite.md) §6).

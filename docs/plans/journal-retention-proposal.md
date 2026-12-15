@@ -1,6 +1,8 @@
 # Proposal: bounded journal retention (a restore horizon)
 
-**Status:** proposed 2026-12-14; **approved 2026-12-15** by the production directive F.6
+**Status:** realized in the specifications on 2026-12-16 ([`../spec/engine.md`](../spec/engine.md)
+§3.7, against `entelia-formal` 0.1.2, D13), with the changes of §11; proposed 2026-12-14;
+**approved 2026-12-15** by the production directive F.6
 (`entelia-app` `docs/plans/implementation-directive.md`), with the conditions of §10. It changes
 the restore, `verify`, `state_at`, `outcome()` and input/output status contracts. It extends
 [`history-lifecycle.md`](history-lifecycle.md) §6. Until it is approved, the system keeps full
@@ -156,3 +158,27 @@ store-format version.
 5. **Clients.** `beyond_retention` from `outcome()` never makes a Worker or client resend the
    commit as new: the SDK treats it as "the activation is over". It ends the activation, and the
    Engine re-offers the executor from its committed state.
+
+## 11. Realization against Formal 0.1.2 (2026-12-16)
+
+Formal 0.1.2 (DEM D13) has the operation this proposal describes as a transition: `forget(i)`
+removes a restorable point, a restore to a forgotten point is refused, and the horizon (D-R5) with
+its base representation (D-R6) is a proved realization. The Engine follows it; differences from
+§1–§10:
+
+- **The operation is `forget(before H)`**, an Engine transition (admin API and
+  `entelia-server forget`), one write transaction, not a stopped-server procedure. `H` need not be
+  a checkpoint index: the base is written in the same transaction. `verify` and a backup are
+  the operator's steps before it, not part of it.
+- **No horizon guard.** §10.1 asked for `H ≤ min observed_at`, so that D4's arrivals of a live
+  activation stay computable. The Engine never computes arrivals (reads by cancellation, K2.1),
+  and Formal D-R2 on views shows a held right needs only its view and the accumulated arrivals at
+  it, which the actual payloads already contain. The guard limited only the oracle's literal
+  `Arr`; the oracle keeps the full journal instead (§10.4 is met by the oracle tracking forgotten
+  points, not by a base start).
+- **Receipts of held rights** whose record is at or below `H` answer `applied`: a held right
+  has seen no restore since its acquire. Other answers that need deleted rows are
+  `beyond_retention`, as proposed.
+- **Outputs** are deleted only by acknowledgement (`POST /v1/external/{alias}/outputs/ack`),
+  decision §10.2; no time-to-live is implemented.
+- **No automatic policy** (§10.3): forget only on an explicit request.
