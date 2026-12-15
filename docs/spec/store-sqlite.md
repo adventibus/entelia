@@ -36,9 +36,10 @@ implicitly at `open`.
 
 ## 3. Transactions and concurrency
 
-- **One writer connection**, behind a mutex. `write(f)`: lock, `BEGIN IMMEDIATE`, run `f`,
-  `COMMIT`; on `Err` from `f`, `ROLLBACK`. Write transactions are therefore serial, in real-time order, which gives
-  strict serializability (§3.2 of the contract) directly. SQLite needs no retry, so `f` runs exactly once.
+- **One writer connection**, behind a mutex. Write transactions run on it one at a time, in
+  real-time order, which gives strict serializability (§3.2 of the contract) directly. SQLite needs
+  no retry, so `f` runs exactly once. The in-memory store: lock, `BEGIN IMMEDIATE`, run `f`,
+  `COMMIT`; on `Err` from `f`, `ROLLBACK`. The file store groups commits (§3.1).
 - **Read connections**, a small pool (default 4). `read(f)`: `BEGIN` (deferred), run `f`, `COMMIT`.
   In WAL mode a read transaction sees the snapshot of the last commit before its first read, which
   includes every write that returned before the read started (one process, one database file).
@@ -57,8 +58,8 @@ implicitly at `open`.
   recovery, ends at the deciding transaction: the indeterminate commit is durably absent. Until the
   deciding transaction commits, transactions return `Unavailable`. (If `COMMIT` failed after the
   WAL index already counted the frames, the commit is visible and the deciding transaction makes it
-  durably present; either outcome is allowed.) One `SqliteStore` per file and process is assumed;
-  after a restart SQLite's recovery decides at open. Checked by an independent review with a
+  durably present; either outcome is allowed.) Other instances on the same file decide it the
+  same way (§3.2); after a restart SQLite's recovery decides at open. Checked by an independent review with a
   fault-injecting VFS against the bundled SQLite: without the deciding transaction the
   indeterminate commit reappeared after a simulated crash; with it, never. The in-memory store
   cannot reopen its connection: after an indeterminate commit or a failed `ROLLBACK` it refuses
@@ -69,6 +70,52 @@ implicitly at `open`.
   reader reconnected); a reader is returned to the pool even when `f` panics.
 - The single writer is this backend's way to satisfy the contract. The Engine does not know it and
   must not depend on it ([`engine.md`](engine.md) §10).
+
+### 3.1 Group commit (file store) [I]
+
+With `synchronous = FULL` every `COMMIT` waits for an `fsync`, about a millisecond on an ordinary
+disk, against tens of microseconds for a transaction's work; one `COMMIT` per transaction bounds
+the store near a thousand write transactions a second, however many Workers wait. The file store
+therefore lets concurrent transactions share a `COMMIT`:
+
+- **A batch** is one SQLite transaction (`BEGIN IMMEDIATE`) on the writer connection. Each write
+  transaction of the batch runs, still one at a time under the writer mutex, inside its own
+  savepoint: `RELEASE` when `f` returns `Ok`, `ROLLBACK TO` when it returns `Err` or a statement
+  failed, so a refused transaction leaves nothing and the next one sees exactly the batch's
+  committed members.
+- **Closing.** After its savepoint, a transaction commits the batch unless another thread is
+  waiting for the writer and the batch holds fewer than 64 transactions; then the batch is left
+  open for that thread. A transaction whose batch is still open after 2 ms, with the writer free,
+  commits it itself, so a batch is never left open with no one to close it.
+- **Answers after `COMMIT`.** No transaction of a batch returns before the batch's `COMMIT` has
+  returned: a transaction that returned is durable and visible to every transaction that starts
+  after it, as without grouping (contract §3, guarantees 1 and 3; reads use other connections and
+  see only committed batches).
+- **A failed batch** fails each of its transactions. Failed `COMMIT`: `Unavailable` when SQLite
+  reports it not committed, `Indeterminate` otherwise, for every transaction that returned `Ok`,
+  and the store is undecided before any of them returns; the deciding transaction then decides the
+  whole batch. A transaction whose `f` returned `Err` answers `Unavailable` when its batch did not
+  commit: its refusal may rest on writes that are gone. A panic in `f` or a failed savepoint
+  statement rolls the batch back; its transactions answer `Unavailable`.
+- **What it is not.** Transactions are not executed in parallel; grouping removes waiting for the
+  disk, not the serial section. It changes no contract guarantee, and a single Worker gains nothing
+  (there is never a waiting thread). Measured in [`docs/plans/v0.1.2-measurements.md`](../plans/v0.1.2-measurements.md).
+- **Tested** by concurrent commits that must share `COMMIT`s with each applied once and its outcome
+  `applied` at once (`tests/group_commit.rs`), by a failed `sync` of a shared `COMMIT`
+  (`entelia-sqlite-faults`), and by the crash and fault suites, which run through the same path.
+
+### 3.2 Several processes [I]
+
+Several `SqliteStore` instances, in one process or several on one machine, may use one file (the
+several Engines of [`engine.md`](engine.md) §10). SQLite's locks serialize their write
+transactions (`BEGIN IMMEDIATE`; a writer waits up to `busy_timeout`, then the transaction is
+`Unavailable`); each instance's readers see every commit that returned before they began, whichever
+instance made it. An instance's undecided commit (§3) is decided by its own deciding transaction,
+and also by any later commit of another instance, whose frames are written where the counted WAL
+ends. Segment files are written, collected and copied by a backup under one lock across processes,
+an exclusive transaction on `<store>.archive-lock` (§4.3). Not supported: network file systems
+(SQLite's WAL needs shared memory on one host), and opening a store of an older version from
+several processes at once (the upgrade, §4.1, runs at the first open; open one process first).
 
 ## 4. Schema (version 5)
 
@@ -266,6 +313,11 @@ unchanged.
   no row names: archives interrupted before their transaction.
 - **Backup.** `backup` copies the files the copy's rows name into `<dest>.archive/`, synced. The
   copy then verifies on its own.
+- **One at a time, across processes.** `archive`, `collect_archive` and `backup` (from the rows'
+  copy to the last file copied) each hold the archive lock: an exclusive transaction on the SQLite
+  file `<store>.archive-lock`, which holds nothing. SQLite's locks exclude every other process and
+  connection, and end with the holder, even killed. So no file is collected while another process
+  writes one not yet named, or copies one a backup's rows name.
 - **Space.** Deleted rows leave free pages in the database file: it does not shrink without
   `VACUUM`. The archive, not the file size, is what bounds the live tables.
 
@@ -289,10 +341,9 @@ took them) and `receipt_idx` (receipts by record).
   `AUTOINCREMENT`), which deletions do not lower.
 - **Space.** Deleted rows free pages for reuse; the file shrinks only with `VACUUM` (or a backup,
   which is a `VACUUM INTO`).
-- **Backups and collection.** A backup copies the rows in one snapshot, then the files they name.
-  A forget followed by `collect_archive()` between the two removes a file the copy names: the
-  backup then fails (it never produces a copy that does not verify). Run the collection apart
-  from backups, or repeat the backup.
+- **Backups and collection.** A backup copies the rows in one snapshot, then the files they name,
+  all under the archive lock (§4.3): a collection waits for it, so a forget never makes a backup
+  fail.
 
 ### 4.1 Upgrade from versions 1, 2, 3 and 4
 

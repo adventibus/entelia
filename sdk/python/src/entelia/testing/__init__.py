@@ -169,6 +169,10 @@ class Server:
     recorder_control: int = 0
     recorder_process: subprocess.Popen[bytes] | None = None
     unleased_on_start: str = "revoke"
+    # More servers over the same store (engine.md §10), each from its own ``server-<k>.toml``; the
+    # recorder sends requests to all of them in turn.
+    peer_ports: list[int] = field(default_factory=list)
+    peer_processes: list[subprocess.Popen[bytes]] = field(default_factory=list)
 
     @property
     def hooks(self) -> list[Any]:
@@ -198,7 +202,8 @@ class Server:
         with open(self.dir / "recorder.err", "ab") as err:
             self.recorder_process = subprocess.Popen(
                 [sys.executable, "-m", "entelia.testing.recorder", str(self.recorder_port),
-                 str(self.recorder_control), self.direct_url, str(self.recorder.path)], stderr=err, stdout=err)
+                 str(self.recorder_control), ",".join([self.direct_url] + [f"http://127.0.0.1:{p}" for p in self.peer_ports]),
+                 str(self.recorder.path)], stderr=err, stdout=err)
         deadline = time.monotonic() + 20
         while not ready.exists():
             assert self.recorder_process.poll() is None, (self.dir / "recorder.err").read_text()
@@ -214,42 +219,53 @@ class Server:
     def token(self, name: str) -> str:
         return (self.dir / name).read_text().strip()
 
-    def start(self) -> None:
-        with open(self.dir / "server.log", "ab") as log:
-            self.process = subprocess.Popen(
-                [str(self.bin), "serve", "--config", "server.toml"], cwd=self.dir, stderr=log, stdout=log
+    def _launch(self, config: str, port: int, log_name: str) -> subprocess.Popen[bytes]:
+        with open(self.dir / log_name, "ab") as log:
+            process = subprocess.Popen(
+                [str(self.bin), "serve", "--config", config], cwd=self.dir, stderr=log, stdout=log
             )
         # Ready when this server answers with this store's admin token: a request another process
         # on the port would refuse.
         deadline = time.monotonic() + 20
+        while True:
+            try:
+                headers = {"Authorization": f"Bearer {self.token('admin.token')}"}
+                if httpx.get(f"http://127.0.0.1:{port}/v1/admin/snapshot", headers=headers, timeout=1).status_code == 200:
+                    return process
+            except (httpx.TransportError, FileNotFoundError):
+                pass
+            if process.poll() is not None or time.monotonic() >= deadline:
+                process.kill()
+                process.wait()
+                raise AssertionError(f"the server did not start: {(self.dir / log_name).read_text()}")
+            time.sleep(0.02)
+
+    def start(self) -> None:
         try:
-            while True:
-                try:
-                    headers = {"Authorization": f"Bearer {self.token('admin.token')}"}
-                    if httpx.get(f"{self.direct_url}/v1/admin/snapshot", headers=headers, timeout=1).status_code == 200:
-                        self.mark("up")
-                        return
-                except (httpx.TransportError, FileNotFoundError):
-                    pass
-                assert self.process.poll() is None, (self.dir / "server.log").read_text()
-                assert time.monotonic() < deadline, "the server did not start"
-                time.sleep(0.02)
+            self.process = self._launch("server.toml", self.port, "server.log")
+            self.peer_processes = []
+            for k, port in enumerate(self.peer_ports, start=1):
+                self.peer_processes.append(self._launch(f"server-{k}.toml", port, f"server-{k}.log"))
         except BaseException:
             self.stop(signal.SIGKILL)
             raise
+        self.mark("up")
 
     def stop(self, sig: int = signal.SIGTERM) -> None:
-        if self.process is not None and self.process.poll() is None:
+        running = [p for p in [self.process, *self.peer_processes] if p is not None and p.poll() is None]
+        if running:
             self.mark("hold")
-            self.process.send_signal(sig)
-            try:
-                self.process.wait(timeout=20)
-            except subprocess.TimeoutExpired:
-                self.process.kill()
-                self.process.wait()
-                raise AssertionError("the server did not stop within 20 s") from None
+            for process in running:
+                process.send_signal(sig)
+            for process in running:
+                try:
+                    process.wait(timeout=20)
+                except subprocess.TimeoutExpired:
+                    process.kill()
+                    process.wait()
+                    raise AssertionError("the server did not stop within 20 s") from None
             self.mark("down")
-        self.process = None
+        self.process, self.peer_processes = None, []
 
     def restart(self) -> None:
         self.stop()
@@ -284,7 +300,8 @@ def start_server(server_bin: Path, oracle_bin: Path, tmp_path: Path, request: py
     declared = request.node.get_closest_marker("oracle_history_mb")
     max_history_mb = int(declared.args[0]) if declared else ORACLE_MAX_HISTORY_MB
 
-    def start(m0: dict[str, Any], config: dict[str, Any] | None = None, *, oracle: bool = True) -> Server:
+    def start(m0: dict[str, Any], config: dict[str, Any] | None = None, *, oracle: bool = True,
+              engines: int = 1) -> Server:
         d = tmp_path / f"server{len(servers)}"
         (d / "aliases").mkdir(parents=True)
         port = free_port()
@@ -296,16 +313,24 @@ def start_server(server_bin: Path, oracle_bin: Path, tmp_path: Path, request: py
         for key, value in (config or {}).items():
             section, name = key.split(".")
             sections.setdefault(section, {})[name] = value
-        lines = []
-        for section, values in sections.items():
-            lines.append(f"[{section}]")
-            lines += [f"{k} = {json.dumps(v)}" for k, v in values.items()]
-        (d / "server.toml").write_text("\n".join(lines) + "\n")
+        def toml(listen: int) -> str:
+            sections["server"]["listen"] = f"127.0.0.1:{listen}"
+            lines = []
+            for section, values in sections.items():
+                lines.append(f"[{section}]")
+                lines += [f"{k} = {json.dumps(v)}" for k, v in values.items()]
+            return "\n".join(lines) + "\n"
+
+        peer_ports = [free_port() for _ in range(engines - 1)]
+        for k, peer in enumerate(peer_ports, start=1):
+            (d / f"server-{k}.toml").write_text(toml(peer))
+        (d / "server.toml").write_text(toml(port))
         (d / "m0.json").write_text(json.dumps(m0))
         subprocess.run([str(server_bin), "init", "--initial", "m0.json", "--config", "server.toml"],
                        cwd=d, check=True, capture_output=True)
         server = Server(server_bin, d, port, m0=m0, recorder=Recorded(d / "recorded.jsonl") if oracle else None,
-                        unleased_on_start=str(sections.get("lease", {}).get("unleased_on_start", "revoke")))
+                        unleased_on_start=str(sections.get("lease", {}).get("unleased_on_start", "revoke")),
+                        peer_ports=peer_ports)
         servers.append(server)
         if oracle:
             server.start_recorder()

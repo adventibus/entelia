@@ -222,6 +222,23 @@ impl<S: Store, C: Clock, N: Notifier, P: Scheduler> Engine<S, C, N, P> {
 
     /// D6 commit (§3.2), or the empty commit (§3.3) for `steps = []`.
     pub fn commit(&self, r: &CommitRequest) -> Result<CommitResult, EngineError> {
+        // Legality (§3.3) depends only on the right's view, `n` and the steps: checked before the
+        // write transaction, outside the serialized section (§10), on the right as read now. The
+        // transaction uses the result only for the same `(x, n, view)`, after the same premises
+        // in the same order; otherwise it checks again. The answer is the one a check inside
+        // would give.
+        let prepared = if r.steps.is_empty() {
+            None
+        } else {
+            self.read(|tx| Ok(tx.right(&r.executor)?))
+                .ok()
+                .flatten()
+                .filter(|right| right.worker == r.worker && right.x == r.x && right.n == r.n)
+                .and_then(|right| {
+                    let view: View = decode(&right.view, "view").ok()?;
+                    Some((right.view, check(&view, r.n, &r.steps)))
+                })
+        };
         let committed = self.write(|tx| {
             let now = self.clock.now_ms();
             let right = held(tx, &r.executor, &r.worker, r.x)?;
@@ -267,7 +284,11 @@ impl<S: Store, C: Clock, N: Notifier, P: Scheduler> Engine<S, C, N, P> {
                 ));
             }
 
-            let local = check(&view, r.n, &r.steps).map_err(|refused| match refused {
+            let local = match &prepared {
+                Some((bytes, checked)) if *bytes == right.view => checked.clone(),
+                _ => check(&view, r.n, &r.steps),
+            };
+            let local = local.map_err(|refused| match refused {
                 Refused::Illegal(illegal) => EngineError::IllegalStep(illegal),
                 Refused::Limit(limit) => EngineError::LimitExceeded(limit),
             })?;
@@ -1051,8 +1072,9 @@ impl<S: Store, C: Clock, N: Notifier, P: Scheduler> Engine<S, C, N, P> {
         self.write(|tx| {
             let now = meta(tx)?;
             let present = tx.checkpoint_at_or_before(index)?.is_some_and(|c| c.index == index);
-            if now.generation != generation || now.journal_length < index || present {
-                return Ok(()); // restored or truncated meanwhile, or written by another: nothing to do
+            if now.generation != generation || now.journal_length < index || index < now.horizon || present {
+                // restored, truncated or forgotten meanwhile, or written by another: nothing to do
+                return Ok(());
             }
             tx.put_checkpoint(&row)?;
             Ok(())

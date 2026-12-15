@@ -11,7 +11,10 @@ The Workers do:
 - outliving short leases: the next commit must be refused (engine.md §3.2);
 - releases, and abandoning short-leased rights.
 
-The administrator revokes, and restores to recent prefixes. The programs' own steps (spawn, dup,
+The administrator revokes, restores to recent prefixes, and forgets below recent points (engine.md
+§3.7), so retention moves while rights are held and commits run; a restore below the horizon is
+answered ``beyond_retention``. The same workload also runs through three servers over one store
+(engine.md §10): the recorder sends requests to them in turn, and the one history is checked. The programs' own steps (spawn, dup,
 xfer, close, term) and the External API are not used: the ring's owners never change.
 
 Each caller checks what it can know. The whole history is checked by the recorder's check
@@ -126,6 +129,14 @@ def worker(server, name: str, seed: int, seen: Counter, lock: threading.Lock) ->
                 count("abandoned")
 
 
+def journal_length(admin) -> int:
+    """|J|, read from the first kept record: records below the horizon are not served."""
+    try:
+        return admin.journal(limit=1)["journal_length"]
+    except errors.BeyondRetention as e:
+        return admin.journal(from_=e.horizon + 1, limit=1)["journal_length"]
+
+
 def administrator(server, seed: int, done: threading.Event, seen: Counter, lock: threading.Lock) -> None:
     rng = random.Random(seed)
     admin = server.admin()
@@ -134,19 +145,29 @@ def administrator(server, seed: int, done: threading.Event, seen: Counter, lock:
         time.sleep(rng.uniform(0.1, 0.3))
         actions += 1
         if actions % 6 == 0 and actions <= 24:
-            length = admin.journal(limit=1)["journal_length"]
-            admin.restore(rng.randint(max(0, length - 3), length))
+            length = journal_length(admin)
+            try:
+                admin.restore(rng.randint(max(0, length - 3), length))
+                with lock:
+                    seen["restore"] += 1
+            except errors.BeyondRetention:
+                with lock:
+                    seen["restore beyond retention"] += 1
+        elif actions % 4 == 0:
+            length = journal_length(admin)
+            admin.forget(max(0, length - rng.randint(2, 8)))
             with lock:
-                seen["restore"] += 1
+                seen["forget"] += 1
         else:
             admin.revoke(f"gen:{rng.randrange(EXECUTORS)}")
             with lock:
                 seen["revoke"] += 1
 
 
-@pytest.mark.parametrize("seed", [1, 2, 3])
-def test_a_concurrent_workload_has_an_admissible_linearization(start_server, seed):
-    server = start_server(ring(EXECUTORS), {"lease.reaper_interval_ms": 50, "lease.allow_unleased": True})
+@pytest.mark.parametrize("seed,engines", [(1, 1), (2, 1), (3, 1), (4, 3), (5, 3)])
+def test_a_concurrent_workload_has_an_admissible_linearization(start_server, seed, engines):
+    server = start_server(ring(EXECUTORS), {"lease.reaper_interval_ms": 50, "lease.allow_unleased": True},
+                          engines=engines)
     seen: Counter = Counter()
     lock = threading.Lock()
     done = threading.Event()
@@ -171,10 +192,11 @@ def test_a_concurrent_workload_has_an_admissible_linearization(start_server, see
     done.set()
     admin.join(timeout=60)
     assert not any(t.is_alive() for t in [*workers, admin]), "a thread did not finish"
-    print(f"seed {seed}: {dict(sorted(seen.items()))}")
+    print(f"seed {seed}, {engines} engines: {dict(sorted(seen.items()))}")
     assert not failures, failures
     # The history is checked when the server is torn down; here, that it exercised the races.
     # Coverage, with wide margins: the lowest counts seen under load were 88 commits, 3 restores
     # and 4 outlived leases.
     assert seen["committed"] >= 50 and seen["restore"] >= 1 and seen["revoke"] >= 5, seen
+    assert seen["forget"] >= 1, seen
     assert seen["stale after the lease"] >= 1 and seen["RightHeld"] >= 1, seen

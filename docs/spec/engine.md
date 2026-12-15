@@ -703,9 +703,40 @@ declared context of each live executor that has one, in identity order (§1.3).
 - **Workers compute concurrently**; only their transitions are serialized, and a commit is never
   rejected because of others' commits (D-T at the DEM, up to the limits listed in §17). The DEM's concurrency lies between
   commits, never inside one (D6).
+- **Legality before the transaction.** `check(view, n, steps)` (§3.3, LExec) depends only on the
+  right's view, its number and the steps. A commit reads the right and checks first, outside the
+  write transaction; the transaction uses that result only if the right it holds has the same
+  `x`, `n` and view, after the same premises in the same order (held, number, lease), and checks
+  again otherwise. The answer is the one a check inside would give; the serialized section keeps
+  only the realization, which reads the actual state.
 - **Notifications** are sent after commit, outside the transaction (§15).
-- **Several Engine instances** over one Store would be correct under the contract, because no
-  semantic state is in memory. Milestone 1 runs one Engine process and claims nothing more.
+- **Several Engines, one logical CEM** [F, CEM K4; I; O]. Any number of Engine instances, in one
+  process or several (several `entelia-server` processes over one store), realize one CEM: the
+  Store's serializable transactions are the only order, and no Engine keeps semantic state in
+  memory (only waiters, counters and its configuration). Therefore, with no further mechanism:
+  - one history: every record is appended by one transaction, at `|J| + 1` read in it;
+  - exclusive rights and fresh identities: `RightHeld` and `next_right`/`next_spawn` are read and
+    written in the acquiring transaction, whichever Engine runs it;
+  - at most one application per `(x, n)`: the receipt and the right's number are in the commit's
+    transaction; a commit sent to one Engine and retried at another finds the receipt;
+  - durability is the Store's; a commit's answer comes after its transaction commits;
+  - restore, revoke and forget by any Engine fence every other: a later transaction of any Engine
+    reads the new generation, the ended rights and the horizon (a stale Worker is refused
+    `stale_right`; an Engine has no state to become stale);
+  - replacing a Worker or an Engine: a Worker's right is held in the Store, not by the Engine it
+    talked to, so it continues through any Engine; an Engine that stops loses only its long-poll
+    waiters.
+  Notices reach only the waiters of the Engine that committed; the others find the change at their
+  next re-check (`acquire.recheck_ms`, §15). Background work (lease reaper, checkpoints,
+  archiving, collection) runs in every Engine and is idempotent: each is a transaction that
+  re-reads what it acts on. [O] With several servers, unleased rights should stay disallowed
+  (`lease.allow_unleased = false`, the default) or kept at start (`unleased_on_start = "keep"`):
+  otherwise a server that starts revokes the unleased rights Workers hold through the others.
+  **Safety, not write scalability**: one shared serializing Store bounds the transition rate
+  whatever the number of Engines; more Engines add availability of the HTTP front and spread
+  request handling, not commit throughput. Checked by the concurrent workload through three servers
+  over one store, against the history checker (`sdk/python/tests/test_concurrent.py`), and by
+  Engines in one process (`entelia-store-sqlite/tests/engines.rs`).
 
 ---
 

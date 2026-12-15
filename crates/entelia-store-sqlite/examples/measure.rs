@@ -165,15 +165,23 @@ fn section1(dir: &tempfile::TempDir, _quick: bool, scale: u64) {
 }
 
 fn section2(dir: &tempfile::TempDir, _quick: bool, scale: u64) {
-    // 2. Concurrent Workers.
-    for workers in [4u64, 16] {
-        let engine =
-            Arc::new(open(&dir.path().join(format!("par{workers}")).tap_mkdir(), &ring(1_000, 0), 0));
+    // 2. Concurrent Workers, through one Engine or several over the same file (engine.md §10).
+    for (workers, engines) in [(4u64, 1usize), (16, 1), (16, 3)] {
+        let at = dir.path().join(format!("par{workers}-{engines}")).tap_mkdir();
+        let first = open(&at, &ring(1_000, 0), 0);
+        let mut all = vec![Arc::new(first)];
+        for _ in 1..engines {
+            let store = SqliteStore::open(&at.join("state.db")).unwrap();
+            all.push(Arc::new(
+                Engine::open_with(store, SystemClock, NoNotifier, Fair::default(), EngineConfig::default())
+                    .unwrap(),
+            ));
+        }
         let per = 2_000 / scale / workers;
         let start = Instant::now();
         let handles: Vec<_> = (0..workers)
             .map(|w| {
-                let engine = Arc::clone(&engine);
+                let engine = Arc::clone(&all[w as usize % engines]);
                 std::thread::spawn(move || {
                     let mut done = 0;
                     for round in 0..per {
@@ -185,7 +193,7 @@ fn section2(dir: &tempfile::TempDir, _quick: bool, scale: u64) {
             .collect();
         let done: usize = handles.into_iter().map(|h| h.join().unwrap()).sum();
         println!(
-            "\n{workers} Workers over 1 000 executors: {:.0} activations/s ({done} activations)",
+            "\n{workers} Workers over 1 000 executors, {engines} Engine(s): {:.0} activations/s ({done} activations)",
             done as f64 / start.elapsed().as_secs_f64()
         );
     }
@@ -411,6 +419,43 @@ fn section6(dir: &tempfile::TempDir, quick: bool, scale: u64) {
         ms(half),
         before / 1024,
         peak_kib() / 1024
+    );
+
+    // Forget (engine.md §3.7) the first three quarters of what is left, then collect the files
+    // wholly below the horizon. Sizes are of the files: database, WAL and archive.
+    let length = engine.position().unwrap().1;
+    let horizon = length * 3 / 4;
+    let archive_bytes = || -> u64 {
+        std::fs::read_dir(at.join("state.db.archive"))
+            .map(|d| d.filter_map(|e| e.ok()?.metadata().ok()).map(|m| m.len()).sum())
+            .unwrap_or(0)
+    };
+    let (store_before, archive_before) = (store_bytes(&at), archive_bytes());
+    let t = Instant::now();
+    engine.forget(horizon).unwrap();
+    let forget = t.elapsed();
+    let t = Instant::now();
+    let collected = engine.store().collect_archive().unwrap();
+    let collect = t.elapsed();
+    let t = Instant::now();
+    engine.verify().unwrap();
+    let verify_after = t.elapsed();
+    let t = Instant::now();
+    engine.restore(horizon).unwrap();
+    let restore_horizon = t.elapsed();
+    println!(
+        "
+forget below {horizon} of {length}: {} ms; {collected} archive files collected in {} ms; \
+         store {:.1} → {:.1} MiB (pages freed for reuse, not returned to the file system), archive \
+         {:.1} → {:.1} MiB; verify from the base {} ms; restore to the horizon {} ms",
+        ms(forget),
+        ms(collect),
+        store_before as f64 / (1 << 20) as f64,
+        store_bytes(&at) as f64 / (1 << 20) as f64,
+        archive_before as f64 / (1 << 20) as f64,
+        archive_bytes() as f64 / (1 << 20) as f64,
+        ms(verify_after),
+        ms(restore_horizon)
     );
 }
 

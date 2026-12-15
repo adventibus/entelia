@@ -28,7 +28,9 @@ Log lines (JSON):
 ``t`` is in milliseconds of the wall clock, the clock the server's leases use.
 
 Run: ``python recorder.py <port> <control port> <upstream URL> <log>`` (a port of 0: one the system
-chooses). Once listening it writes ``<log>.ready``: the two ports bound, ``"<port> <control port>"``.
+chooses). Several upstream URLs, comma-separated, are servers of one store (engine.md §10): the
+requests go to them in turn, so one client's requests reach different Engines, and the log is one
+history of the one logical CEM. Once listening it writes ``<log>.ready``: the two ports bound, ``"<port> <control port>"``.
 """
 
 from __future__ import annotations
@@ -76,7 +78,8 @@ class Log:
 
 
 def handler(upstream: str, log: Log):
-    target = urlsplit(upstream)
+    targets = itertools.cycle([urlsplit(u) for u in upstream.split(",")])
+    turn = threading.Lock()
 
     class Forward(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
@@ -96,6 +99,8 @@ def handler(upstream: str, log: Log):
             log.write({"id": id, "t": now_ms(), "send": {
                 "method": method, "path": url.path, "query": dict(parse_qsl(url.query)), "body": parsed(body)}})
             headers = {k: v for k, v in self.headers.items() if k.lower() not in ("host", "connection", "keep-alive")}
+            with turn:
+                target = next(targets)
             conn = http.client.HTTPConnection(target.hostname, target.port, timeout=600)
             try:
                 try:

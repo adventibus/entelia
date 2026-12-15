@@ -1,11 +1,13 @@
 //! The Entelia Store contract (`docs/spec/store.md`) on SQLite (`docs/spec/store-sqlite.md`).
 //!
-//! One writer connection behind a mutex runs every write transaction with `BEGIN IMMEDIATE`, so
-//! write transactions are serial in real-time order; read transactions run on a small pool of
+//! One writer connection behind a mutex runs every write transaction, so
+//! write transactions are serial in real-time order (the file store lets concurrent ones share a
+//! `COMMIT`, §3.1); read transactions run on a small pool of
 //! WAL readers and see the last commit before they start. Everything here is product-specific
 //! and invisible to the Engine.
 
 mod chunks;
+mod group;
 mod keys;
 mod schema;
 mod segments;
@@ -49,8 +51,11 @@ pub struct SqliteStore {
     /// A commit returned `Indeterminate` and its outcome is not yet decided. Until it is, no read
     /// or write transaction runs (store.md §3, guarantee 2; store-sqlite.md §3).
     undecided: AtomicBool,
-    /// Held while a segment is archived or unreferenced files are collected (§4.3).
+    /// Held while a segment is archived or unreferenced files are collected (§4.3), with the
+    /// file lock that excludes other processes ([`ArchiveLock`]).
     archiving: Mutex<()>,
+    /// Group commit of the file store's write transactions (§3.1).
+    group: group::Group,
 }
 
 /// Archiving or collecting segments failed; nothing named a partial file.
@@ -74,6 +79,9 @@ struct Writer {
     /// The connection is reopened before its next use: after an I/O error at `COMMIT`, or when a
     /// `ROLLBACK` left it inside a transaction.
     reopen: bool,
+    /// The open group-commit batch (§3.1); `None` while no transaction is open. Never open with
+    /// `reopen` set.
+    batch: Option<group::Batch>,
 }
 
 struct Pool {
@@ -147,7 +155,7 @@ impl SqliteStore {
             .map(|_| schema::connect(path, OpenFlags::SQLITE_OPEN_READ_ONLY))
             .collect::<Result<Vec<_>, _>>()?;
         Ok(Self {
-            writer: Mutex::new(Writer { conn, reopen: false }),
+            writer: Mutex::new(Writer { conn, reopen: false, batch: None }),
             readers: Some(Pool {
                 slots: Mutex::new(Slots { idle: readers, missing: 0 }),
                 available: Condvar::new(),
@@ -155,6 +163,7 @@ impl SqliteStore {
             path: Some(path.to_path_buf()),
             undecided: AtomicBool::new(false),
             archiving: Mutex::new(()),
+            group: group::Group::default(),
         })
     }
 
@@ -168,6 +177,8 @@ impl SqliteStore {
         }
         let conn = schema::connect(source, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
         schema::check_version(&conn)?;
+        // No segment file is collected while the copy and its files are taken (§4.3).
+        let _files = ArchiveLock::take(source).map_err(OpenError)?;
         copy_into(&conn, dest)?;
         // The segments the copy names (§4.3): immutable, and never removed while a row names them.
         let copy = Connection::open_with_flags(dest, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
@@ -197,11 +208,12 @@ impl SqliteStore {
         schema::configure(&conn)?;
         schema::create(&conn)?;
         Ok(Self {
-            writer: Mutex::new(Writer { conn, reopen: false }),
+            writer: Mutex::new(Writer { conn, reopen: false, batch: None }),
             readers: None,
             path: None,
             undecided: AtomicBool::new(false),
             archiving: Mutex::new(()),
+            group: group::Group::default(),
         })
     }
 
@@ -212,7 +224,9 @@ impl SqliteStore {
     /// removed. Returns the range archived, or none. The logical journal does not change.
     pub fn archive(&self, upto: u64, max_records: u64) -> Result<Option<(u64, u64)>, ArchiveError> {
         let _one = self.archiving.lock().unwrap_or_else(|p| p.into_inner());
-        let Some(dir) = self.path.as_deref().map(archive_dir) else { return Ok(None) };
+        let Some(path) = self.path.as_deref() else { return Ok(None) };
+        let _files = ArchiveLock::take(path).map_err(ArchiveError)?;
+        let dir = archive_dir(path);
         let range =
             self.read(|tx: &SqliteTx<'_>| tx.archive_range(upto, max_records)).map_err(archive_error)?;
         let (Some(&(lo, _)), Some(&(hi, _))) = (range.first(), range.last()) else { return Ok(None) };
@@ -273,7 +287,9 @@ impl SqliteStore {
     /// transaction. Returns the files removed.
     pub fn collect_archive(&self) -> Result<usize, ArchiveError> {
         let _one = self.archiving.lock().unwrap_or_else(|p| p.into_inner());
-        let Some(dir) = self.path.as_deref().map(archive_dir) else { return Ok(0) };
+        let Some(path) = self.path.as_deref() else { return Ok(0) };
+        let _files = ArchiveLock::take(path).map_err(ArchiveError)?;
+        let dir = archive_dir(path);
         let named = self.read(|tx: &SqliteTx<'_>| tx.segment_files()).map_err(archive_error)?;
         let names: Vec<String> = named.into_iter().map(|(_, f, _)| f).collect();
         let stale = segments::unreferenced(&dir, &names).map_err(archive_error)?;
@@ -288,6 +304,112 @@ impl SqliteStore {
         self.path.as_deref()
     }
 
+    /// Batches transactions run, and `COMMIT`s that made them durable (§3.1).
+    pub fn group_commits(&self) -> (u64, u64) {
+        use std::sync::atomic::Ordering::Relaxed;
+        (self.group.transactions.load(Relaxed), self.group.commits.load(Relaxed))
+    }
+
+    /// One write transaction as a member of a group-commit batch (§3.1): `f` runs once, in a
+    /// savepoint of the batch's transaction, after the members before it; the answer is given
+    /// after the batch's `COMMIT`.
+    fn write_grouped<T, E: From<StoreFault>>(
+        &self,
+        f: impl FnOnce(&mut SqliteTx<'_>) -> Result<T, E>,
+    ) -> Result<T, TxError<E>> {
+        self.group.waiting.fetch_add(1, Ordering::SeqCst);
+        let writer = self.ready_writer();
+        self.group.waiting.fetch_sub(1, Ordering::SeqCst);
+        let mut writer = writer.map_err(TxError::Unavailable)?;
+        let id = match &mut writer.batch {
+            Some(batch) => {
+                batch.size += 1;
+                batch.id
+            }
+            None => {
+                if let Err(error) = writer.conn.execute_batch("BEGIN IMMEDIATE") {
+                    writer.reopen |= !writer.conn.is_autocommit();
+                    return Err(from_fault(tx::sql(error)));
+                }
+                let id = self.group.open();
+                writer.batch = Some(group::Batch { id, size: 1 });
+                id
+            }
+        };
+        // A panic in `f` ends the whole batch, rolled back: every member answers `Unavailable`.
+        let mut abort = AbortOnUnwind { writer: &mut writer, group: &self.group, armed: true };
+        let own = member(&abort.writer.conn, f);
+        abort.armed = false;
+        drop(abort);
+        let own = match own {
+            Ok(own) => own,
+            Err(message) => {
+                // a savepoint could not be released or rolled back: the batch is rolled back
+                self.abort_batch(&mut writer, &message);
+                Err(TxError::Unavailable(message))
+            }
+        };
+        // Left open only while another writer is waiting to join, and not full.
+        let full = writer.batch.as_ref().is_none_or(|b| b.size >= group::MAX_BATCH);
+        if full || self.group.waiting.load(Ordering::SeqCst) == 0 {
+            self.commit_batch(&mut writer);
+        }
+        drop(writer);
+        // Wait for the batch to end; commit it if it was left open with no member to come.
+        loop {
+            if let Some(how) = self.group.collect(id) {
+                return answer(own, how);
+            }
+            self.group.wait(id);
+            let mut writer = match self.writer.try_lock() {
+                Ok(writer) => writer,
+                Err(std::sync::TryLockError::Poisoned(p)) => p.into_inner(),
+                Err(std::sync::TryLockError::WouldBlock) => continue,
+            };
+            if writer.batch.as_ref().is_some_and(|b| b.id == id) {
+                self.commit_batch(&mut writer);
+            }
+        }
+    }
+
+    /// Commits the open batch, if any, and records how it ended.
+    fn commit_batch(&self, writer: &mut Writer) {
+        let Some(batch) = writer.batch.take() else { return };
+        let how = match writer.conn.execute_batch("COMMIT") {
+            Ok(()) => group::Finished::Committed,
+            Err(error) => {
+                let message = error.to_string();
+                let code = error.sqlite_error_code();
+                let clean = rollback(&writer.conn);
+                match code {
+                    Some(ErrorCode::DatabaseBusy | ErrorCode::DatabaseLocked) => {
+                        writer.reopen |= !clean;
+                        group::Finished::Unavailable(message)
+                    }
+                    Some(ErrorCode::ConstraintViolation) => {
+                        writer.reopen |= !clean;
+                        group::Finished::Corrupt(format!("constraint at commit: {message}"))
+                    }
+                    _ => {
+                        writer.reopen = true;
+                        // before any member answers: no later transaction runs until decided
+                        self.undecided.store(true, Ordering::SeqCst);
+                        group::Finished::Indeterminate(message)
+                    }
+                }
+            }
+        };
+        self.group.finish(batch.id, batch.size, how);
+    }
+
+    /// Rolls the open batch back; every member answers `Unavailable`.
+    fn abort_batch(&self, writer: &mut Writer, message: &str) {
+        writer.reopen |= !rollback(&writer.conn);
+        if let Some(batch) = writer.batch.take() {
+            self.group.finish(batch.id, batch.size, group::Finished::Unavailable(message.into()));
+        }
+    }
+
     fn writer(&self) -> MutexGuard<'_, Writer> {
         self.writer.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
     }
@@ -300,7 +422,7 @@ impl SqliteStore {
                 return Err("the in-memory store's connection failed".into());
             };
             let conn = schema::connect(path, OpenFlags::SQLITE_OPEN_READ_WRITE).map_err(|e| e.0)?;
-            *writer = Writer { conn, reopen: false };
+            *writer = Writer { conn, reopen: false, batch: None };
         }
         if self.undecided.load(Ordering::SeqCst) {
             self.decide(&mut writer)?;
@@ -316,8 +438,10 @@ impl SqliteStore {
     /// absent. (If `COMMIT` failed after the WAL index already counted the frames, the commit is
     /// visible, and the fence makes it durably present; the contract allows either.) Until the
     /// fence commits, every transaction is refused `Unavailable`. The flag belongs to this
-    /// instance: one `SqliteStore` per file is assumed; after a restart, opening runs SQLite's
-    /// recovery, which decides before the first transaction.
+    /// instance. Another instance on the same file, in this process or another (§3.2), needs no
+    /// part in it: its own commits are written where the counted WAL ends too, so they decide the
+    /// same way. After a restart, opening runs SQLite's recovery, which decides before the first
+    /// transaction.
     fn decide(&self, writer: &mut Writer) -> Result<(), String> {
         let fence = |conn: &Connection| -> rusqlite::Result<()> {
             conn.execute_batch("BEGIN IMMEDIATE")?;
@@ -386,6 +510,59 @@ struct RollbackOnUnwind<'c>(&'c Connection);
 impl Drop for RollbackOnUnwind<'_> {
     fn drop(&mut self) {
         rollback(self.0);
+    }
+}
+
+/// Rolls the open batch back if a member's `f` panics (§3.1).
+struct AbortOnUnwind<'a, 'w> {
+    writer: &'a mut MutexGuard<'w, Writer>,
+    group: &'a group::Group,
+    armed: bool,
+}
+
+impl Drop for AbortOnUnwind<'_, '_> {
+    fn drop(&mut self) {
+        if self.armed {
+            self.writer.reopen |= !rollback(&self.writer.conn);
+            if let Some(batch) = self.writer.batch.take() {
+                let how = group::Finished::Unavailable("a transaction of the batch panicked".into());
+                // the panicking member never collects
+                self.group.finish(batch.id, batch.size - 1, how);
+            }
+        }
+    }
+}
+
+/// Runs `f` in a savepoint of the open transaction: released on `Ok`, rolled back otherwise.
+/// `Err` (the outer one) when the savepoint itself fails, which ends the batch.
+fn member<'c, T, E: From<StoreFault>>(
+    conn: &'c Connection,
+    f: impl FnOnce(&mut SqliteTx<'c>) -> Result<T, E>,
+) -> Result<Result<T, TxError<E>>, String> {
+    conn.execute_batch("SAVEPOINT member").map_err(|e| e.to_string())?;
+    let mut tx = SqliteTx::new(conn);
+    let result = f(&mut tx);
+    let own = match (tx.fault(), result) {
+        (Some(fault), _) => Err(from_fault(fault)),
+        (None, Err(error)) => Err(TxError::Aborted(error)),
+        (None, Ok(value)) => Ok(value),
+    };
+    let end = if own.is_ok() { "RELEASE member" } else { "ROLLBACK TO member; RELEASE member" };
+    conn.execute_batch(end).map_err(|e| e.to_string())?;
+    Ok(own)
+}
+
+/// A member's answer once its batch has ended. A member whose own transaction was refused wrote
+/// nothing; if the batch did not commit, its refusal may rest on writes that are gone, so it
+/// answers `Unavailable` (nothing happened, retry) instead.
+fn answer<T, E>(own: Result<T, TxError<E>>, how: group::Finished) -> Result<T, TxError<E>> {
+    use group::Finished as F;
+    match (own, how) {
+        (own, F::Committed) => own,
+        (Err(TxError::Corrupt(m)), _) => Err(TxError::Corrupt(m)),
+        (Ok(_), F::Indeterminate(m)) => Err(TxError::Indeterminate(m)),
+        (Ok(_), F::Corrupt(m)) => Err(TxError::Corrupt(m)),
+        (_, F::Unavailable(m) | F::Indeterminate(m) | F::Corrupt(m)) => Err(TxError::Unavailable(m)),
     }
 }
 
@@ -486,6 +663,10 @@ impl Store for SqliteStore {
         &self,
         mut f: impl FnMut(&mut Self::Write<'_>) -> Result<T, E>,
     ) -> Result<T, TxError<E>> {
+        if self.path.is_some() {
+            return self.write_grouped(|tx| f(tx));
+        }
+        // The in-memory store serves reads on its writer: no batch is ever left open.
         let mut writer = self.ready_writer().map_err(TxError::Unavailable)?;
         // SQLite needs no retry: `f` runs exactly once (store.md §3, guarantee 4).
         let (result, reopen) = Self::run(&writer.conn, "BEGIN IMMEDIATE", |tx| f(tx));
@@ -514,6 +695,23 @@ fn copy_into(conn: &Connection, dest: &Path) -> Result<(), OpenError> {
 }
 
 /// `<store>.archive`: the directory of a file store's archived segments (§4.3).
+/// Held while segment files are written, collected or copied (§4.3), by every process that uses
+/// the store: an exclusive transaction on a small SQLite file beside it, `<store>.archive-lock`.
+/// SQLite's file locks exclude other processes and other connections of this one, and end when
+/// the holder ends, even killed. The file holds nothing.
+struct ArchiveLock(#[allow(dead_code)] Connection);
+
+impl ArchiveLock {
+    fn take(store: &Path) -> Result<Self, String> {
+        let mut name = store.as_os_str().to_owned();
+        name.push(".archive-lock");
+        let conn = Connection::open(PathBuf::from(name)).map_err(|e| e.to_string())?;
+        conn.busy_timeout(std::time::Duration::from_secs(600)).map_err(|e| e.to_string())?;
+        conn.execute_batch("BEGIN EXCLUSIVE").map_err(|e| format!("the archive lock: {e}"))?;
+        Ok(Self(conn))
+    }
+}
+
 fn archive_dir(path: &Path) -> PathBuf {
     let mut name = path.as_os_str().to_owned();
     name.push(".archive");

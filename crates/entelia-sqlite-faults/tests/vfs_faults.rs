@@ -267,3 +267,108 @@ fn a_commit_never_truncates() {
     let seen = inject(Op::Truncate, 10, u64::MAX);
     assert_eq!(seen.applied + seen.rolled_back + seen.indeterminate, 0, "{seen:?}");
 }
+
+/// Group commit (store-sqlite.md §3.1): a failed `sync` of a `COMMIT` that several concurrent
+/// commits share fails every one of them alike, none answers applied, the decision makes them all
+/// absent, and a crash copy agrees. Batching depends on timing: runs are repeated until one
+/// shows a failed `COMMIT` shared by two commits or more.
+#[test]
+fn a_failed_sync_of_a_shared_commit_fails_each_member() {
+    const N: u64 = 8;
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    register();
+    let m0 = InitialConfig {
+        executors: (0..N).map(|k| (k, p(&[&format!("e{k}")]))).collect(),
+        channels: vec![],
+        exposure: vec![],
+    };
+    let mut shared = 0;
+    for attempt in 0..60 {
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path().join("state.db");
+        let store = SqliteStore::create(&state).unwrap();
+        TestEngine::init(&store, &Fifo, &&ManualClock::new(0), &m0).unwrap();
+        let (clock, notifier) = (ManualClock::new(0), RecordingNotifier::default());
+        let engine = Engine::open(store, &clock, &notifier, Fifo).unwrap();
+        let held: Vec<Activation> = (0..N)
+            .map(|k| {
+                let request = AcquireRequest {
+                    classes: None,
+                    worker: "w".into(),
+                    executor: Some(Identity::Gen(k)),
+                    lease_ms: None,
+                };
+                engine.acquire(&request).unwrap().unwrap()
+            })
+            .collect();
+        let commit_of = |a: &Activation| CommitRequest {
+            executor: a.executor,
+            worker: "w".into(),
+            x: a.x,
+            n: a.n,
+            steps: vec![LocalStep::Comp { data: a.view.data.checked_add(&p(&["c"])).unwrap() }],
+            inputs: vec![],
+        };
+        let barrier = std::sync::Barrier::new(N as usize + 1);
+        let results: Vec<_> = std::thread::scope(|scope| {
+            let threads: Vec<_> = held
+                .iter()
+                .map(|a| {
+                    let (engine, barrier, request) = (&engine, &barrier, commit_of(a));
+                    scope.spawn(move || {
+                        barrier.wait();
+                        engine.commit(&request).map(|_| ())
+                    })
+                })
+                .collect();
+            arm(Op::Sync, 1);
+            barrier.wait();
+            threads.into_iter().map(|t| t.join().unwrap()).collect()
+        });
+        assert!(disarm(), "attempt {attempt}: the fault was injected");
+        let failed = results.iter().filter(|r| r.is_err()).count();
+        for result in &results {
+            assert!(
+                matches!(
+                    result,
+                    Ok(()) | Err(EngineError::OutcomeUnknown(_) | EngineError::StoreUnavailable(_))
+                ),
+                "attempt {attempt}: {result:?}"
+            );
+        }
+        assert!(failed >= 1, "attempt {attempt}: the failed COMMIT answered every member applied");
+        // Decided: exactly the applied commits are present, now and after a crash.
+        let applied = (N as usize - failed) as u64;
+        assert_eq!(
+            engine.snapshot().unwrap().journal.len() as u64,
+            applied,
+            "attempt {attempt}: {results:?}"
+        );
+        let crash = tempfile::tempdir().unwrap();
+        assert_eq!(after_a_crash(&state, crash.path()), applied, "attempt {attempt}: crash copy");
+        engine.verify().unwrap();
+        // Every outcome agrees with its answer; the store continues.
+        for (a, result) in held.iter().zip(&results) {
+            let outcome = engine.outcome(a.x, a.n).unwrap();
+            assert_eq!(
+                matches!(outcome, entelia_engine::engine::Outcome::Applied { .. }),
+                result.is_ok(),
+                "attempt {attempt}: {outcome:?} for {result:?}"
+            );
+            if result.is_err() {
+                engine.commit(&commit_of(a)).unwrap();
+            }
+            release(&engine, a);
+        }
+        assert_eq!(engine.snapshot().unwrap().journal.len() as u64, N);
+        engine.verify().unwrap();
+        if failed >= 2 {
+            shared += 1;
+            if shared >= 3 {
+                eprintln!("{attempt} attempts; last: {failed} of {N} commits in the failed COMMIT");
+                return;
+            }
+        }
+    }
+    panic!("no failed COMMIT was shared by two commits in 60 attempts ({shared} were)");
+}

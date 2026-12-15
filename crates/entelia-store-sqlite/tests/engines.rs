@@ -1,0 +1,298 @@
+//! Several Engines, one logical CEM (`engine.md` §10, `store-sqlite.md` §3.2): Engines, each on
+//! its own `SqliteStore` over one file, serve one Worker's acquire, commit and release in turn,
+//! while an administrator forgets, restores and checkpoints through them, so retention moves
+//! while rights are held and commits run. One history results: fresh right identities, at most one
+//! application per `(x, n)`, every applied commit at its own `(generation, record)`, every answer
+//! consistent with the outcome any Engine reports, and `verify` passing in every Engine.
+
+use std::collections::BTreeSet;
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use entelia_engine::clock::ManualClock;
+use entelia_engine::engine::{
+    AcquireRequest, CommitRequest, Engine, EngineConfig, EngineError, InitialConfig, Outcome, ReleaseRequest,
+};
+use entelia_engine::notify::RecordingNotifier;
+use entelia_engine::scheduler::Fifo;
+use entelia_engine::{Identity, LocalStep, Payload};
+use entelia_store_sqlite::SqliteStore;
+
+type TestEngine<'a> = Engine<SqliteStore, &'a ManualClock, &'a RecordingNotifier, Fifo>;
+
+const ENGINES: usize = 3;
+const WORKERS: u64 = 6;
+const ROUNDS: u64 = 80;
+
+fn p(key: &str) -> Payload {
+    Payload::single(key.as_bytes().to_vec())
+}
+
+/// What a Worker saw: right identities acquired, and commits answered applied, as
+/// `(x, n, generation, record)`.
+#[derive(Default)]
+struct Seen {
+    rights: Vec<u64>,
+    applied: Vec<(u64, u64, u64, u64)>,
+}
+
+/// Rounds of `gen:k` by its Worker; round `i` uses Engine `i`, `i + 1` and `i + 2` (mod) for its
+/// acquire, commits and release. Restores end rights: `stale_right` and `not_executable` end a round.
+fn worker(engines: &[TestEngine<'_>], k: u64, seen: &Mutex<Seen>) {
+    let name = format!("w{k}");
+    for i in 0..ROUNDS {
+        let at = |j: u64| &engines[((i + j) % ENGINES as u64) as usize];
+        let request = AcquireRequest {
+            classes: None,
+            worker: name.clone(),
+            executor: Some(Identity::Gen(k)),
+            lease_ms: None,
+        };
+        let a = match at(0).acquire(&request) {
+            Ok(a) => a.expect("named"),
+            Err(EngineError::NotExecutable) => continue,
+            Err(e) => panic!("acquire {k}:{i}: {e:?}"),
+        };
+        seen.lock().unwrap().rights.push(a.x);
+        let (mut n, mut data) = (a.n, a.view.data.clone());
+        for c in 0..2 {
+            data = data.checked_add(&p(&format!("{k}:{i}:{c}"))).unwrap();
+            let commit = CommitRequest {
+                executor: a.executor,
+                worker: name.clone(),
+                x: a.x,
+                n,
+                steps: vec![LocalStep::Comp { data: data.clone() }],
+                inputs: vec![],
+            };
+            match at(1 + c).commit(&commit) {
+                Ok(done) => {
+                    seen.lock().unwrap().applied.push((a.x, n, done.generation, done.record));
+                    n += 1;
+                }
+                Err(EngineError::StaleRight) => break,
+                Err(e) => panic!("commit {k}:{i}: {e:?}"),
+            }
+        }
+        let release =
+            ReleaseRequest { executor: a.executor, worker: name.clone(), x: a.x, retry_after_ms: None };
+        match at(2).release(&release) {
+            Ok(_) | Err(EngineError::StaleRight) => {}
+            Err(e) => panic!("release {k}:{i}: {e:?}"),
+        }
+    }
+}
+
+/// Forgets below recent points, restores to the horizon or above, and checkpoints, each through
+/// the next Engine, until the Workers are done.
+fn administrator(engines: &[TestEngine<'_>], done: &AtomicBool) -> (u64, u64, u64) {
+    let (mut forgets, mut restores, mut refused) = (0, 0, 0);
+    let mut i = 0usize;
+    while !done.load(Ordering::SeqCst) {
+        let engine = &engines[i % ENGINES];
+        let (_, length) = engine.position().unwrap();
+        match i % 5 {
+            0 | 2 => {
+                engine.forget(length.saturating_sub(4)).unwrap();
+                forgets += 1;
+            }
+            3 => match engine.restore(length.saturating_sub(2)) {
+                Ok(_) => restores += 1,
+                // a forget through another Engine went past it
+                Err(EngineError::BeyondRetention { .. }) => refused += 1,
+                Err(e) => panic!("restore: {e:?}"),
+            },
+            _ => engine.checkpoint().unwrap(),
+        }
+        i += 1;
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+    (forgets, restores, refused)
+}
+
+#[test]
+fn engines_over_one_store_realize_one_history() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("state.db");
+    let (clock, notifier) = (ManualClock::new(0), RecordingNotifier::default());
+    let store = SqliteStore::create(&path).unwrap();
+    let m0 = InitialConfig {
+        executors: (0..WORKERS).map(|k| (k, p(&format!("e{k}")))).collect(),
+        channels: vec![],
+        exposure: vec![],
+    };
+    TestEngine::init(&store, &Fifo, &&clock, &m0).unwrap();
+    drop(store);
+    let config = EngineConfig { checkpoint_interval_records: 7, ..EngineConfig::default() };
+    let engines: Vec<TestEngine<'_>> = (0..ENGINES)
+        .map(|_| {
+            Engine::open_with(SqliteStore::open(&path).unwrap(), &clock, &notifier, Fifo, config).unwrap()
+        })
+        .collect();
+
+    let seen = Mutex::new(Seen::default());
+    let done = AtomicBool::new(false);
+    let (forgets, restores, refused) = std::thread::scope(|scope| {
+        let admin = scope.spawn(|| administrator(&engines, &done));
+        let workers: Vec<_> = (0..WORKERS)
+            .map(|k| {
+                let (engines, seen) = (&engines, &seen);
+                scope.spawn(move || worker(engines, k, seen))
+            })
+            .collect();
+        for w in workers {
+            w.join().unwrap();
+        }
+        done.store(true, Ordering::SeqCst);
+        admin.join().unwrap()
+    });
+    let seen = seen.into_inner().unwrap();
+    eprintln!(
+        "{} rights, {} commits applied; {forgets} forgets, {restores} restores, {refused} restores beyond retention",
+        seen.rights.len(),
+        seen.applied.len()
+    );
+    assert!(forgets > 0 && restores > 0, "the administrator ran");
+
+    // Fresh identities: no right number issued twice, whichever Engine issued it.
+    let rights: BTreeSet<_> = seen.rights.iter().collect();
+    assert_eq!(rights.len(), seen.rights.len(), "a right identity was issued twice");
+    // At most once: each (x, n) applied once, and no two commits at one (generation, record).
+    let applications: BTreeSet<_> = seen.applied.iter().map(|&(x, n, _, _)| (x, n)).collect();
+    let places: BTreeSet<_> = seen.applied.iter().map(|&(_, _, g, r)| (g, r)).collect();
+    assert_eq!(applications.len(), seen.applied.len());
+    assert_eq!(places.len(), seen.applied.len(), "two commits applied at one place");
+    // Every Engine reports the same outcomes, consistent with the answers.
+    let (generation, _) = engines[0].position().unwrap();
+    for &(x, n, g, record) in &seen.applied {
+        let outcomes: Vec<_> = engines.iter().map(|e| e.outcome(x, n).unwrap()).collect();
+        assert!(outcomes.windows(2).all(|w| w[0] == w[1]), "{outcomes:?}");
+        match &outcomes[0] {
+            Outcome::Applied { record: r, generation: og } => assert_eq!((*r, *og), (record, g)),
+            Outcome::RolledBack { record: r, generation: og } => {
+                assert_eq!((*r, *og), (record, g));
+                assert!(g < generation, "rolled back by a restore");
+            }
+            Outcome::BeyondRetention { .. } => {}
+            other => panic!("({x}, {n}) answered applied, now {other:?}"),
+        }
+    }
+    for engine in &engines {
+        engine.verify().unwrap();
+        assert_eq!(engine.position().unwrap(), engines[0].position().unwrap());
+    }
+}
+
+/// A store that runs `hook` once, before the write transaction after it is armed.
+struct Interleaved {
+    store: SqliteStore,
+    hook: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+}
+
+impl entelia_engine::store::Store for Interleaved {
+    type Read<'a>
+        = <SqliteStore as entelia_engine::store::Store>::Read<'a>
+    where
+        Self: 'a;
+    type Write<'a>
+        = <SqliteStore as entelia_engine::store::Store>::Write<'a>
+    where
+        Self: 'a;
+
+    fn read<T, E: From<entelia_engine::store::StoreFault>>(
+        &self,
+        f: impl FnMut(&Self::Read<'_>) -> Result<T, E>,
+    ) -> Result<T, entelia_engine::store::TxError<E>> {
+        self.store.read(f)
+    }
+
+    fn write<T, E: From<entelia_engine::store::StoreFault>>(
+        &self,
+        f: impl FnMut(&mut Self::Write<'_>) -> Result<T, E>,
+    ) -> Result<T, entelia_engine::store::TxError<E>> {
+        if let Some(hook) = self.hook.lock().unwrap().take() {
+            hook();
+        }
+        self.store.write(f)
+    }
+}
+
+/// A checkpoint is read in one transaction and written in another (engine.md §9); a forget by
+/// another Engine between the two must not leave a checkpoint below the horizon, which `verify`
+/// would reject. Regression: the write re-checked the generation and length only.
+#[test]
+fn a_forget_between_a_checkpoints_read_and_write_leaves_no_checkpoint_below_the_horizon() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("state.db");
+    // 'static, for the hook the store holds
+    let clock: &'static ManualClock = Box::leak(Box::new(ManualClock::new(0)));
+    let notifier: &'static RecordingNotifier = Box::leak(Box::default());
+    let store = SqliteStore::create(&path).unwrap();
+    let m0 = InitialConfig { executors: vec![(0, p("e0"))], channels: vec![], exposure: vec![] };
+    TestEngine::init(&store, &Fifo, &clock, &m0).unwrap();
+    drop(store);
+    let other =
+        std::sync::Arc::new(Engine::open(SqliteStore::open(&path).unwrap(), clock, notifier, Fifo).unwrap());
+    let config = EngineConfig { checkpoint_interval_records: 1_000, ..EngineConfig::default() };
+    for i in 0..10 {
+        let a = other
+            .acquire(&AcquireRequest {
+                classes: None,
+                worker: "w".into(),
+                executor: Some(Identity::Gen(0)),
+                lease_ms: None,
+            })
+            .unwrap()
+            .unwrap();
+        let data = a.view.data.checked_add(&p(&format!("{i}"))).unwrap();
+        let commit = CommitRequest {
+            executor: a.executor,
+            worker: "w".into(),
+            x: a.x,
+            n: a.n,
+            steps: vec![LocalStep::Comp { data }],
+            inputs: vec![],
+        };
+        other.commit(&commit).unwrap();
+        other
+            .release(&ReleaseRequest {
+                executor: a.executor,
+                worker: "w".into(),
+                x: a.x,
+                retry_after_ms: None,
+            })
+            .unwrap();
+    }
+    let interleaved = Interleaved { store: SqliteStore::open(&path).unwrap(), hook: Mutex::new(None) };
+    let engine = Engine::open_with(interleaved, clock, notifier, Fifo, config).unwrap();
+    // The checkpoint reads the state at 10; then, before it writes, the other Engine forgets
+    // below 10 and appends one record, so 10 stays within the journal.
+    let hooked = other.clone();
+    *engine.store().hook.lock().unwrap() = Some(Box::new(move || {
+        let other = hooked;
+        other.forget(10).unwrap();
+        let a = other
+            .acquire(&AcquireRequest {
+                classes: None,
+                worker: "w".into(),
+                executor: Some(Identity::Gen(0)),
+                lease_ms: None,
+            })
+            .unwrap()
+            .unwrap();
+        let data = a.view.data.checked_add(&p("after")).unwrap();
+        let commit = CommitRequest {
+            executor: a.executor,
+            worker: "w".into(),
+            x: a.x,
+            n: a.n,
+            steps: vec![LocalStep::Comp { data }],
+            inputs: vec![],
+        };
+        other.commit(&commit).unwrap();
+        other.forget(11).unwrap();
+    }));
+    engine.checkpoint().unwrap();
+    other.verify().unwrap();
+    engine.verify().unwrap();
+}
