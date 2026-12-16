@@ -1,6 +1,7 @@
 # Proposal: SDK P0 — budgets, reclaimed slots, failure classes (SDK-02, SDK-03, SDK-05)
 
-Status: proposal, 2026-12-16, for review. No code. Items from `entelia-app`
+Status: decided 2026-12-16 (§8) and implemented on `feature/sdk-p0` (Python SDK); the
+refusal-transition question is pending Formal review (§8, item 3). Items from `entelia-app`
 `docs/plans/production.md` §8.2. Scope: the Python SDK Worker (`sdk/python/src/entelia`); the
 TypeScript SDK follows once this is settled. Line numbers are those of `develop` at `72f87bd`.
 
@@ -387,3 +388,50 @@ Worker-side effect step between commits), `Transient` and `RetryLater` apply the
    24 h), or only appear in `stuck`?
 8. **Naming.** Rename `activation_limit_ms` to `stall_ms` and keep the old name as an alias for
    one release?
+
+## 8. Decisions (2026-12-16) and implementation
+
+The open questions of §7 were decided by the user on 2026-12-16; the implementation is on
+`feature/sdk-p0` (Python SDK only). The normative text is now [`sdk.md`](../sdk.md) §6.2–§6.6 and
+[`worker.md`](../worker.md) §3, §4.6; where it differs from §1–§6 above, it wins.
+
+1. **Isolation.** Production defaults to process-isolated, reusable slots: one long-lived child
+   per slot (`isolation="process"`, the `Worker` default and the `entelia-worker` CLI's).
+   Thread mode is chosen explicitly, for development, tests and embedded use. Process isolation
+   is documented as not a security sandbox.
+2. **Budget defaults.** 10 000 steps, 1 000 messages and 8 MiB per commit; 64 commits, 10 000
+   messages and 64 MiB per activation; 60 s quantum, 600 s stall, 30 s stop grace, 5 s kill
+   grace. Configurable per program (`budget`), capped by the Worker's ceiling and overridable by
+   the operator per type (`budgets`, also in the CLI's `config.json`). Computation time, the
+   quantum, external request timeouts, a hard deadline and the recovery of a call in progress are
+   separate fields and separate rules; the quantum only yields, so a model call longer than 60 s
+   is not killed by it. Intake, state decoding and fragment construction are bounded as the
+   commit is built.
+3. **Failure contract.** Every production program declares a refusal transition (an ordinary
+   declared C9 transition, taken only where its guard allows) or states a failure contract. The
+   SDK never changes state on its own and imposes no failed state. Checked by
+   `entelia.lint.failure_contract_problems`, run by the test suites, and by
+   `Worker(require_failure_contracts=True)`. **Pending Formal review:** whether the runtime's
+   choice of a refusal transition after a failure is a schedule choice of C9 (question 3).
+4. **Failure counts** stay in Worker memory: a per-Worker retry policy, documented as such;
+   stuck executors stay traceable across restarts through the health report (`health_file`,
+   `previous`, `since`, `restarts`) and the logs.
+5. **No Engine hold.**
+6. **Zombie cap.** A supervised standalone Worker exits with status 75; an embedded Worker never
+   exits: it reports `WorkerFatal` through `on_fatal` and from `run()`. Thread mode is documented
+   as not for production.
+7. **Transient failures never become refusals.** Exponential backoff with jitter, a degraded
+   report, operator visibility (health, rate-limited warnings). Business deadlines and
+   cancellation are the program's (its state, its transitions, its inputs). A timeout of a call
+   that may have had its effect is `uncertain` (`EffectUncertain`).
+8. **Naming.** `stall_ms`; `activation_limit_ms` stays as a deprecated alias.
+
+SDK-01 (§6) is settled in [`sdk.md`](../sdk.md) §6.5: pure handlers, guards, invariants and
+codecs; effects only through `Transaction.effect` under a reservation committed by the same right;
+uncertain effects reported, never retried by the SDK; no call after a reclaim; a lost external
+answer distinct from a lost commit answer; an effect whose commit is refused reported, never
+dropped. No workflow runtime.
+
+Not done here: the TypeScript SDK; the SEL migration (its programs declare their failure
+contracts in `entelia-sel`); interrupting a thread-mode activation that holds the GIL in C code
+(process mode is the answer to that case).
