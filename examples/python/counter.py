@@ -14,6 +14,8 @@ TYPE = "ex.counter"
 
 class Counter:
     type = TYPE
+    failure_contract = ("no refusal transition: a failing activation commits nothing and is retried; "
+                        "an executor that cannot progress is reported stuck, unchanged")
 
     def run(self, act: Activation) -> None:
         while not act.ended and not act.stopping:

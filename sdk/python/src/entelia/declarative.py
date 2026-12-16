@@ -63,6 +63,7 @@ class Program(StandardProgram[S], Generic[S]):
     fragments: ClassVar[tuple[type, ...]] = ()  # Fragment classes, in rule order after the program's own
     keyed: ClassVar[tuple[Keyed, ...]] = ()  # the keyed machines (sdk.md §7.5)
     idle: Any = None  # Idle, a method ``idle(self, state) -> Idle``, or None (the default)
+    reservations_field: ClassVar[str | None] = None  # reservations = "<field>": effect reservations (sdk.md §6.5)
 
     _rules: ClassVar[list[_Rule]]
     _invariants: ClassVar[list[str]]
@@ -81,6 +82,9 @@ class Program(StandardProgram[S], Generic[S]):
         elif "control" in cls.__dict__ and isinstance(cls.__dict__["control"], _Derived):
             cls.control_field, cls.control_function = None, staticmethod(cls.__dict__["control"].function)
             del cls.control
+        if "reservations" in cls.__dict__ and isinstance(cls.__dict__["reservations"], str):
+            cls.reservations_field = cls.__dict__["reservations"]
+            del cls.reservations  # the method Program.reservations applies
         inherited = [k.__name__ for k in cls.__mro__ if k is not Fragment and issubclass(k, Fragment)]
         if inherited:
             raise TypeError(f"{cls.__name__}: fragments are listed in 'fragments', not inherited: {inherited}")
@@ -138,8 +142,8 @@ class Program(StandardProgram[S], Generic[S]):
         if not controlled and any(r.source is not None or r.target is not None for r in rules):
             raise TypeError(f"{cls.__name__}: source/target need a control (control = '…' or derived(f))")
         if controlled:
-            hs = [r for r in rules if r.kind != "transition"]
-            ts = [r for r in rules if r.kind == "transition"]
+            hs = [r for r in rules if r.kind not in ("transition", "refusal")]
+            ts = [r for r in rules if r.kind in ("transition", "refusal")]
             cls.handler_graph = staticmethod(cls._graph(hs))  # a function, not a method
             cls.transition_graph = staticmethod(cls._graph(ts))
 
@@ -160,7 +164,7 @@ class Program(StandardProgram[S], Generic[S]):
                 continue
             for s in sorted(r.source, key=repr) if r.source is not None else [None]:
                 for t in sorted(r.target, key=repr):
-                    out["transition" if r.kind == "transition" else "handler"].append((s, t, r.name))
+                    out["transition" if r.kind in ("transition", "refusal") else "handler"].append((s, t, r.name))
         return out
 
     # ---- the C9 parts, derived -----------------------------------------------------------------
@@ -279,12 +283,43 @@ class Program(StandardProgram[S], Generic[S]):
             result: dict[str, Any] = {}
 
             def fragment(ex: Execution, r: _Rule = r) -> None:
-                tx = Transaction(ex, copy.deepcopy(x))
+                tx = Transaction(ex, copy.deepcopy(x), self)
                 self._body(r)(tx)
                 result["state"] = self._settle(r, x, tx.state)
 
             return Transition(StateAfter(lambda ex: result["state"]), fragment, rule=self._name(r))
         return None
+
+    def refused(self, view: View, x: Any, error: Any) -> Transition | None:
+        """The first refusal transition (``on_refusal=True``) in rule order whose source and guard
+        hold (the guard sees ``ctx.error``), or ``None`` (sdk.md §6.4)."""
+        for r in self._rules:
+            if r.kind != "refusal" or not r.from_(self.control(x)):
+                continue
+            if r.when is not None:
+                g = Guard(copy.deepcopy(x), view)
+                g.error = error
+                if not r.when(g):
+                    continue
+            result: dict[str, Any] = {}
+
+            def fragment(ex: Execution, r: _Rule = r) -> None:
+                tx = Transaction(ex, copy.deepcopy(x), self)
+                self._body(r)(tx, error)
+                result["state"] = self._settle(r, x, tx.state)
+
+            return Transition(StateAfter(lambda ex: result["state"]), fragment, rule=self._name(r))
+        return None
+
+    @property
+    def declares_refusal(self) -> bool:
+        return any(r.kind == "refusal" for r in self._rules)
+
+    def reservations(self, x: Any) -> Any:
+        """The effect reservations of ``x``: the field ``reservations`` names (key -> right)."""
+        if self.reservations_field is None:
+            return {}
+        return getattr(x, self.reservations_field)
 
 
     def _body(self, r: _Rule) -> Callable:

@@ -15,9 +15,11 @@ from entelia.program import StandardProgram, Transition
 from entelia.wire import Alloc, Endpoint, Payload, View
 from entelia.worker import Backoff, Worker, current
 
+from .programs import TEST_ISOLATION
 from .standard_programs import m0
 
-FAST = {"wait_ms": 500, "backoff": Backoff(0.02, 0.2), "error_retry_ms": 100, "max_error_retry_ms": 200}
+FAST = {"wait_ms": 500, "backoff": Backoff(0.02, 0.2), "error_retry_ms": 100, "max_error_retry_ms": 200,
+        "isolation": TEST_ISOLATION}
 
 
 def until(condition, timeout: float = 30.0, what: str = "") -> None:

@@ -20,9 +20,9 @@ import pytest
 from entelia import codec
 from entelia.worker import Backoff, Worker
 
-from .programs import Counter, Echo, Faulty, Flood, PingPong, Sleeper, m0
+from .programs import TEST_ISOLATION, Counter, Echo, Faulty, Flood, PingPong, Sleeper, m0
 
-FAST = {"wait_ms": 500, "backoff": Backoff(0.02, 0.2)}
+FAST = {"wait_ms": 500, "backoff": Backoff(0.02, 0.2), "isolation": TEST_ISOLATION}
 
 
 def until(condition, timeout: float = 30.0, what: str = "") -> None:
@@ -229,16 +229,22 @@ def test_program_failures_release_with_doubling_hints(start_server):
     joined(t)
     hints = {e: [b.get("retry_after_ms") for b in before if b["executor"] == e and b["path"].endswith("release")]
              for e in ("gen:0", "gen:1", "gen:2")}
+    # A defect (sdk.md §6.4): the doubling hint, then the refusal path at the third attempt on the
+    # same view; the program declares no refusal transition, so the longest hint, and it is stuck.
     assert hints["gen:0"][:4] == [50, 100, 200, 200], hints
-    assert hints["gen:1"][:2] == [50, 100], hints
+    # A step refused locally depends only on the view and the state: the refusal path at once.
+    assert hints["gen:1"][:2] == [200, 200], hints
     assert set(hints["gen:2"]) == {777}, hints
+    assert {s["executor"]: s["code"] for s in w.health()["stuck"]} == {"gen:0": "RuntimeError",
+                                                                      "gen:1": "program_error"}
     # The illegal step was refused locally: no commit reached the Engine.
     assert not [b for b in bodies if b["path"].endswith("commit")]
 
 
 def test_a_representation_limit_is_not_a_program_failure(start_server, caplog):
-    """A legal commit beyond the count range (``limit_exceeded``, engine.md §4) is released with a
-    growing hint and logged as a limit of the implementation, not as a failed program."""
+    """A legal commit beyond the count range (``limit_exceeded``, engine.md §4) is retried later
+    with the longest hint (sdk.md §6.4: it can clear when other executors move), never counted,
+    never refused, and logged as a limit of the implementation, not as a failed program."""
     server = start_server(m0([("test.flood", {}), ("test.unknown", {})], [(0, 1)]))
     releases: list[dict] = []
 
@@ -254,7 +260,8 @@ def test_a_representation_limit_is_not_a_program_failure(start_server, caplog):
     w.stop()
     joined(t)
     hints = [r.get("retry_after_ms") for r in before if r["executor"] == "gen:0"]
-    assert hints[:3] == [None, 50, 100], hints  # the first flood is applied, the next ones refused
+    assert hints[:3] == [None, 200, 200], hints  # the first flood is applied, the next ones refused
+    assert w.health()["stuck"] == [] and w.health()["counters"]["defects"] == 0
     messages = [r.getMessage() for r in caplog.records]
     assert any("a limit of the implementation" in m and "step 2: the count limit" in m for m in messages), messages
     assert not any("failed" in m for m in messages), messages

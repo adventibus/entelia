@@ -95,11 +95,18 @@ def on_input(message: Any, *, source: Any = None, target: Any = None,
 
 
 def transition(*, source: Any = None, target: Any = None,
-               when: Callable[[Any], bool] | None = None, moves: Any = None) -> Callable[[Callable], Callable]:
+               when: Callable[[Any], bool] | None = None, moves: Any = None,
+               on_refusal: bool = False) -> Callable[[Callable], Callable]:
     """A normal transition, enabled in ``source`` when ``when(ctx)`` holds; the first enabled one in
     the program's rule order is taken (``Program.describe()``). Its body builds the commit's
-    fragment through a ``Transaction``."""
-    return _rule("transition", None, source, target, when, moves)
+    fragment through a ``Transaction``.
+
+    ``on_refusal=True`` declares a **refusal transition** (sdk.md §6.4): never taken as a normal
+    transition, only by the runtime when a commit of this state on this view cannot progress by
+    retrying, on the same view, where its ``source`` and ``when`` allow (the guard also sees
+    ``ctx.error``). Its body is ``f(self, tx, error)``; ``error.code`` is a stable code. It is an
+    edge of ``R_t`` like the others, checked like every transition."""
+    return _rule("refusal" if on_refusal else "transition", None, source, target, when, moves)
 
 
 # ---- construction (sdk.md §7.5) -------------------------------------------------------------------

@@ -20,11 +20,13 @@ from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, ClassVar, Generic, Literal, Protocol, TypeVar
 
 from . import codec
-from .errors import ProgramError
+from .budget import Budget, Meter
+from .errors import BudgetExceeded, ProgramError
 from .execution import Execution, IllegalStep
 from .wire import Endpoint, Payload, Read, Spawn, Step, View
 
 if TYPE_CHECKING:
+    from .failures import Failure
     from .worker import Activation
 
 X = TypeVar("X")
@@ -148,6 +150,18 @@ class StandardProgram(Generic[X]):
     projection: ClassVar[Projection | None] = None
     schedule: ClassVar[Schedule] = DefaultSchedule()
 
+    # the Worker's side (sdk.md §6.3–§6.5): what an activation may use, and what a failure leads to
+    budget: ClassVar[Budget | None] = None  # unset fields: the Worker's (DEFAULT_BUDGET, the operator's)
+    failure_contract: ClassVar[str | None] = None  # without a refusal transition: what a failure leads to
+
+    def __init_subclass__(cls, **kw: Any) -> None:
+        super().__init_subclass__(**kw)
+        b = cls.__dict__.get("budget")
+        if b is not None:
+            if not isinstance(b, Budget):
+                raise TypeError(f"{cls.__name__}.budget: a Budget, not {b!r}")
+            b.check(f"{cls.__name__}.budget")
+
     # state, codec and control (C9.2; Lean dec, enc, control). The defaults suit states that are
     # values of the codec's data model and have no separate control part.
     def encode(self, x: X) -> codec.Value:
@@ -187,6 +201,25 @@ class StandardProgram(Generic[X]):
 
     def transition(self, view: View, x: X) -> Transition[X] | None:
         return None
+
+    def refused(self, view: View, x: X, error: Failure) -> Transition[X] | None:
+        """The refusal transition (sdk.md §6.4): a declared edge of ``R_t`` the runtime takes, on
+        the same view and under the same ``(x, n)``, when a commit of this state on this view
+        cannot progress by retrying (a refusal, or a defect repeated ``defect_attempts`` times).
+        ``None``: none applies here (a guard), and the executor is reported stuck. ``error`` is the
+        classified failure; record its ``code``, never a traceback. Checked like every transition."""
+        return None
+
+    @property
+    def declares_refusal(self) -> bool:
+        """The program declares a refusal transition (it overrides ``refused``)."""
+        return type(self).refused is not StandardProgram.refused
+
+    def reservations(self, x: X) -> Mapping[str, int]:
+        """The effect reservations of the committed state ``x``: key -> the right that reserved
+        it (sdk.md §6.5). A non-repeatable effect runs only under the right its committed
+        reservation names. Default: none, so no non-repeatable effect."""
+        return {}
 
     def handle_traced(self, view: View, x: X, event: Event) -> tuple[X, str | None]:
         """``handle``, with the name of the rule that took the event (for traces; ``None`` if
@@ -280,6 +313,7 @@ class Commit:
     states: list[Any] = field(default_factory=list)
     events: list[Event] = field(default_factory=list)
     rules: list[str | None] = field(default_factory=list)  # with trace=True: a rule per event, then the transition's
+    encoded: list[str] | None = None  # the steps as encoded while measured (sent as they are)
 
 
 def _edge(program: StandardProgram, graph: Graph | None, kind: str, x: Any, x1: Any) -> None:
@@ -329,10 +363,19 @@ def translate(
     hosted: Mapping[str, StandardProgram] | None = None,
     checks: bool = True,
     trace: bool = False,
+    meter: Meter | None = None,
 ) -> Commit:
     """One commit of ``B_τ[P]`` on the right's view ``Λ0`` under ``(x, n)``; ``inputs`` are the
-    pending external inputs ``(id, body)``, oldest first (sdk.md §4.3)."""
+    pending external inputs ``(id, body)``, oldest first (sdk.md §4.3).
+
+    With a ``meter`` carrying a budget (sdk.md §6.3) the construction is bounded as it goes: a
+    committed state already over the commit's ``bytes`` is refused before it is decoded; intake
+    ends, as the schedule may, once it has used half of any per-commit bound (the rest stays in
+    the channels for the next commit); and the first step over a bound raises ``BudgetExceeded``,
+    before the commit is built."""
     hosted = {program.type: program, **(hosted or {})}
+    if meter is not None and meter.budget is not None:
+        _state_fits(view, meter.budget)
     x0 = program.state_of(view.data)
     if x0 is NOT_DECODED:
         raise ProgramError(f"the data is not one typed state of {program.type}")
@@ -347,7 +390,7 @@ def translate(
         return Commit("rest", states=[x0])
 
     # 2. Intake: admit and handle see the same pre-event view Λ_{i−1}.
-    ex = Execution(view, x, n)
+    ex = Execution(view, x, n, meter)
     external = []
     for id, body in inputs:
         value = program.decode_input(body)
@@ -357,6 +400,8 @@ def translate(
     declined: set[Event] = set()
     xi, bi = x0, view.data  # x_i and the bytes written for it: b_0 is the committed data
     while True:
+        if meter is not None and not meter.room(0.5):
+            break  # the budget's intake share is used: the schedule ends intake (C9.3, any order)
         remaining = [e for e in external if e.input_id not in taken]
         # Each callback gets copies of the state and of the events, as of x_i (sdk.md §4.5).
         event = schedule.next_event(ex.view, copy.deepcopy(xi), copy.deepcopy(remaining),
@@ -411,7 +456,7 @@ def translate(
                 raise ProgramError(f"transition fragment: {e}") from None
             # A fragment ending in term is taken only by an activation's first commit (K: term
             # needs n = 0): here it is dropped, and the activation's next first commit takes it.
-            ex.view, ex.steps[start:] = before_fragment, []
+            ex.undo(start, before_fragment)
             t, term_dropped = None, True
     if t is not None:
         try:  # x', once the fragment's names are known
@@ -440,26 +485,90 @@ def translate(
 
     # 5. A step needs a handler step or a transition; otherwise the rest, or nothing.
     if events or t is not None:
-        return Commit("step", ex.steps, taken, states, events, rules)
+        return Commit("step", ex.steps, taken, states, events, rules, meter.encoded if meter is not None else None)
     # Never a rest instead of a dropped ``term``: a rest could leave the executor dormant for good.
     if not term_dropped and not program.exposed(copy.deepcopy(x0)) and program.rest(view, copy.deepcopy(x0)):
         return Commit("rest", states=[x0])
     return Commit("none", states=[x0])
 
 
+def _state_fits(view: View, budget: Budget) -> None:
+    """The committed state alone would be over the commit's ``bytes`` once written again (its
+    messages, base64 in JSON): refused before decoding it, since no commit of it could be sent."""
+    bound = budget.bytes
+    if isinstance(bound, int):
+        size = sum((len(m) + 2) // 3 * 4 for m, _ in view.data.items())
+        if size > bound:
+            raise BudgetExceeded("bytes", size, bound)
+
+
+def translate_refusal(
+    program: StandardProgram,
+    view: View,
+    x: int,
+    n: int,
+    error: Failure,
+    *,
+    hosted: Mapping[str, StandardProgram] | None = None,
+    checks: bool = True,
+    meter: Meter | None = None,
+) -> Commit | None:
+    """The refusal commit (sdk.md §6.4) on the view ``Λ0`` under ``(x, n)``: no intake and one
+    transition, ``program.refused(Λ0, x0, error)``, checked like every transition (structure,
+    legality, graph, invariant, budget). ``None`` when no refusal transition applies."""
+    hosted = {program.type: program, **(hosted or {})}
+    x0 = program.state_of(view.data)
+    if x0 is NOT_DECODED:
+        return None
+    t = program.refused(view, copy.deepcopy(x0), error)
+    if t is None:
+        return None
+    ex = Execution(view, x, n, meter)
+    try:
+        t.fragment(ex)
+    except IllegalStep as e:
+        raise ProgramError(f"refusal fragment: {e}") from None
+    try:
+        x_t = t.state.function(ex) if isinstance(t.state, StateAfter) else t.state
+    except IllegalStep as e:
+        raise ProgramError(f"refusal state: {e}") from None
+    b_t = None
+    if ex.view is not None:
+        x_t, b_t = program.written(x_t, checks)
+    for step in ex.steps:
+        if isinstance(step, Read):
+            raise ProgramError("a read in a refusal fragment")
+        if isinstance(step, Spawn):
+            check_spawn(step.init, hosted)
+    if checks:
+        _edge(program, program.transition_graph, "refusal", x0, x_t)
+    _invariant(program, x_t, checks)
+    if ex.view is not None:
+        ex.comp(b_t)
+    return Commit("step", ex.steps, [], [x0, x_t], [], [t.rule], meter.encoded if meter is not None else None)
+
+
 def run_standard(program: StandardProgram, act: Activation, hosted: Mapping[str, StandardProgram] | None = None,
                  *, checks: bool = True) -> bool:
     """A Level 2 activation (sdk.md §4.3, §6): translated commits while each is a step; a rest
     ends it; when a commit would be neither, it returns and the runtime releases. It also returns
-    when the Worker is stopping. True when it returns having committed nothing: the runtime then
-    releases with a hint, so an executor that waits does not come straight back.
+    when the Worker is stopping, and **yields** (returns with ``act.yielded`` set) when the
+    activation's budget is used up, always before building a commit, never after (sdk.md §6.3).
+    True when it returns having committed nothing: the runtime then releases with a hint, so an
+    executor that waits does not come straight back.
 
     An exposed executor never rests (K4, ``StandardProgram.exposed``); a rest while a pending input
     decodes is refused as well: the input would wait on an executor that no longer runs."""
     idle = True
+    budget = getattr(act, "budget", None)
     while not act.ended and not act.stopping:
+        if getattr(act, "should_yield", False):
+            act.yielded = True
+            return False
         inputs = [(i.id, i.body) for i in act.inputs()] if program.takes_input else []
-        commit = translate(program, act.view, act.right.x, act.right.n, inputs, hosted=hosted, checks=checks)
+        meter = Meter(budget)
+        commit = translate(program, act.view, act.right.x, act.right.n, inputs, hosted=hosted, checks=checks,
+                           meter=meter)
         if commit.kind == "none":
             return idle
         if commit.kind == "rest":
@@ -467,6 +576,6 @@ def run_standard(program: StandardProgram, act: Activation, hosted: Mapping[str,
                 raise ProgramError(f"{program.type}: a rest with a pending input left (K4)")
             act.rest()
             return False
-        act.commit(commit.steps, commit.inputs)
+        act.commit(commit.steps, commit.inputs, encoded=commit.encoded)
         idle = False
     return False

@@ -26,9 +26,11 @@ from entelia.program import NOT_DECODED, ChannelEvent, ExternalEvent, StandardPr
 from entelia.wire import Alloc, Init, Payload, View
 from entelia.worker import Backoff, Worker
 
+from .programs import TEST_ISOLATION
 from .standard_programs import m0
 
-FAST = {"wait_ms": 500, "backoff": Backoff(0.02, 0.2), "error_retry_ms": 100, "max_error_retry_ms": 200}
+FAST = {"wait_ms": 500, "backoff": Backoff(0.02, 0.2), "error_retry_ms": 100, "max_error_retry_ms": 200,
+        "isolation": TEST_ISOLATION}
 
 
 # ---- the declared programs ---------------------------------------------------------------------

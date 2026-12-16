@@ -50,6 +50,7 @@ from entelia.wire import (
 from entelia.worker import Backoff, Worker
 
 from . import standard_programs as sp
+from .programs import TEST_ISOLATION
 from .standard_programs import (
     SPY,
     BadDoor,
@@ -70,7 +71,8 @@ from .standard_programs import (
     text,
 )
 
-FAST = {"wait_ms": 500, "backoff": Backoff(0.02, 0.2), "error_retry_ms": 100, "max_error_retry_ms": 200}
+FAST = {"wait_ms": 500, "backoff": Backoff(0.02, 0.2), "error_retry_ms": 100, "max_error_retry_ms": 200,
+        "isolation": TEST_ISOLATION}
 HERE = Path(__file__).resolve().parent
 
 
@@ -729,7 +731,7 @@ class FakeActivation:
         self.rests += 1
         self.ended = True
 
-    def commit(self, steps, inputs):
+    def commit(self, steps, inputs, encoded=None):  # ``encoded``: the steps as measured (sdk.md §6.3)
         self.commits.append((steps, inputs))
         self.ended = True
 

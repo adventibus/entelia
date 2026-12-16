@@ -11,7 +11,7 @@ from __future__ import annotations
 from collections.abc import Sequence
 from typing import Any
 
-from .errors import RepresentationLimit
+from .errors import RepresentationLimit, _Portable
 from .wire import (
     Alloc,
     ChannelName,
@@ -33,8 +33,10 @@ from .wire import (
 )
 
 
-class IllegalStep(Exception):
+class IllegalStep(_Portable, Exception):
     """A local step whose premise fails: ``index`` is 1-based, ``premise`` one of engine.md §4."""
+
+    code = "illegal_step"
 
     def __init__(self, index: int, premise: str, detail: str = "") -> None:
         super().__init__(f"step {index}: {premise}" + (f" ({detail})" if detail else ""))
@@ -152,12 +154,15 @@ class Execution:
     would take) and appends the step.
     """
 
-    def __init__(self, view: View, x: int, n: int) -> None:
+    def __init__(self, view: View, x: int, n: int, meter: Any = None) -> None:
         self.observed = view
         self.view: View | None = view
         self.x = x
         self.n = n
         self.steps: list[Step] = []
+        # ``budget.Meter``: measures each step as it is added (and keeps its encoding, which is
+        # sent); with a budget, the first step over a per-commit bound raises ``BudgetExceeded``.
+        self.meter = meter
 
     def next_name(self, after: int = 0) -> Alloc:
         """``alloc(x, n, i)`` for the position ``i`` of the next step, or of the step ``after``
@@ -166,8 +171,17 @@ class Execution:
 
     def add(self, step: Step) -> None:
         """Appends any step after checking it on the current view (the premises of ``check``)."""
-        self.view = _step(self.observed, self.n, self.view, step, len(self.steps) + 1)
+        view = _step(self.observed, self.n, self.view, step, len(self.steps) + 1)
+        if self.meter is not None:
+            self.meter.add(step)
+        self.view = view
         self.steps.append(step)
+
+    def undo(self, count: int, view: View | None) -> None:
+        """Back to the first ``count`` steps and ``view`` (a helper's steps, undone together)."""
+        self.view, self.steps[count:] = view, []
+        if self.meter is not None:
+            self.meter.truncate(count)
 
     def _current(self) -> View:
         if self.view is None:
@@ -244,7 +258,7 @@ class Execution:
             self.comp(self._current().data + v)
             return self.spawn(v, sign, chan)
         except IllegalStep:
-            self.view, self.steps[count:] = view, []
+            self.undo(count, view)
             raise
 
     # ---- helpers, each exactly the listed steps --------------------------------------------------
@@ -256,5 +270,5 @@ class Execution:
             self.comp(self._current().data + value)
             self.write(ep, value)
         except IllegalStep:
-            self.view, self.steps[count:] = view, []
+            self.undo(count, view)
             raise

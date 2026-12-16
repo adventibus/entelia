@@ -18,6 +18,8 @@ ROUTER, SERVICE, CLIENT = "ex.router", "ex.service", "ex.client"
 
 class Router:
     type = ROUTER
+    failure_contract = ("no refusal transition: a failing activation commits nothing and is retried; "
+                        "an executor that cannot progress is reported stuck, unchanged")
 
     def run(self, act: Activation) -> None:
         _, x = act.state
@@ -42,6 +44,8 @@ class Router:
 
 class Service:
     type = SERVICE
+    failure_contract = ("no refusal transition: a failing activation commits nothing and is retried; "
+                        "an executor that cannot progress is reported stuck, unchanged")
 
     def run(self, act: Activation) -> None:
         _, x = act.state
@@ -64,6 +68,8 @@ class Service:
 
 class Client:
     type = CLIENT
+    failure_contract = ("no refusal transition: a failing activation commits nothing and is retried; "
+                        "an executor that cannot progress is reported stuck, unchanged")
 
     def run(self, act: Activation) -> None:
         _, x = act.state

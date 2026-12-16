@@ -19,6 +19,8 @@ TALLY, FEEDER = "ex.tally", "ex.feeder"
 
 class Tally(StandardProgram[dict]):
     type = TALLY
+    failure_contract = ("no refusal transition: a failing activation commits nothing and is retried; "
+                        "an executor that cannot progress is reported stuck, unchanged")
 
     def invariant(self, x):
         return x["total"] == sum(x["items"]) and len(x["items"]) <= x["window"]
@@ -44,6 +46,8 @@ class Feeder(StandardProgram[dict]):
     """Holds the other end of the tally's channel; declines everything and rests."""
 
     type = FEEDER
+    failure_contract = ("no refusal transition: a failing activation commits nothing and is retried; "
+                        "an executor that cannot progress is reported stuck, unchanged")
 
     def admit(self, view, x, event):
         return False

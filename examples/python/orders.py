@@ -50,6 +50,8 @@ class DispatcherState(State):
 
 class Dispatcher(Program[DispatcherState]):
     type = DISPATCHER
+    failure_contract = ("no refusal transition: a failing activation commits nothing and is retried; "
+                        "an executor that cannot progress is reported stuck, unchanged")
     control = "phase"
 
     @handle(Order, target=Phase.BUSY)
@@ -88,6 +90,8 @@ class JobState(State):
 
 class Job(Program[JobState]):
     type = JOB
+    failure_contract = ("no refusal transition: a failing activation commits nothing and is retried; "
+                        "an executor that cannot progress is reported stuck, unchanged")
 
     @transition(when=lambda g: not g.state.reported)
     def report(self, tx):
@@ -106,6 +110,8 @@ class Source(Program[SourceState]):
     """Holds the writing end of the orders channel; takes nothing in and rests."""
 
     type = SOURCE
+    failure_contract = ("no refusal transition: a failing activation commits nothing and is retried; "
+                        "an executor that cannot progress is reported stuck, unchanged")
 
 
 PROGRAMS = [Dispatcher, Job, Source]
