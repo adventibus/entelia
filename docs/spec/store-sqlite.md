@@ -139,7 +139,7 @@ an exclusive transaction on `<store>.archive-lock` (§4.3). Not supported: netwo
 (SQLite's WAL needs shared memory on one host), and opening a store of an older version from
 several processes at once (the upgrade, §4.1, runs at the first open; open one process first).
 
-## 4. Schema (version 6)
+## 4. Schema (version 7)
 
 Keys are stored as text whose byte order is the contract's key order (`ORDER BY` serves the
 ordered operations and ties of `offer_candidates`): a variant digit, then each number zero-padded
@@ -389,7 +389,32 @@ Version 6 adds `input.fence` (`NULL`: unfenced), the generation a fenced input w
 and `fence = g`, joined by `UNION ALL` (SQLite does not use the index for their `OR`): inputs fenced
 to another generation are neither read nor counted, and the count reads no body.
 
-### 4.1 Upgrade from versions 1, 2, 3, 4 and 5
+### 4.6 Sealed checkpoints (version 7)
+
+Version 7 changes no table. A checkpoint's `state` is sealed for its index (engine.md §9):
+`[idx, content, sha256(idx ‖ content)]`, and the meta's `base_digest` is the SHA-256 of the sealed
+base. Every reader refuses a checkpoint that is not sealed for the index it was read at.
+
+### 4.1 Upgrade from versions 1, 2, 3, 4, 5 and 6
+
+Version 7 seals checkpoints (§4.6). Opening a version-6 store does, in one `BEGIN IMMEDIATE`
+transaction:
+1. if the horizon is above 0, read the base checkpoint at the horizon. If it is missing, or it does
+   not match `base_digest`, the upgrade is refused (`OpenError` naming the reason), the transaction
+   is rolled back and the store stays a version-6 store, unchanged;
+2. seal the base for the horizon (a base already sealed, written by a development build of
+   version 6, is kept as it is) and set `base_digest` to the digest of the sealed bytes;
+3. delete every other checkpoint. Checkpoints are derived data (engine.md §9). The ones above the
+   base were never checked against anything when the old build wrote them, so none is carried
+   over; commits write new ones at the configured interval, and until then a restore replays from
+   the base;
+4. set `user_version = 7`.
+
+Before trusting the old base, the upgrade checks only its digest, which the old build's forget set
+after replaying and verifying it. `tests/pre_e02.rs` opens a store written by the build before this
+version (`tests/fixtures/`), with a horizon and three checkpoints. The new build verifies it, the
+old build's own checkpoints equal the new build's replay, and a missing or changed base is refused
+without changing the file.
 
 Version 6 adds `input.fence` and the index `input_offer` (§4.5); opening a version-5 store adds
 them in one `BEGIN IMMEDIATE` transaction: every existing input is unfenced.

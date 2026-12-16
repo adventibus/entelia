@@ -456,7 +456,7 @@ fn a_version_5_store_upgrades_with_its_inputs_unfenced() {
     let row = engine.store().read(|tx| tx.input(id)).unwrap().expect("kept");
     assert_eq!((row.body.as_slice(), row.fence, row.taken), (b"in".as_slice(), None, None));
     let raw = rusqlite::Connection::open(&path).unwrap();
-    assert_eq!(raw.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0)).unwrap(), 6);
+    assert_eq!(raw.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0)).unwrap(), 7);
     let index = "SELECT count(*) FROM sqlite_master WHERE type = 'index' AND name = 'input_offer'";
     assert_eq!(raw.query_row(index, [], |r| r.get::<_, i64>(0)).unwrap(), 1, "the offer index is added");
     // The upgraded store fences: refused at another generation, fenced by a restore.

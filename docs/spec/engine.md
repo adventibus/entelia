@@ -708,7 +708,8 @@ the row it read: a checkpoint whose bytes are damaged, or that sits at another i
 it was written for, is `Corrupt`, and the operation changes nothing; it is never installed. A
 checkpoint that is well-formed and wrong (a defect computed a wrong state) is found by `verify`,
 which compares every checkpoint with the replay. The base at the horizon is checked as well against
-`base_digest` (§3.7). Checkpoints in the earlier format do not decode; no released store has them.
+`base_digest` (§3.7). A store written before this format is upgraded when opened (store-sqlite.md
+§4.1): its base is checked against its digest and sealed, and its other checkpoints are dropped.
 
 **The base.** With `H > 0` the checkpoint at `H` is the base (§3.7): it is never deleted while
 `H` stays, and checkpoints below it are deleted by the forget. A restore to `i ≥ H` keeps it.

@@ -1,4 +1,4 @@
-//! Connection settings (`store-sqlite.md` §2), schema version 6 (§4) and the upgrades from 1–5.
+//! Connection settings (`store-sqlite.md` §2), schema version 7 (§4) and the upgrades from 1–6.
 
 use std::path::Path;
 
@@ -7,7 +7,7 @@ use rusqlite::{Connection, OpenFlags};
 use crate::OpenError;
 
 /// `PRAGMA user_version` of this schema.
-pub const VERSION: i64 = 6;
+pub const VERSION: i64 = 7;
 
 /// Opens a connection to a file store with the settings of §2.
 pub fn connect(path: &Path, flags: OpenFlags) -> Result<Connection, OpenError> {
@@ -68,7 +68,62 @@ pub fn upgrade(conn: &Connection) -> Result<(), OpenError> {
         // §4.5: fenced inputs; every existing input is unfenced.
         conn.execute_batch(&format!("BEGIN IMMEDIATE; {FENCE} PRAGMA user_version = 6; COMMIT;"))?;
     }
+    if version(conn)? == 6 {
+        upgrade_6(conn)?;
+    }
     Ok(())
+}
+
+/// §4.6: checkpoints carry their index and a digest. Checkpoints are derived data: every one but
+/// the base is dropped, and later ones are written again as commits go on. The base at the horizon
+/// is the only state below the retained records; it is kept only if it matches the meta's
+/// `base_digest`, then sealed for its index and its digest recomputed. A missing or changed base
+/// refuses the upgrade and nothing is changed.
+fn upgrade_6(conn: &Connection) -> Result<(), OpenError> {
+    use sha2::{Digest, Sha256};
+    conn.execute_batch("BEGIN IMMEDIATE;")?;
+    let sealed = (|| -> Result<(), OpenError> {
+        // A store created and never initialized has no meta row, no base and no checkpoint.
+        let (horizon, digest): (i64, Vec<u8>) = conn
+            .query_row("SELECT horizon, base_digest FROM meta", [], |row| Ok((row.get(0)?, row.get(1)?)))
+            .or_else(
+                |e| if e == rusqlite::Error::QueryReturnedNoRows { Ok((0, Vec::new())) } else { Err(e) },
+            )?;
+        if horizon > 0 {
+            let base: Option<Vec<u8>> = conn
+                .query_row("SELECT state FROM checkpoint WHERE idx = ?1", [horizon], |row| row.get(0))
+                .map(Some)
+                .or_else(|e| if e == rusqlite::Error::QueryReturnedNoRows { Ok(None) } else { Err(e) })?;
+            let Some(base) = base else {
+                return Err(OpenError(format!(
+                    "upgrade to schema 7 refused: the base checkpoint at the horizon {horizon} is missing; nothing was changed"
+                )));
+            };
+            if Sha256::digest(&base).as_slice() != digest.as_slice() {
+                return Err(OpenError(format!(
+                    "upgrade to schema 7 refused: the base checkpoint at the horizon {horizon} differs from its digest; nothing was changed"
+                )));
+            }
+            let index = horizon as u64;
+            let base = match entelia_engine::engine::checkpoint_content(index, &base) {
+                Ok(_) => base,
+                Err(_) => entelia_engine::engine::seal_checkpoint(index, &base),
+            };
+            conn.execute(
+                "UPDATE checkpoint SET state = ?1 WHERE idx = ?2",
+                rusqlite::params![base, horizon],
+            )?;
+            conn.execute("UPDATE meta SET base_digest = ?1", [Sha256::digest(&base).to_vec()])?;
+        }
+        conn.execute("DELETE FROM checkpoint WHERE idx <> ?1", [horizon])?;
+        conn.execute_batch("PRAGMA user_version = 7;")?;
+        Ok(())
+    })();
+    match sealed {
+        Ok(()) => conn.execute_batch("COMMIT;")?,
+        Err(_) => conn.execute_batch("ROLLBACK;")?,
+    }
+    sealed
 }
 
 fn upgrade_1(conn: &Connection) -> Result<(), OpenError> {
@@ -93,7 +148,7 @@ pub fn check_version(conn: &Connection) -> Result<(), OpenError> {
     Ok(())
 }
 
-/// Creates schema version 6 in one transaction.
+/// Creates schema version 7 in one transaction.
 pub fn create(conn: &Connection) -> Result<(), OpenError> {
     conn.execute_batch(&format!(
         "BEGIN IMMEDIATE; {SCHEMA} {CHUNK} {SEGMENT} {HORIZON} {FENCE} PRAGMA user_version = {VERSION}; COMMIT;"
