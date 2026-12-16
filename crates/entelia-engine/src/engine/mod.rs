@@ -656,7 +656,7 @@ impl<S: Store, C: Clock, N: Notifier, P: Scheduler> Engine<S, C, N, P> {
                 // too must equal the replay.
                 let base_digest = match tx.checkpoint_at_or_before(before)? {
                     Some(c) if c.index == before => {
-                        if decode_checkpoint(&c.state).ok() != decode_checkpoint(&base).ok() {
+                        if decode_checkpoint(before, &c.state).ok() != decode_checkpoint(before, &base).ok() {
                             return Err(EngineError::Corrupt(format!(
                                 "the checkpoint at {before} differs from the replay; nothing was forgotten"
                             )));
@@ -1148,7 +1148,7 @@ impl<S: Store, C: Clock, N: Notifier, P: Scheduler> Engine<S, C, N, P> {
             Ok(Some((meta.generation, index, state, decls)))
         })?;
         let Some((generation, index, state, decls)) = read else { return Ok(()) };
-        let row = CheckpointRow { index, state: encode_checkpoint(&state, &decls) };
+        let row = CheckpointRow { index, state: encode_checkpoint(index, &state, &decls) };
         drop((state, decls));
         self.write(|tx| {
             let now = meta(tx)?;
@@ -1409,7 +1409,7 @@ fn verified_base<T: ReadTx + ?Sized>(tx: &T, meta: &Meta, before: u64) -> Result
         )));
     }
     let declared = decls.into_iter().filter_map(|(c, d)| d.map(|d| (c, d))).collect();
-    Ok(encode_checkpoint(&state, &declared))
+    Ok(encode_checkpoint(before, &state, &declared))
 }
 
 /// Replays from the checked start of the history through record `to`, comparing the checkpoints
@@ -1431,7 +1431,7 @@ fn checked_replay<T: ReadTx + ?Sized>(
                 Ok(Some(c)) if c.index == index => {
                     let declared: BTreeMap<Cre, Context> =
                         decls.iter().filter_map(|(c, d)| d.clone().map(|d| (*c, d))).collect();
-                    if decode_checkpoint(&c.state).ok() != Some((state.clone(), declared)) {
+                    if decode_checkpoint(index, &c.state).ok() != Some((state.clone(), declared)) {
                         mismatch = Some(index);
                     }
                 }
@@ -1462,7 +1462,7 @@ fn start<T: ReadTx + ?Sized>(tx: &T, meta: &Meta) -> Result<(Rebuilt, u64), Engi
             meta.horizon
         )));
     }
-    let (state, decls) = decode_checkpoint(&base.state)
+    let (state, decls) = decode_checkpoint(meta.horizon, &base.state)
         .map_err(|e| EngineError::Corrupt(format!("the base does not decode: {e:?}")))?;
     Ok(((state, decls.into_iter().map(|(cre, d)| (cre, Some(d))).collect()), meta.horizon))
 }
@@ -1600,7 +1600,7 @@ fn rebuild<T: ReadTx + ?Sized>(tx: &T, meta: &Meta, prefix: u64) -> Result<Rebui
     if c.index < meta.horizon || (c.index == meta.horizon && digest(&c.state) != meta.base_digest) {
         return Err(EngineError::Corrupt(format!("the base at {} differs from its digest", meta.horizon)));
     }
-    let (state, decls) = decode_checkpoint(&c.state)
+    let (state, decls) = decode_checkpoint(c.index, &c.state)
         .map_err(|e| EngineError::Corrupt(format!("checkpoint {} does not decode: {e:?}", c.index)))?;
     let decls = decls.into_iter().map(|(cre, decl)| (cre, Some(decl))).collect();
     replay(tx, (state, decls), c.index, prefix, &mut |_, _, _| {})

@@ -154,14 +154,15 @@ fn restore_to_every_position_with_and_without_checkpoints() {
     }
 }
 
-/// A checkpoint that differs from the replay is found by `verify`; a restore starts from it, so
-/// the check is what guards it.
+/// E-02: a checkpoint stored at another index than the one it was written for (here the one at 4
+/// copied over the one at 8) is found by `verify`, and refused by every reader: a restore to 8 and
+/// the state at 8 answer `Corrupt` and change nothing. Before checkpoints carried their index, a
+/// restore installed the state at 4 as the state at 8.
 #[test]
-fn a_wrong_checkpoint_is_found_and_is_what_restore_uses() {
+fn a_misplaced_checkpoint_is_found_and_refused_by_restore() {
     let (clock, notifier) = (ManualClock::new(0), RecordingNotifier::default());
     let engine = start(&clock, &notifier, 4);
     history(&engine, 9);
-    // The checkpoint at 8 replaced by the one at 4.
     let at4 = engine.store().read(|tx| tx.checkpoint_at_or_before(4)).unwrap().unwrap();
     assert_eq!(at4.index, 4);
     engine
@@ -169,27 +170,41 @@ fn a_wrong_checkpoint_is_found_and_is_what_restore_uses() {
         .write(|tx| tx.put_checkpoint(&CheckpointRow { index: 8, state: at4.state.clone() }))
         .unwrap();
     assert!(matches!(engine.verify(), Err(EngineError::VerifyFailed(m)) if m.contains("checkpoint at 8")));
+    refused_unchanged(&engine, 8);
+}
 
-    // Restoring to 8 starts from the wrong checkpoint and replays nothing: the executors and
-    // channels are those at 4, not those at 8.
-    let reference = |prefix| {
-        let (clock, notifier) = (ManualClock::new(0), RecordingNotifier::default());
-        let other = start(&clock, &notifier, 0);
-        history(&other, 9);
-        other.restore(prefix).unwrap();
-        let s = other.snapshot().unwrap();
-        (s.executors, s.channels)
-    };
+/// E-02: a checkpoint whose bytes were damaged (one byte of its state flipped) is refused the same
+/// way, wherever the byte is.
+#[test]
+fn a_damaged_checkpoint_is_found_and_refused_by_restore() {
+    let (clock, notifier) = (ManualClock::new(0), RecordingNotifier::default());
+    let engine = start(&clock, &notifier, 4);
+    history(&engine, 9);
+    let at8 = engine.store().read(|tx| tx.checkpoint_at_or_before(8)).unwrap().unwrap();
+    assert_eq!(at8.index, 8);
+    for at in [0, at8.state.len() / 3, at8.state.len() / 2, at8.state.len() - 1] {
+        let mut state = at8.state.clone();
+        state[at] ^= 0x40;
+        engine
+            .store()
+            .write(|tx| tx.put_checkpoint(&CheckpointRow { index: 8, state: state.clone() }))
+            .unwrap();
+        assert!(engine.verify().is_err(), "byte {at}");
+        refused_unchanged(&engine, 8);
+    }
+    // Put back, everything reads again.
+    engine.store().write(|tx| tx.put_checkpoint(&at8)).unwrap();
+    engine.verify().unwrap();
     engine.restore(8).unwrap();
-    let restored = engine.snapshot().unwrap();
-    assert_eq!(restored.journal.len(), 8);
-    let state = (restored.executors, restored.channels);
-    assert_eq!(state, reference(4), "restore used the checkpoint at 8");
-    assert_ne!(state, reference(8));
-    // With the wrong checkpoint removed, `verify` still fails: the materialized state itself is
-    // wrong, not only the checkpoint.
-    engine.store().write(|tx| tx.delete_checkpoints_after(7)).unwrap();
-    assert!(matches!(engine.verify(), Err(EngineError::VerifyFailed(m)) if !m.contains("checkpoint")));
+}
+
+/// A restore to `prefix` and the state at `prefix` answer `Corrupt`; the generation, the journal and
+/// the materialized state are those before.
+fn refused_unchanged(engine: &TestEngine<'_>, prefix: u64) {
+    let before = engine.snapshot().unwrap();
+    assert!(matches!(engine.restore(prefix), Err(EngineError::Corrupt(_))));
+    assert!(matches!(engine.state_at(prefix), Err(EngineError::Corrupt(_))));
+    assert_eq!(engine.snapshot().unwrap(), before, "a refused restore changed nothing");
 }
 
 /// A checkpoint whose state is right but whose declared contexts are not is found by `verify`.

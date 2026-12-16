@@ -204,6 +204,31 @@ fn a_changed_base_fails_verify_restore_state_at_and_forget() {
     assert_eq!(engine.snapshot().unwrap(), before);
 }
 
+/// E-02: a store whose base checkpoint is gone (the row deleted) cannot rebuild any state above the
+/// horizon: verify fails, and restore, state_at and forget answer `Corrupt` and change nothing.
+#[test]
+fn a_missing_base_fails_verify_restore_state_at_and_forget() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("state.db");
+    let (clock, notifier) = (ManualClock::new(0), RecordingNotifier::default());
+    let engine = open(&path, &clock, &notifier);
+    history(&engine, 30);
+    engine.forget(17, engine.position().unwrap().0).unwrap();
+    drop(engine);
+    let raw = rusqlite::Connection::open(&path).unwrap();
+    raw.execute("DELETE FROM checkpoint WHERE idx = 17", []).unwrap();
+    drop(raw);
+    let engine = open(&path, &clock, &notifier);
+    assert!(engine.verify().is_err());
+    let before = engine.snapshot().unwrap();
+    let missing =
+        |r: Result<(), EngineError>| matches!(&r, Err(EngineError::Corrupt(m)) if m.contains("missing"));
+    assert!(missing(engine.state_at(25).map(drop)));
+    assert!(missing(engine.restore(20).map(drop)));
+    assert!(engine.forget(25, engine.position().unwrap().0).is_err());
+    assert_eq!(engine.snapshot().unwrap(), before);
+}
+
 /// A checkpoint that decodes but is not the replay at its index (written wrong, or changed on
 /// disk): a forget through it or at it deletes nothing (engine.md §3.7).
 #[test]
