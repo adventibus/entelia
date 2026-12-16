@@ -5,6 +5,14 @@
 //! `cargo run --release -p entelia-store-sqlite --example measure [-- [quick] [section…]]`, where a
 //! section is a number 1–6; none selects all. Section 6 (history growth, `history-lifecycle.md`
 //! §7) takes `ENTELIA_MEASURE_TURNS` (default 2 000) and `ENTELIA_MEASURE_TURN_BYTES` (200).
+//!
+//! `… --example measure -- check` is the automated performance check (directive gate G1, E-08;
+//! `scripts/perf-check.sh`): the workloads of sections 1 and 2 (1 Worker; 4 and 16 Workers; 16
+//! Workers through 3 Engines), five runs each; per configuration the median of the runs'
+//! activations per second and of their p95 activation latency, against the committed baseline
+//! `examples/perf-baseline.txt` (`ENTELIA_PERF_BASELINE` names another): a rate below its
+//! minimum, or a p95 more than 20 % above the baseline's, is a regression, and so is a run whose
+//! store does not `verify`. It exits 1 on a regression.
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -131,6 +139,10 @@ fn main() {
     if std::env::var_os("ENTELIA_MEASURE_KEEP").is_some() {
         println!("stores kept in {}", dir.path().display());
     }
+    if std::env::args().any(|a| a == "check") {
+        check(&dir);
+        return;
+    }
     let all: [fn(&tempfile::TempDir, bool, u64); 6] =
         [section1, section2, section3, section4, section5, section6];
     for (k, run) in (1..).zip(all) {
@@ -143,21 +155,60 @@ fn main() {
     }
 }
 
+/// One measured run: `workers` Workers, each through Engine `w mod engines` over one file of a
+/// ring of `executors`, doing `cycles` activations between them. Returns activations per second
+/// and each activation's three latencies; the store must then `verify` (no safety violation).
+fn workload(
+    at: &std::path::Path,
+    workers: u64,
+    engines: usize,
+    executors: u64,
+    cycles: u64,
+) -> (f64, [Vec<Duration>; 3]) {
+    let first = open(at, &ring(executors, 0), 0);
+    let mut all = vec![Arc::new(first)];
+    for _ in 1..engines {
+        let store = SqliteStore::open(&at.join("state.db")).unwrap();
+        all.push(Arc::new(
+            Engine::open_with(store, SystemClock, NoNotifier, Fair::default(), EngineConfig::default())
+                .unwrap(),
+        ));
+    }
+    let per = cycles / workers;
+    let start = Instant::now();
+    let handles: Vec<_> = (0..workers)
+        .map(|w| {
+            let engine = Arc::clone(&all[w as usize % engines]);
+            std::thread::spawn(move || {
+                let mut lat: [Vec<Duration>; 3] = Default::default();
+                for round in 0..per {
+                    if let Some(l) = cycle(&engine, &format!("w{w}"), round) {
+                        for i in 0..3 {
+                            lat[i].push(l[i]);
+                        }
+                    }
+                }
+                lat
+            })
+        })
+        .collect();
+    let mut lat: [Vec<Duration>; 3] = Default::default();
+    for handle in handles {
+        for (all, own) in lat.iter_mut().zip(handle.join().unwrap()) {
+            all.extend(own);
+        }
+    }
+    let rate = lat[0].len() as f64 / start.elapsed().as_secs_f64();
+    all[0].verify().expect("the store verifies after the run");
+    (rate, lat)
+}
+
 fn section1(dir: &tempfile::TempDir, _quick: bool, scale: u64) {
     // 1. One Worker, sequential activations: latency of each transition, cycles per second.
     let cycles = 5_000 / scale;
-    let engine = open(&dir.path().join("seq").tap_mkdir(), &ring(100, 0), 0);
-    let mut lat: [Vec<Duration>; 3] = Default::default();
-    let start = Instant::now();
-    for round in 0..cycles {
-        let l = cycle(&engine, "w", round).expect("offered");
-        for i in 0..3 {
-            lat[i].push(l[i]);
-        }
-    }
-    let elapsed = start.elapsed();
+    let (rate, mut lat) = workload(&dir.path().join("seq").tap_mkdir(), 1, 1, 100, cycles);
     println!("## One Worker, {cycles} activations over 100 executors (file store, synchronous = FULL)\n");
-    println!("{:.0} activations/s (3 write transactions each)\n", cycles as f64 / elapsed.as_secs_f64());
+    println!("{rate:.0} activations/s (3 write transactions each)\n");
     println!("| transition | p50 ms | p99 ms | max ms |\n|---|---|---|---|");
     for (name, samples) in ["acquire (offered)", "commit", "release"].iter().zip(lat.iter_mut()) {
         report(name, samples);
@@ -168,34 +219,120 @@ fn section2(dir: &tempfile::TempDir, _quick: bool, scale: u64) {
     // 2. Concurrent Workers, through one Engine or several over the same file (engine.md §10).
     for (workers, engines) in [(4u64, 1usize), (16, 1), (16, 3)] {
         let at = dir.path().join(format!("par{workers}-{engines}")).tap_mkdir();
-        let first = open(&at, &ring(1_000, 0), 0);
-        let mut all = vec![Arc::new(first)];
-        for _ in 1..engines {
-            let store = SqliteStore::open(&at.join("state.db")).unwrap();
-            all.push(Arc::new(
-                Engine::open_with(store, SystemClock, NoNotifier, Fair::default(), EngineConfig::default())
-                    .unwrap(),
-            ));
-        }
-        let per = 2_000 / scale / workers;
-        let start = Instant::now();
-        let handles: Vec<_> = (0..workers)
-            .map(|w| {
-                let engine = Arc::clone(&all[w as usize % engines]);
-                std::thread::spawn(move || {
-                    let mut done = 0;
-                    for round in 0..per {
-                        done += usize::from(cycle(&engine, &format!("w{w}"), round).is_some());
-                    }
-                    done
-                })
-            })
-            .collect();
-        let done: usize = handles.into_iter().map(|h| h.join().unwrap()).sum();
+        let (rate, lat) = workload(&at, workers, engines, 1_000, 2_000 / scale);
         println!(
-            "\n{workers} Workers over 1 000 executors, {engines} Engine(s): {:.0} activations/s ({done} activations)",
-            done as f64 / start.elapsed().as_secs_f64()
+            "\n{workers} Workers over 1 000 executors, {engines} Engine(s): {rate:.0} activations/s ({} activations)",
+            lat[0].len()
         );
+    }
+}
+
+// ---- the automated performance check (E-08) -----------------------------------------------------
+
+/// The configurations of the check: Workers, Engines, executors, activations per run (those of
+/// sections 1 and 2).
+const CONFIGURATIONS: [(u64, usize, u64, u64); 4] =
+    [(1, 1, 100, 5_000), (4, 1, 1_000, 2_000), (16, 1, 1_000, 2_000), (16, 3, 1_000, 2_000)];
+const RUNS: usize = 5;
+/// The most a p95 latency may rise above the baseline's.
+const P95_SLACK: f64 = 1.20;
+
+/// One line of the baseline: `workers engines minimum-activations/s baseline-p95-ms`.
+struct Baseline {
+    workers: u64,
+    engines: usize,
+    minimum: f64,
+    p95_ms: f64,
+}
+
+fn baselines() -> (std::path::PathBuf, Vec<Baseline>) {
+    let path = std::env::var_os("ENTELIA_PERF_BASELINE")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| concat!(env!("CARGO_MANIFEST_DIR"), "/examples/perf-baseline.txt").into());
+    let text = std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+    let lines = text
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && !l.starts_with('#'))
+        .map(|l| {
+            let w: Vec<&str> = l.split_whitespace().collect();
+            assert_eq!(w.len(), 4, "{}: {l}", path.display());
+            Baseline {
+                workers: w[0].parse().unwrap(),
+                engines: w[1].parse().unwrap(),
+                minimum: w[2].parse().unwrap(),
+                p95_ms: w[3].parse().unwrap(),
+            }
+        })
+        .collect();
+    (path, lines)
+}
+
+fn median(mut values: Vec<f64>) -> f64 {
+    values.sort_by(f64::total_cmp);
+    values[values.len() / 2]
+}
+
+/// Runs every configuration `RUNS` times, compares the medians with the baseline; exits 1 on a
+/// regression.
+fn check(dir: &tempfile::TempDir) {
+    let (path, baselines) = baselines();
+    println!("baseline {}\n", path.display());
+    println!(
+        "| Workers | Engines | runs (activations/s) | median | minimum | p95 ms (runs) | median p95 | limit | |"
+    );
+    println!("|---|---|---|---|---|---|---|---|---|");
+    let mut regressions = Vec::new();
+    let mut measured = Vec::new();
+    for (workers, engines, executors, cycles) in CONFIGURATIONS {
+        let base = baselines
+            .iter()
+            .find(|b| b.workers == workers && b.engines == engines)
+            .unwrap_or_else(|| panic!("no baseline for {workers} Workers, {engines} Engines"));
+        let (mut rates, mut p95s) = (Vec::new(), Vec::new());
+        for run in 0..RUNS {
+            let at = dir.path().join(format!("check{workers}-{engines}-{run}")).tap_mkdir();
+            let (rate, lat) = workload(&at, workers, engines, executors, cycles);
+            let mut whole: Vec<Duration> =
+                (0..lat[0].len()).map(|i| lat[0][i] + lat[1][i] + lat[2][i]).collect();
+            whole.sort();
+            rates.push(rate);
+            p95s.push(percentile(&whole, 0.95).as_secs_f64() * 1e3);
+            let _ = std::fs::remove_dir_all(&at);
+        }
+        let (rate, p95) = (median(rates.clone()), median(p95s.clone()));
+        let limit = base.p95_ms * P95_SLACK;
+        let mut verdict = vec![];
+        if rate < base.minimum {
+            verdict.push(format!("rate {rate:.0} < {:.0}", base.minimum));
+        }
+        if p95 > limit {
+            verdict.push(format!("p95 {p95:.2} ms > {limit:.2} ms"));
+        }
+        let list = |v: &[f64], digits: usize| {
+            v.iter().map(|x| format!("{x:.digits$}")).collect::<Vec<_>>().join(", ")
+        };
+        println!(
+            "| {workers} | {engines} | {} | {rate:.0} | {:.0} | {} | {p95:.2} | {limit:.2} | {} |",
+            list(&rates, 0),
+            base.minimum,
+            list(&p95s, 2),
+            if verdict.is_empty() { "pass".to_string() } else { format!("FAIL: {}", verdict.join("; ")) }
+        );
+        if !verdict.is_empty() {
+            regressions.push(format!("{workers} Workers, {engines} Engines: {}", verdict.join("; ")));
+        }
+        measured.push((workers, engines, base.minimum, p95));
+    }
+    println!("\nmeasured, as baseline lines (workers engines minimum p95-ms):");
+    for (workers, engines, minimum, p95) in measured {
+        println!("{workers} {engines} {minimum:.0} {p95:.2}");
+    }
+    if regressions.is_empty() {
+        println!("\nno regression");
+    } else {
+        println!("\nREGRESSION:\n  {}", regressions.join("\n  "));
+        std::process::exit(1);
     }
 }
 

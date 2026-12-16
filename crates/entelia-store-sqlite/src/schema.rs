@@ -1,4 +1,4 @@
-//! Connection settings (`store-sqlite.md` §2), schema version 7 (§4) and the upgrades from 1–6.
+//! Connection settings (`store-sqlite.md` §2), schema version 8 (§4) and the upgrades from 1–7.
 
 use std::path::Path;
 
@@ -7,7 +7,7 @@ use rusqlite::{Connection, OpenFlags};
 use crate::OpenError;
 
 /// `PRAGMA user_version` of this schema.
-pub const VERSION: i64 = 7;
+pub const VERSION: i64 = 8;
 
 /// Opens a connection to a file store with the settings of §2.
 pub fn connect(path: &Path, flags: OpenFlags) -> Result<Connection, OpenError> {
@@ -71,6 +71,92 @@ pub fn upgrade(conn: &Connection) -> Result<(), OpenError> {
     if version(conn)? == 6 {
         upgrade_6(conn)?;
     }
+    if version(conn)? == 7 {
+        upgrade_7(conn)?;
+    }
+    Ok(())
+}
+
+/// §4.7: every record row, the meta row, and every receipt, input and output row carry a digest,
+/// checked whenever they are read. The upgrade computes them from the rows as they are, in one
+/// transaction: each record's steps read from their chunks, each chunk checked against its key; a
+/// chunk that differs refuses the upgrade and nothing is changed.
+fn upgrade_7(conn: &Connection) -> Result<(), OpenError> {
+    use entelia_engine::store::StoreFault;
+    conn.execute_batch("BEGIN IMMEDIATE;")?;
+    let sealed = (|| -> Result<(), OpenError> {
+        // Another process may have upgraded the store since its version was read (§3.2).
+        if version(conn)? != 7 {
+            return Ok(());
+        }
+        conn.execute_batch(DIGEST)?;
+        let fault = |e: StoreFault| {
+            OpenError(format!(
+                "upgrade to schema 8 refused: {}; the store stays at version 7, unchanged",
+                e.message
+            ))
+        };
+        let indexes: Vec<i64> = conn
+            .prepare("SELECT idx FROM record ORDER BY idx")?
+            .query_map([], |r| r.get(0))?
+            .collect::<Result<_, _>>()?;
+        for index in indexes {
+            let query = format!("SELECT {} FROM record WHERE idx = ?1", crate::tx::RECORD);
+            let raw = conn.query_row(&query, [index], crate::tx::raw_record)?;
+            let (record, _) = crate::tx::stored_record(conn, raw).map_err(fault)?;
+            let digest = crate::segments::digest(&record);
+            conn.execute(
+                "UPDATE record SET digest = ?1 WHERE idx = ?2",
+                rusqlite::params![digest.as_slice(), index],
+            )?;
+        }
+        seal_rows(conn)?;
+        if let Some((meta, _)) = crate::tx::meta_row(conn).map_err(fault)? {
+            conn.execute("UPDATE meta SET digest = ?1", [crate::tx::meta_digest(&meta)])?;
+        }
+        conn.execute_batch("PRAGMA user_version = 8;")?;
+        Ok(())
+    })();
+    match sealed {
+        Ok(()) => conn.execute_batch("COMMIT;")?,
+        // The refusal is the error; a failed rollback leaves the transaction to the connection's
+        // close, which rolls it back.
+        Err(_) => drop(conn.execute_batch("ROLLBACK;")),
+    }
+    sealed
+}
+
+/// Writes the digest of every receipt, input and output row, from the row as it is (§4.7).
+fn seal_rows(conn: &Connection) -> Result<(), OpenError> {
+    use crate::tx::{input_digest, output_digest, receipt_digest};
+    let receipts: Vec<(i64, i64, i64, i64)> = conn
+        .prepare("SELECT x, n, idx, generation FROM receipt")?
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
+        .collect::<Result<_, _>>()?;
+    for (x, n, idx, generation) in receipts {
+        let digest = receipt_digest(x, n, idx, generation);
+        conn.execute(
+            "UPDATE receipt SET digest = ?3 WHERE x = ?1 AND n = ?2",
+            rusqlite::params![x, n, digest],
+        )?;
+    }
+    let query = "SELECT id, alias, cre, body, submitted, taken_idx, taken_generation, fence FROM input";
+    let mut inputs = conn.prepare(query)?;
+    let mut rows = inputs.query([])?;
+    while let Some(r) = rows.next()? {
+        let (id, alias, cre): (i64, String, String) = (r.get(0)?, r.get(1)?, r.get(2)?);
+        let body: Vec<u8> = r.get(3)?;
+        let digest = input_digest((id, &alias, &cre, &body, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?));
+        conn.execute("UPDATE input SET digest = ?2 WHERE id = ?1", rusqlite::params![id, digest])?;
+    }
+    let mut outputs = conn.prepare("SELECT seq, cre, key, body, posted, acked FROM output")?;
+    let mut rows = outputs.query([])?;
+    while let Some(r) = rows.next()? {
+        let (seq, cre, key): (i64, String, String) = (r.get(0)?, r.get(1)?, r.get(2)?);
+        let body: Vec<u8> = r.get(3)?;
+        let digest = output_digest(seq, &cre, &key, &body, r.get(4)?, r.get(5)?);
+        conn.execute("UPDATE output SET digest = ?2 WHERE seq = ?1", rusqlite::params![seq, digest])?;
+    }
     Ok(())
 }
 
@@ -83,6 +169,10 @@ fn upgrade_6(conn: &Connection) -> Result<(), OpenError> {
     use sha2::{Digest, Sha256};
     conn.execute_batch("BEGIN IMMEDIATE;")?;
     let sealed = (|| -> Result<(), OpenError> {
+        // Another process may have upgraded the store since its version was read (§3.2).
+        if version(conn)? != 6 {
+            return Ok(());
+        }
         // A store created and never initialized has no meta row, no base and no checkpoint.
         let (horizon, digest): (i64, Vec<u8>) = conn
             .query_row("SELECT horizon, base_digest FROM meta", [], |row| Ok((row.get(0)?, row.get(1)?)))
@@ -121,7 +211,9 @@ fn upgrade_6(conn: &Connection) -> Result<(), OpenError> {
     })();
     match sealed {
         Ok(()) => conn.execute_batch("COMMIT;")?,
-        Err(_) => conn.execute_batch("ROLLBACK;")?,
+        // The refusal is the error; a failed rollback leaves the transaction to the connection's
+        // close, which rolls it back.
+        Err(_) => drop(conn.execute_batch("ROLLBACK;")),
     }
     sealed
 }
@@ -148,10 +240,10 @@ pub fn check_version(conn: &Connection) -> Result<(), OpenError> {
     Ok(())
 }
 
-/// Creates schema version 7 in one transaction.
+/// Creates schema version 8 in one transaction.
 pub fn create(conn: &Connection) -> Result<(), OpenError> {
     conn.execute_batch(&format!(
-        "BEGIN IMMEDIATE; {SCHEMA} {CHUNK} {SEGMENT} {HORIZON} {FENCE} PRAGMA user_version = {VERSION}; COMMIT;"
+        "BEGIN IMMEDIATE; {SCHEMA} {CHUNK} {SEGMENT} {HORIZON} {FENCE} {DIGEST} PRAGMA user_version = {VERSION}; COMMIT;"
     ))?;
     Ok(())
 }
@@ -189,6 +281,15 @@ ALTER TABLE segment ADD COLUMN kept_from INTEGER;
 ALTER TABLE output ADD COLUMN acked INTEGER NOT NULL DEFAULT 0 CHECK (acked IN (0, 1));
 CREATE INDEX input_taken ON input (taken_idx) WHERE taken_idx IS NOT NULL;
 CREATE INDEX receipt_idx ON receipt (idx);";
+
+/// Digests (§4.7): of each record row (the SHA-256 of its record's encoding, as a segment's table
+/// holds it), of the meta row (of all its fields), and of each receipt, input and output row (of
+/// all its columns).
+const DIGEST: &str = "ALTER TABLE record ADD COLUMN digest BLOB NOT NULL DEFAULT x'';
+ALTER TABLE meta ADD COLUMN digest BLOB NOT NULL DEFAULT x'';
+ALTER TABLE receipt ADD COLUMN digest BLOB NOT NULL DEFAULT x'';
+ALTER TABLE input ADD COLUMN digest BLOB NOT NULL DEFAULT x'';
+ALTER TABLE output ADD COLUMN digest BLOB NOT NULL DEFAULT x'';";
 
 /// Fenced inputs (§4.5, engine.md §13): the generation an input was submitted for, `NULL` if
 /// unfenced.

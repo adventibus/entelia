@@ -55,7 +55,8 @@ pub fn split(bytes: &[u8]) -> Vec<&[u8]> {
     chunks
 }
 
-/// FNV-1a, 64 bits: an index key only; chunks with the same key are told apart by their bytes.
+/// FNV-1a, 64 bits: the index key, and a check of the bytes on every read (any one changed byte
+/// changes it); chunks with the same key are told apart by their bytes.
 fn key(bytes: &[u8]) -> i64 {
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
     for b in bytes {
@@ -112,11 +113,17 @@ pub fn get(c: &Connection, form: i64, stored: Vec<u8>) -> Result<Vec<u8>, StoreF
         0 => Ok(stored),
         1 => {
             let mut steps = Vec::new();
-            let mut read = c.prepare_cached("SELECT bytes FROM chunk WHERE id = ?1").map_err(sql)?;
+            let mut read = c.prepare_cached("SELECT h, bytes FROM chunk WHERE id = ?1").map_err(sql)?;
             for id in ids(&stored)? {
-                let bytes: Option<Vec<u8>> =
-                    read.query_row([id], |row| row.get(0)).optional().map_err(sql)?;
-                steps.extend(bytes.ok_or_else(|| StoreFault::corrupt(format!("chunk {id} is missing")))?);
+                let chunk: Option<(i64, Vec<u8>)> =
+                    read.query_row([id], |row| Ok((row.get(0)?, row.get(1)?))).optional().map_err(sql)?;
+                let (h, bytes) =
+                    chunk.ok_or_else(|| StoreFault::corrupt(format!("chunk {id} is missing")))?;
+                // Its key is a hash of its bytes: a changed byte, or a changed key, is found here.
+                if key(&bytes) != h {
+                    return Err(StoreFault::corrupt(format!("chunk {id} differs from its key")));
+                }
+                steps.extend(bytes);
             }
             Ok(steps)
         }

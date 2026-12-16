@@ -114,7 +114,11 @@ fn run(args: Args) -> Result<(), String> {
             let engine: ServerEngine = serve::open_engine(&config, Waiters::default())?;
             engine.verify().map_err(|e| format!("verify failed: {e:?}"))?;
             let segments = engine.store().check_archive().map_err(|e| format!("verify failed: {e}"))?;
-            println!("verified {} ({segments} archived segments checked whole)", config.store.path.display());
+            let rows = engine.store().check_rows().map_err(|e| format!("verify failed: {e}"))?;
+            println!(
+                "verified {} ({segments} archived segments checked whole, {rows} receipt, input and output rows checked)",
+                config.store.path.display()
+            );
             Ok(())
         }
         "backup" => {
@@ -130,7 +134,8 @@ fn run(args: Args) -> Result<(), String> {
             };
             let verified = serve::open_engine(&copy, Waiters::default()).and_then(|engine: ServerEngine| {
                 engine.verify().map_err(|e| format!("{e:?}"))?;
-                engine.store().check_archive().map(drop).map_err(|e| e.0)
+                engine.store().check_archive().map_err(|e| e.0)?;
+                engine.store().check_rows().map(drop).map_err(|e| e.0)
             });
             if let Err(e) = verified {
                 remove_store(Path::new(dest));

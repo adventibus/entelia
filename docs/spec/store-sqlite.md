@@ -25,7 +25,7 @@ Applied on every connection:
 | `wal_autocheckpoint` | default (1000 pages) | bounds the WAL file |
 | `trusted_schema` | `OFF` | no functions from the schema |
 
-`PRAGMA user_version` holds the schema version (`5`). Opening a store of version 1 to 4
+`PRAGMA user_version` holds the schema version (`8`). Opening a store of version 1 to 7
 upgrades it, one transaction per version (§4.1); any other value is refused.
 `PRAGMA application_id` counts decided indeterminate commits (§3) and has no other meaning.
 `create` writes the schema to a temporary file beside the store (with a rollback journal, so the
@@ -104,7 +104,9 @@ therefore lets concurrent transactions share a `COMMIT`:
   (there is never a waiting thread). Measured in [`docs/plans/v0.1.2-measurements.md`](../plans/v0.1.2-measurements.md).
 - **Tested** by concurrent commits that must share `COMMIT`s with each applied once and its outcome
   `applied` at once (`tests/group_commit.rs`), by a failed `sync` of a shared `COMMIT`
-  (`entelia-sqlite-faults`), and by the crash and fault suites, which run through the same path.
+  (`entelia-sqlite-faults`), by one batch of six commits killed and faulted at each call of its
+  `COMMIT` (`entelia-sqlite-faults/tests/group_crash.rs`, §5.1), and by the crash and fault
+  suites, which run through the same path.
 
 ### 3.2 Several processes [I]
 
@@ -139,7 +141,7 @@ an exclusive transaction on `<store>.archive-lock` (§4.3). Not supported: netwo
 (SQLite's WAL needs shared memory on one host), and opening a store of an older version from
 several processes at once (the upgrade, §4.1, runs at the first open; open one process first).
 
-## 4. Schema (version 7)
+## 4. Schema (version 8)
 
 Keys are stored as text whose byte order is the contract's key order (`ORDER BY` serves the
 ordered operations and ties of `offer_candidates`): a variant digit, then each number zero-padded
@@ -347,8 +349,9 @@ unchanged.
   the latest state (a reader of an older one holds the WAL frames, or the database pages, it
   reads). Each attempt waits for readers 20 ms, and writers wait for a pending checkpoint only
   that long; after 60 s of attempts the collection removes nothing and reports it.
-- **Backup.** `backup` copies the files the copy's rows name into `<dest>.archive/`, synced. The
-  copy then verifies on its own.
+- **Backup.** `backup` copies the files the copy's rows name into `<dest>.archive/`, synced, while
+  the database copy is still `<dest>.partial-…`; only then is it linked to `dest` (§5.1). The copy
+  then verifies on its own.
 - **One at a time, across processes.** `archive`, `collect_archive` and `backup` (from the rows'
   copy to the last file copied) each hold the archive lock: an exclusive transaction on the SQLite
   file `<store>.archive-lock`, which holds nothing. SQLite's locks exclude every other process and
@@ -395,7 +398,51 @@ Version 7 changes no table. A checkpoint's `state` is sealed for its index (engi
 `[idx, content, sha256(idx ‖ content)]`, and the meta's `base_digest` is the SHA-256 of the sealed
 base. Every reader refuses a checkpoint that is not sealed for the index it was read at.
 
-### 4.1 Upgrade from versions 1, 2, 3, 4, 5 and 6
+### 4.7 Digests (version 8)
+
+Version 8 adds a `digest` column to `record`, `meta`, `receipt`, `input` and `output`. SQLite
+checks no stored value, so these rows carry their own check, and every read of them checks it:
+
+- **A record row**: `digest` is the SHA-256 of the record's encoding (index, generation, actor,
+  steps, declaration; `segments.rs`), the same value as the record's hash in the table of a segment
+  that archives it (§4.3). `append_record` writes it; every read of a row (`records`, and the
+  reads of an archive, which so never seals a damaged row into a segment) computes it again from
+  the row and its chunks and answers `Corrupt` if it differs.
+- **A chunk** (§4.2): its key `h`, the FNV-1a of its bytes, is checked on every read. Any one
+  changed byte changes the key; a changed key differs from the bytes.
+- **The meta row**: `digest` is the SHA-256 of every field (`tx.rs` `meta_digest`), `m0` entering
+  by its own SHA-256, written by `put_meta` and checked by every read of the row. Every
+  transaction reads it, so a changed value (a generation, `next_right`, the horizon, a byte of
+  `m0`, …) is `Corrupt` at the next transaction, before any answer rests on it. `m0` is the row's
+  largest field (tens of kilobytes for a thousand executors) and never changes after `init`, so
+  each thread remembers the last `m0` it hashed and its SHA-256, and hashes again only bytes that
+  differ from it (a damaged `m0` does). Hashing the whole of `m0` at every read and write of the
+  row, as first built, cost 16 Workers a fifth of their throughput in the serial section
+  (1 540 activations/s against 1 900–1 970), which the performance check (§8) caught.
+- **A receipt, an input, an output row**: `digest` is the SHA-256 of the table's name and every
+  column of the row as stored (`tx.rs` `row_digest`: integers little-endian, an absent value
+  marked, bytes and text after their length). Every write of the row writes it (`put_receipt`;
+  `insert_input` and `insert_output_if_absent` once SQLite has given the row its id; `put_input`
+  when an input is taken; `ack_outputs_through`, which reads and checks each row it acknowledges
+  first). Every read of a row checks it: `receipt` (so `outcome` and a commit sent again),
+  `min_receipt_x_after` (the row that answers), `input`, `pending_inputs`, `outputs`. A count
+  (`pending_input_count`) reads no row and checks nothing. `SqliteStore::check_rows` reads and
+  checks every such row; `entelia-server verify` runs it (§5.2).
+
+Opening a version-7 store does, in one `BEGIN IMMEDIATE` transaction: read the version again (a
+process that upgraded meanwhile leaves nothing to do), add the five columns, compute every record
+row's digest from the row and its chunks (a chunk that differs from its key refuses the upgrade: the
+store stays at version 7, unchanged), compute the digest of every receipt, input and output row and
+of the meta row, set `user_version = 8`. `tests/upgrade_8.rs` checks that the upgraded rows are as
+before and their digests the very ones this build writes, and the refusal. The digests seal the rows
+as they are: the upgrade rewrites every record row, so its time and its WAL grow with the record
+table. Run `entelia-server verify` on the old build before upgrading; the pre-upgrade copy is kept
+(§4.1).
+
+### 4.1 Upgrade from versions 1 to 7
+
+Version 8 adds the digests of record, meta, receipt, input and output rows (§4.7); opening a
+version-7 store computes them in one transaction.
 
 Version 7 seals checkpoints (§4.6). Opening a version-6 store does, in one `BEGIN IMMEDIATE`
 transaction:
@@ -436,7 +483,8 @@ and sets `user_version = 2`; the Engine then classifies every executor when it o
 generation is touched.
 
 - **Copy first.** Before upgrading, the store copies itself (`VACUUM INTO`, synced) to
-  `<store>.v1-<seconds>` next to it, at the one moment a copy can be put back safely: nothing
+  `<store>.v1-<seconds>` next to it (`-<n>` added if an earlier attempt took the name; written as
+  `.partial-…` and named only when whole, §5.1), at the one moment a copy can be put back safely: nothing
   has used the upgraded store yet. If the copy fails, the store is not opened and not changed.
   The copy is kept; an operator removes it once the new version is accepted.
 - **Downgrade.** A version-1 build refuses a version-2 store (SQ-3); nothing converts back. The
@@ -471,6 +519,108 @@ generation is touched.
 - WAL checkpoints (SQLite's merge of the WAL into the database file) are automatic and unrelated to
   Engine checkpoints ([`engine.md`](engine.md) §9).
 
+### 5.1 Faults: crashes, a full disk, failed writes
+
+What the tests show (`crates/entelia-sqlite-faults`: `crash.rs`, `vfs_faults.rs`, `instances.rs`,
+`inputs.rs`, `operations.rs`, `group_crash.rs`, `power_loss.rs`; the server: `crates/entelia-server/tests/faults.rs`). Every write path
+of the store is killed (`SIGKILL`) at each `write` and `sync` call SQLite makes: the transitions of
+the crash workload (acquires, commits with their checkpoints, heartbeats, releases, revokes, lease
+expiries, restores, forgets), and each of: an input submitted, fenced or not; a commit that takes an
+input; an output posted, outputs acknowledged; an exposure set; a checkpoint; a forget; a restore;
+an archive; a collection; a backup; the upgrades 6 → 8 and 4 → 8; the deciding transaction of an
+indeterminate commit; a group-commit batch of several commits (§3.1). The segment files, which
+the store writes itself, are killed at a file-size limit. In a process that goes on, each `write`
+from each call on fails with `SQLITE_FULL` (a full disk, until it is freed), each `write` and each
+`sync` fails once, and a segment file's write fails (`EFBIG`).
+
+- **Whole or absent.** After each, the store opens and `verify`, `check_archive` and `check_rows`
+  pass, and every
+  table is as before the operation or as after it: in the store, and in a copy taken at the fault
+  and opened (what a crash then leaves). An upgrade, killed or failed, completes at the next open.
+- **The answer agrees.** `Ok`: present. `store_unavailable`: absent. `outcome_unknown`: either,
+  decided before any later transaction (§3). The store's own operations (`archive`,
+  `collect_archive`, `backup`, an upgrade at `open`) answer their error and install nothing.
+- **A full disk.** Every write transaction is refused (`store_unavailable`, or `outcome_unknown`
+  for a commit whose `COMMIT` failed), and so is every read while such a commit is undecided (its
+  deciding transaction cannot be written); nothing changes. The server answers `503` and keeps
+  serving. Once space is back, the next transaction decides, the store continues, and a refused
+  operation sent again applies.
+- **Copies are whole or absent.** A backup, and the copy taken before an upgrade, is written as
+  `<dest>.partial-<process>-<n>` (a backup with its segment files) and linked to its name only once
+  whole and synced: never a partial file under the name. A process killed meanwhile leaves the
+  `.partial` file, which may be removed; a backup killed or failed while copying segment files also
+  leaves `<dest>.archive/` with the files copied so far, which no store names (a later backup to
+  `dest` overwrites them; the directory may be removed). The name is a hard link, which never
+  replaces a file: the destination's file system must support hard links.
+- **A batch is whole or absent** (`group_crash.rs`). Six Workers commit at once and their
+  commits run as one batch: another connection holds SQLite's write lock until all of them wait,
+  so the batch is made, not hoped for (a fault hook reads the batch's members at the fault, and a
+  run whose batch was split, which the takeover of §3.1 allows, is checked as it is and repeated).
+  Killed at each of the 19 `write` and `sync` calls of its `COMMIT`, faulted at each `write` (17)
+  and `sync` (2) once, and the disk full from each `write` on: every commit of the batch is
+  applied or none is (every table as before the batch or after it, up to the order the members
+  ran in, which `verify` checks); no member answers before the `COMMIT` returned (a kill leaves
+  all unanswered); the members' answers are alike, `Ok` only if applied, and `outcome(x, n)` tells
+  each the truth (`applied` for all, or `not_applied` for all); a crash copy at the fault and after
+  the decision agrees; the store verifies, and every commit not applied, sent again, applies.
+  Checked against a mutant that commits the first member on its own: each of the three tests
+  fails (a store holding one commit of six).
+- **A collection** then leaves exactly the segment files that rows name: an archive killed before
+  its transaction leaves its file unnamed, and it is collected.
+- **A power loss** (`power_loss.rs`) loses every write not yet synced. The VFS wrapper keeps each
+  file of the store as of its last `sync`, and at each `sync` call SQLite makes writes what a power
+  loss just then leaves: the database file and the WAL as last synced, and as last synced with the
+  first half of each file's unsynced writes (written in order, some reaching the disk); the WAL
+  index is never kept (SQLite rebuilds it). A workload of acquires, commits (in chunks and inline),
+  releases, inputs, outputs posted and acknowledged, Engine checkpoints, a restore, and SQLite
+  checkpoints that move the WAL into the database file and truncate it (59 `sync`s, 117 images):
+  each image opens and verifies, holds exactly the state after one operation, and holds every
+  operation acknowledged before the loss. Checked against `synchronous = NORMAL` (the WAL not
+  synced at each commit): acknowledged operations are lost and the test fails.
+- Not simulated: a file's directory entry lost by a power loss (the store's files exist and are
+  synced before it is used); writes within a file reaching the disk out of order; `ENOSPC` when the
+  mark of an indeterminate commit cannot be made (the process stops, §3.2).
+
+### 5.2 Corruption: what is detected
+
+`entelia-server verify` opens the store and runs `verify`, `check_archive` and `check_rows`.
+`tests/corruption.rs` damages a closed store one byte, or one value, at a time; each of these is
+reported, those a digest covers by their digest:
+
+- a record row: a byte of its steps, its generation, its actor, its declaration (§4.7);
+- a chunk of a record's steps (§4.7);
+- an archived segment file (§4.3);
+- the meta row: each field, a byte of `m0` (§4.7);
+- a receipt: its right, its commit number, its index, its generation (§4.7);
+- an input: a byte of its body, its alias, its fence, its time, taken (§4.7);
+- an output: a byte of its body, its key, its executor, acknowledged or not (§4.7);
+- the materialized state: an executor's data (`verify` replays the journal and compares);
+- the database file truncated.
+
+The same checks run on every read, so a server that reads a damaged record, meta, receipt, input
+or output row answers that request `outcome_unknown` and stops serving (`Corrupt`), its process
+exiting with a failure, rather than answering from the damage; requests that read nothing damaged
+are served until then (`crates/entelia-server/tests/faults.rs`). An acknowledgement of outputs
+that meets a damaged one changes nothing (`corruption.rs`).
+
+A damaged or cut WAL (`tests/wal.rs`). SQLite checks the WAL's checksums at recovery, which ends
+the WAL at the last whole, valid commit before the damage. The WAL of a crashed store, cut inside
+its header, at each frame's end and inside each frame, or with one byte changed in its header, in
+each frame's page number, salt, checksum and data, and in values the last commits wrote: each opens
+at exactly the state after one of the commits (a longer cut keeps no fewer), never a state between
+commits or one no commit made. Checked against WAL checksums recomputed after the damage (what
+SQLite cannot see): the digests then refuse some of the damaged stores; with the digest checks also
+removed, stores open in states no commit made and the test fails.
+
+Not detected:
+
+- rows that no digest covers and `verify` does not derive: the rights', exposures' and
+  scheduler's other columns (`damage_to_rights_and_exposures_is_not_reported` pins this). Page
+  checksums (SQLite's `cksumvfs`) would cover every page; they are not used.
+- the commits a damaged WAL loses. Recovery ends the WAL before the damage: the transactions from
+  it on are lost and the store opens at the earlier committed state, which verifies. Nothing in the
+  store remembers the lost commits; a Worker holding their answers sees them `not_applied`.
+
 ## 6. Backend-specific tests
 
 Besides the conformance suite (contract §4):
@@ -482,9 +632,44 @@ Besides the conformance suite (contract §4):
 | SQ-3 | Opening a database with another `user_version` or `format` fails without changing it |
 | SQ-4 | Concurrent readers during writes see only committed snapshots (WAL) |
 | SQ-5 | Backup taken under load restores to a store that passes `verify` |
+| SQ-6 | Every write path killed at each `write` and `sync`, its segment files at a file-size limit, and faulted (a full disk from each `write` on, each `write` and `sync` failing once, a segment file failing): whole before or after, the answer agreeing, copies whole or absent, the store continuing (§5.1; `crates/entelia-sqlite-faults/tests/operations.rs`; the server on a full disk, `crates/entelia-server/tests/faults.rs`) |
+| SQ-7 | Damage at rest reported by `verify`, `check_archive` and `check_rows`, and a server reading it stops; what is not detected pinned; a damaged or cut WAL opens at a commit or is refused (§5.2; `crates/entelia-store-sqlite/tests/corruption.rs`, `tests/wal.rs`, `crates/entelia-server/tests/faults.rs`) |
+| SQ-8 | A group-commit batch of several commits killed at each `write` and `sync` of its `COMMIT`, each failing once, and the disk full from each `write`: all or nothing, no answer before the `COMMIT`, answers alike and agreeing with `outcome`, the store verifying and continuing (§5.1; `crates/entelia-sqlite-faults/tests/group_crash.rs`) |
+| SQ-9 | A power loss at each `sync`, unsynced writes lost or half kept: every acknowledged operation kept, the state one after an operation, the store verifying (§5.1; `crates/entelia-sqlite-faults/tests/power_loss.rs`) |
 
 ## 7. Limits
 
 SQLite's own limits apply (a `BLOB` up to 1 GB by default; one writer). Payload and view size
 limits are decided after measurement (`architecture.md` §5); the server enforces a request-size
 limit before the Engine is called.
+
+## 8. Performance check [I]
+
+Directive gate G1, E-08: `scripts/perf-check.sh` runs the measurement example's `check` mode
+(`crates/entelia-store-sqlite/examples/measure.rs`, the workloads of its sections 1 and 2) in a
+release build: 1 Worker over 100 executors (5 000 activations a run); 4 and 16 Workers over 1 000
+(2 000); 16 Workers through 3 Engines over one file (2 000). An activation is an offered acquire,
+a commit and a release, three write transactions. Each configuration runs five times on a new
+store, which must `verify` after its run; the check takes the median of the runs' activations per
+second and of their p95 activation latency, and compares them with the committed baseline
+`crates/entelia-store-sqlite/examples/perf-baseline.txt`:
+
+- the median rate must reach the minimum, 90 % of the v0.1.2 figure
+  ([`docs/plans/v0.1.2-measurements.md`](../plans/v0.1.2-measurements.md)): 273, 857, 1 701 and
+  986 activations/s;
+- the median p95 may exceed the baseline's by at most 20 %; the baseline p95 was measured with the
+  check itself on the v0.1.2 build on the development machine.
+
+It exits 1 on a regression. The figures compare only on the same machine and workload; run it on
+an otherwise idle machine. It is not part of `cargo test` (it takes about two minutes and needs a
+quiet machine).
+
+Run on the development machine, 2026-12-16 (16 cores, load average about 3 from other work),
+after the `m0` fix of §4.7: medians 282, 948, 2 182 and 1 143 activations/s against the minimums
+273, 857, 1 701 and 986; median p95 4.88, 4.81, 8.44 and 5.09 ms against the limits 6.14, 5.75,
+11.30 and 6.48: no regression. The 1-Worker figures sit close to their floor and vary between
+runs (260–301 activations/s, p95 3.6 or 5.5 ms): `fsync` bound, they move with the disk.
+After the digests of receipt, input and output rows (§4.7), 2026-12-16 (load average 3.5–5.2 from
+other work during the run): medians 294, 980, 2 103 and 1 128 activations/s; median p95 4.79, 5.19,
+9.14 and 5.80 ms: no regression. One run of 4 Workers and one of 16 through 3 Engines were slow
+(602 and 1 010 activations/s, p95 14.1 and 13.0 ms), which the median absorbs.

@@ -1,0 +1,14 @@
+# The baseline of the automated performance check (scripts/perf-check.sh; directive gate G1,
+# E-08). One line per configuration: Workers, Engines, the minimum median activations per second
+# (90 % of the v0.1.2 measurement, docs/plans/v0.1.2-measurements.md), and the baseline median p95
+# activation latency in ms (acquire + commit + release), which the check's median p95 may exceed
+# by at most 20 %.
+#
+# The p95 figures are the mean of two runs of this check on the v0.1.2 build (develop at 72f87bd,
+# this example copied in), on the development machine (16 cores, ext4 on an SSD), release build,
+# 2026-12-16: 5.26 / 4.98, 4.75 / 4.83, 8.96 / 9.88, 5.40 / 5.40 ms.
+# workers engines minimum p95-ms
+1 1 273 5.12
+4 1 857 4.79
+16 1 1701 9.42
+16 3 986 5.40

@@ -216,6 +216,13 @@ fn engines_over_one_store_realize_one_history() {
     let places: BTreeSet<_> = seen.applied.iter().map(|&(_, _, g, r)| (g, r)).collect();
     assert_eq!(applications.len(), seen.applied.len());
     assert_eq!(places.len(), seen.applied.len(), "two commits applied at one place");
+    // A restore ends every right: no right commits in two generations, so none commits after a
+    // restore through any Engine ended it.
+    let mut generation_of = std::collections::BTreeMap::new();
+    for &(x, n, g, _) in &seen.applied {
+        let first = *generation_of.entry(x).or_insert(g);
+        assert_eq!(first, g, "right {x} committed ({x}, {n}) in generation {g} after {first}");
+    }
     // Every Engine reports the same outcomes, consistent with the answers.
     let (generation, _) = engines[0].position().unwrap();
     for &(x, n, g, record) in &seen.applied {

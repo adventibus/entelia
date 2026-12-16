@@ -49,21 +49,8 @@ impl<'c> SqliteTx<'c> {
     /// The records `from ..= to` still in `record`, as archived.
     pub(crate) fn archived_rows(&self, from: u64, to: u64) -> Result<Vec<Archived>, StoreFault> {
         self.op(|c| {
-            let query = "SELECT idx, generation, actor, steps, decl, steps_form FROM record
-                         WHERE idx >= ?1 AND idx <= ?2 ORDER BY idx";
-            let raw = |row: &Row<'_>| -> Raw<RawRecord> {
-                let form: i64 = row.get(5)?;
-                Ok((row.get(0)?, row.get(1)?, row.get(2)?, (form, row.get(3)?), row.get(4)?))
-            };
-            all(c, query, params![int(from)?, int(to)?], raw, |(index, generation, actor, steps, decl)| {
-                Ok(Archived {
-                    index: uint(index)?,
-                    generation: uint(generation)?,
-                    actor,
-                    steps: chunks::get(c, steps.0, steps.1)?,
-                    decl,
-                })
-            })
+            let query = format!("SELECT {RECORD} FROM record WHERE idx >= ?1 AND idx <= ?2 ORDER BY idx");
+            all(c, &query, params![int(from)?, int(to)?], raw_record, |raw| checked_record(c, raw))
         })
     }
 
@@ -107,6 +94,11 @@ impl<'c> SqliteTx<'c> {
                 Ok((uint(lo)?, f, s))
             })
         })
+    }
+
+    /// Every receipt, input and output row, checked against its digest; the number of rows.
+    pub(crate) fn check_rows(&self) -> Result<u64, StoreFault> {
+        self.op(check_rows)
     }
 
     pub(crate) fn fault(&self) -> Option<StoreFault> {
@@ -280,9 +272,113 @@ fn right_row(
     })
 }
 
-type RawRecord = (i64, i64, String, (i64, Vec<u8>), Option<Vec<u8>>);
+/// A `record` row's columns, as [`RECORD`] lists them.
+type RawRecord = (i64, i64, String, (i64, Vec<u8>), Option<Vec<u8>>, Vec<u8>);
 
-const INPUT: &str = "id, alias, cre, body, submitted, taken_idx, taken_generation, fence";
+pub(crate) const RECORD: &str = "idx, generation, actor, steps, decl, steps_form, digest";
+
+pub(crate) fn raw_record(row: &Row<'_>) -> Raw<RawRecord> {
+    let form: i64 = row.get(5)?;
+    Ok((row.get(0)?, row.get(1)?, row.get(2)?, (form, row.get(3)?), row.get(4)?, row.get(6)?))
+}
+
+/// A record row with its steps read from their chunks (each checked against its key), and the
+/// digest stored with it.
+pub(crate) fn stored_record(c: &Connection, raw: RawRecord) -> Result<(Archived, Vec<u8>), StoreFault> {
+    let (index, generation, actor, (form, stored), decl, digest) = raw;
+    let steps = chunks::get(c, form, stored)?;
+    Ok((Archived { index: uint(index)?, generation: uint(generation)?, actor, steps, decl }, digest))
+}
+
+/// A record row, checked against its digest (§4.7): a changed byte of any of its columns, or of
+/// its chunks, is `Corrupt`.
+fn checked_record(c: &Connection, raw: RawRecord) -> Result<Archived, StoreFault> {
+    let (record, digest) = stored_record(c, raw)?;
+    if segments::digest(&record).as_slice() != digest.as_slice() {
+        return Err(StoreFault::corrupt(format!("record {} differs from its digest", record.index)));
+    }
+    Ok(record)
+}
+
+/// The SHA-256 of every field of the meta row, in order (§4.7): integers little-endian, bytes and
+/// text after their length; `m0` by its own SHA-256 ([`m0_digest`]).
+pub(crate) fn meta_digest(m: &Meta) -> Vec<u8> {
+    use sha2::{Digest, Sha256};
+    let mut h = Sha256::new();
+    h.update(m.format.to_le_bytes());
+    for v in [m.generation, m.journal_length, m.next_right, m.next_seq] {
+        h.update(v.to_le_bytes());
+    }
+    h.update(m0_digest(&m.m0));
+    h.update((m.classifier.len() as u64).to_le_bytes());
+    h.update(m.classifier.as_bytes());
+    h.update(m.horizon.to_le_bytes());
+    h.update((m.base_digest.len() as u64).to_le_bytes());
+    h.update(&m.base_digest);
+    for v in [m.x_floor, m.input_floor] {
+        h.update(v.to_le_bytes());
+    }
+    h.finalize().to_vec()
+}
+
+/// The SHA-256 of `m0`, remembered per thread for the last `m0` it hashed (§4.7). Every
+/// transaction checks the meta row, and `m0`, the initial configuration, is its largest field
+/// (tens of kilobytes for a thousand executors) and never changes after `init`: comparing it with
+/// the remembered bytes costs a fraction of hashing it again. A changed byte differs from them, so
+/// it is hashed, and the meta row's check fails as before.
+fn m0_digest(m0: &[u8]) -> [u8; 32] {
+    use sha2::{Digest, Sha256};
+    thread_local! {
+        static LAST: RefCell<Option<(Vec<u8>, [u8; 32])>> = const { RefCell::new(None) };
+    }
+    LAST.with(|last| {
+        let mut last = last.borrow_mut();
+        if let Some((bytes, digest)) = last.as_ref()
+            && bytes.as_slice() == m0
+        {
+            return *digest;
+        }
+        let digest: [u8; 32] = Sha256::digest(m0).into();
+        *last = Some((m0.to_vec(), digest));
+        digest
+    })
+}
+
+/// The meta row and its stored digest, unchecked; `None` before `init`.
+pub(crate) fn meta_row(c: &Connection) -> Result<Option<(Meta, Vec<u8>)>, StoreFault> {
+    let query = "SELECT format, generation, journal_length, next_right, next_seq, m0, classifier,
+                horizon, base_digest, x_floor, input_floor, digest FROM meta WHERE id = 1";
+    let raw = |row: &Row<'_>| -> Raw<(RawMeta, Vec<u8>)> {
+        Ok((
+            (
+                (row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?, row.get(5)?, row.get(6)?),
+                (row.get(7)?, row.get(8)?, row.get(9)?, row.get(10)?),
+            ),
+            row.get(11)?,
+        ))
+    };
+    one(c, query, [], raw, |((main, horizon), digest)| {
+        let (format, generation, journal_length, next_right, next_seq, m0, classifier) = main;
+        let (horizon, base_digest, x_floor, input_floor) = horizon;
+        let format = u32::try_from(format).map_err(|_| StoreFault::corrupt("format out of range"))?;
+        let meta = Meta {
+            format,
+            generation: uint(generation)?,
+            journal_length: uint(journal_length)?,
+            next_right: uint(next_right)?,
+            next_seq: uint(next_seq)?,
+            m0,
+            classifier,
+            horizon: uint(horizon)?,
+            base_digest,
+            x_floor: uint(x_floor)?,
+            input_floor: uint(input_floor)?,
+        };
+        Ok((meta, digest))
+    })
+}
+
+const INPUT: &str = "id, alias, cre, body, submitted, taken_idx, taken_generation, fence, digest";
 
 /// Pending inputs of `?1` offered at generation `?2` (store-sqlite.md §4.5): the unfenced ones and
 /// those fenced to `?2`, two ranges of the index `input_offer`, so fenced-out rows are neither read
@@ -290,24 +386,33 @@ const INPUT: &str = "id, alias, cre, body, submitted, taken_idx, taken_generatio
 const UNFENCED: &str = "cre = ?1 AND taken_idx IS NULL AND fence IS NULL";
 const FENCED_TO: &str = "cre = ?1 AND taken_idx IS NULL AND fence = ?2";
 
-type RawInput = (i64, String, String, Vec<u8>, i64, Option<i64>, Option<i64>, Option<i64>);
+/// An `input` row's columns but its digest, as stored.
+pub(crate) type InputFields = (i64, String, String, Vec<u8>, i64, Option<i64>, Option<i64>, Option<i64>);
 
-fn raw_input(row: &Row<'_>) -> Raw<RawInput> {
+type RawInput = (InputFields, Vec<u8>);
+
+pub(crate) fn raw_input(row: &Row<'_>) -> Raw<RawInput> {
     Ok((
-        row.get(0)?,
-        row.get(1)?,
-        row.get(2)?,
-        row.get(3)?,
-        row.get(4)?,
-        row.get(5)?,
-        row.get(6)?,
-        row.get(7)?,
+        (
+            row.get(0)?,
+            row.get(1)?,
+            row.get(2)?,
+            row.get(3)?,
+            row.get(4)?,
+            row.get(5)?,
+            row.get(6)?,
+            row.get(7)?,
+        ),
+        row.get(8)?,
     ))
 }
 
-fn input_row(
-    (id, alias, cre, body, submitted, idx, generation, fence): RawInput,
-) -> Result<InputRow, StoreFault> {
+fn input_row((fields, digest): RawInput) -> Result<InputRow, StoreFault> {
+    let (id, alias, cre, body, submitted, idx, generation, fence) = &fields;
+    if input_digest((*id, alias, cre, body, *submitted, *idx, *generation, *fence)) != digest {
+        return Err(StoreFault::corrupt(format!("input {} differs from its digest", fields.0)));
+    }
+    let (id, alias, cre, body, submitted, idx, generation, fence) = fields;
     let taken = match (idx, generation) {
         (None, None) => None,
         (Some(idx), Some(generation)) => Some((uint(idx)?, uint(generation)?)),
@@ -322,6 +427,131 @@ fn input_row(
         taken,
         fence: fence.map(uint).transpose()?,
     })
+}
+
+// ---- row digests (§4.7) --------------------------------------------------------------------------
+
+/// A field of a row's digest, as stored.
+enum Field<'a> {
+    Int(i64),
+    Opt(Option<i64>),
+    Bytes(&'a [u8]),
+}
+
+/// The SHA-256 of a row of `table` (§4.7): the table's name, then each field in order: an integer
+/// as 8 bytes little-endian; an optional one as a byte 0 if absent, else 1 and the integer; bytes
+/// and text after their length.
+fn row_digest(table: &str, fields: &[Field<'_>]) -> Vec<u8> {
+    use sha2::{Digest, Sha256};
+    let mut h = Sha256::new();
+    h.update((table.len() as u64).to_le_bytes());
+    h.update(table.as_bytes());
+    for field in fields {
+        match field {
+            Field::Int(v) => h.update(v.to_le_bytes()),
+            Field::Opt(None) => h.update([0]),
+            Field::Opt(Some(v)) => {
+                h.update([1]);
+                h.update(v.to_le_bytes());
+            }
+            Field::Bytes(b) => {
+                h.update((b.len() as u64).to_le_bytes());
+                h.update(b);
+            }
+        }
+    }
+    h.finalize().to_vec()
+}
+
+/// A receipt row's digest: `x`, `n`, `idx`, `generation`.
+pub(crate) fn receipt_digest(x: i64, n: i64, idx: i64, generation: i64) -> Vec<u8> {
+    row_digest("receipt", &[Field::Int(x), Field::Int(n), Field::Int(idx), Field::Int(generation)])
+}
+
+/// An input row's columns but its digest, borrowed: `id, alias, cre, body, submitted, taken_idx,
+/// taken_generation, fence`.
+pub(crate) type InputRef<'a> = (i64, &'a str, &'a str, &'a [u8], i64, Option<i64>, Option<i64>, Option<i64>);
+
+/// An input row's digest: every column, as [`INPUT`] lists them.
+pub(crate) fn input_digest(
+    (id, alias, cre, body, submitted, idx, generation, fence): InputRef<'_>,
+) -> Vec<u8> {
+    row_digest(
+        "input",
+        &[
+            Field::Int(id),
+            Field::Bytes(alias.as_bytes()),
+            Field::Bytes(cre.as_bytes()),
+            Field::Bytes(body),
+            Field::Int(submitted),
+            Field::Opt(idx),
+            Field::Opt(generation),
+            Field::Opt(fence),
+        ],
+    )
+}
+
+/// An output row's columns but its digest, as stored: `seq, cre, key, body, posted, acked`.
+pub(crate) type OutputFields = (i64, String, String, Vec<u8>, i64, i64);
+
+pub(crate) const OUTPUT: &str = "seq, cre, key, body, posted, acked, digest";
+
+pub(crate) fn raw_output(row: &Row<'_>) -> Raw<(OutputFields, Vec<u8>)> {
+    Ok(((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?, row.get(5)?), row.get(6)?))
+}
+
+/// An output row's digest: every column, as [`OUTPUT`] lists them.
+pub(crate) fn output_digest(seq: i64, cre: &str, key: &str, body: &[u8], posted: i64, acked: i64) -> Vec<u8> {
+    row_digest(
+        "output",
+        &[
+            Field::Int(seq),
+            Field::Bytes(cre.as_bytes()),
+            Field::Bytes(key.as_bytes()),
+            Field::Bytes(body),
+            Field::Int(posted),
+            Field::Int(acked),
+        ],
+    )
+}
+
+/// An output row, checked against its digest.
+fn checked_output((fields, digest): (OutputFields, Vec<u8>)) -> Result<OutputFields, StoreFault> {
+    let (seq, cre, key, body, posted, acked) = &fields;
+    if output_digest(*seq, cre, key, body, *posted, *acked) != digest {
+        return Err(StoreFault::corrupt(format!("output {} differs from its digest", fields.0)));
+    }
+    Ok(fields)
+}
+
+/// A receipt row, checked against its digest: `(x, n, idx, generation)`.
+fn checked_receipt(
+    (x, n, idx, generation, digest): (i64, i64, i64, i64, Vec<u8>),
+) -> Result<Receipt, StoreFault> {
+    if receipt_digest(x, n, idx, generation) != digest {
+        return Err(StoreFault::corrupt(format!("the receipt of ({x}, {n}) differs from its digest")));
+    }
+    Ok(Receipt { x: uint(x)?, n: uint(n)?, index: uint(idx)?, generation: uint(generation)? })
+}
+
+pub(crate) const RECEIPT: &str = "x, n, idx, generation, digest";
+
+#[allow(clippy::type_complexity)]
+pub(crate) fn raw_receipt(row: &Row<'_>) -> Raw<(i64, i64, i64, i64, Vec<u8>)> {
+    Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?))
+}
+
+/// Reads every receipt, input and output row and checks it against its digest (§5.2); returns
+/// the number of rows checked.
+fn check_rows(c: &Connection) -> Result<u64, StoreFault> {
+    let mut checked = 0u64;
+    let query = format!("SELECT {RECEIPT} FROM receipt");
+    checked += all(c, &query, [], raw_receipt, checked_receipt)?.len() as u64;
+    let query = format!("SELECT {INPUT} FROM input");
+    checked += all(c, &query, [], raw_input, input_row)?.len() as u64;
+    let query = format!("SELECT {OUTPUT} FROM output");
+    checked += all(c, &query, [], raw_output, checked_output)?.len() as u64;
+    Ok(checked)
 }
 
 /// Runs a query and converts every row.
@@ -359,40 +589,11 @@ type RawMeta = ((i64, i64, i64, i64, i64, Vec<u8>, String), (i64, Vec<u8>, i64, 
 impl ReadTx for SqliteTx<'_> {
     fn meta(&self) -> Result<Option<Meta>, StoreFault> {
         self.op(|c| {
-            let query = "SELECT format, generation, journal_length, next_right, next_seq, m0, classifier,
-                        horizon, base_digest, x_floor, input_floor FROM meta WHERE id = 1";
-            let raw = |row: &Row<'_>| -> Raw<RawMeta> {
-                Ok((
-                    (
-                        row.get(0)?,
-                        row.get(1)?,
-                        row.get(2)?,
-                        row.get(3)?,
-                        row.get(4)?,
-                        row.get(5)?,
-                        row.get(6)?,
-                    ),
-                    (row.get(7)?, row.get(8)?, row.get(9)?, row.get(10)?),
-                ))
-            };
-            one(c, query, [], raw, |(main, horizon)| {
-                let (format, generation, journal_length, next_right, next_seq, m0, classifier) = main;
-                let (horizon, base_digest, x_floor, input_floor) = horizon;
-                let format = u32::try_from(format).map_err(|_| StoreFault::corrupt("format out of range"))?;
-                Ok(Meta {
-                    format,
-                    generation: uint(generation)?,
-                    journal_length: uint(journal_length)?,
-                    next_right: uint(next_right)?,
-                    next_seq: uint(next_seq)?,
-                    m0,
-                    classifier,
-                    horizon: uint(horizon)?,
-                    base_digest,
-                    x_floor: uint(x_floor)?,
-                    input_floor: uint(input_floor)?,
-                })
-            })
+            let Some((meta, digest)) = meta_row(c)? else { return Ok(None) };
+            if meta_digest(&meta) != digest {
+                return Err(StoreFault::corrupt("the meta row differs from its digest"));
+            }
+            Ok(Some(meta))
         })
     }
 
@@ -490,27 +691,22 @@ impl ReadTx for SqliteTx<'_> {
                     }
                 }
             }
-            let query = "SELECT idx, generation, actor, steps, decl, steps_form FROM record
-                         WHERE idx >= ?1 AND idx <= ?2 ORDER BY idx";
-            let raw = |row: &Row<'_>| -> Raw<RawRecord> {
-                let form: i64 = row.get(5)?;
-                Ok((row.get(0)?, row.get(1)?, row.get(2)?, (form, row.get(3)?), row.get(4)?))
-            };
+            let query = format!("SELECT {RECORD} FROM record WHERE idx >= ?1 AND idx <= ?2 ORDER BY idx");
             // No record has an index of 2^63 or more; an upper bound there selects up to the end.
             let Some(from) = lookup(from) else { return Ok(Vec::new()) };
             let to = bound(to);
             // Row by row, so that no more than the budget (and one record) is ever held.
-            let mut statement = c.prepare_cached(query).map_err(sql)?;
-            let mut rows = statement.query_map(params![from, to], raw).map_err(sql)?;
+            let mut statement = c.prepare_cached(&query).map_err(sql)?;
+            let mut rows = statement.query_map(params![from, to], raw_record).map_err(sql)?;
             while out.is_empty() || read < budget {
                 let Some(row) = rows.next() else { break };
-                let (index, generation, actor, steps, decl) = row.map_err(sql)?;
+                let r = checked_record(c, row.map_err(sql)?)?;
                 let row = RecordRow {
-                    index: uint(index)?,
-                    generation: uint(generation)?,
-                    actor: keys::parse_cre(&actor)?,
-                    steps: chunks::get(c, steps.0, steps.1)?,
-                    decl,
+                    index: r.index,
+                    generation: r.generation,
+                    actor: keys::parse_cre(&r.actor)?,
+                    steps: r.steps,
+                    decl: r.decl,
                 };
                 read = read.saturating_add(row.bytes());
                 out.push(row);
@@ -521,12 +717,9 @@ impl ReadTx for SqliteTx<'_> {
 
     fn receipt(&self, x: u64, n: u64) -> Result<Option<Receipt>, StoreFault> {
         self.op(|c| {
-            let query = "SELECT idx, generation FROM receipt WHERE x = ?1 AND n = ?2";
-            let raw = |row: &Row<'_>| -> Raw<(i64, i64)> { Ok((row.get(0)?, row.get(1)?)) };
+            let query = format!("SELECT {RECEIPT} FROM receipt WHERE x = ?1 AND n = ?2");
             let (Some(xi), Some(ni)) = (lookup(x), lookup(n)) else { return Ok(None) };
-            one(c, query, params![xi, ni], raw, |(index, generation)| {
-                Ok(Receipt { x, n, index: uint(index)?, generation: uint(generation)? })
-            })
+            one(c, &query, params![xi, ni], raw_receipt, checked_receipt)
         })
     }
 
@@ -687,27 +880,20 @@ impl ReadTx for SqliteTx<'_> {
 
     fn outputs(&self, cre: &Cre, after_seq: u64, limit: u32) -> Result<Vec<OutputRow>, StoreFault> {
         self.op(|c| {
-            let query = "SELECT seq, cre, key, body, posted FROM output
-                         WHERE cre = ?1 AND seq > ?2 AND acked = 0 ORDER BY seq LIMIT ?3";
-            let raw = |row: &Row<'_>| -> Raw<(i64, String, String, Vec<u8>, i64)> {
-                Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?))
-            };
+            let query = format!(
+                "SELECT {OUTPUT} FROM output WHERE cre = ?1 AND seq > ?2 AND acked = 0 ORDER BY seq LIMIT ?3"
+            );
             let after = bound(after_seq);
-            all(
-                c,
-                query,
-                params![keys::cre(cre), after, i64::from(limit)],
-                raw,
-                |(seq, cre, key, body, posted)| {
-                    Ok(OutputRow {
-                        seq: uint(seq)?,
-                        cre: keys::parse_cre(&cre)?,
-                        key,
-                        body,
-                        posted: uint(posted)?,
-                    })
-                },
-            )
+            all(c, &query, params![keys::cre(cre), after, i64::from(limit)], raw_output, |raw| {
+                let (seq, cre, key, body, posted, _) = checked_output(raw)?;
+                Ok(OutputRow {
+                    seq: uint(seq)?,
+                    cre: keys::parse_cre(&cre)?,
+                    key,
+                    body,
+                    posted: uint(posted)?,
+                })
+            })
         })
     }
 
@@ -715,7 +901,12 @@ impl ReadTx for SqliteTx<'_> {
         self.op(|c| {
             let query = "SELECT min(x) FROM receipt WHERE idx > ?1";
             let x: Option<i64> = c.query_row(query, [bound(h)], |row| row.get(0)).map_err(sql)?;
-            x.map(uint).transpose()
+            let Some(x) = x else { return Ok(None) };
+            // the row that answers is checked: a damaged `x` or `idx` that made it the least is
+            // `Corrupt`, not a floor (§4.7)
+            let query = format!("SELECT {RECEIPT} FROM receipt WHERE x = ?1 AND idx > ?2 ORDER BY n LIMIT 1");
+            let receipt = one(c, &query, params![x, bound(h)], raw_receipt, checked_receipt)?;
+            Ok(receipt.map(|r| r.x))
         })
     }
 
@@ -793,14 +984,14 @@ impl WriteTx for SqliteTx<'_> {
     fn put_meta(&mut self, m: &Meta) -> Result<(), StoreFault> {
         self.op(|c| {
             let query = "INSERT INTO meta (id, format, generation, journal_length, next_right, next_seq, m0, classifier,
-                           horizon, base_digest, x_floor, input_floor)
-                         VALUES (1, ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+                           horizon, base_digest, x_floor, input_floor, digest)
+                         VALUES (1, ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
                          ON CONFLICT (id) DO UPDATE SET format = excluded.format,
                            generation = excluded.generation, journal_length = excluded.journal_length,
                            next_right = excluded.next_right, next_seq = excluded.next_seq, m0 = excluded.m0,
                            classifier = excluded.classifier, horizon = excluded.horizon,
                            base_digest = excluded.base_digest, x_floor = excluded.x_floor,
-                           input_floor = excluded.input_floor";
+                           input_floor = excluded.input_floor, digest = excluded.digest";
             let values = params![
                 i64::from(m.format),
                 int(m.generation)?,
@@ -812,7 +1003,8 @@ impl WriteTx for SqliteTx<'_> {
                 int(m.horizon)?,
                 m.base_digest,
                 int(m.x_floor)?,
-                int(m.input_floor)?
+                int(m.input_floor)?,
+                meta_digest(m)
             ];
             execute(c, query, values).map(drop)
         })
@@ -890,15 +1082,20 @@ impl WriteTx for SqliteTx<'_> {
             if int(r.index)? != last + 1 {
                 return Err(misuse(format!("append_record at {} after record {last}", r.index)));
             }
+            let actor = keys::cre(&r.actor);
+            let digest = segments::digest(&Archived {
+                index: r.index,
+                generation: r.generation,
+                actor: actor.clone(),
+                steps: r.steps.clone(),
+                decl: r.decl.clone(),
+            });
             let (form, steps) = chunks::put(c, &r.steps)?;
-            let query = "INSERT INTO record (idx, generation, actor, steps, decl, steps_form)
-                         VALUES (?1, ?2, ?3, ?4, ?5, ?6)";
-            execute(
-                c,
-                query,
-                params![int(r.index)?, int(r.generation)?, keys::cre(&r.actor), steps, r.decl, form],
-            )
-            .map(drop)
+            let query = "INSERT INTO record (idx, generation, actor, steps, decl, steps_form, digest)
+                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)";
+            let values =
+                params![int(r.index)?, int(r.generation)?, actor, steps, r.decl, form, digest.as_slice()];
+            execute(c, query, values).map(drop)
         })
     }
 
@@ -918,8 +1115,10 @@ impl WriteTx for SqliteTx<'_> {
 
     fn put_receipt(&mut self, r: &Receipt) -> Result<(), StoreFault> {
         self.op(|c| {
-            let query = "INSERT INTO receipt (x, n, idx, generation) VALUES (?1, ?2, ?3, ?4)";
-            execute(c, query, params![int(r.x)?, int(r.n)?, int(r.index)?, int(r.generation)?]).map(drop)
+            let query = "INSERT INTO receipt (x, n, idx, generation, digest) VALUES (?1, ?2, ?3, ?4, ?5)";
+            let (x, n, idx, generation) = (int(r.x)?, int(r.n)?, int(r.index)?, int(r.generation)?);
+            let digest = receipt_digest(x, n, idx, generation);
+            execute(c, query, params![x, n, idx, generation, digest]).map(drop)
         })
     }
 
@@ -967,9 +1166,14 @@ impl WriteTx for SqliteTx<'_> {
 
     fn ack_outputs_through(&mut self, cre: &Cre, through: u64) -> Result<u64, StoreFault> {
         self.op(|c| {
-            let query = "UPDATE output SET acked = 1, body = x'' WHERE cre = ?1 AND seq <= ?2 AND acked = 0";
-            let n = execute(c, query, params![keys::cre(cre), bound(through)])?;
-            Ok(n as u64)
+            // each row is read and checked, then written acknowledged with its new digest
+            let query = format!("SELECT {OUTPUT} FROM output WHERE cre = ?1 AND seq <= ?2 AND acked = 0");
+            let rows = all(c, &query, params![keys::cre(cre), bound(through)], raw_output, checked_output)?;
+            for (seq, cre, key, _, posted, _) in &rows {
+                let query = "UPDATE output SET acked = 1, body = x'', digest = ?2 WHERE seq = ?1";
+                execute(c, query, params![seq, output_digest(*seq, cre, key, &[], *posted, 1)])?;
+            }
+            Ok(rows.len() as u64)
         })
     }
 
@@ -1018,30 +1222,28 @@ impl WriteTx for SqliteTx<'_> {
         self.op(|c| {
             let query = "INSERT INTO input (alias, cre, body, submitted, fence) VALUES (?1, ?2, ?3, ?4, ?5)";
             let fence = i.fence.map(int).transpose()?;
-            execute(c, query, params![i.alias, keys::cre(&i.cre), i.body, int(i.submitted)?, fence])?;
-            uint(c.last_insert_rowid())
+            let (cre, submitted) = (keys::cre(&i.cre), int(i.submitted)?);
+            execute(c, query, params![i.alias, cre, i.body, submitted, fence])?;
+            // the id is SQLite's; the digest, which covers it, is written once it is known
+            let id = c.last_insert_rowid();
+            let digest = input_digest((id, &i.alias, &cre, &i.body, submitted, None, None, fence));
+            execute(c, "UPDATE input SET digest = ?2 WHERE id = ?1", params![id, digest])?;
+            uint(id)
         })
     }
 
     fn put_input(&mut self, i: &InputRow) -> Result<(), StoreFault> {
         self.op(|c| {
             let query = "UPDATE input SET alias = ?2, cre = ?3, body = ?4, submitted = ?5,
-                           taken_idx = ?6, taken_generation = ?7, fence = ?8 WHERE id = ?1";
+                           taken_idx = ?6, taken_generation = ?7, fence = ?8, digest = ?9 WHERE id = ?1";
             let (idx, generation) = match i.taken {
                 Some((idx, generation)) => (Some(int(idx)?), Some(int(generation)?)),
                 None => (None, None),
             };
             let fence = i.fence.map(int).transpose()?;
-            let values = params![
-                int(i.id)?,
-                i.alias,
-                keys::cre(&i.cre),
-                i.body,
-                int(i.submitted)?,
-                idx,
-                generation,
-                fence
-            ];
+            let (id, cre, submitted) = (int(i.id)?, keys::cre(&i.cre), int(i.submitted)?);
+            let digest = input_digest((id, &i.alias, &cre, &i.body, submitted, idx, generation, fence));
+            let values = params![id, i.alias, cre, i.body, submitted, idx, generation, fence, digest];
             match execute(c, query, values)? {
                 1 => Ok(()),
                 _ => Err(misuse(format!("put_input of unknown input {}", i.id))),
@@ -1053,7 +1255,15 @@ impl WriteTx for SqliteTx<'_> {
         self.op(|c| {
             let query = "INSERT INTO output (cre, key, body, posted) VALUES (?1, ?2, ?3, ?4)
                          ON CONFLICT (cre, key) DO NOTHING";
-            Ok(execute(c, query, params![keys::cre(&o.cre), o.key, o.body, int(o.posted)?])? == 1)
+            let (cre, posted) = (keys::cre(&o.cre), int(o.posted)?);
+            if execute(c, query, params![cre, o.key, o.body, posted])? == 0 {
+                return Ok(false);
+            }
+            // the sequence number is SQLite's; the digest, which covers it, is written once known
+            let seq = c.last_insert_rowid();
+            let digest = output_digest(seq, &cre, &o.key, &o.body, posted, 0);
+            execute(c, "UPDATE output SET digest = ?2 WHERE seq = ?1", params![seq, digest])?;
+            Ok(true)
         })
     }
 }

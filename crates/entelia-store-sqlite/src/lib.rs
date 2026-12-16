@@ -149,7 +149,7 @@ impl SqliteStore {
         if (1..schema::VERSION).contains(&old) {
             // The way back to an older build: a copy taken before the upgrade, while nothing
             // has used the upgraded store yet (store-sqlite.md §4.1).
-            copy_into(&conn, &pre_upgrade_copy(path, old))?;
+            copy_into(&conn, &pre_upgrade_copy(path, old), |_| Ok(()))?;
             schema::upgrade(&conn)?;
         }
         schema::check_version(&conn)?;
@@ -186,14 +186,17 @@ impl SqliteStore {
         }
         // No segment file is collected while the copy and its files are taken (§4.3).
         let _files = ArchiveLock::take(source).map_err(OpenError)?;
-        copy_into(&conn, dest)?;
         // The segments the copy names (§4.3): immutable, and never removed while a row names them.
-        let copy = Connection::open_with_flags(dest, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
-        let files: Vec<String> = copy
-            .prepare("SELECT file FROM segment")?
-            .query_map([], |r| r.get(0))?
-            .collect::<Result<_, _>>()?;
-        if !files.is_empty() {
+        // They are copied before the copy takes its name, so `dest` is never a partial backup.
+        let segments = |copy: &Path| -> Result<(), OpenError> {
+            let copy = Connection::open_with_flags(copy, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+            let files: Vec<String> = copy
+                .prepare("SELECT file FROM segment")?
+                .query_map([], |r| r.get(0))?
+                .collect::<Result<_, _>>()?;
+            if files.is_empty() {
+                return Ok(());
+            }
             let (from, to) = (archive_dir(source), archive_dir(dest));
             segments::create_dir(&to).map_err(|e| OpenError(format!("{}: {e}", to.display())))?;
             for file in files {
@@ -204,9 +207,9 @@ impl SqliteStore {
             }
             std::fs::File::open(&to)
                 .and_then(|d| d.sync_all())
-                .map_err(|e| OpenError(format!("{}: {e}", to.display())))?;
-        }
-        Ok(())
+                .map_err(|e| OpenError(format!("{}: {e}", to.display())))
+        };
+        copy_into(&conn, dest, segments)
     }
 
     /// A store in memory, for tests: the same schema and code paths on one connection.
@@ -316,6 +319,12 @@ impl SqliteStore {
         checked.map_err(archive_error)?
     }
 
+    /// Checks every receipt, input and output row against its digest (§4.7, §5.2): the rows that
+    /// the Engine's `verify` does not derive from the journal. Returns the number of rows checked.
+    pub fn check_rows(&self) -> Result<u64, ArchiveError> {
+        self.read(|tx: &SqliteTx<'_>| tx.check_rows()).map_err(archive_error)
+    }
+
     /// Removes the archive's files that no segment row names: archives interrupted before their
     /// transaction, and segments a forget released (§4.4). Returns the files removed.
     ///
@@ -360,6 +369,12 @@ impl SqliteStore {
         (self.group.transactions.load(Relaxed), self.group.commits.load(Relaxed))
     }
 
+    /// Threads waiting for the writer connection, and members of the open batch (0: none open), as
+    /// they are now (§3.1; tests and measurements).
+    pub fn group_now(&self) -> (usize, usize) {
+        (self.group.waiting.load(Ordering::SeqCst), self.group.members.load(Ordering::SeqCst))
+    }
+
     /// One write transaction as a member of a group-commit batch (§3.1): `f` runs once, in a
     /// savepoint of the batch's transaction, after the members before it; the answer is given
     /// after the batch's `COMMIT`.
@@ -374,6 +389,7 @@ impl SqliteStore {
         let id = match &mut writer.batch {
             Some(batch) => {
                 batch.size += 1;
+                self.group.members.store(batch.size, Ordering::SeqCst);
                 batch.id
             }
             None => {
@@ -389,6 +405,7 @@ impl SqliteStore {
                 };
                 let id = self.group.open();
                 writer.batch = Some(group::Batch { id, size: 1, decisions });
+                self.group.members.store(1, Ordering::SeqCst);
                 id
             }
         };
@@ -811,17 +828,41 @@ impl Store for SqliteStore {
 }
 
 /// `VACUUM INTO` a new file `dest`, synced with its directory entry before it is reported done.
-fn copy_into(conn: &Connection, dest: &Path) -> Result<(), OpenError> {
+/// The copy is written under a temporary name, `<dest>.partial-<process>-<n>`, and takes the name
+/// `dest` only once it is whole, synced, and `then` (given the temporary file) has succeeded: a
+/// crash, a full disk or a failed write leaves no file named `dest`, only the temporary one if
+/// the process was killed. The name is a hard link, which never replaces a file.
+fn copy_into(
+    conn: &Connection,
+    dest: &Path,
+    then: impl FnOnce(&Path) -> Result<(), OpenError>,
+) -> Result<(), OpenError> {
+    static COPIES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     if dest.exists() {
         return Err(OpenError(format!("{} exists", dest.display())));
     }
-    let name = dest.to_str().ok_or_else(|| OpenError(format!("{} is not UTF-8", dest.display())))?;
-    conn.execute("VACUUM INTO ?1", [name])?;
+    let mut partial = dest.as_os_str().to_owned();
+    partial.push(format!(".partial-{}-{}", std::process::id(), COPIES.fetch_add(1, Ordering::Relaxed)));
+    let partial = PathBuf::from(partial);
+    let name = partial.to_str().ok_or_else(|| OpenError(format!("{} is not UTF-8", dest.display())))?;
     let sync = |path: &Path| std::fs::File::open(path).and_then(|f| f.sync_all());
     let dir = dest.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or(Path::new("."));
-    sync(dest)
-        .and_then(|()| if cfg!(unix) { sync(dir) } else { Ok(()) })
-        .map_err(|e| OpenError(format!("cannot sync {}: {e}", dest.display())))
+    let copied = (|| {
+        conn.execute("VACUUM INTO ?1", [name])?;
+        sync(&partial).map_err(|e| OpenError(format!("cannot sync {}: {e}", partial.display())))?;
+        then(&partial)?;
+        std::fs::hard_link(&partial, dest).map_err(|e| OpenError(format!("{}: {e}", dest.display())))?;
+        if cfg!(unix) {
+            sync(dir).map_err(|e| OpenError(format!("cannot sync {}: {e}", dir.display())))?;
+        }
+        Ok(())
+    })();
+    for leftover in ["", "-journal"] {
+        let mut file = partial.as_os_str().to_owned();
+        file.push(leftover);
+        let _ = std::fs::remove_file(PathBuf::from(file));
+    }
+    copied
 }
 
 /// Returns once no read transaction of the store, in any process, sees a state older than the
@@ -906,12 +947,17 @@ fn archive_dir(path: &Path) -> PathBuf {
     PathBuf::from(name)
 }
 
-/// `<store>.v<old>-<seconds since the epoch>`: a new name for each upgrade attempt.
+/// `<store>.v<old>-<seconds since the epoch>`, or with `-<n>` added if that exists (an attempt in
+/// the same second): a new name for each upgrade attempt.
 fn pre_upgrade_copy(path: &Path, old: i64) -> PathBuf {
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
     let mut name = path.as_os_str().to_owned();
     name.push(format!(".v{old}-{now}"));
-    PathBuf::from(name)
+    let first = PathBuf::from(&name);
+    (1..)
+        .map(|n| if n == 1 { first.clone() } else { PathBuf::from(format!("{}-{n}", first.display())) })
+        .find(|candidate| !candidate.exists())
+        .expect("a free name")
 }
 
 #[cfg(test)]
