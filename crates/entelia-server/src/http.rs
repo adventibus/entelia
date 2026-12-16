@@ -758,6 +758,9 @@ async fn post_output(
 #[serde(deny_unknown_fields)]
 struct InputBody {
     input: String,
+    /// Fences the input to this generation (api.md §4, engine.md §13).
+    #[serde(default)]
+    expected_generation: Option<u64>,
 }
 
 async fn submit_input(
@@ -766,7 +769,8 @@ async fn submit_input(
     Body(b): Body<InputBody>,
 ) -> Result<Response> {
     let input = wire::parse_bytes(&b.input).map_err(ApiError::malformed)?;
-    let id = app.call(move |e| e.submit_input(&alias, &input)).await?;
+    let fence = b.expected_generation;
+    let id = app.call(move |e| e.submit_input(&alias, &input, fence)).await?;
     Ok((StatusCode::ACCEPTED, Json(json!({"id": id}))).into_response())
 }
 
@@ -780,6 +784,7 @@ async fn input_status(State(app): State<Arc<App>>, P((alias, id)): P<(String, u6
         InputStatus::RolledBack { record, generation } => {
             json!({"status": "rolled_back", "record": record, "generation": generation})
         }
+        InputStatus::Fenced { generation } => json!({"status": "fenced", "generation": generation}),
         InputStatus::BeyondRetention { horizon } => json!({"status": "beyond_retention", "horizon": horizon}),
     }))
 }

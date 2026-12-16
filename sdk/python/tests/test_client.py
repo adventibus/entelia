@@ -95,6 +95,30 @@ def test_external_and_outputs(start_server):
         server.external("x5").submit("x5", b"?")
 
 
+def test_a_fenced_input_is_refused_or_never_taken_after_a_restore(start_server):
+    """E-09 (engine.md §13): a submit fenced to an old generation stores nothing; one fenced before
+    a restore is not offered after it, a commit naming it ignores it, and its status is ``fenced``."""
+    server = start_server(ring(2, exposed=1))
+    engine, admin, x0 = server.engine(), server.admin(), server.external("x0")
+    right = engine.acquire("w", executor="gen:0", lease_ms=60_000)
+    ex = Execution(right.view, right.x, right.n)
+    ex.comp(right.view.data + Payload([b"one"]))
+    engine.commit(right, ex.steps)
+    old = x0.submit("x0", b"old", expected_generation=0)
+    open_ = x0.submit("x0", b"open")
+    generation, _ = admin.restore(0, expected_generation=0)
+    assert generation == 1
+    with pytest.raises(errors.GenerationChanged):
+        x0.submit("x0", b"stale", expected_generation=0)
+    assert x0.status("x0", old) == {"status": "fenced", "generation": 0}
+    right = engine.acquire("w", executor="gen:0", lease_ms=60_000)
+    assert [i.id for i in engine.pending_inputs(right)] == [open_]
+    ex = Execution(right.view, right.x, right.n)
+    ex.comp(right.view.data + Payload([b"open"]))
+    assert engine.commit(right, ex.steps, inputs=[old, open_]).inputs_ignored == (old,)
+    assert x0.status("x0", old)["status"] == "fenced"
+
+
 def test_admin_operations(start_server):
     server = start_server(ring(3))
     engine, admin = server.engine(), server.admin()

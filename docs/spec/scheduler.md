@@ -97,7 +97,7 @@ compiled into the server.
 | `Offerable { Created \| BecameExecutable \| Revoked \| LeaseExpired \| Restored }` | `key := seq`; `not_before := none` |
 | `Offerable { Released { retry_after_ms: h } }` | `key := seq`; `not_before := now + min(h, max_retry_delay_ms)` if `h` given, else none |
 | `Acquired` | none (the Engine records `last_acquired` and passes it) |
-| `Touched`, `InputPending` | none (the Engine passes `touched`, `pending_inputs`) |
+| `Touched`, `InputPending` | none (the Engine passes `touched`, `pending_inputs`: the inputs offered at the current generation, so an input a restore fenced out is not counted, engine.md §13) |
 
 `select`: the first candidate that is **not exposed**, or that is exposed and **eligible**:
 `pending_inputs > 0`, or `touched`, or `now ≥ last_acquired + idle_offer_interval_ms` (or never

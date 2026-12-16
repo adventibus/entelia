@@ -463,12 +463,12 @@ fn restore_rolls_back_and_keeps_issued() {
 fn exposure_inputs_and_outputs() {
     let (clock, notifier) = (ManualClock::new(5), RecordingNotifier::default());
     let engine = start(&bootstrap(), &clock, &notifier);
-    assert_eq!(engine.submit_input("nobody", b"x"), Err(EngineError::UnknownAlias));
+    assert_eq!(engine.submit_input("nobody", b"x", None), Err(EngineError::UnknownAlias));
     assert_eq!(engine.set_exposure("root", Some(&g(0))), Err(EngineError::AliasInUse));
     assert_eq!(engine.set_exposure("ghost", Some(&g(7))), Err(EngineError::NotLive));
     engine.set_exposure("root", Some(&g(1))).unwrap();
 
-    let id = engine.submit_input("user", b"hello").unwrap();
+    let id = engine.submit_input("user", b"hello", None).unwrap();
     assert!(notifier.take().contains(&Notice::InputPending { executor: g(0) }));
     assert_eq!(engine.input_status("user", id).unwrap(), InputStatus::Pending);
     assert_eq!(engine.input_status("root", id), Err(EngineError::UnknownInput));
@@ -502,7 +502,7 @@ fn exposure_inputs_and_outputs() {
         InputStatus::RolledBack { record: 1, generation: 0 }
     );
     engine.set_exposure("root", None).unwrap();
-    assert_eq!(engine.submit_input("root", b"x"), Err(EngineError::UnknownAlias));
+    assert_eq!(engine.submit_input("root", b"x", None), Err(EngineError::UnknownAlias));
 }
 
 /// The exposure listing: ascending by alias, with the generation; it follows bind and unbind, and
@@ -677,7 +677,7 @@ fn transitions_report_their_offer_events() {
         .release(&ReleaseRequest { executor: g(0), worker: "w".into(), x: u.x, retry_after_ms: Some(5) })
         .unwrap();
     assert_eq!(recorder.take(), [offerable(Released { retry_after_ms: Some(5) })]);
-    engine.submit_input("user", b"x").unwrap();
+    engine.submit_input("user", b"x", None).unwrap();
     assert_eq!(recorder.take(), [OfferEvent::InputPending]);
     engine.acquire(&acquire("w", Some(g(0)))).unwrap().unwrap();
     assert!(engine.revoke(&g(0)).unwrap());
@@ -1017,7 +1017,7 @@ fn term_and_restore_of_an_exposed_executor() {
     m0.executors.push((2, p(&["leaf"])));
     m0.exposure.push(("leaf".into(), 2));
     let engine = start(&m0, &clock, &notifier);
-    let first = engine.submit_input("leaf", b"one").unwrap();
+    let first = engine.submit_input("leaf", b"one", None).unwrap();
     let a = engine.acquire(&acquire("w", Some(g(2)))).unwrap().unwrap();
     let mut end = commit(g(2), "w", a.x, 0, vec![LocalStep::Term]);
     end.inputs = vec![first];
@@ -1027,7 +1027,7 @@ fn term_and_restore_of_an_exposed_executor() {
     assert_eq!(engine.acquire(&acquire("w", Some(g(2)))), Err(EngineError::NotLive));
     assert!(!engine.executable().unwrap().contains(&g(2)));
     // The alias stays bound to the dead executor; its input waits.
-    let second = engine.submit_input("leaf", b"two").unwrap();
+    let second = engine.submit_input("leaf", b"two", None).unwrap();
     assert_eq!(engine.input_status("leaf", second).unwrap(), InputStatus::Pending);
     engine.verify().unwrap();
     // Restored before the term: live again, the first input rolled back, the second pending.
@@ -1197,4 +1197,77 @@ fn a_lease_expiry_refusal_and_its_end_are_one_transaction() {
         }
         engine.verify().unwrap();
     }
+}
+
+// ---- fenced inputs (§13, E-09) -------------------------------------------------------------
+
+/// A fenced input is refused at another generation and stores nothing; one submitted before a
+/// restore is never offered nor taken after it, and reads `fenced`; unfenced inputs are as before.
+#[test]
+fn fenced_inputs_are_refused_offered_and_taken_only_in_their_generation() {
+    let (clock, notifier) = (ManualClock::new(5), RecordingNotifier::default());
+    let engine = start(&bootstrap(), &clock, &notifier);
+    let a = engine.acquire(&acquire("w", Some(g(0)))).unwrap().unwrap();
+    let request = commit(g(0), "w", a.x, 0, send(&a.view, e0(Sign::Plus), &["one"]));
+    engine.commit(&request).unwrap();
+
+    // stale at submit: refused, nothing stored
+    assert_eq!(
+        engine.submit_input("user", b"x", Some(1)),
+        Err(EngineError::GenerationChanged { generation: 0 })
+    );
+    let fenced = engine.submit_input("user", b"fenced", Some(0)).unwrap();
+    let open = engine.submit_input("user", b"open", None).unwrap();
+    assert_eq!(engine.input_status("user", fenced).unwrap(), InputStatus::Pending);
+    let offered = |x| engine.pending_inputs(&g(0), "w", x).unwrap().iter().map(|i| i.id).collect::<Vec<_>>();
+    assert_eq!(offered(a.x), [fenced, open]);
+
+    // restore after submit, before the input is consumed
+    assert_eq!(engine.restore(0).unwrap().generation, 1);
+    assert_eq!(engine.input_status("user", fenced).unwrap(), InputStatus::Fenced { generation: 0 });
+    assert_eq!(engine.input_status("user", open).unwrap(), InputStatus::Pending, "unfenced: as before");
+    let b = engine.acquire(&acquire("w", Some(g(0)))).unwrap().unwrap();
+    assert_eq!(offered(b.x), [open], "the old fenced input is not offered");
+
+    // a commit in the new generation that names it does not take it
+    let mut request = commit(g(0), "w", b.x, b.n, send(&b.view, e0(Sign::Plus), &["two"]));
+    request.inputs = vec![fenced, open];
+    let result = engine.commit(&request).unwrap();
+    assert_eq!(result.inputs_ignored, vec![fenced]);
+    assert_eq!(engine.input_status("user", fenced).unwrap(), InputStatus::Fenced { generation: 0 });
+    assert!(matches!(
+        engine.input_status("user", open).unwrap(),
+        InputStatus::Committed { generation: 1, .. }
+    ));
+
+    // a fresh fenced input in the new generation is offered and taken normally
+    let fresh = engine.submit_input("user", b"fresh", Some(1)).unwrap();
+    assert_eq!(offered(b.x), [fresh]);
+    let (n, view) = result.next.unwrap();
+    let mut request = commit(g(0), "w", b.x, n, send(&view, e0(Sign::Plus), &["three"]));
+    request.inputs = vec![fresh];
+    assert!(engine.commit(&request).unwrap().inputs_ignored.is_empty());
+    assert!(matches!(
+        engine.input_status("user", fresh).unwrap(),
+        InputStatus::Committed { generation: 1, .. }
+    ));
+    engine.verify().unwrap();
+}
+
+/// A restore that lands between a client's generation check and its submit: the submit, guarded
+/// by the generation it read, is refused in the write transaction (E-09: no check-then-act gap).
+#[test]
+fn a_restore_between_the_generation_check_and_the_submit_refuses_the_submit() {
+    let (clock, notifier) = (ManualClock::new(5), RecordingNotifier::default());
+    let engine = start(&bootstrap(), &clock, &notifier);
+    let a = engine.acquire(&acquire("w", Some(g(0)))).unwrap().unwrap();
+    engine.commit(&commit(g(0), "w", a.x, 0, send(&a.view, e0(Sign::Plus), &["one"]))).unwrap();
+    let read = engine.exposures().unwrap().generation; // the client's check
+    engine.restore(0).unwrap(); // the restore lands here
+    assert_eq!(
+        engine.submit_input("user", b"late", Some(read)),
+        Err(EngineError::GenerationChanged { generation: 1 })
+    );
+    let b = engine.acquire(&acquire("v", Some(g(0)))).unwrap().unwrap();
+    assert_eq!(engine.pending_inputs(&g(0), "v", b.x).unwrap(), vec![], "nothing is stored");
 }

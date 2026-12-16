@@ -249,6 +249,7 @@ paths:
               required: [input]
               properties:
                 input: {$ref: '#/components/schemas/Bytes'}
+                expected_generation: {type: integer, minimum: 0, description: 'Fences the input to this generation (engine.md §13): at another, 409 generation_changed and nothing stored; after a restore it is never offered or taken.'}
       responses:
         '202':
           description: Accepted, pending.
@@ -263,6 +264,11 @@ paths:
         '400': {$ref: '#/components/responses/Malformed'}
         '401': {$ref: '#/components/responses/Unauthorized'}
         '404': {$ref: '#/components/responses/Error'}
+        '409':
+          description: '`generation_changed`: the generation is not `expected_generation`; nothing stored.'
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/GenerationChanged'}
         '413': {$ref: '#/components/responses/Error'}
         '503': {$ref: '#/components/responses/Unavailable'}
 
@@ -988,6 +994,12 @@ components:
           properties:
             status: {const: beyond_retention}
             horizon: {type: integer, minimum: 1}
+        - type: object
+          additionalProperties: false
+          required: [status, generation]
+          properties:
+            status: {const: fenced}
+            generation: {type: integer, minimum: 0, description: 'The generation the input was fenced to, which a restore ended; it will never be taken.'}
     OutputRequest:
       type: object
       additionalProperties: false

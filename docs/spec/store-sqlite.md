@@ -139,7 +139,7 @@ an exclusive transaction on `<store>.archive-lock` (§4.3). Not supported: netwo
 (SQLite's WAL needs shared memory on one host), and opening a store of an older version from
 several processes at once (the upgrade, §4.1, runs at the first open; open one process first).
 
-## 4. Schema (version 5)
+## 4. Schema (version 6)
 
 Keys are stored as text whose byte order is the contract's key order (`ORDER BY` serves the
 ordered operations and ties of `offer_candidates`): a variant digit, then each number zero-padded
@@ -381,7 +381,18 @@ took them) and `receipt_idx` (receipts by record).
   all under the archive lock (§4.3): a collection waits for it, so a forget never makes a backup
   fail.
 
-### 4.1 Upgrade from versions 1, 2, 3 and 4
+### 4.5 Fenced inputs (version 6)
+
+Version 6 adds `input.fence` (`NULL`: unfenced), the generation a fenced input was submitted for
+(engine.md §13), and the index `input_offer (cre, fence, id) WHERE taken_idx IS NULL`.
+`pending_inputs(cre, g)` and `pending_input_count(cre, g)` read two ranges of it, `fence IS NULL`
+and `fence = g`, joined by `UNION ALL` (SQLite does not use the index for their `OR`): inputs fenced
+to another generation are neither read nor counted, and the count reads no body.
+
+### 4.1 Upgrade from versions 1, 2, 3, 4 and 5
+
+Version 6 adds `input.fence` and the index `input_offer` (§4.5); opening a version-5 store adds
+them in one `BEGIN IMMEDIATE` transaction: every existing input is unfenced.
 
 Version 5 adds the horizon (§4.4); opening a version-4 store adds its columns and indexes in one
 `BEGIN IMMEDIATE` transaction: nothing forgotten, no output acknowledged.

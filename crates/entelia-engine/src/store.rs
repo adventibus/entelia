@@ -115,6 +115,8 @@ pub struct Exposure {
 }
 
 /// An external input. `taken` is the `(record index, generation)` of the commit that took it.
+/// `fence`: the generation a fenced input was submitted for (engine.md §13); it is offered and
+/// taken only while that generation is current.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct InputRow {
     pub id: u64,
@@ -123,6 +125,7 @@ pub struct InputRow {
     pub body: Vec<u8>,
     pub submitted: u64,
     pub taken: Option<(u64, u64)>,
+    pub fence: Option<u64>,
 }
 
 /// An input to insert; the backend assigns its id.
@@ -132,6 +135,7 @@ pub struct NewInput {
     pub cre: Cre,
     pub body: Vec<u8>,
     pub submitted: u64,
+    pub fence: Option<u64>,
 }
 
 /// An output; `seq` is assigned by the backend, unique and increasing.
@@ -234,8 +238,11 @@ pub trait ReadTx {
     fn exposures(&self) -> Result<Vec<Exposure>, StoreFault>;
     fn exposed_count(&self) -> Result<u32, StoreFault>;
     fn input(&self, id: u64) -> Result<Option<InputRow>, StoreFault>;
-    /// Pending (not taken) inputs of `cre`, ascending by id.
-    fn pending_inputs(&self, cre: &Cre) -> Result<Vec<InputRow>, StoreFault>;
+    /// Pending (not taken) inputs of `cre` offered at `generation`: unfenced, or fenced to
+    /// `generation`; ascending by id.
+    fn pending_inputs(&self, cre: &Cre, generation: u64) -> Result<Vec<InputRow>, StoreFault>;
+    /// How many inputs [`ReadTx::pending_inputs`] would return, without reading their bodies.
+    fn pending_input_count(&self, cre: &Cre, generation: u64) -> Result<u32, StoreFault>;
     /// Outputs of `cre` with `seq > after_seq`, ascending, at most `limit`.
     fn outputs(&self, cre: &Cre, after_seq: u64, limit: u32) -> Result<Vec<OutputRow>, StoreFault>;
     /// The least `x` with a receipt whose index is above `h`, if any.

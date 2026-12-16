@@ -76,7 +76,7 @@ Read operations (available in read and write transactions):
 | `all_executors()`, `all_channels()`, `all_rights()` | everything, in key order |
 | `exposure(alias)`, `exposure_of(cre)`, `exposed_count()` | Exposure lookups |
 | `exposures()` | every Exposure, ascending by `alias` |
-| `input(id)`, `pending_inputs(cre)` | Input; pending inputs of `cre` ascending by `id` |
+| `input(id)`, `pending_inputs(cre, g)`, `pending_input_count(cre, g)` | Input; the pending inputs of `cre` offered at generation `g` (unfenced, or fenced to `g`), ascending by `id`; their number, without reading bodies |
 | `last_input_id()` | the greatest input id ever issued, `0` if none |
 | `min_receipt_x_after(h)` | the least `x` of a Receipt with `index > h`, or none |
 | `outputs(cre, after_seq, limit)` | Outputs ascending by `seq` |
@@ -113,7 +113,9 @@ The contract states the queries, not the indexes. A conforming backend serves ea
 proportional to its result (plus a logarithmic factor) on any size of store, except the `all_*`
 operations and `exposures()`, which are linear: `executor`, `channel`, `right`, `right_by_x`,
 `receipt`, `input`, `exposure`, `channels_of`, `expired_rights`, `offer_candidates`, `records(from, to)`,
-`checkpoint_at_or_before`, `pending_inputs`, `outputs`, `clear_due_delays`. For
+`checkpoint_at_or_before`, `pending_inputs`, `pending_input_count`, `outputs`, `clear_due_delays`.
+Inputs fenced to another generation are not part of a `pending_inputs` or `pending_input_count`
+result, so they are not read either. For
 `offer_candidates` the result is the page plus the executors whose `not_before` has passed and not
 yet been cleared; the Engine clears them in every offered acquire (`engine.md` §3.1), so each delay
 is paid once. The conformance suite measures none of this; Phase 5 benchmarks do.
