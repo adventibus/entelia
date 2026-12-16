@@ -107,8 +107,29 @@ def observed(snapshot: dict) -> dict:
     }
 
 
-def replay(server: Any, run: dict) -> int:
-    """Replays ``run`` on ``server``, started with ``initial(run)``; returns the commands applied."""
+def renamed(steps: list) -> list:
+    """``steps`` with other names for the channels they allocate. A program may choose any name that
+    is fresh in its view; the generator always writes the one the commit will realize. The names
+    here are never those and are the same in every commit, so the Engine must rename every use."""
+    names: dict[str, dict] = {}
+    out = []
+    for i, step in enumerate(steps, start=1):
+        if step["op"] in ("spawn", "dup"):
+            names[channel_key(step["chan"])] = {"init": 900_000 + i}
+        step = dict(step)
+        if "chan" in step:
+            step["chan"] = names.get(channel_key(step["chan"]), step["chan"])
+        for end in ("ep", "via"):
+            if end in step:
+                step[end] = {**step[end], "chan": names.get(channel_key(step[end]["chan"]), step[end]["chan"])}
+        out.append(step)
+    return out
+
+
+def replay(server: Any, run: dict, *, rename: bool = False) -> int:
+    """Replays ``run`` on ``server``, started with ``initial(run)``; returns the commands applied.
+    With ``rename``, commits name their new channels otherwise (``renamed``); what the run expects
+    stays the same (the CEM's results do not depend on the names chosen)."""
     engine, admin = server.engine(), server.admin()
     post = engine.http.request
     generation = 0
@@ -129,7 +150,7 @@ def replay(server: Any, run: dict) -> int:
                 views[cre] = expect["view"]
             elif op == "commit":
                 body = {k: step[k] for k in ("executor", "worker", "right", "n")}
-                c = post("POST", "/v1/engine/commit", body={**body, "steps": api(step["steps"])}).json()
+                c = post("POST", "/v1/engine/commit", body={**body, "steps": api(renamed(step["steps"]) if rename else step["steps"])}).json()
                 check(not reason, f"{what}: accepted")
                 record = expect["record"]
                 check((c["record"], c["generation"]) == (record["index"], record["generation"]),

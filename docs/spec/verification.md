@@ -98,6 +98,11 @@ proved to be no transition. The Engine is compared with them on everything a run
 Engine every one before `position + 1`); `final`, the whole state at the end, with its rights;
 and a refusal as `{"refused": reason}`.
 
+**Names.** The generator gives a new channel the name its commit realizes, so on its runs the
+Engine's renaming of local names (`ρ`) changes nothing. Programs choose other names. Every
+reference run is therefore replayed a second time with other fresh names in its commits, and half
+of the qualification set is; the expected results are the same.
+
 **Refusals.** The reason is the model's failing premise: `stale_right`, `right_held`,
 `beyond_journal` (`bad_prefix`) or `forgotten` (`beyond_retention`). After each, the Engine's
 snapshot must be what it was.

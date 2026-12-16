@@ -34,7 +34,7 @@ MUTANTS = {
         "if right.n < r.n {\n                return Err(EngineError::StaleRight);"),
     "commit: the view keeps the program's local names": (
         REALIZE, "(Endpoint::new(rho.get(&p.chan).copied().unwrap_or(p.chan), p.sign), incoming.clone())",
-        "(Endpoint::new(if rho.len() > 1 { p.chan } else { rho.get(&p.chan).copied().unwrap_or(p.chan) }, p.sign), incoming.clone())"),
+        "(Endpoint::new(p.chan, p.sign), incoming.clone())"),
     "read: messages that arrived since the view are dropped": (
         REALIZE, "let step = RealizedStep::Read { q, u: residual, v: v.clone() };\n                change::apply(resources, &a, &step, at.generation, at.record, i).map_err(|e| w.lift(e))?;",
         "let step = RealizedStep::Read { q, u: residual, v: v.clone() };\n                change::apply(resources, &a, &step, at.generation, at.record, i).map_err(|e| w.lift(e))?;\n"
@@ -55,8 +55,9 @@ MUTANTS = {
         REALIZE, "resources.delete_channel(e)?;", "resources.put_channel(&channel)?;"),
     "term: the executor stays": (
         REALIZE, "resources.delete_executor(a)?;", "let _ = a;"),
-    "restore: the generation stays": (
-        ENGINE, "meta.generation += 1;\n            meta.journal_length = prefix;", "meta.journal_length = prefix;"),
+    "restore: a generation is skipped": (  # kept as it was, the API's own check refuses the answer first
+        ENGINE, "meta.generation += 1;\n            meta.journal_length = prefix;",
+        "meta.generation += 2;\n            meta.journal_length = prefix;"),
     "restore: rights survive": (ENGINE, "            tx.delete_all_rights()?;\n", ""),
     "restore: the state of the last record": (
         ENGINE, "let (state, decls) = rebuild(tx, &meta, prefix)?;",
@@ -65,8 +66,8 @@ MUTANTS = {
         ENGINE, "    ) -> Result<RestoreResult, EngineError> {\n        let result = self.write(|tx| {\n            let now = self.clock.now_ms();\n            let mut meta = meta(tx)?;",
         "    ) -> Result<RestoreResult, EngineError> {\n        let result = self.write(|tx| {\n            let now = self.clock.now_ms();\n            let mut meta = meta(tx)?;\n            let prefix = prefix.max(meta.horizon);"),
     "restore: beyond the journal means its end": (
-        ENGINE, "if prefix > meta.journal_length {\n                return Err(EngineError::BadPrefix);\n            }\n            if prefix < meta.horizon",
-        "let prefix = prefix.min(meta.journal_length);\n            if prefix < meta.horizon"),
+        ENGINE, "if prefix > meta.journal_length {\n                return Err(EngineError::BadPrefix);\n            }\n            if prefix < meta.horizon {\n                // D13",
+        "let prefix = prefix.min(meta.journal_length);\n            if prefix < meta.horizon {\n                // D13"),
     "forget: nothing is forgotten at the journal's end": (
         ENGINE, "if before <= meta.horizon {\n                    return Ok(Err(result(&meta)));",
         "if before <= meta.horizon || before == meta.journal_length {\n                    return Ok(Err(result(&meta)));"),
@@ -125,7 +126,7 @@ def main() -> None:
             code, text = replay(name)
         finally:
             path.write_text(source)
-        runs = sum("Mismatch" in line for line in text.splitlines() if not line.startswith(("FAILED", "ERROR")))
+        runs = sum(line.startswith("E ") and "Mismatch" in line for line in text.splitlines())
         print(f"{'caught' if runs else 'MISSED'}: {name}: {runs} runs differ", flush=True)
         if not runs:
             missed.append(name)

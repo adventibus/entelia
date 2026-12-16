@@ -42,11 +42,17 @@ def tally():
         Path(path).write_text(json.dumps(dict(sorted(total.items())), indent=1))
 
 
+@pytest.mark.parametrize("names", ["canonical", "chosen"])
 @pytest.mark.parametrize("name", NAMES)
-def test_the_engine_does_what_formal_computes(start_server, tally, name):
+def test_the_engine_does_what_formal_computes(start_server, tally, name, names):
+    """Each reference run with the names the generator wrote and with others; of a generated set,
+    half the runs each way."""
     run = load(name)
-    commands = replay(start_server(initial(run)), run)
+    if GENERATED and (run["source"]["seed"] % 2 == 0) != (names == "canonical"):
+        pytest.skip("replayed the other way")
+    commands = replay(start_server(initial(run)), run, rename=names == "chosen")
     tally.update(situations(run))
+    tally[f"runs with {names} names"] += 1
     tally.update({"runs": 1, "commands": commands})
 
 
