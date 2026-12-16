@@ -240,11 +240,13 @@ class AdminClient:
         r = self.http.request("POST", "/v1/admin/restore", body=body).json()
         return r["generation"], r["journal_length"]
 
-    def forget(self, before: int) -> int:
+    def forget(self, before: int, expected_generation: int) -> int:
         """Forgets every point below ``before`` (api.md §5): restores below it are refused from
-        then on, and the history at or below it is deleted. Irreversible; safe to repeat. Returns
-        the horizon."""
-        return self.http.request("POST", "/v1/admin/forget", body={"before": before}).json()["horizon"]
+        then on, and the history at or below it is deleted. Irreversible. ``expected_generation`` is
+        the generation in which ``before`` was chosen; at another one ``GenerationChanged`` is raised
+        and nothing is forgotten. Safe to repeat. Returns the horizon."""
+        body = {"before": before, "expected_generation": expected_generation}
+        return self.http.request("POST", "/v1/admin/forget", body=body).json()["horizon"]
 
     def set_exposure(self, alias: str, executor: str) -> None:
         self.http.request("PUT", f"/v1/admin/exposure/{alias}", body={"executor": executor})

@@ -190,7 +190,7 @@ fn workload(engine: &ChildEngine<'_>, clock: &ManualClock, acks: &Path, rounds: 
             let store = &engine.store().inner;
             assert!(store.archive(before, before).unwrap().is_some());
             acks.intent(json!({"op": "forget", "before": before}));
-            let r = engine.forget(before).unwrap();
+            let r = engine.forget(before, engine.position().unwrap().0).unwrap();
             acks.done(json!({"horizon": r.horizon}));
             horizon = r.horizon;
             assert!(store.collect_archive().unwrap() > 0);

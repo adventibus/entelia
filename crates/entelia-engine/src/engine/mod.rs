@@ -598,10 +598,21 @@ impl<S: Store, C: Clock, N: Notifier, P: Scheduler> Engine<S, C, N, P> {
     /// current base (checked against its digest) or `M0` through every record up to `before`,
     /// and every checkpoint on the way, the one at `before` included, must equal the replay at
     /// its index; otherwise `Corrupt` and nothing changes. The write transaction then installs
-    /// the base only if the history it was replayed from is still the store's (same generation,
-    /// same horizon: records at or below `before` change only by a restore or a forget);
-    /// otherwise the replay is done again, from the new history.
-    pub fn forget(&self, before: u64) -> Result<ForgetResult, EngineError> {
+    /// the base only if the history it was replayed from is still the store's (same horizon:
+    /// records at or below `before` change only by a restore or a forget); otherwise the replay
+    /// is done again, from the new horizon.
+    ///
+    /// Only the history the caller saw is forgotten: the generation must be
+    /// `expected_generation`, in the replay's read and in the write transaction that deletes;
+    /// otherwise `GenerationChanged`, and nothing happened.
+    pub fn forget(&self, before: u64, expected_generation: u64) -> Result<ForgetResult, EngineError> {
+        let same_history = |m: &Meta| {
+            if m.generation == expected_generation {
+                Ok(())
+            } else {
+                Err(EngineError::GenerationChanged { generation: m.generation })
+            }
+        };
         let result = |m: &Meta| ForgetResult {
             horizon: m.horizon,
             generation: m.generation,
@@ -610,6 +621,7 @@ impl<S: Store, C: Clock, N: Notifier, P: Scheduler> Engine<S, C, N, P> {
         for _ in 0..FORGET_ATTEMPTS {
             let replayed = self.read(|tx| {
                 let meta = meta(tx)?;
+                same_history(&meta)?;
                 if before > meta.journal_length {
                     return Err(EngineError::BadPrefix);
                 }
@@ -617,22 +629,23 @@ impl<S: Store, C: Clock, N: Notifier, P: Scheduler> Engine<S, C, N, P> {
                     return Ok(Err(result(&meta)));
                 }
                 let base = verified_base(tx, &meta, before)?;
-                Ok(Ok((meta.generation, meta.horizon, base)))
+                Ok(Ok((meta.horizon, base)))
             })?;
-            let (generation, horizon, base) = match replayed {
+            let (horizon, base) = match replayed {
                 Ok(read) => read,
                 Err(unchanged) => return Ok(unchanged),
             };
             let written = self.write(|tx| {
                 let mut meta = meta(tx)?;
+                same_history(&meta)?;
                 if before > meta.journal_length {
                     return Err(EngineError::BadPrefix);
                 }
                 if before <= meta.horizon {
                     return Ok(Some(result(&meta)));
                 }
-                if meta.generation != generation || meta.horizon != horizon {
-                    return Ok(None); // restored or forgotten meanwhile: replay again
+                if meta.horizon != horizon {
+                    return Ok(None); // another forget came first: replay from its base
                 }
                 // A checkpoint written at `before` since the replay is of the same history; it
                 // too must equal the replay.
@@ -673,7 +686,7 @@ impl<S: Store, C: Clock, N: Notifier, P: Scheduler> Engine<S, C, N, P> {
             }
         }
         Err(EngineError::StoreUnavailable(
-            "the history changed during each of the forget's replays; nothing was forgotten".into(),
+            "the horizon moved during each of the forget's replays; nothing was forgotten".into(),
         ))
     }
 

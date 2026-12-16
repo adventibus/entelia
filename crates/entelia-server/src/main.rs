@@ -16,7 +16,7 @@ usage:
   entelia-server serve [--state <file>] [--config <file>]
   entelia-server verify [--state <file>] [--config <file>]
   entelia-server backup <destination> [--state <file>] [--config <file>]
-  entelia-server forget <before> [--state <file>] [--config <file>]
+  entelia-server forget <before> <generation> [--state <file>] [--config <file>]
 
   --config  the configuration file (TOML); without it, every value is its default
   --state   the store file; overrides [store] path";
@@ -141,12 +141,15 @@ fn run(args: Args) -> Result<(), String> {
         }
         "forget" => {
             // D13 forget as a horizon (engine.md §3.7): irreversible; take a backup first.
-            let [before] = args.positional.as_slice() else {
-                return Err("forget needs one journal index".into());
+            // The generation says which history is meant: after a restore the same index is another.
+            let [before, generation] = args.positional.as_slice() else {
+                return Err("forget needs a journal index and the generation it belongs to".into());
             };
             let before: u64 = before.parse().map_err(|_| format!("not a journal index: {before}"))?;
+            let generation: u64 =
+                generation.parse().map_err(|_| format!("not a generation: {generation}"))?;
             let engine: ServerEngine = serve::open_engine(&config, Waiters::default())?;
-            let r = engine.forget(before).map_err(|e| format!("forget failed: {e:?}"))?;
+            let r = engine.forget(before, generation).map_err(|e| format!("forget failed: {e:?}"))?;
             println!(
                 "horizon {} (journal length {}, generation {})",
                 r.horizon, r.journal_length, r.generation

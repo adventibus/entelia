@@ -124,10 +124,11 @@ fn administrator(engines: &[TestEngine<'_>], done: &AtomicBool) -> (u64, u64, u6
     let mut i = 0usize;
     while !done.load(Ordering::SeqCst) {
         let engine = &engines[i % ENGINES];
-        let (_, length) = engine.position().unwrap();
+        let (generation, length) = engine.position().unwrap();
         match i % 5 {
             0 | 2 => {
-                engine.forget(length.saturating_sub(4)).unwrap();
+                // this thread alone restores, so the generation it read is still the store's
+                engine.forget(length.saturating_sub(4), generation).unwrap();
                 forgets += 1;
             }
             3 => match engine.restore(length.saturating_sub(2)) {
@@ -310,7 +311,7 @@ fn a_forget_between_a_checkpoints_read_and_write_leaves_no_checkpoint_below_the_
     let hooked = other.clone();
     *engine.store().hook.lock().unwrap() = Some(Box::new(move || {
         let other = hooked;
-        other.forget(10).unwrap();
+        other.forget(10, other.position().unwrap().0).unwrap();
         let a = other
             .acquire(&AcquireRequest {
                 classes: None,
@@ -330,7 +331,7 @@ fn a_forget_between_a_checkpoints_read_and_write_leaves_no_checkpoint_below_the_
             inputs: vec![],
         };
         other.commit(&commit).unwrap();
-        other.forget(11).unwrap();
+        other.forget(11, other.position().unwrap().0).unwrap();
     }));
     engine.checkpoint().unwrap();
     other.verify().unwrap();
@@ -354,9 +355,11 @@ fn add(engine: &TestEngine<'_>, key: &str) {
 
 /// A forget replays its base in one transaction and installs it in another (engine.md §3.7). A
 /// restore and other commits by another Engine between the two change the records below the point:
-/// the base installed is the new history's, never the one replayed first.
+/// the forget was asked of the history restored away, so it forgets nothing. Asked again at the new
+/// generation, it installs the new history's base. Another forget between the two only moves the
+/// base: the replay is done again from there.
 #[test]
-fn a_forget_whose_history_changes_after_its_replay_replays_again() {
+fn a_forget_whose_history_changes_after_its_replay_forgets_nothing() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("state.db");
     let clock: &'static ManualClock = Box::leak(Box::new(ManualClock::new(0)));
@@ -378,7 +381,16 @@ fn a_forget_whose_history_changes_after_its_replay_replays_again() {
             add(&hooked, &format!("new{i}"));
         }
     }));
-    assert_eq!(engine.forget(8).unwrap().horizon, 8);
+    let before = engine.position().unwrap().0;
+    let refused = engine.forget(8, before).unwrap_err();
+    assert_eq!(refused, EngineError::GenerationChanged { generation: before + 1 });
+    let now = other.snapshot().unwrap();
+    assert_eq!((now.horizon, now.journal.len()), (0, 10), "nothing was forgotten");
+    let hooked = other.clone();
+    *engine.store().hook.lock().unwrap() = Some(Box::new(move || {
+        hooked.forget(3, before + 1).unwrap();
+    }));
+    assert_eq!(engine.forget(8, before + 1).unwrap().horizon, 8);
     let base = other.state_at(8).unwrap().executors;
     assert_ne!(base, old, "the base of the history that was restored away");
     other.verify().unwrap();

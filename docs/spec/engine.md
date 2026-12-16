@@ -315,6 +315,11 @@ forgotten, and the restorable points are `{H, …, |J|}` (`restorable_horizon`).
 horizon (`horizon_step`). D13's other forget sets are not offered: a subset of D13's transitions,
 every run of which is a DEM run.
 
+**The history meant [I].** `forget` names the generation in which `H'` was chosen
+(`expected_generation`, required). At any other it is `generation_changed`, and nothing happened: a
+restore since then makes the same index a point of another history, and the deletion is for good.
+This is checked in the replay's read and again in the transaction that deletes.
+
 **Representation [F, D-R6].** Under `H` the Engine keeps the base `Σ(M0, J≤H)` (a checkpoint at
 `H`: executors with data, channels with identities, owners and payloads, the declarations; §9) and
 the records `H+1..|J|`, beside the current state, `η`, the rights and `next_right`. The state at a
@@ -338,10 +343,12 @@ its index. A digest that differs, a record that does not replay, or a checkpoint
 
 **Transaction** (one write transaction, after the replay):
 
-1. `H' ≤ |J|` — else `bad_prefix`; `H' ≤ H` — nothing to do, `Ok` with the current horizon.
-2. The history is still the one replayed: same `η`, same `H` (records `≤ H'` change only by a
-   restore, which increments `η`, or by a forget). Otherwise the replay is done again, from the new
-   history (up to 8 times, then `store_unavailable`, nothing changed).
+1. The generation is the expected one — else `generation_changed`. `H' ≤ |J|` — else
+   `bad_prefix`; `H' ≤ H` — nothing to do, `Ok` with the current horizon.
+2. `H` is still the one replayed from. Otherwise another forget came first, and the replay is done
+   again from its base (up to 8 times, then `store_unavailable`, nothing changed). With step 1 the
+   history is the one replayed: records `≤ H'` change only by a restore, which increments `η`, or
+   by a forget.
 3. The base at `H'`: the replayed one, written as the checkpoint at `H'`; or the checkpoint already
    there (written meanwhile), which must equal it (else `Corrupt`). Its digest (SHA-256 of its
    stored bytes) goes to meta.
@@ -974,7 +981,7 @@ Every error has one class; a caller acts on the class (`ErrorClass` in the code,
 | `limit_exceeded {index, limit}` | representation limit | commit | a legal execution whose step `index` would make a count exceed `2^64 − 1` (`limit: count`, §4) | none: D3 counts are unbounded |
 | `bad_prefix` | refused | restore, forget, state at a prefix | `i > |J|` | E6 |
 | `beyond_retention` | refused | restore, state at a prefix, journal reads | the point or record is below the horizon (§3.7); details `{horizon}`; nothing happened | D13: a restore to a forgotten point is refused |
-| `generation_changed` | refused | restore with `expected_generation` | the generation is another; details `{generation}` | [I] guard |
+| `generation_changed` | refused | restore with `expected_generation`; forget | the generation is another; details `{generation}` | [I] guard |
 | `unknown_alias`, `unknown_input`, `alias_in_use` | refused | External API, exposure | — | K4 |
 | `realization_failed` | defect | commit | a defensive check failed: an Engine or Store defect | D-T at the DEM |
 | `rights_exhausted` | resource exhausted | acquire; any transition that reports an offer event (§7) | `next_right`, or the event counter `next_seq`, reached its bound (§2); nothing written | D6 `x ∉ Issued` for `next_right`; none for `next_seq` |

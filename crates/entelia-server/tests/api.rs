@@ -190,10 +190,29 @@ async fn forget_and_acknowledgement() {
         rights.push(a);
     }
     let f = "/v1/admin/forget";
-    let (status, e) = s.call(Method::POST, f, f, Some(ADMIN_TOKEN), Some(&json!({"before": 9}))).await;
+    let (status, _) = s.call(Method::POST, f, f, Some(ADMIN_TOKEN), Some(&json!({"before": 2}))).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "the generation is required");
+    let other = json!({"before": 2, "expected_generation": 1});
+    let (status, e) = s.call(Method::POST, f, f, Some(ADMIN_TOKEN), Some(&other)).await;
+    assert_eq!(
+        (status, e["error"].as_str(), &e["generation"]),
+        (StatusCode::CONFLICT, Some("generation_changed"), &json!(0))
+    );
+    assert_eq!(s.snapshot().await["horizon"], 0);
+    let (status, e) = s
+        .call(Method::POST, f, f, Some(ADMIN_TOKEN), Some(&json!({"before": 9, "expected_generation": 0})))
+        .await;
     assert_eq!((status, e["error"].as_str()), (StatusCode::UNPROCESSABLE_ENTITY, Some("bad_prefix")));
     for _ in 0..2 {
-        let (status, body) = s.call(Method::POST, f, f, Some(ADMIN_TOKEN), Some(&json!({"before": 2}))).await;
+        let (status, body) = s
+            .call(
+                Method::POST,
+                f,
+                f,
+                Some(ADMIN_TOKEN),
+                Some(&json!({"before": 2, "expected_generation": 0})),
+            )
+            .await;
         assert_eq!(
             (status, body),
             (StatusCode::OK, json!({"horizon": 2, "generation": 0, "journal_length": 4}))

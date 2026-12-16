@@ -861,11 +861,12 @@ async fn restore(State(app): State<Arc<App>>, Body(b): Body<RestoreBody>) -> Res
 #[serde(deny_unknown_fields)]
 struct ForgetBody {
     before: u64,
+    expected_generation: u64,
 }
 
 /// §5: D13 forget as a horizon (engine.md §3.7). Irreversible.
 async fn forget(State(app): State<Arc<App>>, Body(b): Body<ForgetBody>) -> Result<Json<Value>> {
-    let r = app.call(move |e| e.forget(b.before)).await?;
+    let r = app.call(move |e| e.forget(b.before, b.expected_generation)).await?;
     tracing::info!(horizon = r.horizon, "forgot");
     // Segment files the forget released (store-sqlite.md §4.4); not awaited, and
     // on a thread of its own: the runtime's shutdown would wait for a blocking task.

@@ -432,7 +432,7 @@ fn section6(dir: &tempfile::TempDir, quick: bool, scale: u64) {
     };
     let (store_before, archive_before) = (store_bytes(&at), archive_bytes());
     let t = Instant::now();
-    engine.forget(horizon).unwrap();
+    engine.forget(horizon, engine.position().unwrap().0).unwrap();
     let forget = t.elapsed();
     let t = Instant::now();
     let collected = engine.store().collect_archive().unwrap();

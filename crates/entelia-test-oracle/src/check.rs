@@ -134,10 +134,13 @@ pub enum Kind {
         forgotten: bool,
     },
     /// The Engine's `forget(before)` (engine.md §3.7): a known `Some(h)` is the horizon after it,
-    /// a known `None` the refusal `bad_prefix`.
+    /// a known `None` the refusal `bad_prefix`, or `generation_changed` with the generation it saw.
+    /// Applied only at the generation `expected`.
     Forget {
         before: u64,
+        expected: Option<u64>,
         answer: Answer<Option<u64>>,
+        changed: Option<u64>,
     },
     Outcome {
         x: u64,
@@ -553,7 +556,23 @@ impl Checker {
                     }
                 }
             }
-            Kind::Forget { before, answer } => match answer {
+            Kind::Forget { before, expected, answer, changed } => match answer {
+                _ if *expected != Some(s.oracle.generation()) => match (answer, changed) {
+                    // The guard fails at this point: the forget does nothing here.
+                    (Answer::Unknown, _) => {
+                        let mut s = s;
+                        s.inferred.push(Inference::Lost { op: op.id, happened: false });
+                        Ok(vec![s])
+                    }
+                    (Answer::Known(None), Some(g)) if *g == s.oracle.generation() => Ok(vec![s]),
+                    _ => Err(format!(
+                        "the forget (expected generation {expected:?}) at generation {} answered {answer:?}",
+                        s.oracle.generation()
+                    )),
+                },
+                Answer::Known(None) if changed.is_some() => {
+                    Err(format!("generation_changed at the expected generation {}", s.oracle.generation()))
+                }
                 Answer::Known(Some(horizon)) => {
                     let mut s = s;
                     match forget(&mut s, *before) {
@@ -1258,13 +1277,19 @@ fn classify(
         }
         ("POST", "/v1/admin/forget") => {
             let before = body["before"].as_u64().unwrap_or(u64::MAX);
+            let expected = body["expected_generation"].as_u64();
+            let mut changed = None;
             let answer = match (lost, status, reply) {
                 (true, _, _) => Answer::Unknown,
                 (_, Some(200), Some(r)) => Answer::Known(Some(r["horizon"].as_u64().unwrap_or(u64::MAX))),
                 _ if code.as_deref() == Some("bad_prefix") => Answer::Known(None),
+                (_, _, Some(r)) if code.as_deref() == Some("generation_changed") => {
+                    changed = Some(r["generation"].as_u64().unwrap_or(u64::MAX));
+                    Answer::Known(None)
+                }
                 _ => return other(&format!("refused: {code:?}")),
             };
-            Kind::Forget { before, answer }
+            Kind::Forget { before, expected, answer, changed }
         }
         ("GET", p) if p.starts_with("/v1/engine/commits/") && status == Some(200) => {
             let parts: Vec<&str> = p.trim_start_matches("/v1/engine/commits/").split('/').collect();

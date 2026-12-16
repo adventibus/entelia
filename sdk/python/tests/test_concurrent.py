@@ -129,12 +129,14 @@ def worker(server, name: str, seed: int, seen: Counter, lock: threading.Lock) ->
                 count("abandoned")
 
 
-def journal_length(admin) -> int:
-    """|J|, read from the first kept record: records below the horizon are not served."""
+def position(admin) -> tuple[int, int]:
+    """``(generation, |J|)``, read from the first kept record: records below the horizon are not
+    served."""
     try:
-        return admin.journal(limit=1)["journal_length"]
+        page = admin.journal(limit=1)
     except errors.BeyondRetention as e:
-        return admin.journal(from_=e.horizon + 1, limit=1)["journal_length"]
+        page = admin.journal(from_=e.horizon + 1, limit=1)
+    return page["generation"], page["journal_length"]
 
 
 def administrator(server, seed: int, done: threading.Event, seen: Counter, lock: threading.Lock) -> None:
@@ -145,7 +147,7 @@ def administrator(server, seed: int, done: threading.Event, seen: Counter, lock:
         time.sleep(rng.uniform(0.1, 0.3))
         actions += 1
         if actions % 6 == 0 and actions <= 24:
-            length = journal_length(admin)
+            _, length = position(admin)
             try:
                 admin.restore(rng.randint(max(0, length - 3), length))
                 with lock:
@@ -154,8 +156,8 @@ def administrator(server, seed: int, done: threading.Event, seen: Counter, lock:
                 with lock:
                     seen["restore beyond retention"] += 1
         elif actions % 4 == 0:
-            length = journal_length(admin)
-            admin.forget(max(0, length - rng.randint(2, 8)))
+            generation, length = position(admin)  # only this thread restores
+            admin.forget(max(0, length - rng.randint(2, 8)), generation)
             with lock:
                 seen["forget"] += 1
         else:

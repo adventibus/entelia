@@ -98,10 +98,14 @@ fn above_the_horizon_everything_answers_as_the_same_history_never_forgotten() {
     // Records 1..=100 archived, 25 a file; then the horizon at 60, inside the third file.
     while forgot.store().archive(100, 25).unwrap().is_some() {}
     assert_eq!(files(dir.path()), 4);
-    let r = forgot.forget(60).unwrap();
+    let r = forgot.forget(60, forgot.position().unwrap().0).unwrap();
     assert_eq!((r.horizon, r.journal_length), (60, 120));
-    assert_eq!(forgot.forget(30).unwrap().horizon, 60, "the horizon never moves back");
-    assert!(matches!(forgot.forget(121), Err(EngineError::BadPrefix)));
+    assert_eq!(
+        forgot.forget(30, forgot.position().unwrap().0).unwrap().horizon,
+        60,
+        "the horizon never moves back"
+    );
+    assert!(matches!(forgot.forget(121, forgot.position().unwrap().0), Err(EngineError::BadPrefix)));
     forgot.verify().unwrap();
     // The two files wholly at or below 60 are released, then collected; the straddling one stays.
     assert_eq!(forgot.store().collect_archive().unwrap(), 2);
@@ -156,7 +160,7 @@ fn above_the_horizon_everything_answers_as_the_same_history_never_forgotten() {
     history(&forgot, 5);
     let length = forgot.position().unwrap().1;
     assert_eq!(length, 65);
-    forgot.forget(length).unwrap();
+    forgot.forget(length, forgot.position().unwrap().0).unwrap();
     assert_eq!(forgot.store().collect_archive().unwrap(), 2);
     assert_eq!(files(dir.path()), 0);
     assert!(forgot.snapshot().unwrap().journal.is_empty());
@@ -180,7 +184,7 @@ fn a_changed_base_fails_verify_restore_state_at_and_forget() {
     let (clock, notifier) = (ManualClock::new(0), RecordingNotifier::default());
     let engine = open(&path, &clock, &notifier);
     history(&engine, 30);
-    engine.forget(17).unwrap();
+    engine.forget(17, engine.position().unwrap().0).unwrap();
     engine.verify().unwrap();
     drop(engine);
     let raw = rusqlite::Connection::open(&path).unwrap();
@@ -196,7 +200,7 @@ fn a_changed_base_fails_verify_restore_state_at_and_forget() {
     assert!(changed(engine.state_at(17).map(drop)));
     assert!(changed(engine.state_at(25).map(drop)));
     assert!(changed(engine.restore(20).map(drop)));
-    assert!(changed(engine.forget(25).map(drop)));
+    assert!(changed(engine.forget(25, engine.position().unwrap().0).map(drop)));
     assert_eq!(engine.snapshot().unwrap(), before);
 }
 
@@ -226,7 +230,7 @@ fn a_forget_never_deletes_history_on_a_checkpoint_that_differs_from_the_replay()
     let before = engine.snapshot().unwrap();
     let records = engine.journal(1, 100).unwrap();
     for at in [20, 25] {
-        let refused = engine.forget(at);
+        let refused = engine.forget(at, engine.position().unwrap().0);
         assert!(
             matches!(&refused, Err(EngineError::Corrupt(m)) if m.contains("checkpoint at 20")),
             "forget({at}): {refused:?}"
@@ -235,7 +239,7 @@ fn a_forget_never_deletes_history_on_a_checkpoint_that_differs_from_the_replay()
         assert_eq!(engine.journal(1, 100).unwrap(), records, "forget({at}) deleted records");
     }
     // Below the bad checkpoint the history is sound, and forgetting it is too.
-    engine.forget(15).unwrap();
+    engine.forget(15, engine.position().unwrap().0).unwrap();
     assert_eq!(engine.state_at(15).unwrap(), at15);
 }
 
@@ -267,7 +271,7 @@ fn a_read_keeps_the_segments_it_sees_until_it_ends() {
             })
         });
         started.recv().unwrap();
-        engine.forget(30).unwrap(); // releases the first segment
+        engine.forget(30, engine.position().unwrap().0).unwrap(); // releases the first segment
         let collector = scope.spawn(|| engine.store().collect_archive().unwrap());
         std::thread::sleep(std::time::Duration::from_millis(400));
         assert!(!collector.is_finished(), "the collection waits for the older read");
@@ -306,7 +310,7 @@ fn a_held_right_observed_below_the_horizon_commits_after_it() {
             round(engine, 2 * i, vec![]); // gen:0 writes; gen:1 is held
         }
         if std::ptr::eq(engine, &forgot) {
-            engine.forget(7).unwrap();
+            engine.forget(7, engine.position().unwrap().0).unwrap();
             engine.verify().unwrap();
             assert_eq!(engine.outcome(reader.x, 0).unwrap(), Outcome::NotApplied { possible: true });
         }
@@ -375,7 +379,7 @@ fn inputs_and_receipts_below_the_horizon_are_reclaimed_and_outputs_by_acknowledg
     };
     assert!(!engine.post_output(&again).unwrap(), "an acknowledged key is still taken");
 
-    engine.forget(4).unwrap();
+    engine.forget(4, engine.position().unwrap().0).unwrap();
     let beyond = InputStatus::BeyondRetention { horizon: 4 };
     assert_eq!(engine.input_status("ext", early).unwrap(), beyond, "taken at 2, reclaimed");
     assert!(engine.store().read(|tx| tx.input(early)).unwrap().is_none());
@@ -419,7 +423,7 @@ fn a_version_4_store_upgrades_and_forgets() {
     let engine = open(&path, &clock, &notifier);
     assert_eq!(engine.snapshot().unwrap(), before);
     engine.verify().unwrap();
-    engine.forget(45).unwrap();
+    engine.forget(45, engine.position().unwrap().0).unwrap();
     engine.verify().unwrap();
     assert_eq!(engine.state_at(50).unwrap().executors, before.executors);
 }

@@ -5,7 +5,7 @@ info:
   description: |
     Phase 3 draft for review (2026-12-07). Representation of the API; meaning, guarantees and errors
     are in docs/spec/api.md, which is authoritative where the two differ. Formal baseline:
-    entelia-formal v0.1.1 (157f1ae). Every Engine operation is a DEM transition (distributed.md D6)
+    entelia-formal 0.1.2. Every Engine operation is a DEM transition (distributed.md D6)
     or physical metadata outside the model (docs/architecture.md §3); the Engine never interprets
     messages or types. Any request may be answered 401 `unauthorized`, 413 `too_large` (body over the
     configured limit) or 503 `store_unavailable` / `outcome_unknown`; they are listed per operation
@@ -439,9 +439,10 @@ paths:
             schema:
               type: object
               additionalProperties: false
-              required: [before]
+              required: [before, expected_generation]
               properties:
                 before: {type: integer, minimum: 0}
+                expected_generation: {type: integer, minimum: 0, description: 'The generation in which `before` was chosen; at any other, 409 generation_changed, nothing forgotten.'}
       responses:
         '200':
           description: The horizon after the request (unchanged when `before` is not above it).
@@ -457,6 +458,11 @@ paths:
                   journal_length: {type: integer, minimum: 0}
         '400': {$ref: '#/components/responses/Malformed'}
         '401': {$ref: '#/components/responses/Unauthorized'}
+        '409':
+          description: '`generation_changed`: the generation is not `expected_generation`; nothing forgotten.'
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/GenerationChanged'}
         '422': {$ref: '#/components/responses/Error'}
         '503': {$ref: '#/components/responses/Unavailable'}
 

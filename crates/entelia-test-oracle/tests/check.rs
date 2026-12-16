@@ -535,6 +535,42 @@ fn a_guarded_restore_applies_only_at_its_generation() {
     fails(h.check());
 }
 
+/// A forget is of the history of its expected generation: elsewhere only a `generation_changed`
+/// naming the current generation, or nothing, is admitted.
+#[test]
+fn a_forget_applies_only_at_its_generation() {
+    let forget = |expected, answer, changed| Kind::Forget { before: 0, expected, answer, changed };
+    let restored = || {
+        let mut h = History::new();
+        h.reference.restore(0).expect("restore");
+        h.push(Kind::Restore {
+            prefix: 0,
+            expected: Some(0),
+            answer: Answer::Known(Some((1, 0))),
+            changed: None,
+            forgotten: false,
+        });
+        h
+    };
+    let mut h = restored();
+    h.push(forget(Some(0), Answer::Known(None), Some(1)));
+    h.push(forget(Some(1), Answer::Known(Some(0)), None));
+    h.snapshot();
+    assert_eq!(passes(h.check()), vec![]);
+    // Answered 200 at another generation than the expected one, or with none given.
+    for expected in [Some(0), None] {
+        let mut h = restored();
+        h.push(forget(expected, Answer::Known(Some(0)), None));
+        fails(h.check());
+    }
+    // generation_changed naming a generation that is not the current one, or at the expected one.
+    for (expected, changed) in [(0, 5), (1, 1)] {
+        let mut h = restored();
+        h.push(forget(Some(expected), Answer::Known(None), Some(changed)));
+        fails(h.check());
+    }
+}
+
 /// The guarded revoke: it ends the right only if it is the one named.
 #[test]
 fn a_guarded_revoke_ends_only_the_right_named() {

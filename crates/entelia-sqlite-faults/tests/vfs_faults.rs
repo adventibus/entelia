@@ -413,7 +413,7 @@ fn a_forget_under_each_fault() {
                 commit(&engine, &format!("r{i}"), 2_000).unwrap();
             }
             arm(op, k);
-            let result = engine.forget(8);
+            let result = engine.forget(8, engine.position().unwrap().0);
             if !disarm() {
                 break; // past the forget's last call of `op`
             }
@@ -436,7 +436,7 @@ fn a_forget_under_each_fault() {
             assert_eq!(horizon_after_a_crash(&state), horizon, "{op:?} {k}: a crash copy disagrees");
             engine.verify().unwrap();
             // The store goes on: the forget again, then a commit.
-            assert_eq!(engine.forget(8).unwrap().horizon, 8);
+            assert_eq!(engine.forget(8, engine.position().unwrap().0).unwrap().horizon, 8);
             commit(&engine, "after", 10).unwrap();
             engine.verify().unwrap();
         }

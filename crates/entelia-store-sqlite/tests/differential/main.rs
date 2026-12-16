@@ -621,10 +621,10 @@ impl<'a, S: Store> Run<'a, S> {
                 }
             }
             Act::Forget(seed) => {
-                let length = self.engine.position().unwrap().1;
+                let (generation, length) = self.engine.position().unwrap();
                 let horizon = self.oracle.horizon();
                 let before = horizon + seed % (length - horizon + 2);
-                let e = self.engine.forget(before).map(|r| r.horizon).map_err(|e| code(&e));
+                let e = self.engine.forget(before, generation).map(|r| r.horizon).map_err(|e| code(&e));
                 let o = self.oracle.forget_before(before).map(|()| self.oracle.horizon());
                 check_eq!(e, o, "forget before {before} of {length} (horizon {horizon})");
                 count(match e {
