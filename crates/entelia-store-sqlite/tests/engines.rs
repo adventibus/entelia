@@ -25,6 +25,9 @@ type TestEngine<'a> = Engine<SqliteStore, &'a ManualClock, &'a RecordingNotifier
 const ENGINES: usize = 3;
 const WORKERS: u64 = 6;
 const ROUNDS: u64 = 80;
+/// The most rounds a Worker runs while waiting for the keeper to have archived and collected a
+/// segment, so that the test covers collection under load however the threads were scheduled.
+const MAX_ROUNDS: u64 = 10 * ROUNDS;
 
 fn p(key: &str) -> Payload {
     Payload::single(key.as_bytes().to_vec())
@@ -40,9 +43,9 @@ struct Seen {
 
 /// Rounds of `gen:k` by its Worker; round `i` uses Engine `i`, `i + 1` and `i + 2` (mod) for its
 /// acquire, commits and release. Restores end rights: `stale_right` and `not_executable` end a round.
-fn worker(engines: &[TestEngine<'_>], k: u64, seen: &Mutex<Seen>) {
+fn worker(engines: &[TestEngine<'_>], k: u64, seen: &Mutex<Seen>, kept: &AtomicBool) {
     let name = format!("w{k}");
-    for i in 0..ROUNDS {
+    for i in (0..MAX_ROUNDS).take_while(|&i| i < ROUNDS || !kept.load(Ordering::SeqCst)) {
         let at = |j: u64| &engines[((i + j) % ENGINES as u64) as usize];
         let request = AcquireRequest {
             classes: None,
@@ -86,9 +89,15 @@ fn worker(engines: &[TestEngine<'_>], k: u64, seen: &Mutex<Seen>) {
 }
 
 /// Archives, collects, checks the archive, verifies and backs up through fresh Engines, each
-/// opened on the file and dropped again, until the Workers are done. Returns the records archived,
+/// opened on the file and dropped again, until the Workers are done; sets `kept` once something
+/// was archived and collected, which the Workers wait for (up to `MAX_ROUNDS`). Returns the records archived,
 /// the files collected and the Engines used.
-fn keeper(path: &std::path::Path, clock: &ManualClock, done: &AtomicBool) -> (u64, usize, u64) {
+fn keeper(
+    path: &std::path::Path,
+    clock: &ManualClock,
+    done: &AtomicBool,
+    kept: &AtomicBool,
+) -> (u64, usize, u64) {
     let notifier = RecordingNotifier::default();
     let (mut archived, mut collected, mut opened) = (0, 0, 0);
     while !done.load(Ordering::SeqCst) || opened < 5 {
@@ -105,6 +114,9 @@ fn keeper(path: &std::path::Path, clock: &ManualClock, done: &AtomicBool) -> (u6
         engine.verify().unwrap();
         engine.store().check_archive().unwrap();
         collected += engine.store().collect_archive().unwrap();
+        if archived > 0 && collected > 0 {
+            kept.store(true, Ordering::SeqCst);
+        }
         if opened % 4 == 0 {
             let dir = tempfile::tempdir().unwrap();
             let copy = dir.path().join("copy.db");
@@ -167,14 +179,14 @@ fn engines_over_one_store_realize_one_history() {
         .collect();
 
     let seen = Mutex::new(Seen::default());
-    let done = AtomicBool::new(false);
+    let (done, kept) = (AtomicBool::new(false), AtomicBool::new(false));
     let ((forgets, restores, refused), kept) = std::thread::scope(|scope| {
-        let keeper = scope.spawn(|| keeper(&path, &clock, &done));
+        let keeper = scope.spawn(|| keeper(&path, &clock, &done, &kept));
         let admin = scope.spawn(|| administrator(&engines, &done));
         let workers: Vec<_> = (0..WORKERS)
             .map(|k| {
-                let (engines, seen) = (&engines, &seen);
-                scope.spawn(move || worker(engines, k, seen))
+                let (engines, seen, kept) = (&engines, &seen, &kept);
+                scope.spawn(move || worker(engines, k, seen, kept))
             })
             .collect();
         for w in workers {
