@@ -371,12 +371,12 @@ pub fn sc02_read_your_writes<H: Harness>(h: &H) {
         tx.delete_exposure("c")?;
         assert_eq!(tx.exposure_of(&g(3))?, None);
         let id = tx.insert_input(&new_input(g(3)))?;
-        assert_eq!(tx.pending_inputs(&g(3))?.len(), 1);
+        assert_eq!(tx.pending_inputs(&g(3), 8)?.len(), 1);
         let mut input = tx.input(id)?.expect("inserted");
         assert_eq!(input.fence, None);
         input.taken = Some((4, 0));
         tx.put_input(&input)?;
-        assert!(tx.pending_inputs(&g(3))?.is_empty());
+        assert!(tx.pending_inputs(&g(3), 8)?.is_empty());
         // a fenced input keeps its fence through insert and put (engine.md §13)
         let id = tx.insert_input(&NewInput { fence: Some(7), ..new_input(g(3)) })?;
         let mut input = tx.input(id)?.expect("inserted");
@@ -384,7 +384,22 @@ pub fn sc02_read_your_writes<H: Harness>(h: &H) {
         input.fence = Some(8);
         tx.put_input(&input)?;
         assert_eq!(tx.input(id)?.and_then(|i| i.fence), Some(8));
-        assert_eq!(tx.pending_inputs(&g(3))?.iter().map(|i| i.fence).collect::<Vec<_>>(), vec![Some(8)]);
+        assert_eq!(tx.pending_inputs(&g(3), 8)?.iter().map(|i| i.fence).collect::<Vec<_>>(), vec![Some(8)]);
+        // offered at a generation: unfenced, or fenced to it; the count reads no body
+        let other = tx.insert_input(&NewInput { fence: Some(9), ..new_input(g(3)) })?;
+        let open = tx.insert_input(&new_input(g(3)))?;
+        for (generation, offered) in [(8, vec![id, open]), (9, vec![other, open]), (10, vec![open])] {
+            let ids: Vec<u64> = tx.pending_inputs(&g(3), generation)?.iter().map(|i| i.id).collect();
+            assert_eq!(ids, offered, "offered at generation {generation}");
+        }
+        assert_eq!(
+            (
+                tx.pending_input_count(&g(3), 8)?,
+                tx.pending_input_count(&g(3), 9)?,
+                tx.pending_input_count(&g(3), 10)?
+            ),
+            (2, 2, 1)
+        );
         assert!(tx.insert_output_if_absent(&new_output(g(3), "x"))?);
         assert_eq!(tx.outputs(&g(3), 0, 10)?.len(), 1);
         tx.put_executor(&ExecutorRow { not_before: Some(5), ..executor(g(3), Some(0)) })?;
@@ -638,7 +653,7 @@ pub fn sc08_re_execution<H: Harness>(h: &H) {
     read(&store, |tx| {
         assert_eq!(tx.meta()?.map(|m| m.generation), Some(101), "the last run's meta");
         assert_eq!(tx.records(0, 10)?.len(), 4, "one record appended");
-        assert_eq!(tx.pending_inputs(&g(2))?.iter().map(|i| i.id).collect::<Vec<_>>(), vec![id]);
+        assert_eq!(tx.pending_inputs(&g(2), 0)?.iter().map(|i| i.id).collect::<Vec<_>>(), vec![id]);
         Ok(())
     });
 }

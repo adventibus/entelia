@@ -137,7 +137,8 @@ CREATE INDEX receipt_idx ON receipt (idx);";
 
 /// Fenced inputs (§4.5, engine.md §13): the generation an input was submitted for, `NULL` if
 /// unfenced.
-const FENCE: &str = "ALTER TABLE input ADD COLUMN fence INTEGER;";
+const FENCE: &str = "ALTER TABLE input ADD COLUMN fence INTEGER;
+CREATE INDEX input_offer ON input (cre, fence, id) WHERE taken_idx IS NULL;";
 
 const SCHEMA: &str = r#"
 CREATE TABLE meta (

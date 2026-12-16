@@ -284,6 +284,12 @@ type RawRecord = (i64, i64, String, (i64, Vec<u8>), Option<Vec<u8>>);
 
 const INPUT: &str = "id, alias, cre, body, submitted, taken_idx, taken_generation, fence";
 
+/// Pending inputs of `?1` offered at generation `?2` (store-sqlite.md §4.5): the unfenced ones and
+/// those fenced to `?2`, two ranges of the index `input_offer`, so fenced-out rows are neither read
+/// nor counted. (SQLite does not use the index for the `OR` of the two.)
+const UNFENCED: &str = "cre = ?1 AND taken_idx IS NULL AND fence IS NULL";
+const FENCED_TO: &str = "cre = ?1 AND taken_idx IS NULL AND fence = ?2";
+
 type RawInput = (i64, String, String, Vec<u8>, i64, Option<i64>, Option<i64>, Option<i64>);
 
 fn raw_input(row: &Row<'_>) -> Raw<RawInput> {
@@ -659,10 +665,23 @@ impl ReadTx for SqliteTx<'_> {
         })
     }
 
-    fn pending_inputs(&self, cre: &Cre) -> Result<Vec<InputRow>, StoreFault> {
+    fn pending_inputs(&self, cre: &Cre, generation: u64) -> Result<Vec<InputRow>, StoreFault> {
         self.op(|c| {
-            let query = format!("SELECT {INPUT} FROM input WHERE cre = ?1 AND taken_idx IS NULL ORDER BY id");
-            all(c, &query, [keys::cre(cre)], raw_input, input_row)
+            let query = format!(
+                "SELECT {INPUT} FROM input WHERE {UNFENCED} UNION ALL SELECT {INPUT} FROM input WHERE {FENCED_TO} ORDER BY id"
+            );
+            all(c, &query, params![keys::cre(cre), int(generation)?], raw_input, input_row)
+        })
+    }
+
+    fn pending_input_count(&self, cre: &Cre, generation: u64) -> Result<u32, StoreFault> {
+        self.op(|c| {
+            let query = format!(
+                "SELECT (SELECT count(*) FROM input WHERE {UNFENCED}) + (SELECT count(*) FROM input WHERE {FENCED_TO})"
+            );
+            let n: i64 =
+                c.query_row(&query, params![keys::cre(cre), int(generation)?], |r| r.get(0)).map_err(sql)?;
+            Ok(u32::try_from(n).unwrap_or(u32::MAX))
         })
     }
 

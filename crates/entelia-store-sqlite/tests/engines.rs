@@ -16,6 +16,7 @@ use entelia_engine::engine::{
 };
 use entelia_engine::notify::RecordingNotifier;
 use entelia_engine::scheduler::Fifo;
+use entelia_engine::store::{ReadTx, Store};
 use entelia_engine::{Identity, LocalStep, Payload};
 use entelia_store_sqlite::SqliteStore;
 
@@ -397,4 +398,135 @@ fn a_forget_whose_history_changes_after_its_replay_forgets_nothing() {
     other.restore(8).unwrap();
     assert_eq!(other.snapshot().unwrap().executors, base);
     other.verify().unwrap();
+}
+
+/// E-09 across Engines over one store: one Engine restores again and again, another submits
+/// inputs fenced to the generation it last read, a third serves the exposed executor and takes
+/// every input it is offered. No fenced input is ever stored after a restore its submitter had
+/// already seen, and none is taken by a commit of another generation than its own.
+#[test]
+fn fenced_inputs_hold_across_engines_while_another_restores() {
+    use std::sync::atomic::AtomicU64;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("state.db");
+    let (clock, notifier) = (ManualClock::new(0), RecordingNotifier::default());
+    let store = SqliteStore::create(&path).unwrap();
+    let m0 =
+        InitialConfig { executors: vec![(0, p("u"))], channels: vec![], exposure: vec![("u".into(), 0)] };
+    TestEngine::init(&store, &Fifo, &&clock, &m0).unwrap();
+    drop(store);
+    let engines: Vec<TestEngine<'_>> = (0..3)
+        .map(|_| {
+            Engine::open_with(
+                SqliteStore::open(&path).unwrap(),
+                &clock,
+                &notifier,
+                Fifo,
+                EngineConfig::default(),
+            )
+            .unwrap()
+        })
+        .collect();
+    let (restored, done) = (AtomicU64::new(0), AtomicBool::new(false));
+    let accepted = Mutex::new(Vec::<(u64, u64)>::new()); // (input, fence)
+    let taken = Mutex::new(Vec::<(u64, u64)>::new()); // (input, generation of the taking commit)
+    let refused_seen = std::sync::atomic::AtomicU64::new(0);
+    std::thread::scope(|scope| {
+        let administrator = scope.spawn(|| {
+            while !done.load(Ordering::SeqCst) {
+                let (_, length) = engines[0].position().unwrap();
+                let g = engines[0].restore(length).unwrap().generation;
+                restored.fetch_max(g, Ordering::SeqCst);
+                std::thread::sleep(std::time::Duration::from_millis(3));
+            }
+        });
+        let submitter = scope.spawn(|| {
+            let mut k = 0u32;
+            while !done.load(Ordering::SeqCst) {
+                k += 1;
+                let (g, _) = engines[1].position().unwrap();
+                let seen = restored.load(Ordering::SeqCst);
+                match engines[1].submit_input("u", &k.to_be_bytes(), Some(g)) {
+                    Ok(id) => {
+                        assert!(seen <= g, "input {id} stored fenced to {g} after restore {seen} was seen");
+                        accepted.lock().unwrap().push((id, g));
+                    }
+                    Err(EngineError::GenerationChanged { generation }) => {
+                        assert!(generation > g);
+                        refused_seen.fetch_add(1, Ordering::SeqCst);
+                    }
+                    Err(e) => panic!("submit: {e:?}"),
+                }
+            }
+        });
+        let worker = scope.spawn(|| {
+            let worker = String::from("w");
+            while !done.load(Ordering::SeqCst) {
+                let request = AcquireRequest {
+                    classes: None,
+                    worker: worker.clone(),
+                    executor: Some(Identity::Gen(0)),
+                    lease_ms: None,
+                };
+                let Ok(Some(a)) = engines[2].acquire(&request) else { continue };
+                let Ok(inputs) = engines[2].pending_inputs(&a.executor, &worker, a.x) else { continue };
+                let ids: Vec<u64> = inputs.iter().map(|i| i.id).collect();
+                let steps = vec![LocalStep::Comp { data: a.view.data.clone() }];
+                let request = CommitRequest {
+                    executor: a.executor,
+                    worker: worker.clone(),
+                    x: a.x,
+                    n: a.n,
+                    steps,
+                    inputs: ids.clone(),
+                };
+                if let Ok(r) = engines[2].commit(&request) {
+                    let mut t = taken.lock().unwrap();
+                    t.extend(
+                        ids.iter().filter(|id| !r.inputs_ignored.contains(id)).map(|id| (*id, r.generation)),
+                    );
+                }
+                let release = ReleaseRequest {
+                    executor: a.executor,
+                    worker: worker.clone(),
+                    x: a.x,
+                    retry_after_ms: None,
+                };
+                let _ = engines[2].release(&release);
+            }
+        });
+        std::thread::sleep(std::time::Duration::from_secs(2));
+        done.store(true, Ordering::SeqCst);
+        for t in [submitter, administrator, worker] {
+            t.join().unwrap();
+        }
+    });
+    let (accepted, taken) = (accepted.into_inner().unwrap(), taken.into_inner().unwrap());
+    eprintln!(
+        "{} fenced inputs accepted, {} refused, {} taken",
+        accepted.len(),
+        refused_seen.load(Ordering::SeqCst),
+        taken.len()
+    );
+    assert!(!accepted.is_empty() && refused_seen.load(Ordering::SeqCst) > 0, "both outcomes occurred");
+    assert!(!taken.is_empty(), "inputs were taken");
+    let fence: std::collections::BTreeMap<u64, u64> = accepted.iter().copied().collect();
+    for (id, g) in &taken {
+        assert_eq!(fence.get(id), Some(g), "input {id} taken by a commit of generation {g}");
+    }
+    // The store agrees: every fenced row taken, if at all, in its own generation.
+    let (final_generation, _) = engines[0].position().unwrap();
+    for (id, g) in &accepted {
+        let row = engines[0].store().read(|tx| tx.input(*id)).unwrap().expect("kept");
+        assert_eq!(row.fence, Some(*g));
+        if let Some((_, tg)) = row.taken {
+            assert_eq!(tg, *g, "input {id}");
+        } else if *g != final_generation {
+            let status = engines[0].input_status("u", *id).unwrap();
+            assert_eq!(status, entelia_engine::engine::InputStatus::Fenced { generation: *g });
+        }
+    }
+    for e in &engines {
+        e.verify().unwrap();
+    }
 }

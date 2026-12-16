@@ -18,8 +18,8 @@ use crate::realization::{Position, RealizationError, realize, replay_record, upd
 use crate::resources::{Channel, End, MemoryResources, context, infallible};
 use crate::scheduler::{Candidate, Classifier, OfferCause, OfferEvent, OfferMeta, Scheduler};
 use crate::store::{
-    CheckpointRow, ExecutorRow, Exposure, FORMAT, InputRow, Meta, NewInput, NewOutput, ReadTx, Receipt,
-    RecordRow, RightRow, Store, StoreFault, WriteTx,
+    CheckpointRow, ExecutorRow, Exposure, FORMAT, Meta, NewInput, NewOutput, ReadTx, Receipt, RecordRow,
+    RightRow, Store, StoreFault, WriteTx,
 };
 use crate::value::{ChannelName, Context, Cre, Identity, Record, View};
 use stored::{
@@ -199,10 +199,11 @@ impl<S: Store, C: Clock, N: Notifier, P: Scheduler> Engine<S, C, N, P> {
         classes: Option<&[String]>,
     ) -> Result<Option<Cre>, EngineError> {
         let page = self.scheduler.page_size(tx.exposed_count()?);
+        let generation = meta(tx)?.generation;
         let rows = tx.offer_candidates(now, page, classes)?;
         let mut listed = Vec::with_capacity(rows.len());
         for row in &rows {
-            let pending = u32::try_from(tx.pending_inputs(&row.cre)?.len()).unwrap_or(u32::MAX);
+            let pending = tx.pending_input_count(&row.cre, generation)?;
             listed.push((offer_meta(row)?, tx.exposure_of(&row.cre)?.is_some(), pending));
         }
         let candidates: Vec<Candidate<'_>> = rows
@@ -832,7 +833,7 @@ impl<S: Store, C: Clock, N: Notifier, P: Scheduler> Engine<S, C, N, P> {
             if expired(&right, self.clock.now_ms()) {
                 return Ok(None);
             }
-            let inputs = offered(tx.pending_inputs(executor)?, meta(tx)?.generation);
+            let inputs = tx.pending_inputs(executor, meta(tx)?.generation)?;
             Ok(Some(
                 inputs
                     .into_iter()
@@ -860,7 +861,7 @@ impl<S: Store, C: Clock, N: Notifier, P: Scheduler> Engine<S, C, N, P> {
                 end_expired(&self.scheduler, tx, executor, now)?;
                 return Ok(None);
             }
-            let inputs = offered(tx.pending_inputs(executor)?, meta(tx)?.generation);
+            let inputs = tx.pending_inputs(executor, meta(tx)?.generation)?;
             Ok(Some(
                 inputs
                     .into_iter()
@@ -1705,10 +1706,4 @@ fn reclassify<S: Store>(store: &S, classifier: Classifier) -> Result<(), EngineE
             Ok(())
         })
         .map_err(EngineError::from)
-}
-
-/// The pending inputs a holder may read (engine.md §13): unfenced ones, and fenced ones whose
-/// generation is current. Generations only grow, so an input fenced out is out for good.
-fn offered(inputs: Vec<InputRow>, generation: u64) -> Vec<InputRow> {
-    inputs.into_iter().filter(|i| i.fence.is_none_or(|g| g == generation)).collect()
 }

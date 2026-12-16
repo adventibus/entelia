@@ -316,6 +316,36 @@ fn fair_puts_revoked_expired_and_restored_executors_at_the_back() {
     assert_eq!(after.iter().filter(|c| **c != g(2)).copied().collect::<Vec<_>>(), [g(0), g(1)]);
 }
 
+/// E-09: an input fenced to a generation a restore ended is not a pending input for the
+/// scheduler: it makes no idle exposed executor eligible. An unfenced one still does.
+#[test]
+fn fair_does_not_count_fenced_out_inputs() {
+    let (clock, notifier) = (ManualClock::new(0), RecordingNotifier::default());
+    let m0 = InitialConfig {
+        executors: vec![(0, p(&["user"])), (1, p(&["root"]))],
+        channels: vec![InitialChannel {
+            k: 0,
+            plus: (1, Payload::default()),
+            minus: (0, Payload::default()),
+        }],
+        exposure: vec![("user".into(), 0)],
+    };
+    let fair = Fair { idle_offer_interval_ms: 1_000, max_retry_delay_ms: u64::MAX / 4 };
+    let engine = start(&m0, &clock, &notifier, fair);
+    let park = 1u64 << 40;
+    engine.submit_input("user", b"old", Some(0)).unwrap();
+    assert_eq!(engine.restore(0).unwrap().generation, 1);
+    // Each executor taken once and released, r parked. Were the fenced-out input counted, u would
+    // stay eligible and be offered every time.
+    for _ in 0..4 {
+        let Some((cre, x)) = take(&engine) else { break };
+        engine.release(&release(cre, x, (cre == g(1)).then_some(park))).unwrap();
+    }
+    assert_eq!(take(&engine), None, "the fenced-out input makes u no candidate");
+    engine.submit_input("user", b"new", None).unwrap();
+    assert_eq!(take(&engine).map(|(c, _)| c), Some(g(0)), "an unfenced input does");
+}
+
 /// An idle exposed executor is offered at most once per interval, and at once when it has a
 /// pending input or was touched.
 #[test]

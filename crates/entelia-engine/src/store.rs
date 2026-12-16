@@ -238,8 +238,11 @@ pub trait ReadTx {
     fn exposures(&self) -> Result<Vec<Exposure>, StoreFault>;
     fn exposed_count(&self) -> Result<u32, StoreFault>;
     fn input(&self, id: u64) -> Result<Option<InputRow>, StoreFault>;
-    /// Pending (not taken) inputs of `cre`, ascending by id.
-    fn pending_inputs(&self, cre: &Cre) -> Result<Vec<InputRow>, StoreFault>;
+    /// Pending (not taken) inputs of `cre` offered at `generation`: unfenced, or fenced to
+    /// `generation`; ascending by id.
+    fn pending_inputs(&self, cre: &Cre, generation: u64) -> Result<Vec<InputRow>, StoreFault>;
+    /// How many inputs [`ReadTx::pending_inputs`] would return, without reading their bodies.
+    fn pending_input_count(&self, cre: &Cre, generation: u64) -> Result<u32, StoreFault>;
     /// Outputs of `cre` with `seq > after_seq`, ascending, at most `limit`.
     fn outputs(&self, cre: &Cre, after_seq: u64, limit: u32) -> Result<Vec<OutputRow>, StoreFault>;
     /// The least `x` with a receipt whose index is above `h`, if any.
