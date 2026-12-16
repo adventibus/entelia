@@ -25,6 +25,8 @@ def text(event: ChannelEvent) -> str:
 
 class Dispatcher(StandardProgram[dict]):
     type = DISPATCHER
+    failure_contract = ("no refusal transition: a failing activation commits nothing and is retried; "
+                        "an executor that cannot progress is reported stuck, unchanged")
     handler_graph = frozenset({("idle", "busy"), ("busy", "idle")})
     transition_graph = frozenset()  # starting a job keeps the dispatcher busy
 
@@ -63,6 +65,8 @@ class Dispatcher(StandardProgram[dict]):
 
 class Job(StandardProgram[dict]):
     type = JOB
+    failure_contract = ("no refusal transition: a failing activation commits nothing and is retried; "
+                        "an executor that cannot progress is reported stuck, unchanged")
 
     def is_initial(self, x):
         return not x["done"]
@@ -85,6 +89,8 @@ class Source(StandardProgram[dict]):
     """The other end of the orders channel: holds nothing, declines everything, rests."""
 
     type = SOURCE
+    failure_contract = ("no refusal transition: a failing activation commits nothing and is retried; "
+                        "an executor that cannot progress is reported stuck, unchanged")
 
     def admit(self, view, x, event):
         return False

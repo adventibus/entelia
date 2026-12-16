@@ -229,6 +229,9 @@ class View:
         ordered = dict(sorted(self.endpoints.items(), key=lambda kv: kv[0].sort_key()))
         object.__setattr__(self, "endpoints", MappingProxyType(ordered))
 
+    def __reduce__(self) -> tuple:  # pickled for process slots (sdk.md §6.2)
+        return View, (self.data, dict(self.endpoints))
+
     def closed(self) -> bool:
         """Every endpoint's dual is in the view."""
         return all(p.dual in self.endpoints for p in self.endpoints)

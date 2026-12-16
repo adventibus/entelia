@@ -26,9 +26,11 @@ from entelia import codec
 from entelia.client import EngineClient
 from entelia.wire import Payload
 from entelia.worker import Backoff, Worker
+from tests.programs import TEST_ISOLATION
 
 HERE = Path(__file__).resolve().parent
-FAST = {"wait_ms": 500, "backoff": Backoff(0.02, 0.2), "error_retry_ms": 100, "idle_retry_ms": 200}
+FAST = {"wait_ms": 500, "backoff": Backoff(0.02, 0.2), "error_retry_ms": 100, "idle_retry_ms": 200,
+        "isolation": TEST_ISOLATION}
 
 
 def until(condition, timeout: float = 30.0, what: str = "") -> None:
@@ -284,7 +286,8 @@ def test_a_worker_crashing_mid_activation_loses_nothing_committed(start_server, 
     child = worker_process(server, tmp_path, "crashing", f"""
         import crasher
         crasher.Crashy.marker = Path({str(marker)!r})
-        Worker(sys.argv[1], crasher.PROGRAMS, client=client, lease_ms=1000, wait_ms=500).run()
+        # thread mode: the program runs in the Worker process, so its crash is the Worker's
+        Worker(sys.argv[1], crasher.PROGRAMS, client=client, lease_ms=1000, wait_ms=500, isolation="thread").run()
         """)
     try:
         assert child.wait(30) == 17 and marker.exists()
@@ -299,3 +302,14 @@ def test_a_worker_crashing_mid_activation_loses_nothing_committed(start_server, 
     steps = [codec.decode_typed(Payload.from_json(r["steps"][0]["data"]))[1]["steps"]
              for r in records(admin) if r["steps"]]
     assert steps == [1, 2, 3, 4, 5, 6], "each step committed once"
+
+
+def test_every_example_declares_its_failure_contract():
+    """sdk.md §6.4: every production program declares a refusal transition or states its failure
+    contract; the examples are written as production programs."""
+    from entelia.lint import failure_contract_problems
+
+    programs = [p for m in (counter, crasher, dispatcher, echo, ender, orders, ping_pong, recoverable, router, spawner)
+                for p in m.PROGRAMS]
+    assert len(programs) == 19
+    assert failure_contract_problems(programs) == []

@@ -3,12 +3,18 @@
 from __future__ import annotations
 
 import base64
+import os
 import time
 from typing import Any
 
 from entelia import codec
 from entelia.wire import Comp, Init, Payload, Write, plus
 from entelia.worker import Activation
+
+
+# The Worker isolation the suites run with (sdk.md §6.2): thread mode, an explicit choice for tests
+# that observe their programs in memory; ENTELIA_TEST_ISOLATION=process runs them in process slots.
+TEST_ISOLATION = os.environ.get("ENTELIA_TEST_ISOLATION", "thread")
 
 
 def m0(executors: list[tuple[str, Any]], channels: list[tuple[int, int]] = (), exposure: dict[str, int] | None = None):

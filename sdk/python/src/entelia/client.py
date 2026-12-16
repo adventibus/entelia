@@ -8,6 +8,7 @@ have taken effect without an answer (timeout, lost connection, ``503 outcome_unk
 
 from __future__ import annotations
 
+import json
 from collections.abc import Callable, Sequence
 from typing import Any
 
@@ -51,10 +52,13 @@ class _Http:
         self._client.close()
 
     def request(self, method: str, path: str, *, body: JSON = None, params: dict[str, Any] | None = None,
-                timeout: float | None = None) -> httpx.Response:
+                timeout: float | None = None, content: bytes | None = None) -> httpx.Response:
+        """``body`` is sent as JSON; ``content``, already encoded JSON, is sent as it is."""
+        headers = {"Content-Type": "application/json"} if content is not None else None
         try:
             response = self._client.request(
-                method, path, json=body, params=params, timeout=self.timeout if timeout is None else timeout
+                method, path, json=body, params=params, content=content, headers=headers,
+                timeout=self.timeout if timeout is None else timeout
             )
         except httpx.ConnectError as e:
             raise errors.Unavailable(f"no connection: {e}") from None
@@ -111,13 +115,21 @@ class EngineClient:
     def commit(self, right: Right, steps: Sequence[Step], inputs: Sequence[int] = ()) -> CommitResult:
         """Applies the steps under ``right`` (``[]``: the empty commit). The result carries the right
         after the commit, at ``n + 1`` with the Engine's view, or ``None`` after ``term``."""
-        body: dict[str, Any] = {
-            "executor": right.executor, "worker": right.worker, "right": right.x, "n": right.n,
-            "steps": [s.to_json() for s in steps],
-        }
-        if inputs:
-            body["inputs"] = list(inputs)
-        c = self.http.request("POST", "/v1/engine/commit", body=body).json()
+        encoded = [json.dumps(s.to_json(), separators=(",", ":")) for s in steps]
+        return self.commit_body(right, self.encode_commit(right, encoded, inputs))
+
+    @staticmethod
+    def encode_commit(right: Right, encoded_steps: Sequence[str], inputs: Sequence[int] = ()) -> bytes:
+        """The commit request body, with the steps given already encoded (each one JSON text): the
+        bytes a Worker measures against its budget are the bytes it sends (sdk.md §6.3)."""
+        head = json.dumps({"executor": right.executor, "worker": right.worker, "right": right.x, "n": right.n},
+                          separators=(",", ":"))
+        tail = (',"inputs":' + json.dumps(list(inputs), separators=(",", ":"))) if inputs else ""
+        return (head[:-1] + ',"steps":[' + ",".join(encoded_steps) + "]" + tail + "}").encode()
+
+    def commit_body(self, right: Right, body: bytes) -> CommitResult:
+        """Sends a commit body made by ``encode_commit`` for ``right``."""
+        c = self.http.request("POST", "/v1/engine/commit", content=body).json()
         after = None
         if not c.get("ended"):
             after = Right(right.executor, right.worker, right.x, c["n"], View.from_json(c["view"]), right.observed_at)
