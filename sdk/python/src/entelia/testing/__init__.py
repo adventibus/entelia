@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import json
 import os
+import random
 import signal
 import socket
 import subprocess
@@ -131,9 +132,17 @@ def server_bin() -> Path:
 
 
 def free_port() -> int:
-    with socket.socket() as s:
-        s.bind(("127.0.0.1", 0))
-        return s.getsockname()[1]
+    """A port free now, below the range the system takes the ports of outgoing connections from
+    (32768 and up on Linux, 49152 elsewhere): from that range, a client's connection could take it
+    before the server listens."""
+    while True:
+        port = random.SystemRandom().randrange(10_000, 32_000)
+        with socket.socket() as s:
+            try:
+                s.bind(("127.0.0.1", port))
+            except OSError:
+                continue
+            return port
 
 
 def ring(n: int, exposed: int = 0, data: list[bytes] | None = None) -> dict[str, Any]:

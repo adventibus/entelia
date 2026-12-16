@@ -1,0 +1,22 @@
+{
+  "formal": {
+    "repository": "adventibus/entelia-formal",
+    "tag": "v0.1.2",
+    "commit": "1912d7b5092e3b8f1e1406d00a2583b0ee87205e",
+    "generator": "lean/Vectors.lean"
+  },
+  "reference": {
+    "first_seed": 1,
+    "runs": 40,
+    "commands_per_run": 80,
+    "commands": 2744,
+    "sha256": "b4cc925d71055891368427a0270009456c50a65defffcba08e789e63bdcc02d2"
+  },
+  "qualification": {
+    "first_seed": 1000,
+    "runs": 1200,
+    "commands_per_run": 100,
+    "commands": 101456,
+    "sha256": "d16efc3a5cd06f1de1695c1faf73eeb7ed760715147757819325a8226dce5245"
+  }
+}

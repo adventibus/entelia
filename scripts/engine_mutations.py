@@ -1,0 +1,139 @@
+#!/usr/bin/env python3
+"""Plants one defect at a time in a copy of the Engine and requires the replay of Formal's
+reference runs to fail (C-05; docs/spec/verification.md §3a).
+
+    scripts/engine_mutations.py [--out DIR] [--only NAME]
+
+A copy of the committed tree is built unchanged (every run must pass) and then once per mutant.
+Each replacement must apply exactly once, so a mutant that no longer fits the code is an error and
+not a silent pass. A mutant counts as caught only if a run fails its comparison (`Mismatch`); a
+build failure or a server that does not start is an error. Exits non-zero unless all are caught."""
+
+from __future__ import annotations
+
+import argparse
+import os
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+
+REPO = Path(__file__).resolve().parent.parent
+ENGINE = "crates/entelia-engine/src/engine/mod.rs"
+REALIZE = "crates/entelia-engine/src/realization.rs"
+
+# name → (file, text, replacement)
+MUTANTS = {
+    "acquire: a held right is ignored": (
+        ENGINE, "if tx.right(&cre)?.is_some() {\n                return Err(EngineError::RightHeld);",
+        "if tx.right(&cre)?.is_some_and(|r| r.n > 0) {\n                return Err(EngineError::RightHeld);"),
+    "acquire: the observation point is one late": (
+        ENGINE, "let observed_at = meta.journal_length;", "let observed_at = meta.journal_length + 1;"),
+    "commit: an earlier count is accepted": (
+        ENGINE, "if right.n != r.n {\n                return Err(EngineError::StaleRight);",
+        "if right.n < r.n {\n                return Err(EngineError::StaleRight);"),
+    "commit: the view keeps the program's local names": (
+        REALIZE, "(Endpoint::new(rho.get(&p.chan).copied().unwrap_or(p.chan), p.sign), incoming.clone())",
+        "(Endpoint::new(if rho.len() > 1 { p.chan } else { rho.get(&p.chan).copied().unwrap_or(p.chan) }, p.sign), incoming.clone())"),
+    "read: messages that arrived since the view are dropped": (
+        REALIZE, "let step = RealizedStep::Read { q, u: residual, v: v.clone() };\n                change::apply(resources, &a, &step, at.generation, at.record, i).map_err(|e| w.lift(e))?;",
+        "let step = RealizedStep::Read { q, u: residual, v: v.clone() };\n                change::apply(resources, &a, &step, at.generation, at.record, i).map_err(|e| w.lift(e))?;\n"
+        "                let mut dropped = w.channel(resources, q.chan)?;\n                dropped.end_mut(q.sign).h = Payload::default();\n"
+        "                resources.put_channel(&dropped).map_err(RealizationError::Resources)?;"),
+    "write: nothing reaches the channel": (
+        REALIZE, "end.h = end.h.checked_add(v).map_err(|_| Error::CountLimit)?;",
+        "let _ = end.h.checked_add(v).map_err(|_| Error::CountLimit)?;"),
+    "spawn: the child is named by the first generation": (
+        REALIZE, "let child = Identity::At { generation: at.generation, record: at.record, step: i };",
+        "let child = Identity::At { generation: 0, record: at.record, step: i };"),
+    "dup: the far end stays with the actor": (
+        REALIZE, "resources.put_channel(&new_channel(*f, identity, *sigma, *a, *target))?;",
+        "resources.put_channel(&new_channel(*f, identity, *sigma, *a, *a))?;"),
+    "xfer: the endpoint is not transferred": (
+        REALIZE, "channel.end_mut(p.sign).owner = *target;", "channel.end_mut(p.sign).owner = *actor;"),
+    "close: the channel stays": (
+        REALIZE, "resources.delete_channel(e)?;", "resources.put_channel(&channel)?;"),
+    "term: the executor stays": (
+        REALIZE, "resources.delete_executor(a)?;", "let _ = a;"),
+    "restore: the generation stays": (
+        ENGINE, "meta.generation += 1;\n            meta.journal_length = prefix;", "meta.journal_length = prefix;"),
+    "restore: rights survive": (ENGINE, "            tx.delete_all_rights()?;\n", ""),
+    "restore: the state of the last record": (
+        ENGINE, "let (state, decls) = rebuild(tx, &meta, prefix)?;",
+        "let (state, decls) = rebuild(tx, &meta, meta.journal_length)?;"),
+    "restore: a forgotten point is restorable as the horizon": (
+        ENGINE, "    ) -> Result<RestoreResult, EngineError> {\n        let result = self.write(|tx| {\n            let now = self.clock.now_ms();\n            let mut meta = meta(tx)?;",
+        "    ) -> Result<RestoreResult, EngineError> {\n        let result = self.write(|tx| {\n            let now = self.clock.now_ms();\n            let mut meta = meta(tx)?;\n            let prefix = prefix.max(meta.horizon);"),
+    "restore: beyond the journal means its end": (
+        ENGINE, "if prefix > meta.journal_length {\n                return Err(EngineError::BadPrefix);\n            }\n            if prefix < meta.horizon",
+        "let prefix = prefix.min(meta.journal_length);\n            if prefix < meta.horizon"),
+    "forget: nothing is forgotten at the journal's end": (
+        ENGINE, "if before <= meta.horizon {\n                    return Ok(Err(result(&meta)));",
+        "if before <= meta.horizon || before == meta.journal_length {\n                    return Ok(Err(result(&meta)));"),
+}
+
+
+def fail(why: str) -> None:
+    sys.exit(f"engine mutations: FAILED: {why}")
+
+
+def main() -> None:
+    args = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    args.add_argument("--out", type=Path, default=REPO / "target" / "mutations")
+    args.add_argument("--only")
+    a = args.parse_args()
+    out = a.out.resolve()
+    tree = out / "tree"
+    shutil.rmtree(tree, ignore_errors=True)
+    tree.mkdir(parents=True)
+    archive = out / "tree.tar"
+    subprocess.run(["git", "archive", "--format=tar", "-o", archive, "HEAD"], cwd=REPO, check=True)
+    subprocess.run(["tar", "xf", archive, "-C", tree], check=True)
+    archive.unlink()
+    env = {**os.environ, "CARGO_TARGET_DIR": str(out / "target")}
+    subprocess.run(["cargo", "build", "-q", "--locked", "--release", "-p", "entelia-test-oracle", "--bin", "oracle-check"],
+                   cwd=tree, env=env, check=True)
+
+    def replay(name: str) -> tuple[int, str]:
+        built = subprocess.run(["cargo", "build", "-q", "--locked", "-p", "entelia-server"], cwd=tree, env=env,
+                               capture_output=True, text=True)
+        if built.returncode:
+            fail(f"{name}: does not build\n{built.stderr[-3000:]}")
+        sdk = tree / "sdk" / "python"
+        done = subprocess.run(
+            [sys.executable, "-m", "pytest", "-q", "--tb=line", "-p", "no:cacheprovider", f"--basetemp={out / 'tmp'}",
+             str(sdk / "tests" / "test_formal_vectors.py"), "-k", "test_the_engine_does_what_formal_computes"],
+            cwd=sdk, capture_output=True, text=True,
+            env={**env, "PYTHONPATH": str(sdk / "src"), "ENTELIA_SERVER_BIN": str(out / "target/debug/entelia-server"),
+                 "ENTELIA_ORACLE_BIN": str(out / "target/release/oracle-check")})
+        return done.returncode, done.stdout
+
+    code, text = replay("unchanged")
+    if code:
+        fail(f"the unchanged Engine does not pass\n{text[-3000:]}")
+    print("unchanged: passes", flush=True)
+    missed = []
+    for name, (file, old, new) in MUTANTS.items():
+        if a.only and a.only != name:
+            continue
+        path = tree / file
+        source = path.read_text()
+        if source.count(old) != 1:
+            fail(f"{name}: its text occurs {source.count(old)} times in {file}")
+        path.write_text(source.replace(old, new))
+        try:
+            code, text = replay(name)
+        finally:
+            path.write_text(source)
+        runs = sum("Mismatch" in line for line in text.splitlines() if not line.startswith(("FAILED", "ERROR")))
+        print(f"{'caught' if runs else 'MISSED'}: {name}: {runs} runs differ", flush=True)
+        if not runs:
+            missed.append(name)
+            (out / f"missed-{len(missed)}.log").write_text(text)
+    if missed:
+        fail(f"not caught: {missed}")
+    print("engine mutations: all caught")
+
+
+if __name__ == "__main__":
+    main()
