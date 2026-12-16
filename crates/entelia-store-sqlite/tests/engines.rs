@@ -1,7 +1,8 @@
 //! Several Engines, one logical CEM (`engine.md` §10, `store-sqlite.md` §3.2): Engines, each on
 //! its own `SqliteStore` over one file, serve one Worker's acquire, commit and release in turn,
-//! while an administrator forgets, restores and checkpoints through them, so retention moves
-//! while rights are held and commits run. One history results: fresh right identities, at most one
+//! while an administrator forgets, restores and checkpoints through them, archives, collects and
+//! backs up, and replaces one Engine by another, so retention moves while rights are held and
+//! commits run. One history results: fresh right identities, at most one
 //! application per `(x, n)`, every applied commit at its own `(generation, record)`, every answer
 //! consistent with the outcome any Engine reports, and `verify` passing in every Engine.
 
@@ -83,6 +84,39 @@ fn worker(engines: &[TestEngine<'_>], k: u64, seen: &Mutex<Seen>) {
     }
 }
 
+/// Archives, collects, checks the archive, verifies and backs up through fresh Engines, each
+/// opened on the file and dropped again, until the Workers are done. Returns the records archived,
+/// the files collected and the Engines used.
+fn keeper(path: &std::path::Path, clock: &ManualClock, done: &AtomicBool) -> (u64, usize, u64) {
+    let notifier = RecordingNotifier::default();
+    let (mut archived, mut collected, mut opened) = (0, 0, 0);
+    while !done.load(Ordering::SeqCst) || opened < 5 {
+        let engine: TestEngine<'_> =
+            Engine::open(SqliteStore::open(path).unwrap(), clock, &notifier, Fifo).unwrap();
+        let (_, length) = engine.position().unwrap();
+        match engine.store().archive(length.saturating_sub(1), 2) {
+            Ok(Some((lo, hi))) => archived += hi - lo + 1,
+            Ok(None) => {}
+            // a restore or a forget came between the segment's reads: nothing was archived
+            Err(e) if e.0.contains("changed while they were archived") => {}
+            Err(e) => panic!("archive: {e}"),
+        }
+        engine.verify().unwrap();
+        engine.store().check_archive().unwrap();
+        collected += engine.store().collect_archive().unwrap();
+        if opened % 4 == 0 {
+            let dir = tempfile::tempdir().unwrap();
+            let copy = dir.path().join("copy.db");
+            SqliteStore::backup(path, &copy).unwrap();
+            let copied: TestEngine<'_> =
+                Engine::open(SqliteStore::open(&copy).unwrap(), clock, &notifier, Fifo).unwrap();
+            copied.verify().unwrap();
+        }
+        opened += 1;
+    }
+    (archived, collected, opened)
+}
+
 /// Forgets below recent points, restores to the horizon or above, and checkpoints, each through
 /// the next Engine, until the Workers are done.
 fn administrator(engines: &[TestEngine<'_>], done: &AtomicBool) -> (u64, u64, u64) {
@@ -132,7 +166,8 @@ fn engines_over_one_store_realize_one_history() {
 
     let seen = Mutex::new(Seen::default());
     let done = AtomicBool::new(false);
-    let (forgets, restores, refused) = std::thread::scope(|scope| {
+    let ((forgets, restores, refused), kept) = std::thread::scope(|scope| {
+        let keeper = scope.spawn(|| keeper(&path, &clock, &done));
         let admin = scope.spawn(|| administrator(&engines, &done));
         let workers: Vec<_> = (0..WORKERS)
             .map(|k| {
@@ -144,8 +179,13 @@ fn engines_over_one_store_realize_one_history() {
             w.join().unwrap();
         }
         done.store(true, Ordering::SeqCst);
-        admin.join().unwrap()
+        (admin.join().unwrap(), keeper.join().unwrap())
     });
+    let (archived, collected, opened) = kept;
+    eprintln!(
+        "{archived} records archived, {collected} files collected, {opened} Engines opened and dropped"
+    );
+    assert!(archived > 0 && collected > 0, "segments were archived and collected");
     let seen = seen.into_inner().unwrap();
     eprintln!(
         "{} rights, {} commits applied; {forgets} forgets, {restores} restores, {refused} restores beyond retention",
@@ -295,4 +335,54 @@ fn a_forget_between_a_checkpoints_read_and_write_leaves_no_checkpoint_below_the_
     engine.checkpoint().unwrap();
     other.verify().unwrap();
     engine.verify().unwrap();
+}
+
+/// One round of `gen:0` on `engine`, adding `key` to its data.
+fn add(engine: &TestEngine<'_>, key: &str) {
+    let (executor, worker) = (Some(Identity::Gen(0)), String::from("w"));
+    let a = engine
+        .acquire(&AcquireRequest { classes: None, worker: worker.clone(), executor, lease_ms: None })
+        .unwrap()
+        .unwrap();
+    let steps = vec![LocalStep::Comp { data: a.view.data.checked_add(&p(key)).unwrap() }];
+    let (executor, x) = (a.executor, a.x);
+    engine
+        .commit(&CommitRequest { executor, worker: worker.clone(), x, n: a.n, steps, inputs: vec![] })
+        .unwrap();
+    engine.release(&ReleaseRequest { executor, worker, x, retry_after_ms: None }).unwrap();
+}
+
+/// A forget replays its base in one transaction and installs it in another (engine.md §3.7). A
+/// restore and other commits by another Engine between the two change the records below the point:
+/// the base installed is the new history's, never the one replayed first.
+#[test]
+fn a_forget_whose_history_changes_after_its_replay_replays_again() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("state.db");
+    let clock: &'static ManualClock = Box::leak(Box::new(ManualClock::new(0)));
+    let notifier: &'static RecordingNotifier = Box::leak(Box::default());
+    let store = SqliteStore::create(&path).unwrap();
+    let m0 = InitialConfig { executors: vec![(0, p("e0"))], channels: vec![], exposure: vec![] };
+    TestEngine::init(&store, &Fifo, &clock, &m0).unwrap();
+    let other = std::sync::Arc::new(Engine::open(store, clock, notifier, Fifo).unwrap());
+    for i in 0..10 {
+        add(&other, &format!("old{i}"));
+    }
+    let old = other.state_at(8).unwrap().executors;
+    let interleaved = Interleaved { store: SqliteStore::open(&path).unwrap(), hook: Mutex::new(None) };
+    let engine = Engine::open(interleaved, clock, notifier, Fifo).unwrap();
+    let hooked = other.clone();
+    *engine.store().hook.lock().unwrap() = Some(Box::new(move || {
+        hooked.restore(5).unwrap();
+        for i in 0..5 {
+            add(&hooked, &format!("new{i}"));
+        }
+    }));
+    assert_eq!(engine.forget(8).unwrap().horizon, 8);
+    let base = other.state_at(8).unwrap().executors;
+    assert_ne!(base, old, "the base of the history that was restored away");
+    other.verify().unwrap();
+    other.restore(8).unwrap();
+    assert_eq!(other.snapshot().unwrap().executors, base);
+    other.verify().unwrap();
 }

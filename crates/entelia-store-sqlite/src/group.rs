@@ -21,6 +21,8 @@ pub const TAKEOVER: Duration = Duration::from_millis(2);
 pub struct Batch {
     pub id: u64,
     pub size: usize,
+    /// The store's count of decisions when the batch began (`SqliteStore::decide`).
+    pub decisions: i64,
 }
 
 /// How a batch ended.

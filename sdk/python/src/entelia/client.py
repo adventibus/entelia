@@ -279,6 +279,6 @@ class AdminClient:
         """The logical snapshot; with ``prefix``, the executors and channels after the first
         ``prefix`` records, with ``generation``, ``journal_length`` and ``prefix`` and no rights,
         ``issued`` or ``executable`` (api.md §5). Read only; a prefix beyond the journal raises
-        ``BadPrefix``."""
+        ``BadPrefix``, one below the horizon ``BeyondRetention``."""
         params = {"prefix": prefix} if prefix is not None else None
         return self.http.request("GET", "/v1/admin/snapshot", params=params).json()

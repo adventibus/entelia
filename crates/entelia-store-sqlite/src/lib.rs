@@ -143,6 +143,8 @@ impl SqliteStore {
     /// Opens an existing store file; refuses another schema version.
     pub fn open(path: &Path) -> Result<Self, OpenError> {
         let conn = schema::connect(path, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+        // One name for the files beside the store, whatever link each instance opened it by.
+        let path = &real(path)?;
         let old = schema::version(&conn)?;
         if (1..schema::VERSION).contains(&old) {
             // The way back to an older build: a copy taken before the upgrade, while nothing
@@ -176,7 +178,12 @@ impl SqliteStore {
             return Err(OpenError(format!("{} exists", dest.display())));
         }
         let conn = schema::connect(source, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        let source = &real(source)?;
         schema::check_version(&conn)?;
+        // A backup reads the store, so an undecided commit is decided first (§3.2).
+        if undecided_dir(source).try_exists().unwrap_or(true) {
+            drop(Self::open(source)?.ready_writer().map_err(OpenError)?);
+        }
         // No segment file is collected while the copy and its files are taken (§4.3).
         let _files = ArchiveLock::take(source).map_err(OpenError)?;
         copy_into(&conn, dest)?;
@@ -188,7 +195,7 @@ impl SqliteStore {
             .collect::<Result<_, _>>()?;
         if !files.is_empty() {
             let (from, to) = (archive_dir(source), archive_dir(dest));
-            std::fs::create_dir_all(&to).map_err(|e| OpenError(format!("{}: {e}", to.display())))?;
+            segments::create_dir(&to).map_err(|e| OpenError(format!("{}: {e}", to.display())))?;
             for file in files {
                 let target = to.join(&file);
                 std::fs::copy(from.join(&file), &target)
@@ -272,27 +279,49 @@ impl SqliteStore {
 
     /// Checks every segment file a row names, whole: present, its checksum its row's, every
     /// record its hash. Returns the number of files checked.
+    /// The files are checked inside the read transaction that names them, so a collection cannot
+    /// remove one meanwhile (§4.3).
     pub fn check_archive(&self) -> Result<usize, ArchiveError> {
         let Some(dir) = self.path.as_deref().map(archive_dir) else { return Ok(0) };
-        let named = self.read(|tx: &SqliteTx<'_>| tx.segment_files()).map_err(archive_error)?;
-        for (lo, file, sha) in &named {
-            if segments::check(&dir.join(file), *lo).map_err(archive_error)?.as_slice() != sha.as_slice() {
-                return Err(ArchiveError(format!("{file}: its checksum is not its row's")));
+        let checked = self.read(|tx: &SqliteTx<'_>| {
+            let named = tx.segment_files()?;
+            for (lo, file, sha) in &named {
+                if segments::check(&dir.join(file), *lo)?.as_slice() != sha.as_slice() {
+                    return Ok(Err(ArchiveError(format!("{file}: its checksum is not its row's"))));
+                }
             }
-        }
-        Ok(named.len())
+            Ok::<_, StoreFault>(Ok(named.len()))
+        });
+        checked.map_err(archive_error)?
     }
 
     /// Removes the archive's files that no segment row names: archives interrupted before their
-    /// transaction. Returns the files removed.
+    /// transaction, and segments a forget released (§4.4). Returns the files removed.
+    ///
+    /// A read transaction that started before the row naming a file was deleted still sees the
+    /// row, and reads the file. So no file is removed until no read transaction older than this
+    /// collection's own remains, in any process (§4.3): see [`no_older_snapshot`].
+    ///
+    /// Nor on the word of a state a recovery could change: a process killed inside the `COMMIT`
+    /// that names a file leaves its frames written but not counted, with no mark (it never
+    /// answered). The row reads absent, and a later recovery finds it. So a deciding transaction
+    /// comes before the listing: a row absent after it stays absent.
     pub fn collect_archive(&self) -> Result<usize, ArchiveError> {
         let _one = self.archiving.lock().unwrap_or_else(|p| p.into_inner());
         let Some(path) = self.path.as_deref() else { return Ok(0) };
         let _files = ArchiveLock::take(path).map_err(ArchiveError)?;
         let dir = archive_dir(path);
-        let named = self.read(|tx: &SqliteTx<'_>| tx.segment_files()).map_err(archive_error)?;
-        let names: Vec<String> = named.into_iter().map(|(_, f, _)| f).collect();
-        let stale = segments::unreferenced(&dir, &names).map_err(archive_error)?;
+        let unreferenced = || {
+            let named = self.read(|tx: &SqliteTx<'_>| tx.segment_files()).map_err(archive_error)?;
+            let names: Vec<String> = named.into_iter().map(|(_, f, _)| f).collect();
+            segments::unreferenced(&dir, &names).map_err(archive_error)
+        };
+        if unreferenced()?.is_empty() {
+            return Ok(0);
+        }
+        self.settle(&mut self.writer()).map_err(ArchiveError)?;
+        let stale = unreferenced()?;
+        no_older_snapshot(path).map_err(ArchiveError)?;
         for path in &stale {
             std::fs::remove_file(path).map_err(archive_error)?;
         }
@@ -327,12 +356,18 @@ impl SqliteStore {
                 batch.id
             }
             None => {
-                if let Err(error) = writer.conn.execute_batch("BEGIN IMMEDIATE") {
-                    writer.reopen |= !writer.conn.is_autocommit();
-                    return Err(from_fault(tx::sql(error)));
-                }
+                let begun = writer.conn.execute_batch("BEGIN IMMEDIATE").and_then(|()| {
+                    writer.conn.query_row("PRAGMA application_id", [], |row| row.get::<_, i64>(0))
+                });
+                let decisions = match begun {
+                    Ok(decisions) => decisions,
+                    Err(error) => {
+                        writer.reopen |= !rollback(&writer.conn);
+                        return Err(from_fault(tx::sql(error)));
+                    }
+                };
                 let id = self.group.open();
-                writer.batch = Some(group::Batch { id, size: 1 });
+                writer.batch = Some(group::Batch { id, size: 1, decisions });
                 id
             }
         };
@@ -391,9 +426,12 @@ impl SqliteStore {
                         group::Finished::Corrupt(format!("constraint at commit: {message}"))
                     }
                     _ => {
+                        // Before any member answers: no later transaction runs until decided, in
+                        // this instance or any other (§3.2). Decided now if it can be.
                         writer.reopen = true;
-                        // before any member answers: no later transaction runs until decided
                         self.undecided.store(true, Ordering::SeqCst);
+                        self.mark_undecided(batch.decisions);
+                        let _ = self.prepare(writer);
                         group::Finished::Indeterminate(message)
                     }
                 }
@@ -417,17 +455,77 @@ impl SqliteStore {
     /// The writer, reopened if it must be, with any undecided commit decided.
     fn ready_writer(&self) -> Result<MutexGuard<'_, Writer>, String> {
         let mut writer = self.writer();
+        self.prepare(&mut writer)?;
+        Ok(writer)
+    }
+
+    /// Reopens the writer if it must be, and decides any undecided commit. With another
+    /// instance's commit undecided, a batch open on this connection is committed first: a decision
+    /// is a transaction of its own, and the next transaction may not join a batch that has not
+    /// decided (one whose members were all refused writes nothing, so it decides nothing).
+    fn prepare(&self, writer: &mut Writer) -> Result<(), String> {
+        if self.must_decide() {
+            return self.settle(writer);
+        }
+        self.reopen(writer)
+    }
+
+    /// Ends the open batch, if any, then commits a deciding transaction (§3).
+    fn settle(&self, writer: &mut Writer) -> Result<(), String> {
+        self.commit_batch(writer);
+        self.reopen(writer)?;
+        self.decide(writer)
+    }
+
+    /// Replaces the writer's connection if it must be. No batch is open then.
+    fn reopen(&self, writer: &mut Writer) -> Result<(), String> {
         if writer.reopen {
             let Some(path) = &self.path else {
                 return Err("the in-memory store's connection failed".into());
             };
             let conn = schema::connect(path, OpenFlags::SQLITE_OPEN_READ_WRITE).map_err(|e| e.0)?;
+            debug_assert!(writer.batch.is_none(), "a batch is ended before its connection");
             *writer = Writer { conn, reopen: false, batch: None };
         }
-        if self.undecided.load(Ordering::SeqCst) {
-            self.decide(&mut writer)?;
+        Ok(())
+    }
+
+    /// Whether a commit, of this instance or of any other on the file, may be undecided: this
+    /// instance's flag, or a mark in `<store>.undecided` (§3.2). One `stat` per transaction.
+    fn must_decide(&self) -> bool {
+        self.undecided.load(Ordering::SeqCst)
+            || self.path.as_deref().is_some_and(|p| undecided_dir(p).try_exists().unwrap_or(true))
+    }
+
+    /// Marks an indeterminate commit for every instance on the file, before any member of its
+    /// batch answers (§3.2): a new file `<store>.undecided/<decisions>-…`, `decisions` being the
+    /// count of decisions when the batch began. A decision that counts past it covers it. If the
+    /// mark cannot be made, no member may answer: the commit would stay undecided for the other
+    /// instances, which could read it absent while a later recovery finds it. The process then
+    /// stops, as a crash would, with the batch unanswered.
+    fn mark_undecided(&self, decisions: i64) {
+        static MARKS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let Some(path) = self.path.as_deref() else { return };
+        let dir = undecided_dir(path);
+        let name = format!("{decisions}-{}-{}", std::process::id(), MARKS.fetch_add(1, Ordering::Relaxed));
+        let start = std::time::Instant::now();
+        loop {
+            let made = std::fs::create_dir_all(&dir).and_then(|()| {
+                std::fs::OpenOptions::new().write(true).create_new(true).open(dir.join(&name))
+            });
+            match made {
+                Ok(_) => return,
+                Err(error) if start.elapsed() > MARK_LIMIT => {
+                    eprintln!(
+                        "entelia store: an indeterminate commit cannot be marked in {}: {error}; \
+                         stopping before any transaction of its batch answers",
+                        dir.display()
+                    );
+                    std::process::abort();
+                }
+                Err(_) => std::thread::sleep(std::time::Duration::from_millis(20)),
+            }
         }
-        Ok(writer)
     }
 
     /// Decides an indeterminate commit, durably: a committed write transaction that
@@ -437,20 +535,30 @@ impl SqliteStore {
     /// crash ends at this transaction and never reaches the undecided one: the commit is durably
     /// absent. (If `COMMIT` failed after the WAL index already counted the frames, the commit is
     /// visible, and the fence makes it durably present; the contract allows either.) Until the
-    /// fence commits, every transaction is refused `Unavailable`. The flag belongs to this
-    /// instance. Another instance on the same file, in this process or another (§3.2), needs no
-    /// part in it: its own commits are written where the counted WAL ends too, so they decide the
-    /// same way. After a restart, opening runs SQLite's recovery, which decides before the first
-    /// transaction.
+    /// fence commits, every transaction is refused `Unavailable`.
+    ///
+    /// Any instance on the file, in this process or another, can decide, and must before its
+    /// next transaction while a mark says a commit may be undecided (§3.2): a read that found
+    /// the uncounted frames absent while no one decided could be contradicted by a recovery that
+    /// counts them. Its own commits decide too (they are written where the counted WAL ends),
+    /// but a reader writes nothing. After a decision, the marks it covers are removed: those made
+    /// when the count was below the new one. A mark is only ever removed by its exact name, once
+    /// covered, so no mark of a later failure is lost. After a restart, opening runs SQLite's
+    /// recovery, which decides before the first transaction.
     fn decide(&self, writer: &mut Writer) -> Result<(), String> {
-        let fence = |conn: &Connection| -> rusqlite::Result<()> {
+        let fence = |conn: &Connection| -> rusqlite::Result<i64> {
             conn.execute_batch("BEGIN IMMEDIATE")?;
             let count: i64 = conn.query_row("PRAGMA application_id", [], |row| row.get(0))?;
-            conn.execute_batch(&format!("PRAGMA application_id = {}; COMMIT;", (count + 1) % (1 << 31)))
+            let count = (count + 1) % (1 << 31);
+            conn.execute_batch(&format!("PRAGMA application_id = {count}; COMMIT;"))?;
+            Ok(count)
         };
         match fence(&writer.conn) {
-            Ok(()) => {
+            Ok(count) => {
                 self.undecided.store(false, Ordering::SeqCst);
+                if let Some(path) = self.path.as_deref() {
+                    remove_covered_marks(&undecided_dir(path), count);
+                }
                 Ok(())
             }
             Err(error) => {
@@ -630,8 +738,9 @@ impl Store for SqliteStore {
             writer.reopen |= reopen;
             return read_outcome(result);
         };
-        // A read never starts while a commit is undecided: deciding takes the writer.
-        if self.undecided.load(Ordering::SeqCst) {
+        // A read never starts while a commit, of any instance, is undecided: deciding takes the
+        // writer.
+        if self.must_decide() {
             drop(self.ready_writer().map_err(TxError::Unavailable)?);
         }
         let conn = {
@@ -694,6 +803,59 @@ fn copy_into(conn: &Connection, dest: &Path) -> Result<(), OpenError> {
         .map_err(|e| OpenError(format!("cannot sync {}: {e}", dest.display())))
 }
 
+/// Returns once no read transaction of the store, in any process, sees a state older than the
+/// last commit before the call: then a file that no row of that state names is read by no one
+/// (§4.3). SQLite's `wal_checkpoint(FULL)` succeeds only when every reader reads the latest
+/// state (a reader of an older one holds the WAL frames, or the database pages, it reads). Each
+/// attempt waits for readers briefly, so writers, which wait for a pending checkpoint, are held
+/// back only that long; after [`OLD_READ_LIMIT`] it gives up and nothing is removed.
+fn no_older_snapshot(store: &Path) -> Result<(), String> {
+    let conn = schema::connect(store, OpenFlags::SQLITE_OPEN_READ_WRITE).map_err(|e| e.0)?;
+    conn.busy_timeout(std::time::Duration::from_millis(20)).map_err(|e| e.to_string())?;
+    let start = std::time::Instant::now();
+    loop {
+        let busy: i64 =
+            conn.query_row("PRAGMA wal_checkpoint(FULL)", [], |row| row.get(0)).map_err(|e| e.to_string())?;
+        if busy == 0 {
+            return Ok(());
+        }
+        if start.elapsed() > OLD_READ_LIMIT {
+            return Err("a read transaction that may read the released segments is still open; \
+                        nothing was collected, collect again later"
+                .into());
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+}
+
+/// `<store>.undecided`: one empty file per indeterminate commit not yet known to be decided,
+/// named `<decisions>-<process>-<n>` (§3.2).
+fn undecided_dir(path: &Path) -> PathBuf {
+    let mut name = path.as_os_str().to_owned();
+    name.push(".undecided");
+    PathBuf::from(name)
+}
+
+/// Removes the marks a decision that brought the count to `count` covers, then the directory if
+/// it is empty (another failure may have just made it again: then it stays).
+fn remove_covered_marks(dir: &Path, count: i64) {
+    let Ok(entries) = std::fs::read_dir(dir) else { return };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let made_at = name.to_str().and_then(|n| n.split('-').next()).and_then(|c| c.parse::<i64>().ok());
+        if made_at.is_some_and(|c| c < count) {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
+    let _ = std::fs::remove_dir(dir);
+}
+
+/// How long an indeterminate commit's mark is retried before the process stops.
+const MARK_LIMIT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// How long a collection waits for older read transactions to end.
+const OLD_READ_LIMIT: std::time::Duration = std::time::Duration::from_secs(60);
+
 /// `<store>.archive`: the directory of a file store's archived segments (§4.3).
 /// Held while segment files are written, collected or copied (§4.3), by every process that uses
 /// the store: an exclusive transaction on a small SQLite file beside it, `<store>.archive-lock`.
@@ -710,6 +872,11 @@ impl ArchiveLock {
         conn.execute_batch("BEGIN EXCLUSIVE").map_err(|e| format!("the archive lock: {e}"))?;
         Ok(Self(conn))
     }
+}
+
+/// The store file's own path, links resolved.
+fn real(path: &Path) -> Result<PathBuf, OpenError> {
+    path.canonicalize().map_err(|e| OpenError(format!("{}: {e}", path.display())))
 }
 
 fn archive_dir(path: &Path) -> PathBuf {
@@ -772,6 +939,68 @@ mod tests {
         assert_eq!(decisions(&store), 2);
         assert_eq!(store.read(|tx| Ok::<_, StoreFault>(tx.meta()?.map(|m| m.generation))), Ok(Some(4)));
         assert_eq!(decisions(&store), 2, "decided once");
+    }
+
+    /// Another instance's commit is marked undecided while a batch is open here, left for writers
+    /// that wait: the next transaction, a write or a read, ends that batch, then decides. Every
+    /// member is answered by its own batch's end. (Deciding inside the open batch rolled it back,
+    /// and its members waited forever or were told `Indeterminate`.)
+    #[test]
+    fn a_mark_made_while_a_batch_is_open_does_not_break_the_batch() {
+        use std::sync::{Arc, mpsc};
+        for round in 0..50u64 {
+            let dir = tempfile::tempdir().unwrap();
+            let store = Arc::new(SqliteStore::create(&dir.path().join("state.db")).unwrap());
+            store.write(|tx| tx.put_meta(&meta(1))).unwrap();
+            let (answers, answered) = mpsc::channel();
+            let (begun, started) = mpsc::channel();
+            let (first, answer) = (store.clone(), answers.clone());
+            std::thread::spawn(move || {
+                let result = first.write(|tx| {
+                    begun.send(()).unwrap();
+                    while first.group.waiting.load(Ordering::SeqCst) == 0 {
+                        std::thread::yield_now();
+                    }
+                    first.mark_undecided(0);
+                    tx.put_meta(&meta(2))
+                });
+                answer.send(result).unwrap();
+            });
+            started.recv().unwrap();
+            for k in 0..4 {
+                let (store, answer) = (store.clone(), answers.clone());
+                std::thread::spawn(move || {
+                    let result = if k == 0 || (k + round) % 2 == 0 {
+                        store.write(|tx| tx.meta().map(drop))
+                    } else {
+                        store.read(|tx| tx.meta().map(drop))
+                    };
+                    answer.send(result).unwrap();
+                });
+            }
+            for _ in 0..5 {
+                let result = answered.recv_timeout(std::time::Duration::from_secs(20));
+                assert_eq!(result, Ok(Ok(())), "round {round}: every transaction is answered applied");
+            }
+            assert!(!undecided_dir(store.path().unwrap()).exists(), "decided");
+            assert!(decisions(&store) > 0);
+            let read = store.read(|tx| Ok::<_, StoreFault>(tx.meta()?.map(|m| m.generation)));
+            assert_eq!(read, Ok(Some(2)));
+        }
+    }
+
+    /// Instances that open one store by different names share the files beside it.
+    #[cfg(unix)]
+    #[test]
+    fn a_store_opened_through_a_link_uses_the_same_companion_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let (file, link) = (dir.path().join("state.db"), dir.path().join("link.db"));
+        let store = SqliteStore::create(&file).unwrap();
+        std::os::unix::fs::symlink(&file, &link).unwrap();
+        let linked = SqliteStore::open(&link).unwrap();
+        assert_eq!(linked.path(), store.path());
+        store.mark_undecided(0);
+        assert!(linked.must_decide());
     }
 
     /// If the decision cannot commit, transactions are refused `Unavailable` and nothing runs.

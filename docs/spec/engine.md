@@ -330,23 +330,37 @@ cancellation from the actual payload (§5, K2.1). So forgetting is independent o
 `H` commits after the forget exactly as before (D-R1, `representationOnViews_complete`). The
 oracle, which computes `Arr` literally, keeps the full journal ([`verification.md`](verification.md) §4).
 
-**Transaction** (one write transaction):
+**The base is verified before anything is deleted** [I]. A read transaction first replays the
+new base: from the current base, checked against its digest (or `M0` while `H = 0`), through every
+record up to `H'`. Every checkpoint on the way, the one at `H'` included, must equal the replay at
+its index. A digest that differs, a record that does not replay, or a checkpoint that differs is
+`Corrupt`, and nothing is deleted. The replay holds no write lock: commits go on meanwhile.
+
+**Transaction** (one write transaction, after the replay):
 
 1. `H' ≤ |J|` — else `bad_prefix`; `H' ≤ H` — nothing to do, `Ok` with the current horizon.
-2. The base at `H'`: the checkpoint at `H'` if one exists, else `Replay` from
-   `checkpoint_at_or_before(H')` (or `M0`) through record `H'` (§3.6 step 2), written as the
-   checkpoint at `H'`. Its digest (SHA-256 of its stored bytes) goes to meta.
-3. `forget_records(H')`: records `≤ H'` deleted, with their stored steps and archived segments
+2. The history is still the one replayed: same `η`, same `H` (records `≤ H'` change only by a
+   restore, which increments `η`, or by a forget). Otherwise the replay is done again, from the new
+   history (up to 8 times, then `store_unavailable`, nothing changed).
+3. The base at `H'`: the replayed one, written as the checkpoint at `H'`; or the checkpoint already
+   there (written meanwhile), which must equal it (else `Corrupt`). Its digest (SHA-256 of its
+   stored bytes) goes to meta.
+4. `forget_records(H')`: records `≤ H'` deleted, with their stored steps and archived segments
    that lie wholly at or below `H'` (store.md §2.2). `delete_checkpoints_before(H')`.
-4. **Receipts** [I]. `x_floor :=` the least `x` that is held or has a receipt above `H'`
+5. **Receipts** [I]. `x_floor :=` the least `x` that is held or has a receipt above `H'`
    (`min_receipt_x_after`), or `next_right` if none, and never below the current `x_floor`; `delete_receipts_below(x_floor)`. Receipts of `x ≥ x_floor` stay.
-5. **Inputs** [I]. `input_floor := last_input_id() + 1`; `delete_inputs_taken_through(H')`.
+6. **Inputs** [I]. `input_floor := last_input_id() + 1`; `delete_inputs_taken_through(H')`.
    Pending inputs, and inputs taken above `H'`, stay.
-6. meta: `horizon := H'`, `base_digest`, `x_floor`, `input_floor`. `η`, `|J|`, `next_right`,
+7. meta: `horizon := H'`, `base_digest`, `x_floor`, `input_floor`. `η`, `|J|`, `next_right`,
    rights, executors and channels unchanged (D-R1). No offer event: executability is unchanged.
 
 Result: `(horizon, generation, journal_length)`. Segment files of deleted segment rows are
-removed after the transaction by the store's collection (store-sqlite.md §4.3).
+removed after the transaction by the store's collection, once no read transaction can still name
+them (store-sqlite.md §4.3).
+
+**The base is trusted only as its digest says.** `verify` (§11), `restore` and `state_at` start
+from the base only after checking it against `base_digest`; a base that differs is `Corrupt` (for
+`verify`, `verify_failed`), and nothing changes.
 
 **Answers below the horizon.** A question whose answer needs a record `≤ H` answers
 `beyond_retention {horizon}` (or the status `beyond_retention`), an answer the abstract machine
@@ -719,7 +733,9 @@ declared context of each live executor that has one, in identity order (§1.3).
     written in the acquiring transaction, whichever Engine runs it;
   - at most one application per `(x, n)`: the receipt and the right's number are in the commit's
     transaction; a commit sent to one Engine and retried at another finds the receipt;
-  - durability is the Store's; a commit's answer comes after its transaction commits;
+  - durability is the Store's; a commit's answer comes after its transaction commits, and an
+    indeterminate one is decided before a later transaction of any Engine, a read included
+    (store-sqlite.md §3.2);
   - restore, revoke and forget by any Engine fence every other: a later transaction of any Engine
     reads the new generation, the ended rights and the horizon (a stale Worker is refused
     `stale_right`; an Engine has no state to become stale);
@@ -736,7 +752,9 @@ declared context of each live executor that has one, in identity order (§1.3).
   whatever the number of Engines; more Engines add availability of the HTTP front and spread
   request handling, not commit throughput. Checked by the concurrent workload through three servers
   over one store, against the history checker (`sdk/python/tests/test_concurrent.py`), and by
-  Engines in one process (`entelia-store-sqlite/tests/engines.rs`).
+  Engines in one process (`entelia-store-sqlite/tests/engines.rs`), and, for an indeterminate
+  commit read by another instance or process and a segment collected under another's read, by
+  `entelia-sqlite-faults/tests/instances.rs` and `entelia-store-sqlite/tests/forget.rs`.
 
 ---
 

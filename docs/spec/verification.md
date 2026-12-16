@@ -245,7 +245,9 @@ Each is a named test in at least one of the layers above; the Phase 8 gate requi
 | the Engine is killed during a commit | §7 Engine killed; SQ-1, SQ-2 |
 | restore and commit race | §6 races; §7 restore during activations |
 | a Worker of an earlier activation or generation commits late | §7 zombie commit; restore tests |
-| a Store transaction's result is indeterminate | §7 indeterminate commit |
+| a Store transaction's result is indeterminate | §7 indeterminate commit; read by another instance or process, the failing one unable to decide or killed (`instances.rs`) |
+| a forget is killed or faulted, or its base is corrupt | crash workload with forgets (SQ-1); `a_forget_under_each_fault` (SQ-2); `forget.rs` corrupt bases and checkpoints |
+| a segment is collected while an older read names it | `forget.rs`, across two instances; archive, collection, backup and Engine replacement under load (`engines.rs`) |
 | notifications are lost | §6a notifications |
 
 ## 8. API and SDK tests

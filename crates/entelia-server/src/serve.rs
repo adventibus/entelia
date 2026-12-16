@@ -65,13 +65,20 @@ pub fn open_engine(config: &Config, waiters: Waiters) -> Result<ServerEngine, St
         .ok_or_else(|| format!("unknown classifier {:?}", config.acquire.classifier))?;
     let engine_config =
         EngineConfig { checkpoint_interval_records: config.checkpoint.interval_records, classifier };
-    // files of an archive interrupted before its transaction (store-sqlite.md §4.3)
-    let collected = store.collect_archive().map_err(|e| format!("the store's archive: {e}"))?;
-    if collected > 0 {
-        tracing::info!(files = collected, "removed unreferenced archive files");
-    }
     Engine::open_with(store, SystemClock, waiters, scheduler(config), engine_config)
         .map_err(|e| format!("cannot open the Engine: {e:?}"))
+}
+
+/// Removes the archive files no row names (store-sqlite.md §4.3): of an archive interrupted before
+/// its transaction, or released by a forget. It may wait for a backup and for older reads, so no
+/// request or start waits for it. A failure leaves them for the next collection and changes
+/// nothing logical.
+pub fn collect(engine: &ServerEngine) {
+    match engine.store().collect_archive() {
+        Ok(files) if files > 0 => tracing::info!(files, "removed unreferenced archive files"),
+        Ok(_) => {}
+        Err(error) => tracing::warn!(error = %error, "collecting unreferenced archive files"),
+    }
 }
 
 /// The token in `path`, created with a random one (mode 0600 where supported) if absent.
@@ -174,8 +181,11 @@ pub fn build(config: Config) -> Result<Arc<App>, String> {
     let admin_token = token(&config.server.admin_token_file)?;
     let exposure_token = config.server.exposure_token_file.as_deref().map(token).transpose()?;
     start_rule(&engine, config.lease.unleased_on_start)?;
+    let engine = Arc::new(engine);
+    let collector = Arc::clone(&engine);
+    std::thread::spawn(move || collect(&collector));
     Ok(Arc::new(App {
-        engine: Arc::new(engine),
+        engine,
         external_token_dir: config.server.external_token_dir.clone(),
         config,
         waiters,

@@ -171,7 +171,7 @@ impl Acks<'_> {
 }
 
 /// The child's workload, `rounds` rounds. Every seventh round a restore drops the last two
-/// records. Otherwise: an acquire, named every third round (of an executable executor) and offered
+/// records (not below the horizon); every sixth, from the fifth, a forget below the last record. Otherwise: an acquire, named every third round (of an executable executor) and offered
 /// otherwise, with a lease except in revoke rounds; a commit that reads everything incoming and
 /// writes a new message on every owned endpoint (empty every fifth round); then by turns a release,
 /// a heartbeat with a second (empty) commit and a release, a revoke, or the lease's expiry (the
@@ -180,10 +180,24 @@ fn workload(engine: &ChildEngine<'_>, clock: &ManualClock, acks: &Path, rounds: 
     let file = std::fs::OpenOptions::new().create(true).append(true).open(acks).unwrap();
     let mut acks = Acks(file, &engine.store().writes);
     let mut last_record = 0u64;
+    let mut horizon = 0u64;
     let worker = "child";
     for round in 0..rounds {
+        if round % 6 == 4 && last_record > horizon + 1 {
+            let before = last_record - 1;
+            // The records move to a segment, the forget releases it, the collection removes it: no
+            // transition, so a kill in either leaves the same logical state.
+            let store = &engine.store().inner;
+            assert!(store.archive(before, before).unwrap().is_some());
+            acks.intent(json!({"op": "forget", "before": before}));
+            let r = engine.forget(before).unwrap();
+            acks.done(json!({"horizon": r.horizon}));
+            horizon = r.horizon;
+            assert!(store.collect_archive().unwrap() > 0);
+            continue;
+        }
         if round % 7 == 6 {
-            let prefix = last_record.saturating_sub(2);
+            let prefix = last_record.saturating_sub(2).max(horizon);
             acks.intent(json!({"op": "restore", "prefix": prefix}));
             let r = engine.restore(prefix).unwrap();
             acks.done(json!({"generation": r.generation, "journal_length": r.journal_length}));
@@ -335,6 +349,8 @@ struct Run {
     resolved: Option<bool>,
     /// For a free run: its write transactions and its `write` and `sync` calls.
     counts: Option<(u64, u64)>,
+    /// The horizon of the resolved history.
+    horizon: u64,
 }
 
 /// Creates a store, runs the child with `kill` (`SIGKILL` once it has acknowledged `n`
@@ -432,14 +448,22 @@ fn crash(dir: &Path, kill: &str, sigkill: Option<(usize, Duration)>) -> Run {
             _ => assert_eq!(resolved, Some(true), "{kill}: {intent}"),
         }
     }
-    // Every commit of the resolved history has its outcome: applied, or rolled back by a restore.
+    // Every commit of the resolved history has its outcome: applied, or rolled back by a restore;
+    // or beyond the retention once forgotten, but never for a commit applied above the horizon.
+    let horizon = replay.oracle.horizon();
     for &(x, n, record, generation) in &replay.commits {
-        let expected = if replay.oracle.record_generation(record) == Some(generation) {
+        let applied = replay.oracle.record_generation(record) == Some(generation);
+        let expected = if applied {
             Outcome::Applied { record, generation }
         } else {
             Outcome::RolledBack { record, generation }
         };
-        assert_eq!(engine.outcome(x, n).unwrap(), expected, "{kill}: commit ({x}, {n})");
+        let outcome = engine.outcome(x, n).unwrap();
+        if outcome == (Outcome::BeyondRetention { horizon }) && horizon > 0 && !(applied && record > horizon)
+        {
+            continue;
+        }
+        assert_eq!(outcome, expected, "{kill}: commit ({x}, {n})");
     }
     // An unapplied pending commit has no receipt; it is possible while its right is held.
     if let (Some(intent), Some(false)) = (pending, resolved)
@@ -472,7 +496,8 @@ fn crash(dir: &Path, kill: &str, sigkill: Option<(usize, Duration)>) -> Run {
         })
         .unwrap();
     engine.verify().unwrap();
-    Run { status, acks: transitions.iter().filter(|t| t.done.is_some()).count(), counts, resolved }
+    let acks = transitions.iter().filter(|t| t.done.is_some()).count();
+    Run { status, acks, counts, resolved, horizon }
 }
 
 /// One transition of the acknowledgement file: its intent and, once it returned, its result.
@@ -580,6 +605,13 @@ fn step(state: &Replay, intent: &Value, done: Option<&Value>) -> Vec<Replay> {
             next.leases.remove(&text("cre"));
             vec![next]
         }
+        "forget" => {
+            next.oracle.forget_before(number("before")).unwrap();
+            if let Some(done) = done {
+                assert_eq!(done["horizon"].as_u64(), Some(next.oracle.horizon()), "{intent}");
+            }
+            vec![next]
+        }
         "restore" => {
             next.oracle.restore(number("prefix")).unwrap();
             next.leases.clear();
@@ -614,6 +646,7 @@ fn the_workload_runs_free() {
     // Each round: acquire, commit, release (and sometimes a checkpoint), or a restore.
     assert!(writes >= 2 * ROUNDS && io > writes, "{writes} transactions, {io} calls");
     assert!(run.acks >= 2 * ROUNDS as usize, "{} acknowledgements", run.acks);
+    assert!(run.horizon > 0, "the workload forgets");
 }
 
 #[test]

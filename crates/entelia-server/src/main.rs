@@ -97,14 +97,18 @@ fn run(args: Args) -> Result<(), String> {
         "serve" => {
             config.validate()?;
             let runtime = tokio::runtime::Runtime::new().map_err(|e| e.to_string())?;
-            runtime.block_on(async {
+            let served = runtime.block_on(async {
                 let listener = tokio::net::TcpListener::bind(&config.server.listen)
                     .await
                     .map_err(|e| format!("cannot listen on {}: {e}", config.server.listen))?;
                 let app = serve::build(config.clone())?;
                 tracing::info!(listen = %config.server.listen, store = %config.store.path.display(), "serving");
                 serve::serve(app, listener).await.map_err(|e| e.to_string())
-            })
+            });
+            // Background work may be waiting for a backup or an old read (store-sqlite.md §4.3);
+            // what is left after this is abandoned as by a crash, which every transaction survives.
+            runtime.shutdown_timeout(std::time::Duration::from_secs(30));
+            served
         }
         "verify" => {
             let engine: ServerEngine = serve::open_engine(&config, Waiters::default())?;
@@ -143,11 +147,15 @@ fn run(args: Args) -> Result<(), String> {
             let before: u64 = before.parse().map_err(|_| format!("not a journal index: {before}"))?;
             let engine: ServerEngine = serve::open_engine(&config, Waiters::default())?;
             let r = engine.forget(before).map_err(|e| format!("forget failed: {e:?}"))?;
-            let collected = engine.store().collect_archive().map_err(|e| format!("collect failed: {e}"))?;
             println!(
-                "horizon {} (journal length {}, generation {}); {collected} archived segment files removed",
+                "horizon {} (journal length {}, generation {})",
                 r.horizon, r.journal_length, r.generation
             );
+            // The forget is done whatever becomes of the files: a later collection removes them.
+            match engine.store().collect_archive() {
+                Ok(files) => println!("{files} archived segment files removed"),
+                Err(e) => eprintln!("archived segment files not removed yet: {e}"),
+            }
             Ok(())
         }
         other => Err(format!("unknown command {other}")),
@@ -156,7 +164,7 @@ fn run(args: Args) -> Result<(), String> {
 
 /// Removes a store file, SQLite's companion files and its archive.
 fn remove_store(path: &Path) {
-    for suffix in ["", "-wal", "-shm", "-journal"] {
+    for suffix in ["", "-wal", "-shm", "-journal", ".archive-lock"] {
         let mut name = path.as_os_str().to_owned();
         name.push(suffix);
         let _ = std::fs::remove_file(PathBuf::from(name));

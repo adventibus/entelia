@@ -589,54 +589,92 @@ impl<S: Store, C: Clock, N: Notifier, P: Scheduler> Engine<S, C, N, P> {
     }
 
     /// D13 forget as a horizon (§3.7): every point below `before` is forgotten, if `before` is
-    /// above the current horizon. One write transaction; `BadPrefix` beyond the journal. The
-    /// records at or below the new horizon, the checkpoints below it, the receipts below
-    /// `x_floor` and the inputs those records took are deleted; the base is the checkpoint at it.
-    /// No EM state, right or issued identity changes (D-R1).
+    /// above the current horizon; `BadPrefix` beyond the journal. The records at or below the new
+    /// horizon, the checkpoints below it, the receipts below `x_floor` and the inputs those
+    /// records took are deleted; the base is the checkpoint at it. No EM state, right or issued
+    /// identity changes (D-R1).
+    ///
+    /// Nothing is deleted on trust. The new base is replayed, in a read transaction, from the
+    /// current base (checked against its digest) or `M0` through every record up to `before`,
+    /// and every checkpoint on the way, the one at `before` included, must equal the replay at
+    /// its index; otherwise `Corrupt` and nothing changes. The write transaction then installs
+    /// the base only if the history it was replayed from is still the store's (same generation,
+    /// same horizon: records at or below `before` change only by a restore or a forget);
+    /// otherwise the replay is done again, from the new history.
     pub fn forget(&self, before: u64) -> Result<ForgetResult, EngineError> {
-        self.write(|tx| {
-            let mut meta = meta(tx)?;
-            if before > meta.journal_length {
-                return Err(EngineError::BadPrefix);
-            }
-            let result = |m: &Meta| ForgetResult {
-                horizon: m.horizon,
-                generation: m.generation,
-                journal_length: m.journal_length,
-            };
-            if before <= meta.horizon {
-                return Ok(result(&meta));
-            }
-            // The base: the checkpoint at the new horizon, written if absent (§9).
-            let base = match tx.checkpoint_at_or_before(before)? {
-                Some(c) if c.index == before => c,
-                _ => {
-                    let (state, decls) = rebuild(tx, &meta, before)?;
-                    let declared: BTreeMap<Cre, Context> =
-                        decls.into_iter().filter_map(|(c, d)| d.map(|d| (c, d))).collect();
-                    let row = CheckpointRow { index: before, state: encode_checkpoint(&state, &declared) };
-                    tx.put_checkpoint(&row)?;
-                    row
+        let result = |m: &Meta| ForgetResult {
+            horizon: m.horizon,
+            generation: m.generation,
+            journal_length: m.journal_length,
+        };
+        for _ in 0..FORGET_ATTEMPTS {
+            let replayed = self.read(|tx| {
+                let meta = meta(tx)?;
+                if before > meta.journal_length {
+                    return Err(EngineError::BadPrefix);
                 }
+                if before <= meta.horizon {
+                    return Ok(Err(result(&meta)));
+                }
+                let base = verified_base(tx, &meta, before)?;
+                Ok(Ok((meta.generation, meta.horizon, base)))
+            })?;
+            let (generation, horizon, base) = match replayed {
+                Ok(read) => read,
+                Err(unchanged) => return Ok(unchanged),
             };
-            tx.forget_records(before)?;
-            tx.delete_checkpoints_before(before)?;
-            // Receipts: kept for every right that is held or has a commit above the horizon.
-            let mut x_floor = tx.min_receipt_x_after(before)?.unwrap_or(meta.next_right);
-            for right in tx.all_rights()? {
-                x_floor = x_floor.min(right.x);
+            let written = self.write(|tx| {
+                let mut meta = meta(tx)?;
+                if before > meta.journal_length {
+                    return Err(EngineError::BadPrefix);
+                }
+                if before <= meta.horizon {
+                    return Ok(Some(result(&meta)));
+                }
+                if meta.generation != generation || meta.horizon != horizon {
+                    return Ok(None); // restored or forgotten meanwhile: replay again
+                }
+                // A checkpoint written at `before` since the replay is of the same history; it
+                // too must equal the replay.
+                let base_digest = match tx.checkpoint_at_or_before(before)? {
+                    Some(c) if c.index == before => {
+                        if decode_checkpoint(&c.state).ok() != decode_checkpoint(&base).ok() {
+                            return Err(EngineError::Corrupt(format!(
+                                "the checkpoint at {before} differs from the replay; nothing was forgotten"
+                            )));
+                        }
+                        digest(&c.state)
+                    }
+                    _ => {
+                        tx.put_checkpoint(&CheckpointRow { index: before, state: base.clone() })?;
+                        digest(&base)
+                    }
+                };
+                tx.forget_records(before)?;
+                tx.delete_checkpoints_before(before)?;
+                // Receipts: kept for every right that is held or has a commit above the horizon.
+                let mut x_floor = tx.min_receipt_x_after(before)?.unwrap_or(meta.next_right);
+                for right in tx.all_rights()? {
+                    x_floor = x_floor.min(right.x);
+                }
+                let x_floor = x_floor.max(meta.x_floor);
+                tx.delete_receipts_below(x_floor)?;
+                let input_floor = tx.last_input_id()? + 1;
+                tx.delete_inputs_taken_through(before)?;
+                meta.horizon = before;
+                meta.base_digest = base_digest;
+                meta.x_floor = x_floor;
+                meta.input_floor = input_floor;
+                tx.put_meta(&meta)?;
+                Ok(Some(result(&meta)))
+            })?;
+            if let Some(done) = written {
+                return Ok(done);
             }
-            let x_floor = x_floor.max(meta.x_floor);
-            tx.delete_receipts_below(x_floor)?;
-            let input_floor = tx.last_input_id()? + 1;
-            tx.delete_inputs_taken_through(before)?;
-            meta.horizon = before;
-            meta.base_digest = digest(&base.state);
-            meta.x_floor = x_floor;
-            meta.input_floor = input_floor;
-            tx.put_meta(&meta)?;
-            Ok(result(&meta))
-        })
+        }
+        Err(EngineError::StoreUnavailable(
+            "the history changed during each of the forget's replays; nothing was forgotten".into(),
+        ))
     }
 
     // ---- receipts and recovery (§8, §11) --------------------------------------------------------
@@ -1101,32 +1139,10 @@ impl<S: Store, C: Clock, N: Notifier, P: Scheduler> Engine<S, C, N, P> {
                 below = c.index - 1;
                 checkpoints.insert(c.index);
             }
-            let mut mismatch = None;
-            let mut fault = None;
             if meta.horizon > 0 && !tx.records(1, meta.horizon)?.is_empty() {
                 return failed(format!("records at or below the horizon {}", meta.horizon));
             }
-            let (initial, from) = start(tx, &meta)?;
-            let (state, decls) =
-                replay(tx, initial, from, meta.journal_length, &mut |index, state, decls| {
-                    if mismatch.is_none() && fault.is_none() && checkpoints.contains(&index) {
-                        // one checkpoint in memory at a time, read when the replay reaches it
-                        match tx.checkpoint_at_or_before(index) {
-                            Ok(Some(c)) if c.index == index => {
-                                let declared: BTreeMap<Cre, Context> =
-                                    decls.iter().filter_map(|(c, d)| d.clone().map(|d| (*c, d))).collect();
-                                if decode_checkpoint(&c.state).ok() != Some((state.clone(), declared)) {
-                                    mismatch = Some(index);
-                                }
-                            }
-                            Ok(_) => mismatch = Some(index),
-                            Err(e) => fault = Some(e),
-                        }
-                    }
-                })?;
-            if let Some(e) = fault {
-                return Err(e.into());
-            }
+            let ((state, decls), mismatch) = checked_replay(tx, &meta, meta.journal_length, &checkpoints)?;
             if let Some(index) = mismatch {
                 return failed(format!("the checkpoint at {index} differs from the replay"));
             }
@@ -1324,6 +1340,69 @@ fn digest(state: &[u8]) -> Vec<u8> {
     Sha256::digest(state).to_vec()
 }
 
+/// How often a forget replays when the history changes under it.
+const FORGET_ATTEMPTS: usize = 8;
+
+/// The encoded base at `before` (above the horizon), replayed from the checked start of the
+/// history; `Corrupt` if a checkpoint on the way, the one at `before` included, differs from the
+/// replay at its index (§3.7).
+fn verified_base<T: ReadTx + ?Sized>(tx: &T, meta: &Meta, before: u64) -> Result<Vec<u8>, EngineError> {
+    let mut checkpoints = BTreeSet::new();
+    let mut below = before;
+    while let Some(c) = tx.checkpoint_at_or_before(below)? {
+        if c.index <= meta.horizon {
+            break;
+        }
+        checkpoints.insert(c.index);
+        below = c.index - 1;
+    }
+    let ((state, decls), mismatch) = checked_replay(tx, meta, before, &checkpoints).map_err(|e| match e {
+        EngineError::VerifyFailed(m) => EngineError::Corrupt(m),
+        other => other,
+    })?;
+    if let Some(index) = mismatch {
+        return Err(EngineError::Corrupt(format!(
+            "the checkpoint at {index} differs from the replay; nothing was forgotten"
+        )));
+    }
+    let declared = decls.into_iter().filter_map(|(c, d)| d.map(|d| (c, d))).collect();
+    Ok(encode_checkpoint(&state, &declared))
+}
+
+/// Replays from the checked start of the history through record `to`, comparing the checkpoints
+/// at the indexes `checkpoints` with the replay there. Returns the state and the first index whose
+/// checkpoint differs.
+fn checked_replay<T: ReadTx + ?Sized>(
+    tx: &T,
+    meta: &Meta,
+    to: u64,
+    checkpoints: &BTreeSet<u64>,
+) -> Result<(Rebuilt, Option<u64>), EngineError> {
+    let (initial, from) = start(tx, meta)?;
+    let mut mismatch = None;
+    let mut fault = None;
+    let rebuilt = replay(tx, initial, from, to, &mut |index, state, decls| {
+        if mismatch.is_none() && fault.is_none() && checkpoints.contains(&index) {
+            // one checkpoint in memory at a time, read when the replay reaches it
+            match tx.checkpoint_at_or_before(index) {
+                Ok(Some(c)) if c.index == index => {
+                    let declared: BTreeMap<Cre, Context> =
+                        decls.iter().filter_map(|(c, d)| d.clone().map(|d| (*c, d))).collect();
+                    if decode_checkpoint(&c.state).ok() != Some((state.clone(), declared)) {
+                        mismatch = Some(index);
+                    }
+                }
+                Ok(_) => mismatch = Some(index),
+                Err(e) => fault = Some(e),
+            }
+        }
+    })?;
+    match fault {
+        Some(e) => Err(e.into()),
+        None => Ok((rebuilt, mismatch)),
+    }
+}
+
 /// The start of every full replay: `M0` at `0`, or with a horizon the base at `H`, checked
 /// against its digest (§3.7, §11).
 fn start<T: ReadTx + ?Sized>(tx: &T, meta: &Meta) -> Result<(Rebuilt, u64), EngineError> {
@@ -1474,6 +1553,10 @@ fn rebuild<T: ReadTx + ?Sized>(tx: &T, meta: &Meta, prefix: u64) -> Result<Rebui
         }
         return replay_from_m0(tx, meta, prefix, &mut |_, _, _| {});
     };
+    // The base is trusted only as its digest says (§3.7): restore and state_at as verify does.
+    if c.index < meta.horizon || (c.index == meta.horizon && digest(&c.state) != meta.base_digest) {
+        return Err(EngineError::Corrupt(format!("the base at {} differs from its digest", meta.horizon)));
+    }
     let (state, decls) = decode_checkpoint(&c.state)
         .map_err(|e| EngineError::Corrupt(format!("checkpoint {} does not decode: {e:?}", c.index)))?;
     let decls = decls.into_iter().map(|(cre, decl)| (cre, Some(decl))).collect();

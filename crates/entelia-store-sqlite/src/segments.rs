@@ -4,9 +4,9 @@
 //!
 //! A segment file is written, synced and checked before the transaction that names it in
 //! `segment` and deletes its rows, so a crash leaves either the rows or the file named by a row
-//! (and perhaps a file named by none, which [`unreferenced`] lists). A row is never deleted: a
-//! truncation inside or below a segment lowers its valid end `hi`, so every file a row (or a
-//! backup's copy of the rows) ever named stays.
+//! (and perhaps a file named by none, which [`unreferenced`] lists). A truncation inside or below a
+//! segment lowers its valid end `hi` and keeps its row; only a forget deletes a row (§4.4), and
+//! then a collection removes the file once no read can name it.
 //!
 //! The records are compressed in blocks of consecutive records, each one zstd frame, so the
 //! repetition between successive records (an executor's data, carried whole by each record)
@@ -74,6 +74,16 @@ fn encode(r: &Archived, out: &mut Vec<u8>) {
     }
 }
 
+/// Creates the archive directory `dir` if absent, its own name synced in its parent: a row may
+/// name a file in it only once the directory too survives power loss.
+pub fn create_dir(dir: &Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(dir)?;
+    match dir.parent().filter(|p| !p.as_os_str().is_empty()) {
+        Some(parent) => File::open(parent)?.sync_all(),
+        None => File::open(".")?.sync_all(),
+    }
+}
+
 /// A segment file being written: blocks appended one at a time, then the table and footer.
 pub struct Writer {
     out: BufWriter<File>,
@@ -90,7 +100,7 @@ pub struct Writer {
 impl Writer {
     /// Starts the new file `name` in `dir` (written to a temporary file until [`Writer::finish`]).
     pub fn create(dir: &Path, name: &str) -> std::io::Result<Self> {
-        std::fs::create_dir_all(dir)?;
+        create_dir(dir)?;
         let target = dir.join(name);
         if target.exists() {
             return Err(std::io::Error::new(std::io::ErrorKind::AlreadyExists, name.to_string()));

@@ -174,7 +174,7 @@ fn above_the_horizon_everything_answers_as_the_same_history_never_forgotten() {
 }
 
 #[test]
-fn a_changed_base_fails_verify() {
+fn a_changed_base_fails_verify_restore_state_at_and_forget() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("state.db");
     let (clock, notifier) = (ManualClock::new(0), RecordingNotifier::default());
@@ -189,6 +189,96 @@ fn a_changed_base_fails_verify() {
     let engine = open(&path, &clock, &notifier);
     let failed = engine.verify();
     assert!(matches!(&failed, Err(EngineError::VerifyFailed(m)) if m.contains("digest")), "{failed:?}");
+    // Every path that starts from the base refuses it, and changes nothing.
+    let before = engine.snapshot().unwrap();
+    let changed =
+        |r: Result<(), EngineError>| matches!(&r, Err(EngineError::Corrupt(m)) if m.contains("digest"));
+    assert!(changed(engine.state_at(17).map(drop)));
+    assert!(changed(engine.state_at(25).map(drop)));
+    assert!(changed(engine.restore(20).map(drop)));
+    assert!(changed(engine.forget(25).map(drop)));
+    assert_eq!(engine.snapshot().unwrap(), before);
+}
+
+/// A checkpoint that decodes but is not the replay at its index (written wrong, or changed on
+/// disk): a forget through it or at it deletes nothing (engine.md §3.7).
+#[test]
+fn a_forget_never_deletes_history_on_a_checkpoint_that_differs_from_the_replay() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("state.db");
+    let (clock, notifier) = (ManualClock::new(0), RecordingNotifier::default());
+    let engine = open(&path, &clock, &notifier);
+    history(&engine, 10);
+    engine.checkpoint().unwrap();
+    history(&engine, 10);
+    engine.checkpoint().unwrap();
+    history(&engine, 10);
+    engine.verify().unwrap();
+    let at15 = engine.state_at(15).unwrap();
+    // The checkpoint at 20 now holds the state at 10: valid, and wrong.
+    let raw = rusqlite::Connection::open(&path).unwrap();
+    raw.execute(
+        "UPDATE checkpoint SET state = (SELECT state FROM checkpoint WHERE idx = 10) WHERE idx = 20",
+        [],
+    )
+    .unwrap();
+    drop(raw);
+    let before = engine.snapshot().unwrap();
+    let records = engine.journal(1, 100).unwrap();
+    for at in [20, 25] {
+        let refused = engine.forget(at);
+        assert!(
+            matches!(&refused, Err(EngineError::Corrupt(m)) if m.contains("checkpoint at 20")),
+            "forget({at}): {refused:?}"
+        );
+        assert_eq!(engine.snapshot().unwrap(), before, "forget({at}) changed the state");
+        assert_eq!(engine.journal(1, 100).unwrap(), records, "forget({at}) deleted records");
+    }
+    // Below the bad checkpoint the history is sound, and forgetting it is too.
+    engine.forget(15).unwrap();
+    assert_eq!(engine.state_at(15).unwrap(), at15);
+}
+
+/// A read transaction that saw a segment's row reads its file to the end, though a forget
+/// released the segment and a collection runs meanwhile, from another instance (as from another
+/// process): the collection waits for the read, then removes the file (store-sqlite.md §4.3).
+#[test]
+fn a_read_keeps_the_segments_it_sees_until_it_ends() {
+    use entelia_engine::store::StoreFault;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("forgot.db");
+    let (clock, notifier) = (ManualClock::new(0), RecordingNotifier::default());
+    let engine = open(&path, &clock, &notifier);
+    history(&engine, 60);
+    while engine.store().archive(50, 25).unwrap().is_some() {}
+    assert_eq!(files(dir.path()), 2);
+    let other = SqliteStore::open(&path).unwrap();
+    let (ready, started) = std::sync::mpsc::channel();
+    let (go, wait) = std::sync::mpsc::channel::<()>();
+    std::thread::scope(|scope| {
+        let other = &other;
+        let reader = scope.spawn(move || {
+            other.read(|tx| {
+                tx.meta()?; // the read's snapshot: both segments named
+                ready.send(()).unwrap();
+                // bounded, so a failed assertion below cannot leave this thread waiting
+                let _ = wait.recv_timeout(std::time::Duration::from_secs(5));
+                Ok::<_, StoreFault>(tx.records(1, 25)?.len())
+            })
+        });
+        started.recv().unwrap();
+        engine.forget(30).unwrap(); // releases the first segment
+        let collector = scope.spawn(|| engine.store().collect_archive().unwrap());
+        std::thread::sleep(std::time::Duration::from_millis(400));
+        assert!(!collector.is_finished(), "the collection waits for the older read");
+        assert_eq!(files(dir.path()), 2, "the released file stays while a read can see its row");
+        go.send(()).unwrap();
+        assert_eq!(reader.join().unwrap(), Ok(25), "the old read reads its records whole");
+        assert_eq!(collector.join().unwrap(), 1);
+    });
+    assert_eq!(files(dir.path()), 1);
+    engine.store().check_archive().unwrap();
+    engine.verify().unwrap();
 }
 
 #[test]

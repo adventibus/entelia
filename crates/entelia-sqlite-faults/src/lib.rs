@@ -1,7 +1,7 @@
 //! Test only: a SQLite VFS wrapper that injects I/O faults into the SQLite Store
 //! (`store-sqlite.md` SQ-1, SQ-2). It forwards every call to the default VFS and, as the armed plan
-//! says, fails one `write`, `sync` or `truncate` call with an I/O error, or kills the process at
-//! one `write` or `sync` call (`SIGKILL` at that point of SQLite's work).
+//! says, fails `write`, `sync` or `truncate` calls with an I/O error, or kills the process at one
+//! `write` or `sync` call (`SIGKILL` at that point of SQLite's work); [`arm_steps`] chains these.
 //!
 //! The wrapper is registered as the process's default VFS by [`register`], so every store opened
 //! afterwards in the process goes through it. The plan is global: one injection at a time.
@@ -12,6 +12,7 @@
 
 #![allow(non_snake_case, clippy::missing_safety_doc)]
 
+use std::collections::VecDeque;
 use std::ffi::{c_char, c_int, c_void};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -27,28 +28,59 @@ pub enum Op {
     Truncate,
 }
 
-/// What to do at the `countdown`-th matching call (on any file), once.
+/// What to do at the `countdown`-th matching call (on any file).
 enum Plan {
-    /// Fail that call of `op` with an I/O error.
-    Fail { op: Op, countdown: u64 },
-    /// Kill the process at that `write` or `sync` call, before it reaches the file.
-    Kill { countdown: u64 },
+    /// Fail that call of `op` with an I/O error, and the `more` calls of `op` after it.
+    Fail { op: Op, countdown: u64, more: u64 },
+    /// Kill the process at that call of `op`, or of `write` or `sync` if none is given, before it
+    /// reaches the file.
+    Kill { op: Option<Op>, countdown: u64 },
 }
 
-static PLAN: Mutex<Option<Plan>> = Mutex::new(None);
+/// One step of a fault plan: [`arm_steps`] runs them in order, each counting calls from the end
+/// of the one before it.
+#[derive(Clone, Copy, Debug)]
+pub enum Step {
+    /// Fail the `k`-th call of `op`.
+    Fail(Op, u64),
+    /// Kill the process at the `k`-th `write` or `sync` call.
+    Kill(u64),
+    /// Kill the process at the `k`-th call of `op`.
+    KillAt(Op, u64),
+}
+
+static PLAN: Mutex<VecDeque<Plan>> = Mutex::new(VecDeque::new());
 static HIT: AtomicBool = AtomicBool::new(false);
 /// Calls of `write`, `sync` and `truncate` since the last [`reset_calls`].
 static CALLS: [AtomicU64; 3] = [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)];
 
+fn arm_plan(plans: impl IntoIterator<Item = Plan>) {
+    HIT.store(false, Ordering::SeqCst);
+    *PLAN.lock().unwrap() = plans.into_iter().collect();
+}
+
 /// Fails the `k`-th call of `op` from now (counted from 1), once.
 pub fn arm(op: Op, k: u64) {
-    HIT.store(false, Ordering::SeqCst);
-    *PLAN.lock().unwrap() = Some(Plan::Fail { op, countdown: k });
+    arm_plan([Plan::Fail { op, countdown: k, more: 0 }]);
+}
+
+/// Fails the `k`-th call of `op` from now and the `n - 1` calls of `op` after it.
+pub fn arm_n(op: Op, k: u64, n: u64) {
+    arm_plan([Plan::Fail { op, countdown: k, more: n.saturating_sub(1) }]);
+}
+
+/// Runs `steps` in order: each fault or kill counted from the step before it.
+pub fn arm_steps(steps: &[Step]) {
+    arm_plan(steps.iter().map(|step| match *step {
+        Step::Fail(op, k) => Plan::Fail { op, countdown: k, more: 0 },
+        Step::Kill(k) => Plan::Kill { op: None, countdown: k },
+        Step::KillAt(op, k) => Plan::Kill { op: Some(op), countdown: k },
+    }));
 }
 
 /// Kills the process at the `k`-th `write` or `sync` call from now (counted from 1).
 pub fn arm_kill(k: u64) {
-    *PLAN.lock().unwrap() = Some(Plan::Kill { countdown: k });
+    arm_plan([Plan::Kill { op: None, countdown: k }]);
 }
 
 /// Kills this process with `SIGKILL`: no handler, destructor or core dump runs, as when the
@@ -61,9 +93,9 @@ pub fn kill_self() -> ! {
     unreachable!("SIGKILL cannot be caught")
 }
 
-/// Disarms; returns whether the fault was injected.
+/// Disarms; returns whether a fault was injected.
 pub fn disarm() -> bool {
-    *PLAN.lock().unwrap() = None;
+    PLAN.lock().unwrap().clear();
     HIT.load(Ordering::SeqCst)
 }
 
@@ -81,17 +113,21 @@ pub fn calls(op: Op) -> u64 {
 fn fails(op: Op) -> bool {
     CALLS[op as usize].fetch_add(1, Ordering::SeqCst);
     let mut plan = PLAN.lock().unwrap();
-    match plan.as_mut() {
-        Some(Plan::Fail { op: o, countdown }) if *o == op => {
+    match plan.front_mut() {
+        Some(Plan::Fail { op: o, countdown, more }) if *o == op => {
             *countdown -= 1;
             if *countdown == 0 {
-                *plan = None;
                 HIT.store(true, Ordering::SeqCst);
+                if *more > 0 {
+                    (*countdown, *more) = (1, *more - 1);
+                } else {
+                    plan.pop_front();
+                }
                 return true;
             }
             false
         }
-        Some(Plan::Kill { countdown }) if op != Op::Truncate => {
+        Some(Plan::Kill { op: o, countdown }) if o.map_or(op != Op::Truncate, |o| o == op) => {
             *countdown -= 1;
             if *countdown == 0 {
                 kill_self();

@@ -50,16 +50,18 @@ implicitly at `open`.
 - **Deciding an indeterminate commit** (contract §3, guarantee 2). The commit's WAL frames may be
   written without the shared WAL index counting them; readers would not see them, but recovery
   after a crash might. Reopening the writer alone does not decide this: the readers keep the
-  database open, so no recovery runs. Instead the store is marked *undecided* before `write`
-  returns, and **no read or write transaction starts until a deciding transaction has
-  committed**: the writer (reopened) commits a transaction that changes only the header's
-  `application_id`, a count of these decisions. Its frames are written where the undecided
+  database open, so no recovery runs. Instead, before any transaction of the failed batch
+  answers, the store is marked *undecided*, for this instance and for every other on the file
+  (§3.2), and the writer (reopened) at once tries to commit a *deciding transaction*: one that
+  changes only the header's `application_id`, a count of these decisions. **No read or write
+  transaction of any instance starts while a commit may be undecided**; it first commits a
+  deciding transaction itself. Its frames are written where the undecided
   commit's frames began and differ from them, so the WAL's checksum chain, and with it any later
   recovery, ends at the deciding transaction: the indeterminate commit is durably absent. Until the
   deciding transaction commits, transactions return `Unavailable`. (If `COMMIT` failed after the
   WAL index already counted the frames, the commit is visible and the deciding transaction makes it
-  durably present; either outcome is allowed.) Other instances on the same file decide it the
-  same way (§3.2); after a restart SQLite's recovery decides at open. Checked by an independent review with a
+  durably present; either outcome is allowed.) After a restart SQLite's recovery decides at
+  open. Checked by an independent review with a
   fault-injecting VFS against the bundled SQLite: without the deciding transaction the
   indeterminate commit reappeared after a simulated crash; with it, never. The in-memory store
   cannot reopen its connection: after an indeterminate commit or a failed `ROLLBACK` it refuses
@@ -110,9 +112,29 @@ Several `SqliteStore` instances, in one process or several on one machine, may u
 several Engines of [`engine.md`](engine.md) §10). SQLite's locks serialize their write
 transactions (`BEGIN IMMEDIATE`; a writer waits up to `busy_timeout`, then the transaction is
 `Unavailable`); each instance's readers see every commit that returned before they began, whichever
-instance made it. An instance's undecided commit (§3) is decided by its own deciding transaction,
-and also by any later commit of another instance, whose frames are written where the counted WAL
-ends. Segment files are written, collected and copied by a backup under one lock across processes,
+instance made it.
+
+An undecided commit (§3) must be decided before a later transaction of *any* instance: a reader
+of another instance writes nothing, so it would read the commit absent while a later recovery
+could still count its frames. The failing instance therefore marks it before any member of its
+batch answers: a new empty file `<store>.undecided/<d>-<process>-<n>`, `d` being the count of
+decisions when the batch began. Every transaction of every instance first checks for the
+directory (one `stat`); while it exists, the instance commits a deciding transaction before it
+starts, and then removes the marks whose `d` is below the new count (each covered: its batch ended
+before that decision began), each by its exact name, so a mark of a later failure is never lost;
+then the directory if empty. The failing instance's own immediate decision does the same, so a
+mark normally lasts only until then. If the mark cannot be made, no member of the batch may answer;
+the process stops (`abort`), as a crash would, the batch unanswered. A later commit of any
+instance also decides (its frames are written where the counted WAL ends); the mark makes a
+reader decide too, and `backup`, which is one. If this instance has a batch open (§3.1) when it
+finds a mark, it commits the batch first, then decides.
+
+A process killed inside `COMMIT` leaves no mark: its frames may be written and not counted, and
+its callers were never answered. The commit may then take effect later, at a recovery, as one
+still running; transactions need no decision before it. What must not rest on its absence is a
+deletion outside SQLite: a collection commits a deciding transaction first (§4.3).
+
+Segment files are written, collected and copied by a backup under one lock across processes,
 an exclusive transaction on `<store>.archive-lock` (§4.3). Not supported: network file systems
 (SQLite's WAL needs shared memory on one host), and opening a store of an older version from
 several processes at once (the upgrade, §4.1, runs at the first open; open one process first).
@@ -298,7 +320,8 @@ unchanged.
   checkpoint, so restores to recent prefixes do not read files. The steps:
   1. List the range's `(index, generation)` pairs.
   2. Write the file a block at a time. Memory is one block.
-  3. Sync it, rename it into place, and sync the directory.
+  3. Sync it, rename it into place, and sync the directory (whose own entry in its parent was
+     synced when it was made).
   4. Check every block against the hashes.
   5. In one write transaction, if the rows are unchanged, insert the segment's row and delete
      the rows, releasing their chunks (§4.2).
@@ -309,8 +332,20 @@ unchanged.
   `lo − 1` (empty) when the segment lies wholly past `i`. A row is never deleted, so a file that
   a row, or a backup's copy of the rows, ever named is removed only after a forget (§4.4). Later records are appended
   after `i` as rows, and archived again later into new files.
-- **`check_archive()`** checks every named file whole. **`collect_archive()`** removes the files
-  no row names: archives interrupted before their transaction.
+- **`check_archive()`** checks every named file whole, inside the read transaction that names
+  them. **`collect_archive()`** removes the files no row names: archives interrupted before their
+  transaction, and segments a forget released (§4.4).
+- **A file is collected only once its row is durably absent.** A collection that finds
+  unreferenced files commits a deciding transaction (§3), then lists them again. Otherwise an
+  archive killed inside its `COMMIT` (§3.2) could have its file removed and its row, the records'
+  only other place, recovered later.
+- **A file outlives every read that can name it.** A read transaction that began before a forget
+  deleted a segment's row still sees the row, in any process, and reads the file. So a collection,
+  having listed the unreferenced files, removes them only once no read transaction sees a state
+  older than its listing: SQLite's `wal_checkpoint(FULL)` succeeds only when every reader reads
+  the latest state (a reader of an older one holds the WAL frames, or the database pages, it
+  reads). Each attempt waits for readers 20 ms, and writers wait for a pending checkpoint only
+  that long; after 60 s of attempts the collection removes nothing and reports it.
 - **Backup.** `backup` copies the files the copy's rows name into `<dest>.archive/`, synced. The
   copy then verifies on its own.
 - **One at a time, across processes.** `archive`, `collect_archive` and `backup` (from the rows'

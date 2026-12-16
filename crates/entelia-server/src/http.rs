@@ -867,14 +867,10 @@ struct ForgetBody {
 async fn forget(State(app): State<Arc<App>>, Body(b): Body<ForgetBody>) -> Result<Json<Value>> {
     let r = app.call(move |e| e.forget(b.before)).await?;
     tracing::info!(horizon = r.horizon, "forgot");
-    // Segment files the forget released (store-sqlite.md §4.4); a failure leaves them for the
-    // next collection and changes nothing logical.
-    let collected = app.call(|e| Ok(e.store().collect_archive())).await?;
-    match collected {
-        Ok(files) if files > 0 => tracing::info!(files, "removed released archive files"),
-        Ok(_) => {}
-        Err(error) => tracing::warn!(error = %error, "collecting released archive files"),
-    }
+    // Segment files the forget released (store-sqlite.md §4.4); not awaited, and
+    // on a thread of its own: the runtime's shutdown would wait for a blocking task.
+    let engine = Arc::clone(&app.engine);
+    std::thread::spawn(move || crate::serve::collect(&engine));
     Ok(Json(json!({"horizon": r.horizon, "generation": r.generation, "journal_length": r.journal_length})))
 }
 
