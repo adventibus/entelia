@@ -16,8 +16,38 @@ use serde_json::{Value, json};
 
 const BIN: &str = env!("CARGO_BIN_EXE_entelia-server");
 
+/// Runs a command that must end by itself: one that has not after two minutes is killed and fails the
+/// test, so a server that starts although it must refuse is a failure and not a hang.
 fn run(dir: &Path, args: &[&str]) -> Output {
-    Command::new(BIN).args(args).current_dir(dir).output().unwrap()
+    let mut command = Command::new(BIN);
+    command.args(args).current_dir(dir).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    let mut child = command.spawn().unwrap();
+    fn read(mut from: impl std::io::Read + Send + 'static) -> std::thread::JoinHandle<Vec<u8>> {
+        std::thread::spawn(move || {
+            let mut all = vec![];
+            from.read_to_end(&mut all).unwrap();
+            all
+        })
+    }
+    let (stdout, stderr) = (read(child.stdout.take().unwrap()), read(child.stderr.take().unwrap()));
+    let deadline = Instant::now() + Duration::from_secs(120);
+    let status = loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            break status;
+        }
+        if Instant::now() > deadline {
+            child.kill().unwrap();
+            child.wait().unwrap();
+            let said = String::from_utf8_lossy(&stderr.join().unwrap()).into_owned();
+            let what = match args.first() {
+                Some(&"serve") => "the server started although it had to refuse",
+                _ => "the command did not end",
+            };
+            panic!("{what}: {args:?}: {said}");
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    };
+    Output { status, stdout: stdout.join().unwrap(), stderr: stderr.join().unwrap() }
 }
 
 fn free_port() -> u16 {
@@ -68,7 +98,9 @@ impl Serving {
             .unwrap();
         let port = std::fs::read_to_string(dir.join("port")).unwrap().parse().unwrap();
         let deadline = Instant::now() + Duration::from_secs(20);
-        while TcpStream::connect(("127.0.0.1", port)).is_err() {
+        // Any answer, here the refusal of no token. A connection alone does not show that it serves:
+        // the port is bound before the store is opened and the token files are created.
+        while http(port, "GET", "/v1/admin/snapshot", "", None).is_err() {
             assert!(Instant::now() < deadline, "the server did not start listening");
             std::thread::sleep(Duration::from_millis(20));
         }
