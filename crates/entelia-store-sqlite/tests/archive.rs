@@ -200,3 +200,39 @@ fn a_missing_or_changed_segment_is_an_error_and_leftovers_are_collected() {
     engine.verify().unwrap();
     assert!(matches!(engine.outcome(rights[5].0, 0).unwrap(), Outcome::Applied { record: 6, .. }));
 }
+
+/// Records whose bytes neither repeat nor compress, 64 of them larger together than any block
+/// should be: a block ends by size, so they are archived and read back like any others.
+#[test]
+fn large_incompressible_records_are_archived() {
+    let dir = tempfile::tempdir().unwrap();
+    let (clock, notifier) = (ManualClock::new(0), RecordingNotifier::default());
+    let engine = open(&dir.path().join("state.db"), &clock, &notifier, 1_000);
+    let mut seed = 0x9e37_79b9_7f4a_7c15_u64;
+    for _ in 0..64 {
+        let bytes: Vec<u8> = (0..(3 << 20) / 16)
+            .flat_map(|_| {
+                seed ^= seed << 13;
+                seed ^= seed >> 7;
+                seed ^= seed << 17;
+                seed.to_le_bytes()
+            })
+            .collect();
+        let cre = Identity::Gen(0);
+        let worker = || "w".to_owned();
+        let request = AcquireRequest { classes: None, worker: worker(), executor: Some(cre), lease_ms: None };
+        let x = engine.acquire(&request).unwrap().unwrap().x;
+        let steps = vec![LocalStep::Comp { data: Payload::from_pairs([(bytes, 1)]).unwrap() }];
+        engine
+            .commit(&CommitRequest { executor: cre, worker: worker(), x, n: 0, steps, inputs: vec![] })
+            .unwrap();
+        engine.release(&ReleaseRequest { executor: cre, worker: worker(), x, retry_after_ms: None }).unwrap();
+    }
+    let before: Vec<_> = (1..=64).map(|i| engine.journal(i, 1).unwrap()).collect();
+    assert_eq!(engine.store().archive(64, 64).unwrap(), Some((1, 64)));
+    assert_eq!(engine.store().check_archive().unwrap(), 1);
+    for (i, records) in (1..=64).zip(before) {
+        assert_eq!(engine.journal(i, 1).unwrap(), records, "record {i}");
+    }
+    engine.verify().unwrap();
+}

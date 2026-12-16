@@ -55,7 +55,9 @@ in [`docs/spec/sdk.md`](docs/spec/sdk.md).
 
 **Server commands.** `entelia-server init --initial <m0.json>` creates a store from an initial
 configuration (`api.md` §5); `serve` runs the server; `verify` checks a stopped store against the
-replay of its journal; `backup <destination>` copies the store consistently and verifies the copy. Each takes `--state
+replay of its journal; `backup <destination>` copies the store consistently and verifies the copy;
+`forget <before> <generation>` deletes the history below a point for good
+([`docs/spec/engine.md`](docs/spec/engine.md) §3.7). Each takes `--state
 <file>` and `--config <file>`.
 
 **Configuration.** One TOML file (`--config`); without it every value has its default, and the

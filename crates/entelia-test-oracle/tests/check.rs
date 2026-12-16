@@ -554,13 +554,19 @@ fn a_forget_applies_only_at_its_generation() {
     };
     let mut h = restored();
     h.push(forget(Some(0), Answer::Known(None), Some(1)));
-    h.push(forget(Some(1), Answer::Known(Some(0)), None));
+    h.push(forget(Some(1), Answer::Known(Some((0, 1, 0))), None));
     h.snapshot();
     assert_eq!(passes(h.check()), vec![]);
     // Answered 200 at another generation than the expected one, or with none given.
     for expected in [Some(0), None] {
         let mut h = restored();
-        h.push(forget(expected, Answer::Known(Some(0)), None));
+        h.push(forget(expected, Answer::Known(Some((0, 1, 0))), None));
+        fails(h.check());
+    }
+    // A wrong horizon, generation or journal length in the answer.
+    for wrong in [(1, 1, 0), (0, 0, 0), (0, 1, 1)] {
+        let mut h = restored();
+        h.push(forget(Some(1), Answer::Known(Some(wrong)), None));
         fails(h.check());
     }
     // generation_changed naming a generation that is not the current one, or at the expected one.

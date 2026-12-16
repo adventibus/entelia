@@ -1,4 +1,4 @@
-//! `entelia-server`: `init`, `serve`, `verify`, `backup` (`architecture.md` §2.3, §6).
+//! `entelia-server`: `init`, `serve`, `verify`, `backup`, `forget` (`architecture.md` §2.3, §6).
 
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;

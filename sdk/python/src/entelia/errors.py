@@ -89,7 +89,7 @@ class BeyondRetention(EnteliaError):
 
 
 class GenerationChanged(EnteliaError):
-    """A guarded restore found another generation (``generation``); nothing was done."""
+    """A forget or a guarded restore found another generation (``generation``); nothing was done."""
 
     code = "generation_changed"
 

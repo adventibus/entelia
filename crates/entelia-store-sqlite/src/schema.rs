@@ -107,8 +107,8 @@ const CHUNK: &str = "CREATE TABLE chunk (
 CREATE INDEX chunk_h ON chunk (h);";
 
 /// Archived segments (§4.3): records `lo ..= hi` are in `file` (under `<store>.archive`), not in
-/// `record`. A truncation lowers `hi` (to `lo - 1` when it removes them all); a row is never
-/// deleted, so a file a row named stays.
+/// `record`. A truncation lowers `hi` (to `lo - 1` when it removes them all); only a
+/// forget deletes a row (§4.4), so until then a file a row named stays.
 const SEGMENT: &str = "CREATE TABLE segment (
   id      INTEGER PRIMARY KEY,
   lo      INTEGER NOT NULL CHECK (lo > 0),

@@ -157,8 +157,8 @@ both.
 cd examples/python
 mkdir -p /tmp/ex
 python orders.py --write-m0 /tmp/ex/m0.json         # the initial configuration: 3 orders waiting
-cd /tmp/ex && entelia-server init --initial m0.json
-entelia-server serve &                               # writes worker.token and admin.token
+cd /tmp/ex && <repo>/target/debug/entelia-server init --initial m0.json
+<repo>/target/debug/entelia-server serve &           # writes worker.token and admin.token
 python <repo>/examples/python/orders.py --token-file worker.token
 ```
 

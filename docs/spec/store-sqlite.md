@@ -311,7 +311,8 @@ unchanged.
   it is read. A missing, short or changed file is `Corrupt`, never a shorter history: `verify`,
   restore and `outcome()` fail rather than read a record as absent (never `rolled_back` for want
   of a file).
-- **The file.** Blocks of up to 64 consecutive records (or about 32 MiB), each a zstd frame, so
+- **The file.** Blocks of up to 64 consecutive records, ended by the record that brings a block to
+  32 MiB of steps and declarations, each a zstd frame, so
   the repetition between successive records compresses and a read decompresses only its blocks.
   Then a table (each record's block, its place in the block, its SHA-256) and a footer (`lo`, the
   count, the SHA-256 of the whole file). Layout: `segments.rs`.

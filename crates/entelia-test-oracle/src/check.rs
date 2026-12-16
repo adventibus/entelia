@@ -133,13 +133,14 @@ pub enum Kind {
         /// Refused as `beyond_retention`: a forgotten point (D13).
         forgotten: bool,
     },
-    /// The Engine's `forget(before)` (engine.md §3.7): a known `Some(h)` is the horizon after it,
+    /// The Engine's `forget(before)` (engine.md §3.7): a known `Some((h, g, l))` is the horizon
+    /// after it, the generation and the journal length,
     /// a known `None` the refusal `bad_prefix`, or `generation_changed` with the generation it saw.
     /// Applied only at the generation `expected`.
     Forget {
         before: u64,
         expected: Option<u64>,
-        answer: Answer<Option<u64>>,
+        answer: Answer<Option<(u64, u64, u64)>>,
         changed: Option<u64>,
     },
     Outcome {
@@ -573,15 +574,21 @@ impl Checker {
                 Answer::Known(None) if changed.is_some() => {
                     Err(format!("generation_changed at the expected generation {}", s.oracle.generation()))
                 }
-                Answer::Known(Some(horizon)) => {
+                Answer::Known(Some(theirs)) => {
                     let mut s = s;
                     match forget(&mut s, *before) {
                         Err(r) => Err(format!("the oracle refuses the forget: {r:?}")),
-                        Ok(()) if s.oracle.horizon() == *horizon => Ok(vec![s]),
-                        Ok(()) => Err(format!(
-                            "the horizon is {} by the oracle, {horizon} by the server",
-                            s.oracle.horizon()
-                        )),
+                        Ok(()) => {
+                            let o = &s.oracle;
+                            let mine = (o.horizon(), o.generation(), o.journal_len());
+                            if mine == *theirs {
+                                Ok(vec![s])
+                            } else {
+                                Err(format!(
+                                    "the oracle gives (horizon, generation, length) {mine:?}, the server {theirs:?}"
+                                ))
+                            }
+                        }
                     }
                 }
                 Answer::Known(None) => match forget(&mut s.clone(), *before) {
@@ -1281,13 +1288,21 @@ fn classify(
             let mut changed = None;
             let answer = match (lost, status, reply) {
                 (true, _, _) => Answer::Unknown,
-                (_, Some(200), Some(r)) => Answer::Known(Some(r["horizon"].as_u64().unwrap_or(u64::MAX))),
+                (_, Some(200), Some(r)) => {
+                    let n = |field: &str| r[field].as_u64().unwrap_or(u64::MAX);
+                    Answer::Known(Some((n("horizon"), n("generation"), n("journal_length"))))
+                }
                 _ if code.as_deref() == Some("bad_prefix") => Answer::Known(None),
                 (_, _, Some(r)) if code.as_deref() == Some("generation_changed") => {
                     changed = Some(r["generation"].as_u64().unwrap_or(u64::MAX));
                     Answer::Known(None)
                 }
-                _ => return other(&format!("refused: {code:?}")),
+                _ => {
+                    if code.as_deref() == Some("beyond_retention") {
+                        problems.push(format!("operation {id}: a forget answered beyond_retention"));
+                    }
+                    return other(&format!("refused: {code:?}"));
+                }
             };
             Kind::Forget { before, expected, answer, changed }
         }

@@ -240,7 +240,7 @@ pub fn read(file: &Path, lo: u64, from: u64, to: u64, budget: u64) -> Result<Vec
         let (at, length, offset, size) =
             (u64_at(entry, 0), u64_at(entry, 8), u64_at(entry, 16), u64_at(entry, 24));
         if block.as_ref().is_none_or(|(b, _)| *b != at) {
-            if at.checked_add(length).is_none_or(|end| end > table) || length > (BLOCK_BYTES as u64) * 2 {
+            if at.checked_add(length).is_none_or(|end| end > table) {
                 return Err(corrupt(file, "a block outside the file"));
             }
             let mut frame = vec![0; length as usize];

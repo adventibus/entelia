@@ -245,28 +245,49 @@ impl SqliteStore {
         let mut at = lo;
         while at <= hi {
             let last = (at + segments::BLOCK_RECORDS - 1).min(hi);
-            let block = self.read(|tx: &SqliteTx<'_>| tx.archived_rows(at, last)).map_err(archive_error);
-            let written = block.and_then(|rows| {
+            let block = self.read(|tx: &SqliteTx<'_>| {
+                let (mut rows, mut bytes) = (Vec::new(), 0);
+                for index in at..=last {
+                    for row in tx.archived_rows(index, index)? {
+                        bytes += row.steps.len() + row.decl.as_ref().map_or(0, Vec::len);
+                        rows.push(row);
+                    }
+                    if bytes >= segments::BLOCK_BYTES {
+                        break;
+                    }
+                }
+                Ok::<_, StoreFault>(rows)
+            });
+            let written = block.map_err(archive_error).and_then(|rows| {
                 let same: Vec<_> = rows.iter().map(|r| (r.index, r.generation)).collect();
-                if same.as_slice() != &range[(at - lo) as usize..=(last - lo) as usize] {
+                if same.is_empty() || !range[(at - lo) as usize..].starts_with(&same) {
                     return Err(ArchiveError("the records changed while they were archived".into()));
                 }
-                writer.block(&rows).map_err(archive_error)
+                writer.block(&rows).map_err(archive_error)?;
+                Ok(at + same.len() as u64)
             });
-            if let Err(e) = written {
-                writer.abandon();
-                return Err(e);
+            match written {
+                Ok(next) => at = next,
+                Err(e) => {
+                    writer.abandon();
+                    return Err(e);
+                }
             }
-            at = last + 1;
         }
         let (file, sha) = writer.finish().map_err(archive_error)?;
-        let installed = segments::check(&file, lo).map_err(archive_error).and_then(|checked| {
-            if checked != sha {
-                return Err(ArchiveError(format!("{name} does not read back as written")));
+        let checked = segments::check(&file, lo).map_err(archive_error).and_then(|checked| {
+            if checked == sha {
+                Ok(())
+            } else {
+                Err(ArchiveError(format!("{name} does not read back as written")))
             }
-            self.write(|tx: &mut SqliteTx<'_>| tx.install_segment(&range, &name, &sha)).map_err(archive_error)
         });
-        match installed {
+        if let Err(e) = checked {
+            let _ = std::fs::remove_file(&file); // no row was ever given its name
+            return Err(e);
+        }
+        let installed = self.write(|tx: &mut SqliteTx<'_>| tx.install_segment(&range, &name, &sha));
+        match installed.map_err(archive_error) {
             Ok(true) => Ok(Some((lo, hi))),
             Ok(false) => {
                 let _ = std::fs::remove_file(&file);

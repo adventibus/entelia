@@ -922,6 +922,8 @@ impl<S: Store, C: Clock, N: Notifier, P: Scheduler> Engine<S, C, N, P> {
     pub fn release(&self, r: ReleaseRequest) -> Result<(), EngineError>;
     pub fn revoke(&self, executor: &Cre) -> Result<bool, EngineError>;   // whether a right ended
     pub fn restore(&self, prefix: u64) -> Result<RestoreResult, EngineError>;
+    pub fn restore_if(&self, prefix: u64, expected_generation: Option<u64>) -> Result<RestoreResult, EngineError>;
+    pub fn forget(&self, before: u64, expected_generation: u64) -> Result<ForgetResult, EngineError>;
 
     // physical (§3.5, §8, §9, §13)
     pub fn heartbeat(&self, r: HeartbeatRequest) -> Result<HeartbeatResult, EngineError>;
