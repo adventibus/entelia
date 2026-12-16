@@ -47,6 +47,9 @@ pub struct Group {
     done: Condvar,
     /// Threads waiting for the writer connection: a reason to leave a batch open.
     pub waiting: AtomicUsize,
+    /// Members of the open batch, 0 while none is open (tests and measurements: read without the
+    /// writer's lock, so it may lag a member's join by an instant).
+    pub members: AtomicUsize,
     /// Batches committed, and transactions they carried (measurements).
     pub commits: AtomicU64,
     pub transactions: AtomicU64,
@@ -65,6 +68,7 @@ impl Group {
 
     /// Records how batch `id` of `size` members ended, and wakes its members.
     pub fn finish(&self, id: u64, size: usize, how: Finished) {
+        self.members.store(0, Ordering::SeqCst);
         if matches!(how, Finished::Committed) {
             self.commits.fetch_add(1, Ordering::Relaxed);
             self.transactions.fetch_add(size as u64, Ordering::Relaxed);

@@ -248,6 +248,7 @@ Each is a named test in at least one of the layers above; the Phase 8 gate requi
 | a Store transaction's result is indeterminate | §7 indeterminate commit; read by another instance or process, the failing one unable to decide or killed (`instances.rs`) |
 | a forget is killed or faulted, or its base is corrupt | crash workload with forgets (SQ-1); `a_forget_under_each_fault` (SQ-2); `forget.rs` corrupt bases and checkpoints |
 | every store write path is killed, or meets a full disk or a failed write | `operations.rs` (SQ-6); the server on a full disk (`entelia-server/tests/faults.rs`) |
+| a group commit holding several commits in one batch is killed, or meets a full disk or a failed write or sync | `group_crash.rs` (SQ-8): all or nothing, answers alike and agreeing with `outcome`; a mutant that commits one member apart is caught |
 | the store is damaged at rest | `corruption.rs` (SQ-7); a server reading a damaged record or meta row stops (`faults.rs`) |
 | a segment is collected while an older read names it | `forget.rs`, across two instances; archive, collection, backup and Engine replacement under load (`engines.rs`) |
 | notifications are lost | §6a notifications |

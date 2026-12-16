@@ -3,7 +3,8 @@
 //! says, fails `write`, `sync` or `truncate` calls with an I/O error, fails every `write` from one
 //! call on with `SQLITE_FULL` (a full disk, as the unix VFS reports `ENOSPC`, until [`disarm`]),
 //! or kills the process at one `write` or `sync` call (`SIGKILL` at that point of SQLite's work);
-//! [`arm_steps`] chains these.
+//! [`arm_steps`] chains these. [`on_fault`] runs a test's hook at each injected fault or kill,
+//! just before it, to record what only that moment shows (`group_crash.rs`: the batch's members).
 //!
 //! The wrapper is registered as the process's default VFS by [`register`], so every store opened
 //! afterwards in the process goes through it. The plan is global: one injection at a time.
@@ -92,6 +93,26 @@ pub fn arm_kill(k: u64) {
     arm_plan([Plan::Kill { op: None, countdown: k }]);
 }
 
+/// What to run at each injected fault or kill, just before it takes effect: a test records there
+/// what it can only learn at that moment. It must not call SQLite (the call being faulted is one).
+static ON_FAULT: Mutex<Option<Box<dyn Fn() + Send>>> = Mutex::new(None);
+
+/// Runs `f` at each injected fault and each kill, just before it (a kill: before the `SIGKILL`).
+pub fn on_fault(f: impl Fn() + Send + 'static) {
+    *ON_FAULT.lock().unwrap() = Some(Box::new(f));
+}
+
+/// Runs nothing at a fault any more.
+pub fn no_fault_hook() {
+    *ON_FAULT.lock().unwrap() = None;
+}
+
+fn fault_hook() {
+    if let Some(f) = ON_FAULT.lock().unwrap().as_ref() {
+        f();
+    }
+}
+
 /// Kills this process with `SIGKILL`: no handler, destructor or core dump runs, as when the
 /// operating system or an operator kills it.
 pub fn kill_self() -> ! {
@@ -135,6 +156,7 @@ fn fails(op: Op) -> Option<c_int> {
                 return None;
             }
             HIT.store(true, Ordering::SeqCst);
+            fault_hook();
             let code = match op {
                 Op::Write if *full => ffi::SQLITE_FULL,
                 Op::Write => ffi::SQLITE_IOERR_WRITE,
@@ -151,6 +173,7 @@ fn fails(op: Op) -> Option<c_int> {
         Some(Plan::Kill { op: o, countdown }) if o.map_or(op != Op::Truncate, |o| o == op) => {
             *countdown -= 1;
             if *countdown == 0 {
+                fault_hook();
                 kill_self();
             }
             None

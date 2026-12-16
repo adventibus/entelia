@@ -104,7 +104,9 @@ therefore lets concurrent transactions share a `COMMIT`:
   (there is never a waiting thread). Measured in [`docs/plans/v0.1.2-measurements.md`](../plans/v0.1.2-measurements.md).
 - **Tested** by concurrent commits that must share `COMMIT`s with each applied once and its outcome
   `applied` at once (`tests/group_commit.rs`), by a failed `sync` of a shared `COMMIT`
-  (`entelia-sqlite-faults`), and by the crash and fault suites, which run through the same path.
+  (`entelia-sqlite-faults`), by one batch of six commits killed and faulted at each call of its
+  `COMMIT` (`entelia-sqlite-faults/tests/group_crash.rs`, §5.1), and by the crash and fault
+  suites, which run through the same path.
 
 ### 3.2 Several processes [I]
 
@@ -511,8 +513,8 @@ the crash workload (acquires, commits with their checkpoints, heartbeats, releas
 expiries, restores, forgets), and each of: an input submitted, fenced or not; a commit that takes an
 input; an output posted, outputs acknowledged; an exposure set; a checkpoint; a forget; a restore;
 an archive; a collection; a backup; the upgrades 6 → 8 and 4 → 8; the deciding transaction of an
-indeterminate commit. The segment files, which the store writes itself, are killed at a file-size
-limit. In a process that goes on, each `write` from each call on fails with `SQLITE_FULL` (a full
+indeterminate commit; a group-commit batch of several commits (§3.1). The segment files, which
+the store writes itself, are killed at a file-size limit. In a process that goes on, each `write` from each call on fails with `SQLITE_FULL` (a full
 disk, until it is freed), each `write` and each `sync` fails once, and a segment file's write
 fails (`EFBIG`).
 
@@ -531,6 +533,19 @@ fails (`EFBIG`).
   `<dest>.partial-<process>-<n>` (a backup with its segment files) and linked to its name only once
   whole and synced: never a partial file under the name. A process killed meanwhile leaves the
   `.partial` file, which may be removed.
+- **A batch is whole or absent** (`group_crash.rs`). Six Workers commit at once and their
+  commits run as one batch: another connection holds SQLite's write lock until all of them wait,
+  so the batch is made, not hoped for (a fault hook reads the batch's members at the fault, and a
+  run whose batch was split, which the takeover of §3.1 allows, is checked as it is and repeated).
+  Killed at each of the 19 `write` and `sync` calls of its `COMMIT`, faulted at each `write` (17)
+  and `sync` (2) once, and the disk full from each `write` on: every commit of the batch is
+  applied or none is (every table as before the batch or after it, up to the order the members
+  ran in, which `verify` checks); no member answers before the `COMMIT` returned (a kill leaves
+  all unanswered); the members' answers are alike, `Ok` only if applied, and `outcome(x, n)` tells
+  each the truth (`applied` for all, or `not_applied` for all); a crash copy at the fault and after
+  the decision agrees; the store verifies, and every commit not applied, sent again, applies.
+  Checked against a mutant that commits the first member on its own: each of the three tests
+  fails (a store holding one commit of six).
 - **A collection** then leaves exactly the segment files that rows name: an archive killed before
   its transaction leaves its file unnamed, and it is collected.
 - Not simulated: the operating system losing written pages (power loss, §2); `ENOSPC` when the mark
@@ -577,9 +592,11 @@ Besides the conformance suite (contract §4):
 | SQ-5 | Backup taken under load restores to a store that passes `verify` |
 | SQ-6 | Every write path killed at each `write` and `sync`, its segment files at a file-size limit, and faulted (a full disk from each `write` on, each `write` and `sync` failing once, a segment file failing): whole before or after, the answer agreeing, copies whole or absent, the store continuing (§5.1; `crates/entelia-sqlite-faults/tests/operations.rs`; the server on a full disk, `crates/entelia-server/tests/faults.rs`) |
 | SQ-7 | Damage at rest reported by `verify` and `check_archive`, and a server reading it stops; what is not detected pinned (§5.2; `crates/entelia-store-sqlite/tests/corruption.rs`, `crates/entelia-server/tests/faults.rs`) |
+| SQ-8 | A group-commit batch of several commits killed at each `write` and `sync` of its `COMMIT`, each failing once, and the disk full from each `write`: all or nothing, no answer before the `COMMIT`, answers alike and agreeing with `outcome`, the store verifying and continuing (§5.1; `crates/entelia-sqlite-faults/tests/group_crash.rs`) |
 
 ## 7. Limits
 
 SQLite's own limits apply (a `BLOB` up to 1 GB by default; one writer). Payload and view size
 limits are decided after measurement (`architecture.md` §5); the server enforces a request-size
 limit before the Engine is called.
+

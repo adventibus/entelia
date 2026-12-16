@@ -363,6 +363,12 @@ impl SqliteStore {
         (self.group.transactions.load(Relaxed), self.group.commits.load(Relaxed))
     }
 
+    /// Threads waiting for the writer connection, and members of the open batch (0: none open), as
+    /// they are now (§3.1; tests and measurements).
+    pub fn group_now(&self) -> (usize, usize) {
+        (self.group.waiting.load(Ordering::SeqCst), self.group.members.load(Ordering::SeqCst))
+    }
+
     /// One write transaction as a member of a group-commit batch (§3.1): `f` runs once, in a
     /// savepoint of the batch's transaction, after the members before it; the answer is given
     /// after the batch's `COMMIT`.
@@ -377,6 +383,7 @@ impl SqliteStore {
         let id = match &mut writer.batch {
             Some(batch) => {
                 batch.size += 1;
+                self.group.members.store(batch.size, Ordering::SeqCst);
                 batch.id
             }
             None => {
@@ -392,6 +399,7 @@ impl SqliteStore {
                 };
                 let id = self.group.open();
                 writer.batch = Some(group::Batch { id, size: 1, decisions });
+                self.group.members.store(1, Ordering::SeqCst);
                 id
             }
         };
