@@ -116,6 +116,14 @@ transactions (`BEGIN IMMEDIATE`; a writer waits up to `busy_timeout`, then the t
 `Unavailable`); each instance's readers see every commit that returned before they began, whichever
 instance made it.
 
+The write lock is not fair between instances. SQLite gives it to whoever asks while it is free; a
+waiting writer asks again after at most 100 ms, and the lock is free only for microseconds when
+another instance commits one transaction after another. Measured (2 instances, one of them writing
+without a pause, 40 s): the other's writes waited 1.8 s in the median, and 5 of 13 were `Unavailable`
+after `busy_timeout`; in another run a restore waited 2 131 ms while 1 938 submissions succeeded. This
+limits availability, not safety: nothing is lost or applied twice; the caller repeats. Within one instance
+writers share its batches (§3.1), so this does not concern the threads of one server.
+
 An undecided commit (§3) must be decided before a later transaction of *any* instance: a reader
 of another instance writes nothing, so it would read the commit absent while a later recovery
 could still count its frames. The failing instance therefore marks it before any member of its
