@@ -117,6 +117,10 @@ enum Act {
     /// The clock moves exactly to the end of a held lease, which then expires (`lease_end ≤ now`).
     WaitToLeaseEnd(usize),
     Restore(u64),
+    /// A restore to exactly the horizon, the lowest restorable point (engine.md §3.7).
+    RestoreToHorizon,
+    /// A commit, at its next `n`, under a right a restore ended: `stale_right`, nothing applied.
+    AfterRestore(usize),
     /// D13 forget as a horizon (engine.md §3.7): `forget(before)`, at or above the horizon.
     Forget(u64),
 }
@@ -148,6 +152,8 @@ fn act() -> impl Strategy<Value = Act> {
         1 => any::<usize>().prop_map(Act::WaitToLeaseEnd),
         1 => any::<u64>().prop_map(Act::Restore),
         1 => any::<u64>().prop_map(Act::Forget),
+        1 => Just(Act::RestoreToHorizon),
+        1 => any::<usize>().prop_map(Act::AfterRestore),
     ]
 }
 
@@ -221,6 +227,8 @@ const REQUIRED: &[&str] = &[
     "forget_between",
     "forget_to_length",
     "forget_nothing",
+    "restore_to_horizon",
+    "commit_after_restore_refused",
     "reject:beyond_retention",
     "outcome_beyond_retention",
     "name_reused_in_execution",
@@ -308,6 +316,8 @@ struct Run<'a, S: Store> {
     /// P-3: rights that ended; and the executor each right was held by.
     ended: BTreeSet<u64>,
     holder: BTreeMap<u64, Cre>,
+    /// Rights the last restores ended, as they were held.
+    restored: Vec<(Cre, Held)>,
     /// P-8: every allocated channel name and spawned identity, across restores.
     allocated: BTreeSet<String>,
     /// Records already checked for P-8, by `(generation, index)`.
@@ -360,6 +370,7 @@ impl<'a, S: Store> Run<'a, S> {
             expired_now: 0,
             ended: BTreeSet::new(),
             holder: BTreeMap::new(),
+            restored: Vec::new(),
             allocated: BTreeSet::new(),
             seen_records: BTreeSet::new(),
             raised: BTreeMap::new(),
@@ -613,12 +624,44 @@ impl<'a, S: Store> Run<'a, S> {
                         p if p == length => "restore_to_length",
                         _ => "restore_between",
                     });
-                    for cre in std::mem::take(&mut self.held).into_keys() {
-                        self.end_right(cre);
-                    }
+                    self.restored_now();
                 } else {
                     count(rejection_name(&o.unwrap_err()));
                 }
+            }
+            Act::RestoreToHorizon => {
+                let horizon = self.oracle.horizon();
+                if horizon == 0 {
+                    return Ok(());
+                }
+                let e = self.engine.restore(horizon).map(|r| r.journal_length).map_err(|e| code(&e));
+                let o = self.oracle.restore(horizon).map(|()| horizon);
+                check_eq!(e, o, "restore to the horizon {horizon}");
+                count("restore_to_horizon");
+                self.restored_now();
+            }
+            Act::AfterRestore(k) => {
+                let Some((cre, h)) = self.restored.get(k % self.restored.len().max(1)).cloned() else {
+                    return Ok(());
+                };
+                let request = CommitRequest {
+                    executor: cre,
+                    worker: h.worker.clone(),
+                    x: h.x,
+                    n: h.n,
+                    steps: vec![],
+                    inputs: vec![],
+                };
+                let e = self.engine.commit(&request).map(|_| ()).map_err(|e| code(&e));
+                let o =
+                    self.oracle.commit(&json::identity(&cre), &h.worker, h.x, h.n, &json::local_steps(&[]));
+                check_eq!(e, Err::<(), _>(Rejection::StaleRight), "a right ended by a restore commits");
+                check_eq!(
+                    o.map(|_| ()),
+                    Err::<(), _>(Rejection::StaleRight),
+                    "oracle: a right ended by a restore"
+                );
+                count("commit_after_restore_refused");
             }
             Act::Forget(seed) => {
                 let (generation, length) = self.engine.position().unwrap();
@@ -768,6 +811,16 @@ impl<'a, S: Store> Run<'a, S> {
             }
         }
         Ok(())
+    }
+
+    /// A restore applied: every held right ended; the last few kept for `AfterRestore`.
+    fn restored_now(&mut self) {
+        for (cre, h) in std::mem::take(&mut self.held) {
+            self.end_right(cre);
+            self.restored.push((cre, h));
+        }
+        let excess = self.restored.len().saturating_sub(8);
+        self.restored.drain(..excess);
     }
 
     fn end(&mut self, cre: Cre) {

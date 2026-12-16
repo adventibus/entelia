@@ -314,7 +314,7 @@ fn prepare(op: Operation, dir: &Path) -> PathBuf {
     if op == O::UpgradeFrom4 {
         let raw = Connection::open(&state).unwrap();
         raw.execute_batch(
-            "DROP INDEX input_offer; ALTER TABLE input DROP COLUMN fence; DROP INDEX input_taken;
+            "ALTER TABLE record DROP COLUMN digest; ALTER TABLE meta DROP COLUMN digest; DROP INDEX input_offer; ALTER TABLE input DROP COLUMN fence; DROP INDEX input_taken;
              DROP INDEX receipt_idx; ALTER TABLE output DROP COLUMN acked;
              ALTER TABLE segment DROP COLUMN kept_from; ALTER TABLE meta DROP COLUMN horizon;
              ALTER TABLE meta DROP COLUMN base_digest; ALTER TABLE meta DROP COLUMN x_floor;
@@ -375,7 +375,7 @@ fn dump(path: &Path) -> Vec<String> {
             continue;
         }
         let mut select = c.prepare(&format!("SELECT * FROM \"{name}\"")).unwrap();
-        let columns: Vec<String> = select.column_names().into_iter().map(String::from).collect();
+        let columns: Vec<String> = select.column_names().map(String::from).collect();
         let mut rows: Vec<String> = select
             .query_map([], |r| {
                 let values: Vec<String> = (0..columns.len())
@@ -532,7 +532,7 @@ fn child_arm(mode: &str) -> Box<dyn FnOnce()> {
     let (kind, value) = mode.split_once(':').unwrap_or((mode, "0"));
     let value: u64 = value.parse().unwrap();
     match kind {
-        "never" => Box::new(|| reset_calls()),
+        "never" => Box::new(reset_calls),
         "io" => Box::new(move || arm_kill(value)),
         // The `COMMIT` fails at its `sync`; the deciding transaction is killed at its `value`-th
         // `write` or `sync` (never, with 0).

@@ -74,6 +74,14 @@ fn encode(r: &Archived, out: &mut Vec<u8>) {
     }
 }
 
+/// The SHA-256 of a record's encoding: the digest its row carries (§4.7), and its hash in the
+/// table of a segment that archives it.
+pub fn digest(r: &Archived) -> [u8; 32] {
+    let mut bytes = Vec::with_capacity(r.steps.len() + r.decl.as_ref().map_or(0, Vec::len) + 64);
+    encode(r, &mut bytes);
+    Sha256::digest(&bytes).into()
+}
+
 /// Creates the archive directory `dir` if absent, its own name synced in its parent: a row may
 /// name a file in it only once the directory too survives power loss.
 pub fn create_dir(dir: &Path) -> std::io::Result<()> {

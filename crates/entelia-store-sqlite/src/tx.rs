@@ -49,21 +49,8 @@ impl<'c> SqliteTx<'c> {
     /// The records `from ..= to` still in `record`, as archived.
     pub(crate) fn archived_rows(&self, from: u64, to: u64) -> Result<Vec<Archived>, StoreFault> {
         self.op(|c| {
-            let query = "SELECT idx, generation, actor, steps, decl, steps_form FROM record
-                         WHERE idx >= ?1 AND idx <= ?2 ORDER BY idx";
-            let raw = |row: &Row<'_>| -> Raw<RawRecord> {
-                let form: i64 = row.get(5)?;
-                Ok((row.get(0)?, row.get(1)?, row.get(2)?, (form, row.get(3)?), row.get(4)?))
-            };
-            all(c, query, params![int(from)?, int(to)?], raw, |(index, generation, actor, steps, decl)| {
-                Ok(Archived {
-                    index: uint(index)?,
-                    generation: uint(generation)?,
-                    actor,
-                    steps: chunks::get(c, steps.0, steps.1)?,
-                    decl,
-                })
-            })
+            let query = format!("SELECT {RECORD} FROM record WHERE idx >= ?1 AND idx <= ?2 ORDER BY idx");
+            all(c, &query, params![int(from)?, int(to)?], raw_record, |raw| checked_record(c, raw))
         })
     }
 
@@ -280,7 +267,89 @@ fn right_row(
     })
 }
 
-type RawRecord = (i64, i64, String, (i64, Vec<u8>), Option<Vec<u8>>);
+/// A `record` row's columns, as [`RECORD`] lists them.
+type RawRecord = (i64, i64, String, (i64, Vec<u8>), Option<Vec<u8>>, Vec<u8>);
+
+pub(crate) const RECORD: &str = "idx, generation, actor, steps, decl, steps_form, digest";
+
+pub(crate) fn raw_record(row: &Row<'_>) -> Raw<RawRecord> {
+    let form: i64 = row.get(5)?;
+    Ok((row.get(0)?, row.get(1)?, row.get(2)?, (form, row.get(3)?), row.get(4)?, row.get(6)?))
+}
+
+/// A record row with its steps read from their chunks (each checked against its key), and the
+/// digest stored with it.
+pub(crate) fn stored_record(c: &Connection, raw: RawRecord) -> Result<(Archived, Vec<u8>), StoreFault> {
+    let (index, generation, actor, (form, stored), decl, digest) = raw;
+    let steps = chunks::get(c, form, stored)?;
+    Ok((Archived { index: uint(index)?, generation: uint(generation)?, actor, steps, decl }, digest))
+}
+
+/// A record row, checked against its digest (§4.7): a changed byte of any of its columns, or of
+/// its chunks, is `Corrupt`.
+fn checked_record(c: &Connection, raw: RawRecord) -> Result<Archived, StoreFault> {
+    let (record, digest) = stored_record(c, raw)?;
+    if segments::digest(&record).as_slice() != digest.as_slice() {
+        return Err(StoreFault::corrupt(format!("record {} differs from its digest", record.index)));
+    }
+    Ok(record)
+}
+
+/// The SHA-256 of every field of the meta row, in order (§4.7): integers little-endian, bytes and
+/// text after their length.
+pub(crate) fn meta_digest(m: &Meta) -> Vec<u8> {
+    use sha2::{Digest, Sha256};
+    let mut h = Sha256::new();
+    h.update(m.format.to_le_bytes());
+    for v in [m.generation, m.journal_length, m.next_right, m.next_seq] {
+        h.update(v.to_le_bytes());
+    }
+    for bytes in [m.m0.as_slice(), m.classifier.as_bytes()] {
+        h.update((bytes.len() as u64).to_le_bytes());
+        h.update(bytes);
+    }
+    h.update(m.horizon.to_le_bytes());
+    h.update((m.base_digest.len() as u64).to_le_bytes());
+    h.update(&m.base_digest);
+    for v in [m.x_floor, m.input_floor] {
+        h.update(v.to_le_bytes());
+    }
+    h.finalize().to_vec()
+}
+
+/// The meta row and its stored digest, unchecked; `None` before `init`.
+pub(crate) fn meta_row(c: &Connection) -> Result<Option<(Meta, Vec<u8>)>, StoreFault> {
+    let query = "SELECT format, generation, journal_length, next_right, next_seq, m0, classifier,
+                horizon, base_digest, x_floor, input_floor, digest FROM meta WHERE id = 1";
+    let raw = |row: &Row<'_>| -> Raw<(RawMeta, Vec<u8>)> {
+        Ok((
+            (
+                (row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?, row.get(5)?, row.get(6)?),
+                (row.get(7)?, row.get(8)?, row.get(9)?, row.get(10)?),
+            ),
+            row.get(11)?,
+        ))
+    };
+    one(c, query, [], raw, |((main, horizon), digest)| {
+        let (format, generation, journal_length, next_right, next_seq, m0, classifier) = main;
+        let (horizon, base_digest, x_floor, input_floor) = horizon;
+        let format = u32::try_from(format).map_err(|_| StoreFault::corrupt("format out of range"))?;
+        let meta = Meta {
+            format,
+            generation: uint(generation)?,
+            journal_length: uint(journal_length)?,
+            next_right: uint(next_right)?,
+            next_seq: uint(next_seq)?,
+            m0,
+            classifier,
+            horizon: uint(horizon)?,
+            base_digest,
+            x_floor: uint(x_floor)?,
+            input_floor: uint(input_floor)?,
+        };
+        Ok((meta, digest))
+    })
+}
 
 const INPUT: &str = "id, alias, cre, body, submitted, taken_idx, taken_generation, fence";
 
@@ -359,40 +428,11 @@ type RawMeta = ((i64, i64, i64, i64, i64, Vec<u8>, String), (i64, Vec<u8>, i64, 
 impl ReadTx for SqliteTx<'_> {
     fn meta(&self) -> Result<Option<Meta>, StoreFault> {
         self.op(|c| {
-            let query = "SELECT format, generation, journal_length, next_right, next_seq, m0, classifier,
-                        horizon, base_digest, x_floor, input_floor FROM meta WHERE id = 1";
-            let raw = |row: &Row<'_>| -> Raw<RawMeta> {
-                Ok((
-                    (
-                        row.get(0)?,
-                        row.get(1)?,
-                        row.get(2)?,
-                        row.get(3)?,
-                        row.get(4)?,
-                        row.get(5)?,
-                        row.get(6)?,
-                    ),
-                    (row.get(7)?, row.get(8)?, row.get(9)?, row.get(10)?),
-                ))
-            };
-            one(c, query, [], raw, |(main, horizon)| {
-                let (format, generation, journal_length, next_right, next_seq, m0, classifier) = main;
-                let (horizon, base_digest, x_floor, input_floor) = horizon;
-                let format = u32::try_from(format).map_err(|_| StoreFault::corrupt("format out of range"))?;
-                Ok(Meta {
-                    format,
-                    generation: uint(generation)?,
-                    journal_length: uint(journal_length)?,
-                    next_right: uint(next_right)?,
-                    next_seq: uint(next_seq)?,
-                    m0,
-                    classifier,
-                    horizon: uint(horizon)?,
-                    base_digest,
-                    x_floor: uint(x_floor)?,
-                    input_floor: uint(input_floor)?,
-                })
-            })
+            let Some((meta, digest)) = meta_row(c)? else { return Ok(None) };
+            if meta_digest(&meta) != digest {
+                return Err(StoreFault::corrupt("the meta row differs from its digest"));
+            }
+            Ok(Some(meta))
         })
     }
 
@@ -490,27 +530,22 @@ impl ReadTx for SqliteTx<'_> {
                     }
                 }
             }
-            let query = "SELECT idx, generation, actor, steps, decl, steps_form FROM record
-                         WHERE idx >= ?1 AND idx <= ?2 ORDER BY idx";
-            let raw = |row: &Row<'_>| -> Raw<RawRecord> {
-                let form: i64 = row.get(5)?;
-                Ok((row.get(0)?, row.get(1)?, row.get(2)?, (form, row.get(3)?), row.get(4)?))
-            };
+            let query = format!("SELECT {RECORD} FROM record WHERE idx >= ?1 AND idx <= ?2 ORDER BY idx");
             // No record has an index of 2^63 or more; an upper bound there selects up to the end.
             let Some(from) = lookup(from) else { return Ok(Vec::new()) };
             let to = bound(to);
             // Row by row, so that no more than the budget (and one record) is ever held.
-            let mut statement = c.prepare_cached(query).map_err(sql)?;
-            let mut rows = statement.query_map(params![from, to], raw).map_err(sql)?;
+            let mut statement = c.prepare_cached(&query).map_err(sql)?;
+            let mut rows = statement.query_map(params![from, to], raw_record).map_err(sql)?;
             while out.is_empty() || read < budget {
                 let Some(row) = rows.next() else { break };
-                let (index, generation, actor, steps, decl) = row.map_err(sql)?;
+                let r = checked_record(c, row.map_err(sql)?)?;
                 let row = RecordRow {
-                    index: uint(index)?,
-                    generation: uint(generation)?,
-                    actor: keys::parse_cre(&actor)?,
-                    steps: chunks::get(c, steps.0, steps.1)?,
-                    decl,
+                    index: r.index,
+                    generation: r.generation,
+                    actor: keys::parse_cre(&r.actor)?,
+                    steps: r.steps,
+                    decl: r.decl,
                 };
                 read = read.saturating_add(row.bytes());
                 out.push(row);
@@ -793,14 +828,14 @@ impl WriteTx for SqliteTx<'_> {
     fn put_meta(&mut self, m: &Meta) -> Result<(), StoreFault> {
         self.op(|c| {
             let query = "INSERT INTO meta (id, format, generation, journal_length, next_right, next_seq, m0, classifier,
-                           horizon, base_digest, x_floor, input_floor)
-                         VALUES (1, ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+                           horizon, base_digest, x_floor, input_floor, digest)
+                         VALUES (1, ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
                          ON CONFLICT (id) DO UPDATE SET format = excluded.format,
                            generation = excluded.generation, journal_length = excluded.journal_length,
                            next_right = excluded.next_right, next_seq = excluded.next_seq, m0 = excluded.m0,
                            classifier = excluded.classifier, horizon = excluded.horizon,
                            base_digest = excluded.base_digest, x_floor = excluded.x_floor,
-                           input_floor = excluded.input_floor";
+                           input_floor = excluded.input_floor, digest = excluded.digest";
             let values = params![
                 i64::from(m.format),
                 int(m.generation)?,
@@ -812,7 +847,8 @@ impl WriteTx for SqliteTx<'_> {
                 int(m.horizon)?,
                 m.base_digest,
                 int(m.x_floor)?,
-                int(m.input_floor)?
+                int(m.input_floor)?,
+                meta_digest(m)
             ];
             execute(c, query, values).map(drop)
         })
@@ -890,15 +926,20 @@ impl WriteTx for SqliteTx<'_> {
             if int(r.index)? != last + 1 {
                 return Err(misuse(format!("append_record at {} after record {last}", r.index)));
             }
+            let actor = keys::cre(&r.actor);
+            let digest = segments::digest(&Archived {
+                index: r.index,
+                generation: r.generation,
+                actor: actor.clone(),
+                steps: r.steps.clone(),
+                decl: r.decl.clone(),
+            });
             let (form, steps) = chunks::put(c, &r.steps)?;
-            let query = "INSERT INTO record (idx, generation, actor, steps, decl, steps_form)
-                         VALUES (?1, ?2, ?3, ?4, ?5, ?6)";
-            execute(
-                c,
-                query,
-                params![int(r.index)?, int(r.generation)?, keys::cre(&r.actor), steps, r.decl, form],
-            )
-            .map(drop)
+            let query = "INSERT INTO record (idx, generation, actor, steps, decl, steps_form, digest)
+                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)";
+            let values =
+                params![int(r.index)?, int(r.generation)?, actor, steps, r.decl, form, digest.as_slice()];
+            execute(c, query, values).map(drop)
         })
     }
 

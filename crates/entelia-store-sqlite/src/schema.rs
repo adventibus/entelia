@@ -1,4 +1,4 @@
-//! Connection settings (`store-sqlite.md` §2), schema version 7 (§4) and the upgrades from 1–6.
+//! Connection settings (`store-sqlite.md` §2), schema version 8 (§4) and the upgrades from 1–7.
 
 use std::path::Path;
 
@@ -7,7 +7,7 @@ use rusqlite::{Connection, OpenFlags};
 use crate::OpenError;
 
 /// `PRAGMA user_version` of this schema.
-pub const VERSION: i64 = 7;
+pub const VERSION: i64 = 8;
 
 /// Opens a connection to a file store with the settings of §2.
 pub fn connect(path: &Path, flags: OpenFlags) -> Result<Connection, OpenError> {
@@ -71,7 +71,48 @@ pub fn upgrade(conn: &Connection) -> Result<(), OpenError> {
     if version(conn)? == 6 {
         upgrade_6(conn)?;
     }
+    if version(conn)? == 7 {
+        upgrade_7(conn)?;
+    }
     Ok(())
+}
+
+/// §4.7: every record row and the meta row carry a digest, checked whenever they are read. The
+/// upgrade computes them from the rows as they are, in one transaction: each record's steps read
+/// from their chunks, each chunk checked against its key; a chunk that differs refuses the upgrade
+/// and nothing is changed.
+fn upgrade_7(conn: &Connection) -> Result<(), OpenError> {
+    use entelia_engine::store::StoreFault;
+    conn.execute_batch(&format!("BEGIN IMMEDIATE; {DIGEST}"))?;
+    let sealed = (|| -> Result<(), OpenError> {
+        let fault = |e: StoreFault| {
+            OpenError(format!("upgrade to schema 8 refused: {}; nothing was changed", e.message))
+        };
+        let indexes: Vec<i64> = conn
+            .prepare("SELECT idx FROM record ORDER BY idx")?
+            .query_map([], |r| r.get(0))?
+            .collect::<Result<_, _>>()?;
+        for index in indexes {
+            let query = format!("SELECT {} FROM record WHERE idx = ?1", crate::tx::RECORD);
+            let raw = conn.query_row(&query, [index], crate::tx::raw_record)?;
+            let (record, _) = crate::tx::stored_record(conn, raw).map_err(fault)?;
+            let digest = crate::segments::digest(&record);
+            conn.execute(
+                "UPDATE record SET digest = ?1 WHERE idx = ?2",
+                rusqlite::params![digest.as_slice(), index],
+            )?;
+        }
+        if let Some((meta, _)) = crate::tx::meta_row(conn).map_err(fault)? {
+            conn.execute("UPDATE meta SET digest = ?1", [crate::tx::meta_digest(&meta)])?;
+        }
+        conn.execute_batch("PRAGMA user_version = 8;")?;
+        Ok(())
+    })();
+    match sealed {
+        Ok(()) => conn.execute_batch("COMMIT;")?,
+        Err(_) => conn.execute_batch("ROLLBACK;")?,
+    }
+    sealed
 }
 
 /// §4.6: checkpoints carry their index and a digest. Checkpoints are derived data: every one but
@@ -148,10 +189,10 @@ pub fn check_version(conn: &Connection) -> Result<(), OpenError> {
     Ok(())
 }
 
-/// Creates schema version 7 in one transaction.
+/// Creates schema version 8 in one transaction.
 pub fn create(conn: &Connection) -> Result<(), OpenError> {
     conn.execute_batch(&format!(
-        "BEGIN IMMEDIATE; {SCHEMA} {CHUNK} {SEGMENT} {HORIZON} {FENCE} PRAGMA user_version = {VERSION}; COMMIT;"
+        "BEGIN IMMEDIATE; {SCHEMA} {CHUNK} {SEGMENT} {HORIZON} {FENCE} {DIGEST} PRAGMA user_version = {VERSION}; COMMIT;"
     ))?;
     Ok(())
 }
@@ -189,6 +230,11 @@ ALTER TABLE segment ADD COLUMN kept_from INTEGER;
 ALTER TABLE output ADD COLUMN acked INTEGER NOT NULL DEFAULT 0 CHECK (acked IN (0, 1));
 CREATE INDEX input_taken ON input (taken_idx) WHERE taken_idx IS NOT NULL;
 CREATE INDEX receipt_idx ON receipt (idx);";
+
+/// Digests (§4.7): of each record row (the SHA-256 of its record's encoding, as a segment's table
+/// holds it) and of the meta row (of all its fields).
+const DIGEST: &str = "ALTER TABLE record ADD COLUMN digest BLOB NOT NULL DEFAULT x'';
+ALTER TABLE meta ADD COLUMN digest BLOB NOT NULL DEFAULT x'';";
 
 /// Fenced inputs (§4.5, engine.md §13): the generation an input was submitted for, `NULL` if
 /// unfenced.
