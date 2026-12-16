@@ -4,8 +4,9 @@ A general distributed execution system: developers define arbitrary programs, an
 safely under one execution contract — isolated private data, linear capability channels, atomic
 commits, recovery from Worker failure, and journal restore.
 
-> **Status:** clean-slate implementation of the formal specification
-> [`adventibus/entelia-formal` `v0.1.1`](https://github.com/adventibus/entelia-formal/tree/v0.1.1)
+> **Status: beta.** Interfaces, the store format and behaviour may still change before the production
+> release. Clean-slate implementation of the formal specification
+> [`adventibus/entelia-formal` `v0.1.2`](https://github.com/adventibus/entelia-formal/tree/v0.1.2)
 > (Foundations, EM, DEM, SEM, CEM, Entelia-Core and Entelia-SEL). Work happens on `develop`. The earlier prototype
 > is preserved, with its history and releases, at
 > [`adventibus/entelia-archive`](https://github.com/adventibus/entelia-archive); this repository

@@ -1,6 +1,6 @@
 # Engine specification
 
-**Status:** approved (Phase 3, 2026-12-07). Implements `entelia-formal` `v0.1.1` (`157f1ae`)
+**Status:** approved (Phase 3, 2026-12-07). Implements `entelia-formal` `v0.1.2` (`a2ff65c`)
 in the crate `entelia-engine`. Decisions it applies: [`../architecture.md`](../architecture.md) §3.
 Store contract: [`store.md`](store.md). API binding: [`api.md`](api.md).
 
