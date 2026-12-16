@@ -413,6 +413,12 @@ fn a_damaged_missing_or_older_exposure_reaches_no_executor() {
         "a row is missing",
         digest,
     );
+    let binds = |alias: &'static str, k: u64| -> Attempt {
+        (
+            "bind",
+            Box::new(move |e, _, _| e.set_exposure(alias, Some(&Identity::Gen(k))).map(|()| String::new())),
+        )
+    };
     // unbound, then put back
     let unbind = |e: &TestEngine<'_>, _: &Activation, _: &Activation| e.set_exposure("u", None).unwrap();
     let back = put_back("exposure", "alias = 'u'");
@@ -429,14 +435,10 @@ fn a_damaged_missing_or_older_exposure_reaches_no_executor() {
         e.set_exposure("u", Some(&Identity::Gen(3))).unwrap();
     };
     let last = "is not the last written";
-    detected("as it was", &rebind, &back, &[submits("u"), exposures()], last, last);
+    // also when its executor is bound: not answered from that row, nor written over it
+    let attempts = [submits("u"), exposures(), binds("v", 2), binds("u", 2)];
+    detected("as it was", &rebind, &back, &attempts, last, last);
     // deleted: the alias, or its executor, would be free for another
-    let binds = |alias: &'static str, k: u64| -> Attempt {
-        (
-            "bind",
-            Box::new(move |e, _, _| e.set_exposure(alias, Some(&Identity::Gen(k))).map(|()| String::new())),
-        )
-    };
     let missing = "a row is missing";
     let attempts = [submits("u"), binds("v", 2), exposures()];
     detected("deleted", &none, "DELETE FROM exposure", &attempts, missing, "exposures: 0 rows, not the 1");
