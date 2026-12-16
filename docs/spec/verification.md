@@ -389,3 +389,8 @@ and the traceability matrix to Core C3–C7 and C9 are in [`core-realization.md`
 No liveness beyond the offer policy's properties, no exactly-once external effects (K4), no
 verification of the Rust code against the Lean beyond these tests, no performance claim before
 Phase 5 measurements.
+
+Performance is checked, not claimed: `scripts/perf-check.sh` (store-sqlite.md §8, gate G1 E-08)
+runs the four Engine configurations five times each and fails on a median rate below its minimum
+or a median p95 latency more than 20 % above the committed baseline. It runs by hand on a quiet
+machine, not in `cargo test`, and its figures hold for the machine they were measured on.

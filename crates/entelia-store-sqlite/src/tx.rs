@@ -296,7 +296,7 @@ fn checked_record(c: &Connection, raw: RawRecord) -> Result<Archived, StoreFault
 }
 
 /// The SHA-256 of every field of the meta row, in order (§4.7): integers little-endian, bytes and
-/// text after their length.
+/// text after their length; `m0` by its own SHA-256 ([`m0_digest`]).
 pub(crate) fn meta_digest(m: &Meta) -> Vec<u8> {
     use sha2::{Digest, Sha256};
     let mut h = Sha256::new();
@@ -304,10 +304,9 @@ pub(crate) fn meta_digest(m: &Meta) -> Vec<u8> {
     for v in [m.generation, m.journal_length, m.next_right, m.next_seq] {
         h.update(v.to_le_bytes());
     }
-    for bytes in [m.m0.as_slice(), m.classifier.as_bytes()] {
-        h.update((bytes.len() as u64).to_le_bytes());
-        h.update(bytes);
-    }
+    h.update(m0_digest(&m.m0));
+    h.update((m.classifier.len() as u64).to_le_bytes());
+    h.update(m.classifier.as_bytes());
     h.update(m.horizon.to_le_bytes());
     h.update((m.base_digest.len() as u64).to_le_bytes());
     h.update(&m.base_digest);
@@ -315,6 +314,29 @@ pub(crate) fn meta_digest(m: &Meta) -> Vec<u8> {
         h.update(v.to_le_bytes());
     }
     h.finalize().to_vec()
+}
+
+/// The SHA-256 of `m0`, remembered per thread for the last `m0` it hashed (§4.7). Every
+/// transaction checks the meta row, and `m0`, the initial configuration, is its largest field
+/// (tens of kilobytes for a thousand executors) and never changes after `init`: comparing it with
+/// the remembered bytes costs a fraction of hashing it again. A changed byte differs from them, so
+/// it is hashed, and the meta row's check fails as before.
+fn m0_digest(m0: &[u8]) -> [u8; 32] {
+    use sha2::{Digest, Sha256};
+    thread_local! {
+        static LAST: RefCell<Option<(Vec<u8>, [u8; 32])>> = const { RefCell::new(None) };
+    }
+    LAST.with(|last| {
+        let mut last = last.borrow_mut();
+        if let Some((bytes, digest)) = last.as_ref()
+            && bytes.as_slice() == m0
+        {
+            return *digest;
+        }
+        let digest: [u8; 32] = Sha256::digest(m0).into();
+        *last = Some((m0.to_vec(), digest));
+        digest
+    })
 }
 
 /// The meta row and its stored digest, unchecked; `None` before `init`.

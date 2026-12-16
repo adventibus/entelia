@@ -410,11 +410,15 @@ Engine trusts most carry their own check, and every read checks it:
   the row and its chunks and answers `Corrupt` if it differs.
 - **A chunk** (§4.2): its key `h`, the FNV-1a of its bytes, is checked on every read. Any one
   changed byte changes the key; a changed key differs from the bytes.
-- **The meta row**: `digest` is the SHA-256 of every field (`tx.rs` `meta_digest`), written by
-  `put_meta` and checked by every read of the row. Every transaction reads it, so a changed value
-  (a generation, `next_right`, the horizon, a byte of `m0`, …) is `Corrupt` at the next
-  transaction, before any answer rests on it. The check hashes `m0`, which every transaction
-  already reads and every `put_meta` writes.
+- **The meta row**: `digest` is the SHA-256 of every field (`tx.rs` `meta_digest`), `m0` entering
+  by its own SHA-256, written by `put_meta` and checked by every read of the row. Every
+  transaction reads it, so a changed value (a generation, `next_right`, the horizon, a byte of
+  `m0`, …) is `Corrupt` at the next transaction, before any answer rests on it. `m0` is the row's
+  largest field (tens of kilobytes for a thousand executors) and never changes after `init`, so
+  each thread remembers the last `m0` it hashed and its SHA-256, and hashes again only bytes that
+  differ from it (a damaged `m0` does). Hashing the whole of `m0` at every read and write of the
+  row, as first built, cost 16 Workers a fifth of their throughput in the serial section
+  (1 540 activations/s against 1 900–1 970), which the performance check (§8) caught.
 
 Opening a version-7 store does, in one `BEGIN IMMEDIATE` transaction: add the two columns, compute
 every record row's digest from the row and its chunks (a chunk that differs from its key refuses the
@@ -600,3 +604,29 @@ SQLite's own limits apply (a `BLOB` up to 1 GB by default; one writer). Payload 
 limits are decided after measurement (`architecture.md` §5); the server enforces a request-size
 limit before the Engine is called.
 
+## 8. Performance check [I]
+
+Directive gate G1, E-08: `scripts/perf-check.sh` runs the measurement example's `check` mode
+(`crates/entelia-store-sqlite/examples/measure.rs`, the workloads of its sections 1 and 2) in a
+release build: 1 Worker over 100 executors (5 000 activations a run); 4 and 16 Workers over 1 000
+(2 000); 16 Workers through 3 Engines over one file (2 000). An activation is an offered acquire,
+a commit and a release, three write transactions. Each configuration runs five times on a new
+store, which must `verify` after its run; the check takes the median of the runs' activations per
+second and of their p95 activation latency, and compares them with the committed baseline
+`crates/entelia-store-sqlite/examples/perf-baseline.txt`:
+
+- the median rate must reach the minimum, 90 % of the v0.1.2 figure
+  ([`docs/plans/v0.1.2-measurements.md`](../plans/v0.1.2-measurements.md)): 273, 857, 1 701 and
+  986 activations/s;
+- the median p95 may exceed the baseline's by at most 20 %; the baseline p95 was measured with the
+  check itself on the v0.1.2 build on the development machine.
+
+It exits 1 on a regression. The figures compare only on the same machine and workload; run it on
+an otherwise idle machine. It is not part of `cargo test` (it takes about two minutes and needs a
+quiet machine).
+
+Run on the development machine, 2026-12-16 (16 cores, load average about 3 from other work),
+after the `m0` fix of §4.7: medians 282, 948, 2 182 and 1 143 activations/s against the minimums
+273, 857, 1 701 and 986; median p95 4.88, 4.81, 8.44 and 5.09 ms against the limits 6.14, 5.75,
+11.30 and 6.48: no regression. The 1-Worker figures sit close to their floor and vary between
+runs (260–301 activations/s, p95 3.6 or 5.5 ms): `fsync` bound, they move with the disk.
