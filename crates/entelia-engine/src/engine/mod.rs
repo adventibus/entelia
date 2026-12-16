@@ -18,8 +18,8 @@ use crate::realization::{Position, RealizationError, realize, replay_record, upd
 use crate::resources::{Channel, End, MemoryResources, context, infallible};
 use crate::scheduler::{Candidate, Classifier, OfferCause, OfferEvent, OfferMeta, Scheduler};
 use crate::store::{
-    CheckpointRow, ExecutorRow, Exposure, FORMAT, Meta, NewInput, NewOutput, ReadTx, Receipt, RecordRow,
-    RightRow, Store, StoreFault, WriteTx,
+    CheckpointRow, ExecutorRow, Exposure, FORMAT, InputRow, Meta, NewInput, NewOutput, ReadTx, Receipt,
+    RecordRow, RightRow, Store, StoreFault, WriteTx,
 };
 use crate::value::{ChannelName, Context, Cre, Identity, Record, View};
 use stored::{
@@ -368,7 +368,11 @@ impl<S: Store, C: Clock, N: Notifier, P: Scheduler> Engine<S, C, N, P> {
                     continue; // listed twice: taken once, by its first listing
                 }
                 match tx.input(*id)? {
-                    Some(mut input) if input.cre == actor && input.taken.is_none() => {
+                    Some(mut input)
+                        if input.cre == actor
+                            && input.taken.is_none()
+                            && input.fence.is_none_or(|g| g == generation) =>
+                    {
                         input.taken = Some((index, generation));
                         tx.put_input(&input)?;
                     }
@@ -783,13 +787,33 @@ impl<S: Store, C: Clock, N: Notifier, P: Scheduler> Engine<S, C, N, P> {
         })
     }
 
-    pub fn submit_input(&self, alias: &str, body: &[u8]) -> Result<u64, EngineError> {
+    /// Stores an input for the executor exposed as `alias` (engine.md §13). With
+    /// `expected_generation` the input is fenced: refused with `GenerationChanged`, nothing stored,
+    /// if that is not the current generation in this transaction; and offered and taken only while
+    /// it stays current, so a restore leaves it `fenced`, never taken.
+    pub fn submit_input(
+        &self,
+        alias: &str,
+        body: &[u8],
+        expected_generation: Option<u64>,
+    ) -> Result<u64, EngineError> {
         let (id, cre) = self.write(|tx| {
             let now = self.clock.now_ms();
-            let cre = tx.exposure(alias)?.ok_or(EngineError::UnknownAlias)?.cre;
-            let id =
-                tx.insert_input(&NewInput { alias: alias.into(), cre, body: body.to_vec(), submitted: now })?;
             let mut meta = meta(tx)?;
+            if let Some(expected) = expected_generation {
+                if expected != meta.generation {
+                    return Err(EngineError::GenerationChanged { generation: meta.generation });
+                }
+            }
+            let cre = tx.exposure(alias)?.ok_or(EngineError::UnknownAlias)?.cre;
+            let input = NewInput {
+                alias: alias.into(),
+                cre,
+                body: body.to_vec(),
+                submitted: now,
+                fence: expected_generation,
+            };
+            let id = tx.insert_input(&input)?;
             emit(&self.scheduler, tx, &mut meta, &cre, &OfferEvent::InputPending, now)?;
             tx.put_meta(&meta)?;
             Ok((id, cre))
@@ -808,7 +832,7 @@ impl<S: Store, C: Clock, N: Notifier, P: Scheduler> Engine<S, C, N, P> {
             if expired(&right, self.clock.now_ms()) {
                 return Ok(None);
             }
-            let inputs = tx.pending_inputs(executor)?;
+            let inputs = offered(tx.pending_inputs(executor)?, meta(tx)?.generation);
             Ok(Some(
                 inputs
                     .into_iter()
@@ -836,7 +860,7 @@ impl<S: Store, C: Clock, N: Notifier, P: Scheduler> Engine<S, C, N, P> {
                 end_expired(&self.scheduler, tx, executor, now)?;
                 return Ok(None);
             }
-            let inputs = tx.pending_inputs(executor)?;
+            let inputs = offered(tx.pending_inputs(executor)?, meta(tx)?.generation);
             Ok(Some(
                 inputs
                     .into_iter()
@@ -867,7 +891,12 @@ impl<S: Store, C: Clock, N: Notifier, P: Scheduler> Engine<S, C, N, P> {
             if input.alias != alias {
                 return Err(EngineError::UnknownInput);
             }
-            let Some((record, generation)) = input.taken else { return Ok(InputStatus::Pending) };
+            let Some((record, generation)) = input.taken else {
+                return Ok(match input.fence {
+                    Some(fence) if fence != meta.generation => InputStatus::Fenced { generation: fence },
+                    _ => InputStatus::Pending,
+                });
+            };
             if record <= meta.horizon {
                 return Ok(InputStatus::BeyondRetention { horizon: meta.horizon });
             }
@@ -1676,4 +1705,10 @@ fn reclassify<S: Store>(store: &S, classifier: Classifier) -> Result<(), EngineE
             Ok(())
         })
         .map_err(EngineError::from)
+}
+
+/// The pending inputs a holder may read (engine.md §13): unfenced ones, and fenced ones whose
+/// generation is current. Generations only grow, so an input fenced out is out for good.
+fn offered(inputs: Vec<InputRow>, generation: u64) -> Vec<InputRow> {
+    inputs.into_iter().filter(|i| i.fence.is_none_or(|g| g == generation)).collect()
 }

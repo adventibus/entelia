@@ -115,6 +115,8 @@ pub struct Exposure {
 }
 
 /// An external input. `taken` is the `(record index, generation)` of the commit that took it.
+/// `fence`: the generation a fenced input was submitted for (engine.md §13); it is offered and
+/// taken only while that generation is current.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct InputRow {
     pub id: u64,
@@ -123,6 +125,7 @@ pub struct InputRow {
     pub body: Vec<u8>,
     pub submitted: u64,
     pub taken: Option<(u64, u64)>,
+    pub fence: Option<u64>,
 }
 
 /// An input to insert; the backend assigns its id.
@@ -132,6 +135,7 @@ pub struct NewInput {
     pub cre: Cre,
     pub body: Vec<u8>,
     pub submitted: u64,
+    pub fence: Option<u64>,
 }
 
 /// An output; `seq` is assigned by the backend, unique and increasing.

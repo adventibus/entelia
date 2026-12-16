@@ -988,6 +988,7 @@ pub fn read_history_lines(
     let mut ended: BTreeMap<u64, (f64, Value)> = BTreeMap::new();
     let mut marks: Vec<(f64, String)> = vec![];
     let mut problems = vec![];
+    let mut fences = Fences::default();
     for (i, line) in lines.enumerate() {
         let Ok(line) = line else {
             problems.push(format!("log line {}: unreadable", i + 1));
@@ -1063,11 +1064,65 @@ pub fn read_history_lines(
                 }
             }
         };
+        fences.observe(&request, answer.as_ref());
         let steps = request["body"]["steps"].take(); // moved, never copied: the commit's data
         let kind = classify(&request, steps, answer, facts, &mut problems, id);
         ops.push(Op { id, send: t_send, recv, kind });
     }
+    problems.extend(fences.problems());
     (ops, problems)
+}
+
+/// Fenced inputs (engine.md §13, E-09), outside the model like every input: an input submitted with
+/// `expected_generation` γ and accepted is taken by no commit applied in another generation. Taken:
+/// listed in the commit's `inputs` and not in its answer's `inputs_ignored`. Only answered commits
+/// count; a lost one says nothing.
+#[derive(Default)]
+struct Fences {
+    fenced: BTreeMap<u64, u64>,
+    taken: Vec<(u64, u64, u64)>, // (input, generation, record)
+}
+
+impl Fences {
+    fn observe(&mut self, request: &Value, answer: Option<&Value>) {
+        let (Some(a), body) = (answer, &request["body"]) else { return };
+        let reply = &a["answer"];
+        let path = request["path"].as_str().unwrap_or_default();
+        match (request["method"].as_str(), a["status"].as_u64()) {
+            (Some("POST"), Some(202)) if path.starts_with("/v1/external/") && path.ends_with("/inputs") => {
+                if let (Some(id), Some(g)) = (reply["id"].as_u64(), body["expected_generation"].as_u64()) {
+                    self.fenced.insert(id, g);
+                }
+            }
+            (Some("POST"), Some(200)) if path == "/v1/engine/commit" => {
+                let ignored: Vec<u64> = reply["inputs_ignored"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(Value::as_u64)
+                    .collect();
+                let (g, r) = (reply["generation"].as_u64(), reply["record"].as_u64());
+                for id in body["inputs"].as_array().into_iter().flatten().filter_map(Value::as_u64) {
+                    if let (false, Some(g), Some(r)) = (ignored.contains(&id), g, r) {
+                        self.taken.push((id, g, r));
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn problems(&self) -> Vec<String> {
+        let mut out = vec![];
+        for &(id, g, r) in &self.taken {
+            if let Some(&f) = self.fenced.get(&id).filter(|&&f| f != g) {
+                out.push(format!(
+                    "input {id}, fenced to generation {f}, taken by record {r} of generation {g}"
+                ));
+            }
+        }
+        out
+    }
 }
 
 fn s(v: &Value) -> String {

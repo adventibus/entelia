@@ -1,4 +1,4 @@
-//! Connection settings (`store-sqlite.md` §2), schema version 5 (§4) and the upgrades from 1–4.
+//! Connection settings (`store-sqlite.md` §2), schema version 6 (§4) and the upgrades from 1–5.
 
 use std::path::Path;
 
@@ -7,7 +7,7 @@ use rusqlite::{Connection, OpenFlags};
 use crate::OpenError;
 
 /// `PRAGMA user_version` of this schema.
-pub const VERSION: i64 = 5;
+pub const VERSION: i64 = 6;
 
 /// Opens a connection to a file store with the settings of §2.
 pub fn connect(path: &Path, flags: OpenFlags) -> Result<Connection, OpenError> {
@@ -64,6 +64,10 @@ pub fn upgrade(conn: &Connection) -> Result<(), OpenError> {
         // §4.4: the horizon; nothing is forgotten yet, no output acknowledged.
         conn.execute_batch(&format!("BEGIN IMMEDIATE; {HORIZON} PRAGMA user_version = 5; COMMIT;"))?;
     }
+    if version(conn)? == 5 {
+        // §4.5: fenced inputs; every existing input is unfenced.
+        conn.execute_batch(&format!("BEGIN IMMEDIATE; {FENCE} PRAGMA user_version = 6; COMMIT;"))?;
+    }
     Ok(())
 }
 
@@ -89,10 +93,10 @@ pub fn check_version(conn: &Connection) -> Result<(), OpenError> {
     Ok(())
 }
 
-/// Creates schema version 5 in one transaction.
+/// Creates schema version 6 in one transaction.
 pub fn create(conn: &Connection) -> Result<(), OpenError> {
     conn.execute_batch(&format!(
-        "BEGIN IMMEDIATE; {SCHEMA} {CHUNK} {SEGMENT} {HORIZON} PRAGMA user_version = {VERSION}; COMMIT;"
+        "BEGIN IMMEDIATE; {SCHEMA} {CHUNK} {SEGMENT} {HORIZON} {FENCE} PRAGMA user_version = {VERSION}; COMMIT;"
     ))?;
     Ok(())
 }
@@ -130,6 +134,10 @@ ALTER TABLE segment ADD COLUMN kept_from INTEGER;
 ALTER TABLE output ADD COLUMN acked INTEGER NOT NULL DEFAULT 0 CHECK (acked IN (0, 1));
 CREATE INDEX input_taken ON input (taken_idx) WHERE taken_idx IS NOT NULL;
 CREATE INDEX receipt_idx ON receipt (idx);";
+
+/// Fenced inputs (§4.5, engine.md §13): the generation an input was submitted for, `NULL` if
+/// unfenced.
+const FENCE: &str = "ALTER TABLE input ADD COLUMN fence INTEGER;";
 
 const SCHEMA: &str = r#"
 CREATE TABLE meta (

@@ -151,6 +151,11 @@ pub enum InputStatus {
         record: u64,
         generation: u64,
     },
+    /// Submitted fenced to a generation that is no longer current: never taken, and never will be
+    /// (engine.md §13). It does not say whether a copy of it ran before the restore.
+    Fenced {
+        generation: u64,
+    },
     /// Taken by a record at or below the horizon, or reclaimed with it (engine.md §13).
     BeyondRetention {
         horizon: u64,

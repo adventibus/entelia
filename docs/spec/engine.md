@@ -815,10 +815,10 @@ transition premise reads it, and no definition of the model refers to it.
 | Operation | Effect |
 |---|---|
 | `set_exposure(alias, cre?)` | bind or unbind an alias; one alias per executor |
-| `submit_input(alias, bytes)` | new input id, `pending` for the exposed executor; notify (§15) |
-| `pending_inputs(cre, worker, x)` | the pending inputs, oldest first; requires the right `(worker, x)` held (read transaction) |
-| commit with `inputs` | marks pending ids as taken by the new record `(r, η)`; others in `inputs_ignored` (§3.2 step 10) |
-| `input_status(alias, id)` | `pending`; `committed (r, g)` if the journal holds `(r, g)`; `rolled_back (r, g)` otherwise — the receipt rule of §8; `beyond_retention` if `r ≤ H`, or if the input was reclaimed by a forget (`id < input_floor`, no row) |
+| `submit_input(alias, bytes, γ?)` | new input id, `pending` for the exposed executor; notify (§15). With `γ` the input is *fenced* to generation `γ`: if `γ ≠ η` in the same write transaction, `generation_changed {η}` and nothing is stored |
+| `pending_inputs(cre, worker, x)` | the pending inputs, oldest first, except those fenced to a generation other than `η`; requires the right `(worker, x)` held (read transaction) |
+| commit with `inputs` | marks pending ids as taken by the new record `(r, η)`; others — taken already, another executor's, or fenced to a generation other than `η` — in `inputs_ignored` (§3.2 step 10) |
+| `input_status(alias, id)` | `pending`; `fenced (γ)` if pending and fenced to `γ ≠ η`; `committed (r, g)` if the journal holds `(r, g)`; `rolled_back (r, g)` otherwise — the receipt rule of §8; `beyond_retention` if `r ≤ H`, or if the input was reclaimed by a forget (`id < input_floor`, no row) |
 | `post_output(cre, worker, x, key, bytes)` | one write transaction: checks the right `(worker, x)` held and records the output, keeping the first per `(cre, key)` |
 | `outputs(alias, after, limit)` | outputs of the exposed executor in posting order |
 | `ack_outputs(alias, through)` | the reader acknowledges every output of the exposed executor with `seq ≤ through`: their bodies are deleted and they are listed no more; their keys stay, so a repeated post of an acknowledged key is still not stored. Returns the number newly acknowledged |
@@ -831,6 +831,14 @@ calls, and neither revoke nor restore undoes any effect (K4, D7).
 **Reclamation.** Output bodies are kept until their reader acknowledges them (the key, a few
 bytes, stays for deduplication); nothing else deletes them, restore and forget included. Inputs taken by records at or below the horizon are deleted by
 the forget (§3.7); pending inputs are never deleted. Receipts below `x_floor` likewise (§8).
+
+**Fenced inputs** (E-09). A client that acts on what it read at generation `γ` submits fenced to
+`γ`: a restore between its read and its submit refuses the submit, and a restore after the submit
+leaves the input `fenced`: never offered, never taken, by any Worker, in any later generation
+(generations only increase). Whether a pre-restore Worker already acted on it outside the system
+is not answered here: the input's status says only that no commit in the current history took it.
+An unfenced input behaves as before. Fenced-out inputs are kept, like other pending inputs, until
+reclaimed (F.6).
 
 An input whose commit a restore removed stays `rolled_back`; it is not pending again (policy,
 `architecture.md` §3.9). A terminated executor's alias stays bound and its inputs stay pending

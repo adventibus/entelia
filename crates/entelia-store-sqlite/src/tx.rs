@@ -282,15 +282,26 @@ fn right_row(
 
 type RawRecord = (i64, i64, String, (i64, Vec<u8>), Option<Vec<u8>>);
 
-const INPUT: &str = "id, alias, cre, body, submitted, taken_idx, taken_generation";
+const INPUT: &str = "id, alias, cre, body, submitted, taken_idx, taken_generation, fence";
 
-type RawInput = (i64, String, String, Vec<u8>, i64, Option<i64>, Option<i64>);
+type RawInput = (i64, String, String, Vec<u8>, i64, Option<i64>, Option<i64>, Option<i64>);
 
 fn raw_input(row: &Row<'_>) -> Raw<RawInput> {
-    Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?, row.get(5)?, row.get(6)?))
+    Ok((
+        row.get(0)?,
+        row.get(1)?,
+        row.get(2)?,
+        row.get(3)?,
+        row.get(4)?,
+        row.get(5)?,
+        row.get(6)?,
+        row.get(7)?,
+    ))
 }
 
-fn input_row((id, alias, cre, body, submitted, idx, generation): RawInput) -> Result<InputRow, StoreFault> {
+fn input_row(
+    (id, alias, cre, body, submitted, idx, generation, fence): RawInput,
+) -> Result<InputRow, StoreFault> {
     let taken = match (idx, generation) {
         (None, None) => None,
         (Some(idx), Some(generation)) => Some((uint(idx)?, uint(generation)?)),
@@ -303,6 +314,7 @@ fn input_row((id, alias, cre, body, submitted, idx, generation): RawInput) -> Re
         body,
         submitted: uint(submitted)?,
         taken,
+        fence: fence.map(uint).transpose()?,
     })
 }
 
@@ -985,8 +997,9 @@ impl WriteTx for SqliteTx<'_> {
 
     fn insert_input(&mut self, i: &NewInput) -> Result<u64, StoreFault> {
         self.op(|c| {
-            let query = "INSERT INTO input (alias, cre, body, submitted) VALUES (?1, ?2, ?3, ?4)";
-            execute(c, query, params![i.alias, keys::cre(&i.cre), i.body, int(i.submitted)?])?;
+            let query = "INSERT INTO input (alias, cre, body, submitted, fence) VALUES (?1, ?2, ?3, ?4, ?5)";
+            let fence = i.fence.map(int).transpose()?;
+            execute(c, query, params![i.alias, keys::cre(&i.cre), i.body, int(i.submitted)?, fence])?;
             uint(c.last_insert_rowid())
         })
     }
@@ -994,13 +1007,22 @@ impl WriteTx for SqliteTx<'_> {
     fn put_input(&mut self, i: &InputRow) -> Result<(), StoreFault> {
         self.op(|c| {
             let query = "UPDATE input SET alias = ?2, cre = ?3, body = ?4, submitted = ?5,
-                           taken_idx = ?6, taken_generation = ?7 WHERE id = ?1";
+                           taken_idx = ?6, taken_generation = ?7, fence = ?8 WHERE id = ?1";
             let (idx, generation) = match i.taken {
                 Some((idx, generation)) => (Some(int(idx)?), Some(int(generation)?)),
                 None => (None, None),
             };
-            let values =
-                params![int(i.id)?, i.alias, keys::cre(&i.cre), i.body, int(i.submitted)?, idx, generation];
+            let fence = i.fence.map(int).transpose()?;
+            let values = params![
+                int(i.id)?,
+                i.alias,
+                keys::cre(&i.cre),
+                i.body,
+                int(i.submitted)?,
+                idx,
+                generation,
+                fence
+            ];
             match execute(c, query, values)? {
                 1 => Ok(()),
                 _ => Err(misuse(format!("put_input of unknown input {}", i.id))),

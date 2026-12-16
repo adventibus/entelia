@@ -151,7 +151,7 @@ fn record(index: u64) -> RecordRow {
 }
 
 fn new_input(cre: Cre) -> NewInput {
-    NewInput { alias: "in".into(), cre, body: bytes(8, 4), submitted: 9 }
+    NewInput { alias: "in".into(), cre, body: bytes(8, 4), submitted: 9, fence: None }
 }
 
 fn new_output(cre: Cre, key: &str) -> NewOutput {
@@ -373,9 +373,18 @@ pub fn sc02_read_your_writes<H: Harness>(h: &H) {
         let id = tx.insert_input(&new_input(g(3)))?;
         assert_eq!(tx.pending_inputs(&g(3))?.len(), 1);
         let mut input = tx.input(id)?.expect("inserted");
+        assert_eq!(input.fence, None);
         input.taken = Some((4, 0));
         tx.put_input(&input)?;
         assert!(tx.pending_inputs(&g(3))?.is_empty());
+        // a fenced input keeps its fence through insert and put (engine.md §13)
+        let id = tx.insert_input(&NewInput { fence: Some(7), ..new_input(g(3)) })?;
+        let mut input = tx.input(id)?.expect("inserted");
+        assert_eq!(input.fence, Some(7));
+        input.fence = Some(8);
+        tx.put_input(&input)?;
+        assert_eq!(tx.input(id)?.and_then(|i| i.fence), Some(8));
+        assert_eq!(tx.pending_inputs(&g(3))?.iter().map(|i| i.fence).collect::<Vec<_>>(), vec![Some(8)]);
         assert!(tx.insert_output_if_absent(&new_output(g(3), "x"))?);
         assert_eq!(tx.outputs(&g(3), 0, 10)?.len(), 1);
         tx.put_executor(&ExecutorRow { not_before: Some(5), ..executor(g(3), Some(0)) })?;

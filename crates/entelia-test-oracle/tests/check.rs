@@ -594,3 +594,30 @@ fn a_guarded_revoke_ends_only_the_right_named() {
     h.snapshot();
     fails(h.check());
 }
+
+/// E-09 (engine.md §13): an input fenced to a generation and taken by a commit applied in another
+/// is reported; the same commit listing it in `inputs_ignored`, or an unfenced input, is not.
+#[test]
+fn a_fenced_input_taken_in_another_generation_is_reported() {
+    let lines = |ignored: Value, fence: Option<u64>| {
+        let mut submit = json!({"input": "aW4="});
+        if let Some(g) = fence {
+            submit["expected_generation"] = json!(g);
+        }
+        let log = [
+            json!({"id": 0, "t": 1000.0, "send": {"method": "POST", "path": "/v1/external/user/inputs", "query": {}, "body": submit}}),
+            json!({"id": 0, "t": 1005.0, "status": 202, "answer": {"id": 7}}),
+            json!({"id": 1, "t": 1010.0, "send": {"method": "POST", "path": "/v1/engine/commit", "query": {},
+                   "body": {"executor": "gen:0", "worker": "w", "right": 1, "n": 0, "steps": [], "inputs": [7]}}}),
+            json!({"id": 1, "t": 1015.0, "status": 200, "answer":
+                   {"record": 3, "generation": 1, "n": 1, "view": {}, "inputs_ignored": ignored}}),
+        ];
+        log.iter().map(|l| format!("{l}\n")).collect::<String>()
+    };
+    let problems = |text: String| entelia_test_oracle::check::read_history(&text, &json!({})).1;
+    let fenced = problems(lines(json!([]), Some(0)));
+    assert!(fenced.iter().any(|p| p.contains("input 7, fenced to generation 0")), "{fenced:?}");
+    assert!(!problems(lines(json!([7]), Some(0))).iter().any(|p| p.contains("fenced")));
+    assert!(!problems(lines(json!([]), Some(1))).iter().any(|p| p.contains("fenced")));
+    assert!(!problems(lines(json!([]), None)).iter().any(|p| p.contains("fenced")));
+}

@@ -11,7 +11,7 @@ use entelia_engine::engine::{
 };
 use entelia_engine::notify::RecordingNotifier;
 use entelia_engine::scheduler::Fifo;
-use entelia_engine::store::{ReadTx, Store};
+use entelia_engine::store::{NewInput, ReadTx, Store, WriteTx};
 use entelia_engine::{ChannelName, Endpoint, Identity, LocalStep, Payload, Sign};
 use entelia_store_sqlite::SqliteStore;
 
@@ -336,10 +336,10 @@ fn inputs_and_receipts_below_the_horizon_are_reclaimed_and_outputs_by_acknowledg
     let dir = tempfile::tempdir().unwrap();
     let (clock, notifier) = (ManualClock::new(0), RecordingNotifier::default());
     let engine = open(&dir.path().join("forgot.db"), &clock, &notifier);
-    let early = engine.submit_input("ext", b"early").unwrap();
+    let early = engine.submit_input("ext", b"early", None).unwrap();
     let mut commits = vec![round(&engine, 0, vec![]), round(&engine, 1, vec![early])];
-    let late = engine.submit_input("ext", b"late").unwrap();
-    let pending = engine.submit_input("ext", b"pending").unwrap();
+    let late = engine.submit_input("ext", b"late", None).unwrap();
+    let pending = engine.submit_input("ext", b"pending", None).unwrap();
     commits.extend((2..10).map(|i| round(&engine, i, if i == 5 { vec![late] } else { vec![] })));
     assert!(matches!(engine.input_status("ext", early).unwrap(), InputStatus::Committed { record: 2, .. }));
 
@@ -401,6 +401,37 @@ fn inputs_and_receipts_below_the_horizon_are_reclaimed_and_outputs_by_acknowledg
     engine.verify().unwrap();
 }
 
+/// Version 6 adds `input.fence` (store-sqlite.md §4.5): a version-5 store opens with its history
+/// and its inputs unchanged, every one unfenced.
+#[test]
+fn a_version_5_store_upgrades_with_its_inputs_unfenced() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("state.db");
+    let (clock, notifier) = (ManualClock::new(0), RecordingNotifier::default());
+    let engine = open(&path, &clock, &notifier);
+    history(&engine, 10);
+    let input = NewInput {
+        alias: "a".into(),
+        cre: Identity::Gen(0),
+        body: b"in".to_vec(),
+        submitted: 1,
+        fence: None,
+    };
+    let id = engine.store().write(|tx| tx.insert_input(&input)).unwrap();
+    let before = engine.snapshot().unwrap();
+    drop(engine);
+    let raw = rusqlite::Connection::open(&path).unwrap();
+    raw.execute_batch("ALTER TABLE input DROP COLUMN fence; PRAGMA user_version = 5;").unwrap();
+    drop(raw);
+    let engine = open(&path, &clock, &notifier);
+    assert_eq!(engine.snapshot().unwrap(), before);
+    let row = engine.store().read(|tx| tx.input(id)).unwrap().expect("kept");
+    assert_eq!((row.body.as_slice(), row.fence, row.taken), (b"in".as_slice(), None, None));
+    let raw = rusqlite::Connection::open(&path).unwrap();
+    assert_eq!(raw.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0)).unwrap(), 6);
+    engine.verify().unwrap();
+}
+
 #[test]
 fn a_version_4_store_upgrades_and_forgets() {
     let dir = tempfile::tempdir().unwrap();
@@ -412,7 +443,7 @@ fn a_version_4_store_upgrades_and_forgets() {
     drop(engine);
     let raw = rusqlite::Connection::open(&path).unwrap();
     raw.execute_batch(
-        "DROP INDEX input_taken; DROP INDEX receipt_idx;
+        "ALTER TABLE input DROP COLUMN fence; DROP INDEX input_taken; DROP INDEX receipt_idx;
          ALTER TABLE output DROP COLUMN acked; ALTER TABLE segment DROP COLUMN kept_from;
          ALTER TABLE meta DROP COLUMN horizon; ALTER TABLE meta DROP COLUMN base_digest;
          ALTER TABLE meta DROP COLUMN x_floor; ALTER TABLE meta DROP COLUMN input_floor;

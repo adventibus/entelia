@@ -262,14 +262,17 @@ alias (`/v1/admin/exposure`, or `PUT /v1/exposure/{alias}` below).
   bound to it, and the executor has no other alias (`409 alias_in_use`). One write transaction. It
   never rebinds or unbinds; nothing else accepts this token.
 
-- `POST /v1/external/{alias}/inputs` `{input}` → `202 {id}`. The input waits outside the model until
-  a commit takes it in; if no commit does (Worker failure, lost right), it is not in the system
-  (K4).
+- `POST /v1/external/{alias}/inputs` `{input, expected_generation?}` → `202 {id}`. The input waits
+  outside the model until a commit takes it in; if no commit does (Worker failure, lost right), it
+  is not in the system (K4). With `expected_generation` the input is fenced
+  ([`engine.md`](engine.md) §13): at another generation `409 generation_changed {generation}` and
+  nothing is stored; after a restore it is never offered or taken.
 - `GET /v1/external/{alias}/inputs/{id}` → `{"status": "pending"}` | `{"status": "committed",
   "record", "generation"}` | `{"status": "rolled_back", "record", "generation"}`. `committed`
   confirms that the commit was applied, not that it is irreversible (K4). `{"status":
   "beyond_retention", "horizon"}`: the input was taken by a record a forget deleted, or reclaimed
-  with it; whether that record was later rolled back is no longer answerable. A rolled-back input is not
+  with it; whether that record was later rolled back is no longer answerable. `{"status": "fenced",
+  "generation"}`: fenced to that generation, which a restore ended; it will never be taken. A rolled-back or fenced input is not
   offered again (policy, `architecture.md` §3.9); the client may resubmit.
 - `GET /v1/external/{alias}/outputs?after=<seq>&limit=` → `{outputs: [{seq, key, output,
   posted_ms}]}` in posting order.

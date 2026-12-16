@@ -350,7 +350,7 @@ fn fair_offers_idle_exposed_executors_once_per_interval() {
     assert_eq!(take(&engine), None, "at most once per interval");
 
     // A pending input makes it eligible at once, until a commit takes the input.
-    let id = engine.submit_input("user", b"hello").unwrap();
+    let id = engine.submit_input("user", b"hello", None).unwrap();
     let a = engine.acquire(&acquire(None)).unwrap().expect("pending input");
     engine.release(&release(u, a.x, None)).unwrap();
     let a = engine.acquire(&acquire(None)).unwrap().expect("still pending");
@@ -596,7 +596,7 @@ fn fair_starves_no_executor_at_scale() {
         scope.spawn(|| {
             let mut k = 0u64;
             while !done.load(Ordering::SeqCst) {
-                engine.submit_input(&format!("x{}", k % EXPOSED), b"in").unwrap();
+                engine.submit_input(&format!("x{}", k % EXPOSED), b"in", None).unwrap();
                 k = k.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407) >> 1;
                 std::thread::yield_now();
             }

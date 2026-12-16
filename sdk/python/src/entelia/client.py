@@ -166,12 +166,18 @@ class ExternalClient:
     def close(self) -> None:
         self.http.close()
 
-    def submit(self, alias: str, body: bytes) -> int:
-        return self.http.request("POST", f"/v1/external/{alias}/inputs", body={"input": b64(body)}).json()["id"]
+    def submit(self, alias: str, body: bytes, expected_generation: int | None = None) -> int:
+        """Stores an input (api.md §4). With ``expected_generation`` it is fenced to that generation:
+        at another one ``GenerationChanged`` is raised and nothing is stored, and after a restore it
+        is never taken (its status becomes ``fenced``)."""
+        body_: dict[str, Any] = {"input": b64(body)}
+        if expected_generation is not None:
+            body_["expected_generation"] = expected_generation
+        return self.http.request("POST", f"/v1/external/{alias}/inputs", body=body_).json()["id"]
 
     def status(self, alias: str, id: int) -> dict[str, Any]:
-        """``{"status": "pending"}``, ``{"status": "committed" | "rolled_back", "record", "generation"}``
-        or ``{"status": "beyond_retention", "horizon"}``."""
+        """``{"status": "pending"}``, ``{"status": "committed" | "rolled_back", "record", "generation"}``,
+        ``{"status": "fenced", "generation"}`` or ``{"status": "beyond_retention", "horizon"}``."""
         return self.http.request("GET", f"/v1/external/{alias}/inputs/{id}").json()
 
     def outputs(self, alias: str, after: int = 0, limit: int | None = None) -> list[dict[str, Any]]:
