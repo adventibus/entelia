@@ -51,7 +51,8 @@ activations concurrently, up to its own capacity (§5).
   or expired right (`409 stale_right`, D-2).
 - A computation that may take longer than the lease is fine as long as heartbeats continue; the
   lease is not a time limit on computation. A successful heartbeat does not show progress,
-  though. A Worker also has its own time limit on an activation that commits nothing (§4.6).
+  though. A Worker also has its own time limit on an activation that commits nothing (`stall_ms`,
+  formerly `activation_limit_ms`, §4.6), and its budgets bound the rest ([`sdk.md`](sdk.md) §6.3).
 
 ## 4. Outcomes and failures
 
@@ -130,17 +131,27 @@ moment of the failure is settled by §4.2. A long-poll acquire ends; the Worker 
 
 ### 4.6 Programs that cannot run
 
+What the SDK Worker does, by failure class ([`sdk.md`](sdk.md) §6.4 has the full classification):
+
 | Situation | Worker action |
 |---|---|
 | no program for the decoded type, or no decodable type | release with `retry_after_ms` (default 60 000): another Worker may host it; the executor stays executable. A Worker that names its types in acquire (the default, `offer_types`) is offered such an executor only if the server's classifier disagrees with its decoding |
-| the program raises; or its commit is refused by a limit (`limit_exceeded`, `rights_exhausted`) or an Engine defect (`realization_failed`) | release with `retry_after_ms` (default 5 000, doubling per consecutive failure of the same executor in this Worker, cap 300 000). Each is logged as what it is: a program failure, a limit of the implementation, or an Engine defect |
-| `422 illegal_step` | as above, and log the step index and premise |
-| the activation commits nothing for the Worker's time limit (`activation_limit_ms`, default 600 000; none for no limit) | the Worker stops renewing the right and releases it once, with the doubling `retry_after_ms` of a program failure, without holding up other renewals (if that fails, the right ends by its lease). The program itself cannot always be stopped; nothing it does later is sent, since its activation is over. Its slot stays taken until the program returns |
+| the program asks to be retried later (`RetryLater(after_ms)`) | release with exactly `after_ms` (bounded by `max_error_retry_ms`) |
+| a commit is refused by a limit of the implementation (`limit_exceeded`, `rights_exhausted`) | release with the longest hint (`max_error_retry_ms`, default 300 000), logged as a limit of the implementation. Never a refusal of the program: the executor is not at fault |
+| a transient failure: the Engine or a backend is unavailable, rate-limited or slow (`unavailable`, `outcome_unknown` once settled, a transport error, HTTP 408/425/429/5xx, `Transient`), or the activation stalled waiting on one of them | release with exponential backoff and jitter (default 1 000 doubling to 60 000, each hint in [½, 1] of its step, `Retry-After` honoured); the executor is reported degraded. Never turned into a refusal, however often it repeats |
+| a refusal: `ProgramError` (a C9 obligation broken), `422 illegal_step` (logged with the step index and premise), `413 too_large`, a commit over its budget, an uncertain external effect | the refusal path at once: the program's refusal transition, if one applies, is committed on the same view under the same `(x, n)`; otherwise nothing is committed, the right is released with 300 000, and the executor is reported stuck |
+| a defect: the program raises anything else, or runs past its stall bound, hard deadline or computation time in its own code | release with `retry_after_ms` (default 5 000, doubling per consecutive failure of the same executor on the same view in this Worker, cap 300 000); at the third failure on the same view, the refusal path |
+| an Engine defect (`realization_failed`) | release with the doubling hint, logged as an Engine defect |
+| the activation commits nothing and makes no progress for `stall_ms` (default 600 000; `None` at the Worker for no limit; formerly `activation_limit_ms`, still accepted with a deprecation warning) | the activation is reclaimed ([`sdk.md`](sdk.md) §6.2): nothing more is sent under the right, the right is released once with the hint of its class, without holding up other renewals (if that fails, the right ends by its lease), and its slot is freed: a process slot's child is killed (SIGTERM, then SIGKILL after `kill_grace_ms`); a thread slot is replaced, and the old thread is a zombie until it returns |
 | a Level 2 activation that commits nothing (no step, no rest: the program waits, for example for an input it does not yet take) | release with `retry_after_ms` (default 1 000): the executor may still be eligible (a pending body the program does not take, an occurrence it declines), and without a hint the Worker would acquire it again at once |
+| an activation that yields at its budget (commits, messages or bytes per activation, its quantum) | release with `retry_after_ms` 0: it is ready to continue |
 
 `retry_after_ms` is a hint to the Engine's scheduling policy, which may honour, bound or ignore it
 ([`scheduler.md`](scheduler.md) §4); it never removes the executor from `Executable` (E-X2). The
-values above are SDK defaults, configurable per Worker. In Milestone 1 every Worker of a deployment hosts the same programs
+values above are SDK defaults, configurable per Worker. The failure counts are the Worker's own,
+in memory: a restart starts them again, and another Worker counts on its own; the Worker's health
+report keeps stuck executors traceable across its restarts. The Engine holds nothing back
+because of a failure. In Milestone 1 every Worker of a deployment hosts the same programs
 (`architecture.md` §5).
 
 ### 4.7 Restore

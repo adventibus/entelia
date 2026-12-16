@@ -39,7 +39,8 @@ program that needs a part the Program API does not derive (a custom codec, a pro
 
 [P] Runtime dependencies: `httpx` (HTTP client), `cbor2` (encoding), `pyyaml` (package manifests).
 Nothing else. No async
-framework is required: the Worker uses threads, one per activation.
+framework is required: the Worker uses threads, one per activation, and by default runs each
+slot's programs in a long-lived child process (§6.2).
 
 ## 1. Values — `entelia.wire` [F, D2, D3, K2.1, K3.1]
 
@@ -467,10 +468,25 @@ class Worker:
                  token: str | None = None, worker_id: str | None = None,
                  max_activations: int = 8, lease_ms: int = 30_000, wait_ms: int = 30_000,
                  heartbeat_ms: int | None = None,   # default lease_ms / 3
-                 activation_limit_ms: int | None = 600_000,  # without a commit; None: no limit
+                 isolation: str = "process",        # or "thread": not for production (§6.2)
+                 supervised: bool = False,          # a standalone Worker under a supervisor (§6.2)
+                 budget: Budget | None = None,      # the operator's ceiling (§6.3)
+                 budgets: Mapping[str, Budget] | None = None,  # the operator's, per type
+                 stall_ms: int | None = ...,        # default 600 000; None: no limit (§6.3)
+                 activation_limit_ms = ...,         # deprecated alias of stall_ms
+                 transient_retry_ms: int = 1_000, max_transient_retry_ms: int = 60_000,
+                 defect_attempts: int = 3,          # §6.4
+                 max_zombies: int | None = None,    # default max_activations (§6.2)
+                 child_max_activations: int = 1_000,
+                 health_file: str | None = None,    # health() written at every heartbeat
+                 on_fatal: Callable[[WorkerFatal], None] | None = None,
+                 require_failure_contracts: bool = False,
                  ...)                               # retry hints, backoff, checks: worker.md defaults
-    def run(self) -> None                 # until stop(); handles SIGINT/SIGTERM gracefully
+    def run(self) -> None                 # until stop(); handles SIGINT/SIGTERM gracefully;
+                                          # raises WorkerFatal at the zombie cap (embedded)
     def stop(self) -> None                # finish running activations, then return
+    def health(self) -> dict              # stuck, degraded, uncertain, counters, previous (§6.4)
+    def classify(self, exc) -> Failure | None   # a subclass's own classification first (§6.4)
 ```
 
 ### 6.1 Activation context and lifecycle hooks [I]
@@ -496,34 +512,254 @@ class Worker:
   executor whose rest recorded its view is offered again only on a new input or after the idle
   offer interval). A rest with a pending input it can decode is refused, as before.
 
-### 6.2 Dispatch and lifecycle
+### 6.2 Dispatch, lifecycle, isolation and reclaim
 
 - **Dispatch** by the type decoded from the data (K3 step 3). Unknown type or undecodable data →
   release with a `retry_after_ms` hint ([`worker.md`](worker.md) §4.6).
 - **Level 2** programs run one translated commit per call and repeat while they make progress; the
   runtime releases when a commit would be neither a step nor a rest, with the `retry_after_ms`
   hint `idle_retry_ms` (default 1 000) when the activation committed nothing at all
-  ([`worker.md`](worker.md) §4.6).
+  ([`worker.md`](worker.md) §4.6), and with hint 0 when it yielded at its budget (§6.3).
 - **Right lifecycle** ([`worker.md`](worker.md) §3, §4.6):
   - `lease_ms` must be a positive number, and `heartbeat_ms` shorter: the Worker never
     acquires unleased.
   - An activation is lost, and its `ended` becomes true, when a heartbeat reports its right ended,
     or when a renewal has failed and none has succeeded for a whole lease.
-  - Past `activation_limit_ms` without a commit, the right is also released.
+  - Past `stall_ms` without a commit (§6.3), the activation is reclaimed.
   - Nothing more is sent under a lost activation. A Level 2 activation stops between commits.
-- **Failure handling** is [`worker.md`](worker.md) §4: heartbeats every `lease_ms / 3`; lost
-  responses settled by `outcome`; resubmission of the same `(x, n)` only on `possible: true`;
-  backoff on unavailability; `outcome_unknown` settled before any retry; release with a
-  `retry_after_ms` hint on program errors. Every value (capacity, lease length, heartbeat period,
-  backoff, hints) is a `Worker` parameter with the defaults of [`worker.md`](worker.md).
+- **Failure handling** is [`worker.md`](worker.md) §4 and §6.4: heartbeats every `lease_ms / 3`;
+  lost responses settled by `outcome`; resubmission of the same `(x, n)` only on
+  `possible: true`; backoff on unavailability; `outcome_unknown` settled before any retry. Every
+  value (capacity, lease length, heartbeat period, backoff, hints) is a `Worker` parameter with the
+  defaults of [`worker.md`](worker.md).
 - **A lost answer of an applied commit** (worker.md §4.2): when the execution used canonical names
   the activation continues at `n + 1` with the locally computed view (the program does not
   notice); otherwise the runtime releases and raises `CommitApplied` (an `ActivationOver`) in the
   program, which then derives what it still had to do (outputs) from its state in a later
   activation.
 - **Local checks** before sending: legality (`check`), canonical names when the builder chose
-  them, C9 structure for Level 2. A failed local check never reaches the Engine.
-- **Graceful stop:** no new acquires; running activations finish or release.
+  them, C9 structure for Level 2, the per-commit budget (§6.3). A failed local check never reaches
+  the Engine.
+- **Graceful stop:** no new acquires; running activations finish or release. What still runs
+  `stop_grace_ms` after `stop()` is reclaimed.
+
+**Isolation [I, decided 2026-12-16].** `isolation="process"` is the default, and the production
+mode: each slot is one long-lived child process (forked once, reused for up to
+`child_max_activations` activations, then replaced). The program runs in the child; the parent is
+the only party that talks to the Engine: it holds the right, sends the heartbeats, checks and sends
+each commit the child prepares (`RemoteActivation`, over a pipe), and supervises. The child is a
+process-group leader and dies with its parent (`PR_SET_PDEATHSIG` on Linux). The `entelia-worker`
+CLI and every supervised standalone Worker run in this mode.
+
+`isolation="thread"` runs each activation on a thread of the Worker process. It must be chosen
+explicitly and is for development, tests and embedded use (a Worker inside another program's
+process): **thread mode is not for production**. A thread cannot be stopped from outside; see the
+zombie cap below.
+
+**Process isolation is not a security sandbox.** The child has the parent's privileges, files,
+environment and network. It bounds what a hung or runaway program costs the Worker (a slot, until
+it is killed), nothing else. Programs that are not trusted need an operating-system sandbox, which
+the SDK does not provide.
+
+**Reclaim.** An activation is reclaimed when its right is lost, past its stall bound, past its
+hard deadline, past its computation time, past the timeout of an external call it is waiting on
+(plus `kill_grace_ms`), and when it outlives the stop grace. A reclaim:
+
+1. fences the activation: nothing more is sent under its right, and no new external call starts in
+   it (`EffectUncertain` / `ActivationOver` is raised at the next SDK call);
+2. classifies why (§6.4: a stall in program code is a defect; a stall waiting on the Engine or an
+   external call, and a call past its timeout, are transient) and releases the right with that
+   hint, unless the right was lost;
+3. reports every external call that was in progress as `uncertain` (§6.5);
+4. frees the slot. Process mode: SIGTERM to the child's process group, SIGKILL after
+   `kill_grace_ms`, and a fresh child for the slot's next activation. Thread mode: an asynchronous
+   `ActivationOver` is raised in the thread (best effort: a thread blocked in a C call or holding
+   the GIL in C code is not interrupted), and a replacement slot thread takes the slot; the old
+   thread is a **zombie** until it returns.
+
+**The zombie cap.** Past `max_zombies` (default `max_activations`) live zombies, a thread-mode
+Worker gives up: it stops acquiring, releases what it holds and reports `WorkerFatal`:
+- **supervised** (`supervised=True`, a standalone Worker under a supervisor, the CLI): it logs and
+  exits with status **75** (`EX_TEMPFAIL`) for its supervisor to restart it;
+- **embedded** (the default): it never exits the process. It calls `on_fatal(WorkerFatal)`, and
+  `run()` raises `WorkerFatal` (`start()` keeps it in `worker.fatal`). The host decides.
+Process mode has no zombies: a killed child is gone.
+
+### 6.3 Budgets [I, decided 2026-12-16]
+
+```python
+@dataclass(frozen=True)
+class Budget:                    # every field optional: unset fields take the layer below
+    # per commit, checked before the commit is sent
+    steps: int = 10_000; messages: int = 1_000; bytes: int = 8 * 2**20
+    compute_ms: int | None = None          # CPU-bound time of the activation, no limit by default
+    # per activation
+    commits: int = 64; activation_messages: int = 10_000; activation_bytes: int = 64 * 2**20
+    quantum_ms: int = 60_000               # yield at the next commit boundary past this
+    stall_ms: int | None = 600_000         # without a commit or progress: reclaimed
+    deadline_ms: int | None = None         # hard deadline of the activation: reclaimed
+    effect_timeout_ms: int | None = None   # default timeout of an external call (§6.5)
+    stop_grace_ms: int = 30_000; kill_grace_ms: int = 5_000
+DEFAULT_BUDGET: Budget                     # the values above
+
+class StandardProgram:                     # and Program
+    budget: ClassVar[Budget | None]        # the program's own, over the defaults
+
+class Worker:
+    def __init__(..., budget: Budget | None = None,              # the operator's ceiling
+                 budgets: Mapping[str, Budget] | None = None,    # the operator's, per type
+                 stall_ms=..., activation_limit_ms=...)          # deprecated alias of stall_ms
+```
+
+The effective budget of a type: `DEFAULT_BUDGET`, then the program's `budget` over it, capped
+field by field by the Worker's `budget` (a ceiling: the program cannot ask for more), then the
+operator's `budgets[type]` over all of it (the operator's override wins, both ways). Each is
+checked when given: positive integers, a commit's bounds within its activation's, and `bytes`
+under the server's request body limit (16 MiB).
+
+Five different times are kept apart:
+
+| Time | Field | What happens past it |
+|---|---|---|
+| Computation time | `compute_ms` | measured outside external calls and Engine requests; reclaimed (defect) |
+| The quantum between commits | `quantum_ms` | the activation **yields** at its next commit boundary: it releases with hint 0 and is offered again. Never kills anything: an LLM call longer than 60 s is not cut by the quantum. |
+| External request timeouts | `effect_timeout_ms`, per call `timeout_ms` (§6.5) | the call's own timeout; a call still running `kill_grace_ms` past it is reclaimed as transient and reported uncertain |
+| Hard deadline | `deadline_ms` | reclaimed whatever it does (defect if in program code) |
+| Stall | `stall_ms` | no commit, no progress for that long: reclaimed (defect in program code; transient while waiting on the Engine or an external call) |
+
+Recovery of a call in progress at a reclaim is §6.5: uncertain, never retried by the SDK.
+
+**Bounded before the commit is built.** The translation measures as it goes (`Meter`): intake
+stops taking events when half of the per-commit bound is used (the rest are taken by the next
+commit); a state whose encoding alone exceeds the bound is refused before any handler runs;
+spawn data and sends are measured as they are added, and a term that would go over is dropped
+before it is in the execution. The per-commit bytes are measured on the exact encoded body that
+is sent. A commit over a bound is never sent: `BudgetExceeded` takes the refusal path (§6.4). A
+commit already built is never dropped for an activation bound: the activation yields after it.
+
+Activation bounds (`commits`, `activation_messages`, `activation_bytes`, `quantum_ms`) make the
+activation yield (`act.should_yield`; `ActivationContext.budget_left`). A Level 1 program checks
+`should_yield` itself between commits; a Level 2 program yields at the boundary.
+
+`stall_ms` is the former `activation_limit_ms`. `Worker(activation_limit_ms=...)` still works,
+with a `DeprecationWarning`; giving both is an error; `stall_ms=None` at the Worker removes the
+stall bound (the former `activation_limit_ms=None`).
+
+### 6.4 Failures [I, decided 2026-12-16]
+
+Every failure of an activation is classified once (`entelia.failures`), and its class decides what
+the Worker does:
+
+| Class | Raised by | The Worker |
+|---|---|---|
+| `retry_later` | `RetryLater(after_ms)`; `limit_exceeded` (`RepresentationLimit`, a limit of the implementation), `rights_exhausted`, `unauthorized` | releases with exactly `after_ms`, bounded by `max_error_retry_ms` (the longest hint for a limit of the implementation, with a warning naming it) |
+| `transient` | `Transient`; `unavailable`, `outcome_unknown`; backend failures (`httpx` transport errors, HTTP 408/425/429/5xx with `Retry-After`, `TimeoutError`, `ConnectionError`); a stall waiting on the Engine or an external call | releases with exponential backoff and jitter (`transient_retry_ms` doubling to `max_transient_retry_ms`, each hint uniformly in [½, 1] of its step); reports the executor **degraded**; logs at warning, rate-limited. **Never** becomes a refusal, however many times it repeats. |
+| `refusal` | `Refusal(reason)`; `ProgramError`, `IllegalStep` (local), `illegal_step`, `too_large`, `BudgetExceeded`, `EffectUncertain` | takes the refusal path (below) at once |
+| `defect` | any other exception of the program; a stall, deadline or computation time in program code | releases with doubling hints (`error_retry_ms` to `max_error_retry_ms`); at `defect_attempts` (3) failures on the **same view** takes the refusal path |
+| `engine` | `realization_failed` (`EngineDefect`) | releases with doubling hints; logs at error |
+| `over` | `stale_right`, `not_live`, `right_held`, `not_executable`, `ActivationOver` | nothing: the activation is over |
+
+A Worker subclass may classify its own exceptions first: `Worker.classify(exc) -> Failure | None`.
+
+**The refusal path.** A production program declares, for each state from which it can fail,
+either a **refusal transition** or a stated **failure contract**:
+
+- A refusal transition is an ordinary declared C9 transition (an edge of `R_t`), marked
+  `@transition(..., on_refusal=True)` (Program API) or by overriding `refused(view, x, error)`
+  (Standard Program Model). Its guard sees the classified failure (`g.error`, a `Failure`: `kind`, `code`, `message`). It is
+  taken only where its guard allows, on the view the failure happened on, under the same `(x, n)`,
+  as one ordinary translated commit. The SDK never changes state on its own and never imposes a
+  failed state: when no refusal transition applies, nothing is committed, the right is released
+  with `max_error_retry_ms`, and the executor is reported **stuck** (health report, logged once per
+  view and code).
+- A failure contract is a statement, `failure_contract = "..."` on the program class, of what a
+  failure leaves (for example: "commits nothing and is retried; reported stuck").
+
+`entelia.lint.failure_contract_problems(programs)` lists the programs that declare neither; the
+test suites run it over the examples, and `Worker(require_failure_contracts=True)` refuses to start
+with such a program (a supervised Worker logs a warning without it).
+
+**Pending Formal review.** Whether a refusal transition chosen by the runtime after a failure is a
+schedule decision the Standard Program Model admits (it is one of the transitions the guard
+enables; the choice among enabled transitions is the program's schedule) is a question for the
+Formal model. Until that review, refusal transitions are an SDK convention over ordinary
+transitions; nothing in the Engine knows of them.
+
+**Failure counts are per Worker.** Defect attempts are counted in the Worker's memory, per
+executor and view: a new view (a new message, another commit) starts the count again, and so does
+a restart of the Worker. This is a per-Worker retry policy, not a property of the executor; another
+Worker counts on its own. There is no Engine hold: a stuck executor stays executable and is offered
+again after its hint. Failures stay traceable across restarts: `health()` (and `health_file`,
+written at every heartbeat) carries the stuck, degraded and uncertain executors, the counters, and
+`previous`, the report the former run left; a stuck executor keeps its first `since` and counts
+`restarts`. The logs carry the same.
+
+**Business deadlines and cancellation are the program's.** The SDK never turns a transient failure
+into a refusal on its own clock. A program that must give up states its own deadline in its state
+and declares the transition (a guard on the time it recorded, an input that cancels); a user
+cancels through an input the program declares.
+
+### 6.5 External effects (SDK-01) [I, decided 2026-12-16]
+
+Rules:
+
+1. Handlers, guards, invariants and codecs are side-effect-free: they compute from the view and
+   the event only. The translation may run them any number of times.
+2. Recomputing a pure transition is therefore safe: a lost answer, a retry, a reclaim, a second
+   Worker recompute and nothing happens twice.
+3. An external effect (a request to another system, a file written outside the model, an LLM
+   call) runs only under the explicit contract below, never as a side effect of a handler.
+4. A non-repeatable effect runs only after a durable intent and reservation: a committed state
+   that records the key and the right `x` that reserved it.
+5. An uncertain effect (it may have had its effect, the answer is unknown) is never retried by the
+   SDK: it is reported to the program, which decides (with an idempotency key, by asking the
+   other system, or by giving up through its refusal transition).
+6. No new call starts after a reclaim: a fenced activation raises at the call.
+7. A lost external answer (`EffectUncertain`, the other system's) is distinct from a lost commit
+   answer (`outcome_unknown`, the Engine's, settled by `outcome`, worker.md §4.2).
+
+```python
+class Transaction:
+    def reserve(self, key: str) -> None       # record the intent: pending[key] = this right's x
+    def settle(self, key: str) -> None        # the effect's result is recorded: drop the intent
+    def effect(self, fn, *args, key: str, repeatable: bool = False,
+               timeout_ms: int | None = None, **kw) -> Any
+```
+
+`effect` runs `fn` in the activation, under its fence and its `effect_timeout_ms`:
+- **repeatable** effects (reads, idempotent requests) run whenever the transition is computed;
+- **non-repeatable** effects need a reservation for `key` committed by an earlier commit of **this
+  right** (`reservations = "field"` names the state field). If the reservation was made by an
+  earlier right, the call may have happened: `EffectUncertain`, without calling. If the call
+  surely did not leave (connection refused, `Unavailable` before sending), the failure is
+  transient; if its answer was lost (a timeout, a reset after sending), `EffectUncertain`.
+- `deadline_timeout(default)` gives the time left to the activation's hard deadline, to pass on as
+  a request timeout.
+
+The program reserves in one commit, calls and records the result (and `settle`s) in the next. An
+`EffectUncertain` raised in a transition takes the refusal path, so a program handles it with a
+refusal transition on that key (or catches it and records the outcome itself).
+
+**A call succeeds, then its commit is refused.** Budgets are checked before the effect where they
+can be (the per-commit bounds are measured as the transition builds, the activation bounds before
+it starts). When the commit that records the result is still refused (over a bound, refused by the
+Engine, or the right is lost), the effect is reported uncertain: logged at error, in
+`health()["uncertain"]` with its key and executor, and the next activation finds the reservation
+of an earlier right and gets `EffectUncertain`. It is never dropped silently.
+
+This is the whole effect protocol: the SDK is not a workflow runtime. Sagas, compensation and
+exactly-once delivery across systems are built by programs from these parts.
+
+### 6.6 Benchmarks [I]
+
+`sdk/python/bench/bench_sdk.py` measures the SDK's own costs on one workload (counters, one
+increment per commit) in five configurations: raw Level 0 (`EngineClient`), a C9 program
+(`translate` of a `StandardProgram`), the Program API (`translate` of a `Program`), a thread-mode
+`Worker`, a process-mode `Worker`. It reports commits per second, the activation latency at p50 and
+p95, and the resident memory (with the children's for process slots), with the machine's load.
+This is a gate of the SDK, separate from the Engine's floors (`docs/measurements/`): a change that
+makes a configuration markedly slower than recorded in `docs/measurements/sdk-p0.md` needs a
+reason.
 
 ## 7. Program API — `entelia` [F, Core C9; I]
 
