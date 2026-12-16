@@ -11,9 +11,9 @@ environment, under one common execution contract (`entelia-formal` `overview.md`
 programming language, a workflow engine or an agent framework.
 
 The execution semantics are already specified and proved: **`adventibus/entelia-formal`
-`v0.1.1`** (`157f1ae`) — Foundations, EM, DEM, SEM, CEM, Entelia-Core and Entelia-SEL. The models
-below SEL are unchanged from `v0.1.0` (`c6e3dbb469df6ff81b680e645d848c56c096ff04`), against which
-Milestone 1 was built. This project **implements** that contract. It does not redesign it, extend it or
+`v0.1.2`** (`a2ff65c`) — Foundations, EM, DEM, SEM, CEM, Entelia-Core and Entelia-SEL. Over
+`v0.1.0` (`c6e3dbb469df6ff81b680e645d848c56c096ff04`), against which Milestone 1 was built, the
+models below SEL add only the `forget` transition (DEM D13, CEM K4). This project **implements** that contract. It does not redesign it, extend it or
 re-derive it. Where the formal specification decides something, the implementation follows it.
 Where it leaves a physical choice open (data representation, transport, storage, scheduling
 policy), the implementation takes the simplest reliable choice, recorded in

@@ -4,8 +4,7 @@ The workspace rules in `../CLAUDE.md` also apply (branches, versions, releases).
 
 ## Formal baseline
 
-- The semantics are those of `adventibus/entelia-formal` **0.1.2**, at `8722ac3` (branch
-  `feature/distributed-realization`; not yet released). This repository implements them and does
+- The semantics are those of `adventibus/entelia-formal` **0.1.2**, tag `v0.1.2` (`a2ff65c`). This repository implements them and does
   not redesign them. No `formal/` directory, Lean or TLA+ mirrors, or competing specifications here.
 - A semantic question is answered from the formal specification. If the implementation seems to
   need a semantic change, stop and report it; do not decide it in code.
