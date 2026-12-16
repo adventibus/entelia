@@ -1,16 +1,19 @@
 //! Corruption detection (`store-sqlite.md` §5.2; directive gate G1, E-05): a store damaged at
 //! rest, then opened. Each damage is one changed byte, or one changed value, in a place the
 //! Engine reads: a record row (its steps, its generation, its actor), a chunk of a record's
-//! steps, an archived segment file, the meta row (each of its fields), an executor's data; and a
-//! truncated database file. `open`, then `verify` and `check_archive` (what `entelia-server
-//! verify` runs) must report each one; never pass on a store that answers differently from the
-//! one written. A damaged WAL frame is SQLite's: recovery ends before it (checked below).
+//! steps, an archived segment file, the meta row (each of its fields), an executor's data, a
+//! receipt, an input, an output; and a truncated database file. `open`, then `verify`,
+//! `check_archive` and `check_rows` (what `entelia-server verify` runs) must report each one; never
+//! pass on a store that answers differently from the one written. An Engine reading a damaged
+//! receipt, input or output answers `Corrupt` and changes nothing. A damaged or truncated WAL is
+//! SQLite's: recovery ends before the damage, at a committed state (`wal.rs`).
 
 use std::path::{Path, PathBuf};
 
 use entelia_engine::clock::ManualClock;
 use entelia_engine::engine::{
-    AcquireRequest, CommitRequest, Engine, EngineConfig, InitialChannel, InitialConfig, ReleaseRequest,
+    AcquireRequest, CommitRequest, Engine, EngineConfig, EngineError, InitialChannel, InitialConfig,
+    OutputRequest, ReleaseRequest,
 };
 use entelia_engine::notify::RecordingNotifier;
 use entelia_engine::scheduler::{Classifier, Fifo};
@@ -63,7 +66,8 @@ fn commit(engine: &TestEngine<'_>, executor: u64, data: Vec<u8>) -> u64 {
 }
 
 /// 12 records of generation 0, a restore to 8, 6 records of generation 1 (9–14); checkpoints at
-/// 4, 8 and 12; records 1–4 archived; `gen:0` holds a right. Closed, its WAL merged.
+/// 4, 8 and 12; records 1–4 archived; `gen:0` holds a right, an input pending for it, two outputs
+/// posted by it, the first acknowledged. Closed, its WAL merged.
 fn prepare(dir: &Path) -> PathBuf {
     let path = dir.join("state.db");
     {
@@ -99,10 +103,22 @@ fn prepare(dir: &Path) -> PathBuf {
         executor: Some(Identity::Gen(0)),
         lease_ms: None,
     };
-    engine.acquire(&request).unwrap().unwrap();
-    engine.submit_input("u", b"input", None).unwrap();
+    let a = engine.acquire(&request).unwrap().unwrap();
+    engine.submit_input("u", b"submitted-input-body", None).unwrap();
+    for key in ["out-1", "out-2"] {
+        let output = OutputRequest {
+            executor: a.executor,
+            worker: "w".into(),
+            x: a.x,
+            key: key.into(),
+            body: format!("body-of-{key}").into_bytes(),
+        };
+        assert!(engine.post_output(&output).unwrap());
+    }
+    assert_eq!(engine.ack_outputs("u", 1).unwrap(), 1);
     engine.verify().unwrap();
     assert_eq!(engine.store().check_archive().unwrap(), 1);
+    assert!(engine.store().check_rows().unwrap() > 0);
     drop(engine);
     let c = Connection::open(&path).unwrap();
     c.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(())).unwrap();
@@ -131,7 +147,8 @@ fn copy(template: &Path) -> (tempfile::TempDir, PathBuf) {
     (dir, path)
 }
 
-/// What `entelia-server verify` runs: open, `verify`, `check_archive`. The first error, as text.
+/// What `entelia-server verify` runs: open, `verify`, `check_archive`, `check_rows`. The first
+/// error, as text.
 fn check(path: &Path) -> Result<(), String> {
     let store = SqliteStore::open(path).map_err(|e| format!("open: {e}"))?;
     let (clock, notifier) = (ManualClock::new(0), RecordingNotifier::default());
@@ -139,6 +156,7 @@ fn check(path: &Path) -> Result<(), String> {
         .map_err(|e| format!("Engine::open: {e:?}"))?;
     engine.verify().map_err(|e| format!("verify: {e:?}"))?;
     engine.store().check_archive().map_err(|e| format!("check_archive: {e}"))?;
+    engine.store().check_rows().map_err(|e| format!("check_rows: {e}"))?;
     Ok(())
 }
 
@@ -231,6 +249,55 @@ fn damages() -> Vec<Damage> {
             }),
         ),
         (
+            "a receipt: its index",
+            Box::new(|p: &Path| {
+                change(p, "UPDATE receipt SET idx = idx - 1 WHERE idx = 10 AND generation = 1")
+            }),
+        ),
+        (
+            "a receipt: its generation",
+            Box::new(|p: &Path| {
+                change(p, "UPDATE receipt SET generation = 0 WHERE idx = 10 AND generation = 1")
+            }),
+        ),
+        (
+            "a receipt: its right",
+            Box::new(|p: &Path| {
+                change(p, "UPDATE receipt SET x = x + 1000 WHERE idx = 10 AND generation = 1")
+            }),
+        ),
+        (
+            "a receipt: its commit number",
+            Box::new(|p: &Path| change(p, "UPDATE receipt SET n = n + 1 WHERE idx = 14 AND generation = 1")),
+        ),
+        ("an input: a byte of its body", Box::new(|p: &Path| flip_in(p, b"submitted-input-body", 4))),
+        ("an input: its alias", Box::new(|p: &Path| change(p, "UPDATE input SET alias = 'v'"))),
+        ("an input: its fence", Box::new(|p: &Path| change(p, "UPDATE input SET fence = 1"))),
+        (
+            "an input: taken",
+            Box::new(|p: &Path| change(p, "UPDATE input SET taken_idx = 9, taken_generation = 1")),
+        ),
+        ("an input: its time", Box::new(|p: &Path| change(p, "UPDATE input SET submitted = submitted + 1"))),
+        ("an output: a byte of its body", Box::new(|p: &Path| flip_in(p, b"body-of-out-2", 9))),
+        (
+            "an output: its key",
+            Box::new(|p: &Path| change(p, "UPDATE output SET key = 'out-3' WHERE acked = 0")),
+        ),
+        (
+            "an output: its executor",
+            Box::new(|p: &Path| {
+                change(p, "UPDATE output SET cre = '0:00000000000000000001' WHERE acked = 0")
+            }),
+        ),
+        (
+            "an output: acknowledged",
+            Box::new(|p: &Path| change(p, "UPDATE output SET acked = 1, body = x'' WHERE acked = 0")),
+        ),
+        (
+            "an output: no longer acknowledged",
+            Box::new(|p: &Path| change(p, "UPDATE output SET acked = 0 WHERE acked = 1")),
+        ),
+        (
             "the database file truncated to half",
             Box::new(|p: &Path| {
                 let file = std::fs::OpenOptions::new().write(true).open(p).unwrap();
@@ -255,29 +322,87 @@ fn every_damage_is_reported() {
                 eprintln!("NOT REPORTED  {name}");
                 missed.push(name);
             }
-            Err(e) => eprintln!("reported      {name}: {}", e.chars().take(160).collect::<String>()),
+            Err(e) => {
+                eprintln!("reported      {name}: {}", e.chars().take(160).collect::<String>());
+                // what a digest covers (§4.7) is reported by its digest, not by chance elsewhere
+                let by = if name.starts_with("a chunk") {
+                    Some("differs from its key")
+                } else if ["a record row", "the meta row", "a receipt", "an input", "an output"]
+                    .iter()
+                    .any(|covered| name.starts_with(covered))
+                {
+                    Some("differs from its digest")
+                } else {
+                    None
+                };
+                if let Some(by) = by
+                    && !e.contains(by)
+                {
+                    missed.push(name);
+                }
+            }
         }
     }
-    assert!(missed.is_empty(), "damage not reported: {missed:?}");
+    assert!(missed.is_empty(), "damage not reported, or not by its digest: {missed:?}");
 }
 
-/// Rows that no digest covers and `verify` does not derive (`store-sqlite.md` §5.2): a changed
-/// receipt or input is not reported. Pinned, so that the limit is known and this test changes
-/// with it.
+/// Rows that no digest covers and `verify` does not derive (`store-sqlite.md` §5.2): a right's
+/// lease and an exposure's alias. Pinned, so that the limit is known and this test changes with it.
 #[test]
-fn damage_to_receipts_and_inputs_is_not_reported() {
+fn damage_to_rights_and_exposures_is_not_reported() {
     let dir = tempfile::tempdir().unwrap();
     let template = prepare(dir.path());
-    let unchecked = [
-        "UPDATE receipt SET idx = idx - 1 WHERE idx = 10 AND generation = 1",
-        "UPDATE receipt SET generation = 0 WHERE idx = 10 AND generation = 1",
-        "UPDATE input SET body = x'00'",
-    ];
+    let unchecked =
+        [r#"UPDATE "right" SET observed_at = observed_at - 1"#, "UPDATE exposure SET alias = 'v'"];
     for sql in unchecked {
         let (_dir, path) = copy(&template);
         change(&path, sql);
         assert_eq!(check(&path), Ok(()), "{sql}");
     }
+}
+
+/// An Engine over a store whose receipt, input or output is damaged while it is open: the read
+/// that meets it answers `Corrupt`, never an answer from the damage, and a write that would rest
+/// on it changes nothing (the store stops: the server, at `Corrupt`, stops serving; its tests).
+#[test]
+fn an_engine_reading_a_damaged_receipt_input_or_output_answers_corrupt() {
+    let dir = tempfile::tempdir().unwrap();
+    let template = prepare(dir.path());
+    let corrupt = |r: Result<String, EngineError>| match r {
+        Err(EngineError::Corrupt(m)) => assert!(m.contains("differs from its digest"), "{m}"),
+        other => panic!("not Corrupt: {other:?}"),
+    };
+    let (_dir, path) = copy(&template);
+    let (clock, notifier) = (ManualClock::new(0), RecordingNotifier::default());
+    let engine =
+        Engine::open_with(SqliteStore::open(&path).unwrap(), &clock, &notifier, Fifo, CONFIG).unwrap();
+    let rights: Vec<(i64, i64)> = {
+        let c = Connection::open(&path).unwrap();
+        let mut q = c.prepare("SELECT x, n FROM receipt WHERE idx = 10 AND generation = 1").unwrap();
+        q.query_map([], |r| Ok((r.get(0)?, r.get(1)?))).unwrap().map(Result::unwrap).collect()
+    };
+    let (x, n) = (rights[0].0 as u64, rights[0].1 as u64);
+    assert!(engine.outcome(x, n).is_ok());
+    change(&path, "UPDATE receipt SET idx = idx - 1 WHERE idx = 10 AND generation = 1");
+    corrupt(engine.outcome(x, n).map(|o| format!("{o:?}")));
+
+    assert!(engine.input_status("u", 1).is_ok());
+    change(&path, "UPDATE input SET fence = 1");
+    corrupt(engine.input_status("u", 1).map(|o| format!("{o:?}")));
+
+    assert!(engine.outputs("u", 0, 10).is_ok());
+    change(&path, "UPDATE output SET key = 'out-3' WHERE acked = 0");
+    corrupt(engine.outputs("u", 0, 10).map(|o| format!("{o:?}")));
+    let before: i64 = Connection::open(&path)
+        .unwrap()
+        .query_row("SELECT count(*) FROM output WHERE acked = 1", [], |r| r.get(0))
+        .unwrap();
+    corrupt(engine.ack_outputs("u", 10).map(|o| format!("{o:?}")));
+    let after: i64 = Connection::open(&path)
+        .unwrap()
+        .query_row("SELECT count(*) FROM output WHERE acked = 1", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(before, after, "an acknowledgement resting on a damaged output changes nothing");
 }
 
 /// A damaged WAL frame (SQLite's, `store-sqlite.md` §5.2): recovery ends the WAL before it. The

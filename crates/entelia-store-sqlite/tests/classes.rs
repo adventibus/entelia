@@ -148,7 +148,7 @@ fn a_version_1_store_is_upgraded_and_classified() {
     // The schema of version 1: no classifier, no class, no class index.
     let raw = rusqlite::Connection::open(&path).unwrap();
     raw.execute_batch(
-        "ALTER TABLE record DROP COLUMN digest; ALTER TABLE meta DROP COLUMN digest; DROP INDEX input_offer; ALTER TABLE input DROP COLUMN fence; DROP INDEX input_taken; DROP INDEX receipt_idx; ALTER TABLE output DROP COLUMN acked; ALTER TABLE meta DROP COLUMN horizon; ALTER TABLE meta DROP COLUMN base_digest; ALTER TABLE meta DROP COLUMN x_floor; ALTER TABLE meta DROP COLUMN input_floor; 
+        "ALTER TABLE record DROP COLUMN digest; ALTER TABLE meta DROP COLUMN digest; ALTER TABLE receipt DROP COLUMN digest; ALTER TABLE input DROP COLUMN digest; ALTER TABLE output DROP COLUMN digest; DROP INDEX input_offer; ALTER TABLE input DROP COLUMN fence; DROP INDEX input_taken; DROP INDEX receipt_idx; ALTER TABLE output DROP COLUMN acked; ALTER TABLE meta DROP COLUMN horizon; ALTER TABLE meta DROP COLUMN base_digest; ALTER TABLE meta DROP COLUMN x_floor; ALTER TABLE meta DROP COLUMN input_floor; 
          DROP TABLE segment;
          DROP TABLE chunk;
          ALTER TABLE record DROP COLUMN steps_form;

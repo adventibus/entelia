@@ -6,6 +6,12 @@
 //! [`arm_steps`] chains these. [`on_fault`] runs a test's hook at each injected fault or kill,
 //! just before it, to record what only that moment shows (`group_crash.rs`: the batch's members).
 //!
+//! **Power loss** ([`power_track`]): the wrapper keeps, for each tracked file, its content as of
+//! its last `sync` (what survives a power loss) and the `write` and `truncate` calls since. At
+//! each `sync` call on a tracked file, before it, it writes what a power loss at that moment
+//! leaves: every tracked file as last synced (the unsynced calls lost), and every tracked file
+//! with the first half of its unsynced calls applied (some reached the disk, in order).
+//!
 //! The wrapper is registered as the process's default VFS by [`register`], so every store opened
 //! afterwards in the process goes through it. The plan is global: one injection at a time.
 //!
@@ -15,8 +21,9 @@
 
 #![allow(non_snake_case, clippy::missing_safety_doc)]
 
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::ffi::{c_char, c_int, c_void};
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
@@ -182,12 +189,163 @@ fn fails(op: Op) -> Option<c_int> {
     }
 }
 
+// ---- power loss ---------------------------------------------------------------------------------
+
+/// A call on a tracked file since its last `sync`.
+enum Pending {
+    Write(u64, Vec<u8>),
+    Truncate(u64),
+}
+
+struct Tracked {
+    /// The content as of the last `sync` (or as found when tracking began).
+    durable: Vec<u8>,
+    pending: Vec<Pending>,
+}
+
+struct Power {
+    files: BTreeMap<String, Tracked>,
+    out: PathBuf,
+    points: u64,
+}
+
+static POWER: Mutex<Option<Power>> = Mutex::new(None);
+static TRACKING: AtomicBool = AtomicBool::new(false);
+static NOTE: Mutex<Option<Box<dyn Fn() -> String + Send>>> = Mutex::new(None);
+
+fn tracking() -> bool {
+    TRACKING.load(Ordering::SeqCst)
+}
+
+/// Starts tracking `files` (full paths, as SQLite names them: canonical) for power loss. Their
+/// present content is taken as synced. At each `sync` of one of them, before it, writes the
+/// directory `out/<n>-lost` (each file as last synced) and `out/<n>-half` (each file with the
+/// first half of its unsynced calls), and `out/<n>-note` with what [`power_note`]'s function
+/// returns then. A file that is absent or empty in an image is left out.
+pub fn power_track(files: &[PathBuf], out: &Path) {
+    let files = files
+        .iter()
+        .map(|p| {
+            let durable = std::fs::read(p).unwrap_or_default();
+            (p.to_string_lossy().into_owned(), Tracked { durable, pending: Vec::new() })
+        })
+        .collect();
+    std::fs::create_dir_all(out).unwrap();
+    *POWER.lock().unwrap() = Some(Power { files, out: out.to_path_buf(), points: 0 });
+    TRACKING.store(true, Ordering::SeqCst);
+}
+
+/// What to note with each power-loss image (it must not call SQLite).
+pub fn power_note(f: impl Fn() -> String + Send + 'static) {
+    *NOTE.lock().unwrap() = Some(Box::new(f));
+}
+
+/// Writes a last image (`out/<n>-lost`, the files as last synced) and stops tracking; returns the
+/// number of images written, the last included.
+pub fn power_stop() -> u64 {
+    let points = match POWER.lock().unwrap().as_mut() {
+        Some(power) => {
+            write_images(power, false);
+            power.points
+        }
+        None => 0,
+    };
+    TRACKING.store(false, Ordering::SeqCst);
+    *POWER.lock().unwrap() = None;
+    *NOTE.lock().unwrap() = None;
+    points
+}
+
+fn power_call(name: &str, call: Pending) {
+    if let Some(power) = POWER.lock().unwrap().as_mut()
+        && let Some(file) = power.files.get_mut(name)
+    {
+        file.pending.push(call);
+    }
+}
+
+fn apply(content: &mut Vec<u8>, call: &Pending) {
+    match call {
+        Pending::Write(off, bytes) => {
+            let (off, end) = (*off as usize, *off as usize + bytes.len());
+            if content.len() < end {
+                content.resize(end, 0);
+            }
+            content[off..end].copy_from_slice(bytes);
+        }
+        Pending::Truncate(size) => content.truncate(*size as usize),
+    }
+}
+
+/// Writes the images of a power loss now: as last synced, and (if `half`) with the first half of
+/// each file's unsynced calls.
+fn write_images(power: &mut Power, half: bool) {
+    power.points += 1;
+    let note = NOTE.lock().unwrap().as_ref().map(|f| f()).unwrap_or_default();
+    let point = power.points;
+    std::fs::write(power.out.join(format!("{point:05}-note")), note).unwrap();
+    let variants: &[(&str, bool)] =
+        if half { &[("lost", false), ("half", true)] } else { &[("lost", false)] };
+    for (variant, half) in variants {
+        let dir = power.out.join(format!("{point:05}-{variant}"));
+        std::fs::create_dir_all(&dir).unwrap();
+        for (name, file) in &power.files {
+            let mut content = file.durable.clone();
+            if *half {
+                for call in &file.pending[..file.pending.len() / 2] {
+                    apply(&mut content, call);
+                }
+            }
+            if !content.is_empty() {
+                std::fs::write(dir.join(Path::new(name).file_name().unwrap()), content).unwrap();
+            }
+        }
+    }
+}
+
+/// A `sync` of the file `name` is about to run: if it is tracked, write the images of a power loss
+/// before it.
+fn power_point(name: &str) {
+    if let Some(power) = POWER.lock().unwrap().as_mut()
+        && power.files.contains_key(name)
+    {
+        write_images(power, true);
+    }
+}
+
+/// A `sync` of the file `name` succeeded: its content is now durable.
+fn power_synced(name: &str) {
+    if let Some(power) = POWER.lock().unwrap().as_mut()
+        && let Some(file) = power.files.get_mut(name)
+    {
+        for call in std::mem::take(&mut file.pending) {
+            apply(&mut file.durable, &call);
+        }
+    }
+}
+
 // ---- the VFS wrapper ----------------------------------------------------------------------------
 
-/// Our file: the `sqlite3_file` base, then the default VFS's file at `INNER`.
+/// Our file: the `sqlite3_file` base, the file's name as SQLite gave it to `xOpen` (valid until
+/// `xClose`; null for a temporary file), then the default VFS's file at `INNER`.
 #[repr(C)]
 struct File {
     base: ffi::sqlite3_file,
+    name: *const c_char,
+}
+
+const _: () = assert!(std::mem::size_of::<File>() <= INNER);
+
+/// The name of the file `f` (empty if it has none).
+unsafe fn name_of(f: *mut ffi::sqlite3_file) -> String {
+    unsafe {
+        let name = (*(f as *mut File)).name;
+        if name.is_null() {
+            String::new()
+        } else {
+            std::ffi::CStr::from_ptr(name).to_string_lossy().into_owned()
+        }
+    }
 }
 
 const INNER: usize = 16; // after the base pointer, 16-aligned
@@ -212,19 +370,37 @@ unsafe extern "C" fn x_write(f: *mut ffi::sqlite3_file, buf: *const c_void, n: c
     if let Some(code) = fails(Op::Write) {
         return code;
     }
-    unsafe { (methods(f).xWrite.unwrap())(inner(f), buf, n, off) }
+    let rc = unsafe { (methods(f).xWrite.unwrap())(inner(f), buf, n, off) };
+    if rc == ffi::SQLITE_OK && tracking() {
+        // SAFETY: SQLite's buffer holds `n` bytes for this call.
+        let bytes = unsafe { std::slice::from_raw_parts(buf as *const u8, n as usize) }.to_vec();
+        let name = unsafe { name_of(f) };
+        power_call(&name, Pending::Write(off as u64, bytes));
+    }
+    rc
 }
 unsafe extern "C" fn x_truncate(f: *mut ffi::sqlite3_file, size: i64) -> c_int {
     if let Some(code) = fails(Op::Truncate) {
         return code;
     }
-    unsafe { (methods(f).xTruncate.unwrap())(inner(f), size) }
+    let rc = unsafe { (methods(f).xTruncate.unwrap())(inner(f), size) };
+    if rc == ffi::SQLITE_OK && tracking() {
+        let name = unsafe { name_of(f) };
+        power_call(&name, Pending::Truncate(size as u64));
+    }
+    rc
 }
 unsafe extern "C" fn x_sync(f: *mut ffi::sqlite3_file, flags: c_int) -> c_int {
     if let Some(code) = fails(Op::Sync) {
         return code;
     }
-    unsafe { (methods(f).xSync.unwrap())(inner(f), flags) }
+    let name = if tracking() { unsafe { name_of(f) } } else { String::new() };
+    power_point(&name);
+    let rc = unsafe { (methods(f).xSync.unwrap())(inner(f), flags) };
+    if rc == ffi::SQLITE_OK {
+        power_synced(&name);
+    }
+    rc
 }
 unsafe extern "C" fn x_file_size(f: *mut ffi::sqlite3_file, size: *mut i64) -> c_int {
     unsafe { (methods(f).xFileSize.unwrap())(inner(f), size) }
@@ -304,6 +480,7 @@ unsafe extern "C" fn x_open(
     unsafe {
         let base = BASE_VFS;
         (*(f as *mut File)).base.pMethods = std::ptr::null();
+        (*(f as *mut File)).name = name;
         let rc = ((*base).xOpen.unwrap())(base, name, inner(f), flags, out_flags);
         let methods = (*inner(f)).pMethods;
         // SQLite calls `xClose` on a file whose `pMethods` is set, even after a failed open: set

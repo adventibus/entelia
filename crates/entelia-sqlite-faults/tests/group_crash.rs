@@ -225,12 +225,13 @@ fn batch(
 // ---- what a store holds -------------------------------------------------------------------------
 
 /// Columns that depend on the order in which the batch's members ran, which is the threads'
-/// order: a record's index and the digest chained through it, a receipt's record, a right's
-/// last observed record. A dump leaves them out; `verify` checks them.
-const ORDER: [(&str, &str); 5] = [
+/// order: a record's index and the digest chained through it, a receipt's record and its digest,
+/// a right's last observed record. A dump leaves them out; `verify` and `check_rows` check them.
+const ORDER: [(&str, &str); 6] = [
     ("record", "idx"),
     ("record", "digest"),
     ("receipt", "idx"),
+    ("receipt", "digest"),
     ("meta", "digest"),
     ("right", "observed_at"),
 ];
@@ -316,6 +317,7 @@ fn outcomes_agree(
     context: &str,
 ) {
     engine.verify().unwrap_or_else(|e| panic!("{context}: verify: {e:?}"));
+    engine.store().check_rows().unwrap_or_else(|e| panic!("{context}: check_rows: {e}"));
     for (((x, n), request), answer) in requests.iter().zip(answers) {
         let outcome = engine.outcome(*x, *n).unwrap_or_else(|e| panic!("{context}: outcome: {e:?}"));
         match (applied, &outcome) {
@@ -337,6 +339,7 @@ fn outcomes_agree(
     }
     assert_eq!(engine.snapshot().unwrap().journal.len(), N, "{context}: every commit once");
     engine.verify().unwrap();
+    engine.store().check_rows().unwrap();
 }
 
 /// The answers of one batch are alike: all `Ok`, or none.

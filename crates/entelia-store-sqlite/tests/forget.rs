@@ -447,7 +447,7 @@ fn a_version_5_store_upgrades_with_its_inputs_unfenced() {
     drop(engine);
     let raw = rusqlite::Connection::open(&path).unwrap();
     raw.execute_batch(
-        "ALTER TABLE record DROP COLUMN digest; ALTER TABLE meta DROP COLUMN digest; DROP INDEX input_offer; ALTER TABLE input DROP COLUMN fence; PRAGMA user_version = 5;",
+        "ALTER TABLE record DROP COLUMN digest; ALTER TABLE meta DROP COLUMN digest; ALTER TABLE receipt DROP COLUMN digest; ALTER TABLE input DROP COLUMN digest; ALTER TABLE output DROP COLUMN digest; DROP INDEX input_offer; ALTER TABLE input DROP COLUMN fence; PRAGMA user_version = 5;",
     )
     .unwrap();
     drop(raw);
@@ -485,7 +485,7 @@ fn a_version_4_store_upgrades_and_forgets() {
     drop(engine);
     let raw = rusqlite::Connection::open(&path).unwrap();
     raw.execute_batch(
-        "ALTER TABLE record DROP COLUMN digest; ALTER TABLE meta DROP COLUMN digest; DROP INDEX input_offer; ALTER TABLE input DROP COLUMN fence; DROP INDEX input_taken; DROP INDEX receipt_idx;
+        "ALTER TABLE record DROP COLUMN digest; ALTER TABLE meta DROP COLUMN digest; ALTER TABLE receipt DROP COLUMN digest; ALTER TABLE input DROP COLUMN digest; ALTER TABLE output DROP COLUMN digest; DROP INDEX input_offer; ALTER TABLE input DROP COLUMN fence; DROP INDEX input_taken; DROP INDEX receipt_idx;
          ALTER TABLE output DROP COLUMN acked; ALTER TABLE segment DROP COLUMN kept_from;
          ALTER TABLE meta DROP COLUMN horizon; ALTER TABLE meta DROP COLUMN base_digest;
          ALTER TABLE meta DROP COLUMN x_floor; ALTER TABLE meta DROP COLUMN input_floor;

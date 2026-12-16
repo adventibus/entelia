@@ -319,6 +319,12 @@ impl SqliteStore {
         checked.map_err(archive_error)?
     }
 
+    /// Checks every receipt, input and output row against its digest (§4.7, §5.2): the rows that
+    /// the Engine's `verify` does not derive from the journal. Returns the number of rows checked.
+    pub fn check_rows(&self) -> Result<u64, ArchiveError> {
+        self.read(|tx: &SqliteTx<'_>| tx.check_rows()).map_err(archive_error)
+    }
+
     /// Removes the archive's files that no segment row names: archives interrupted before their
     /// transaction, and segments a forget released (§4.4). Returns the files removed.
     ///

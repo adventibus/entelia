@@ -7,7 +7,7 @@
 //!   acknowledged; an exposure set; a checkpoint written; a forget; a restore;
 //! - an archive (its segment file, then its transaction) and a collection of released segments;
 //! - a backup (the database copy, then the segment files);
-//! - the schema upgrades 6 → 7 (the old build's own store, `pre-e02-v6.db`) and 4 → 5 → 6 → 7;
+//! - the schema upgrades 6 → 7 → 8 (the old build's own store, `pre-e02-v6.db`) and 4 → … → 8;
 //! - the deciding transaction of an indeterminate commit (store-sqlite.md §3).
 //!
 //! Each operation runs on a copy of one prepared store. **Kills**: a child process runs it and is
@@ -18,7 +18,7 @@
 //! `sync` fails once with an I/O error; a segment file write fails with `EFBIG` under a file-size
 //! limit. After each, whole or absent:
 //!
-//! - the store opens and `verify` and `check_archive` pass;
+//! - the store opens and `verify`, `check_archive` and `check_rows` pass;
 //! - every table is as before the operation or as after it, nothing between (a crash copy taken
 //!   at the fault, and the store once the fault is gone); an operation that answered `Ok` is
 //!   there, one that answered `store_unavailable` is not; an upgrade, reopened, completes;
@@ -314,7 +314,7 @@ fn prepare(op: Operation, dir: &Path) -> PathBuf {
     if op == O::UpgradeFrom4 {
         let raw = Connection::open(&state).unwrap();
         raw.execute_batch(
-            "ALTER TABLE record DROP COLUMN digest; ALTER TABLE meta DROP COLUMN digest; DROP INDEX input_offer; ALTER TABLE input DROP COLUMN fence; DROP INDEX input_taken;
+            "ALTER TABLE record DROP COLUMN digest; ALTER TABLE meta DROP COLUMN digest; ALTER TABLE receipt DROP COLUMN digest; ALTER TABLE input DROP COLUMN digest; ALTER TABLE output DROP COLUMN digest; DROP INDEX input_offer; ALTER TABLE input DROP COLUMN fence; DROP INDEX input_taken;
              DROP INDEX receipt_idx; ALTER TABLE output DROP COLUMN acked;
              ALTER TABLE segment DROP COLUMN kept_from; ALTER TABLE meta DROP COLUMN horizon;
              ALTER TABLE meta DROP COLUMN base_digest; ALTER TABLE meta DROP COLUMN x_floor;
@@ -470,6 +470,7 @@ fn recovered(op: Operation, dir: &Path, expected: &Expected, context: &str) -> &
         .unwrap_or_else(|e| panic!("{op:?} {context}: the Engine opens: {e:?}"));
     engine.verify().unwrap_or_else(|e| panic!("{op:?} {context}: verify: {e:?}"));
     engine.store().check_archive().unwrap_or_else(|e| panic!("{op:?} {context}: check_archive: {e}"));
+    engine.store().check_rows().unwrap_or_else(|e| panic!("{op:?} {context}: check_rows: {e}"));
     engine.store().collect_archive().unwrap_or_else(|e| panic!("{op:?} {context}: collect: {e}"));
     let (present, named) = archive_files(&state);
     assert_eq!(present, named, "{op:?} {context}: after a collection, the files the rows name");
@@ -502,6 +503,10 @@ fn check_copies(op: Operation, dir: &Path, expected: &Expected, context: &str) {
                 .store()
                 .check_archive()
                 .unwrap_or_else(|e| panic!("{op:?} {context}: the backup's archive: {e}"));
+            engine
+                .store()
+                .check_rows()
+                .unwrap_or_else(|e| panic!("{op:?} {context}: the backup's rows: {e}"));
         } else if name.starts_with("state.db.v") {
             assert!(dump(&path) == expected.before, "{op:?} {context}: the copy {name} is not the old store");
         } else {
