@@ -1,7 +1,9 @@
 //! Test only: a SQLite VFS wrapper that injects I/O faults into the SQLite Store
 //! (`store-sqlite.md` SQ-1, SQ-2). It forwards every call to the default VFS and, as the armed plan
-//! says, fails `write`, `sync` or `truncate` calls with an I/O error, or kills the process at one
-//! `write` or `sync` call (`SIGKILL` at that point of SQLite's work); [`arm_steps`] chains these.
+//! says, fails `write`, `sync` or `truncate` calls with an I/O error, fails every `write` from one
+//! call on with `SQLITE_FULL` (a full disk, as the unix VFS reports `ENOSPC`, until [`disarm`]),
+//! or kills the process at one `write` or `sync` call (`SIGKILL` at that point of SQLite's work);
+//! [`arm_steps`] chains these.
 //!
 //! The wrapper is registered as the process's default VFS by [`register`], so every store opened
 //! afterwards in the process goes through it. The plan is global: one injection at a time.
@@ -30,8 +32,9 @@ pub enum Op {
 
 /// What to do at the `countdown`-th matching call (on any file).
 enum Plan {
-    /// Fail that call of `op` with an I/O error, and the `more` calls of `op` after it.
-    Fail { op: Op, countdown: u64, more: u64 },
+    /// Fail that call of `op` with an I/O error (`SQLITE_FULL` if `full`), and the `more` calls
+    /// of `op` after it.
+    Fail { op: Op, countdown: u64, more: u64, full: bool },
     /// Kill the process at that call of `op`, or of `write` or `sync` if none is given, before it
     /// reaches the file.
     Kill { op: Option<Op>, countdown: u64 },
@@ -61,18 +64,24 @@ fn arm_plan(plans: impl IntoIterator<Item = Plan>) {
 
 /// Fails the `k`-th call of `op` from now (counted from 1), once.
 pub fn arm(op: Op, k: u64) {
-    arm_plan([Plan::Fail { op, countdown: k, more: 0 }]);
+    arm_plan([Plan::Fail { op, countdown: k, more: 0, full: false }]);
 }
 
 /// Fails the `k`-th call of `op` from now and the `n - 1` calls of `op` after it.
 pub fn arm_n(op: Op, k: u64, n: u64) {
-    arm_plan([Plan::Fail { op, countdown: k, more: n.saturating_sub(1) }]);
+    arm_plan([Plan::Fail { op, countdown: k, more: n.saturating_sub(1), full: false }]);
+}
+
+/// The disk is full from the `k`-th `write` call from now on: that call and every later one fails
+/// with `SQLITE_FULL`, until [`disarm`] (space is back). `sync` and `truncate` still succeed.
+pub fn arm_full(k: u64) {
+    arm_plan([Plan::Fail { op: Op::Write, countdown: k, more: u64::MAX, full: true }]);
 }
 
 /// Runs `steps` in order: each fault or kill counted from the step before it.
 pub fn arm_steps(steps: &[Step]) {
     arm_plan(steps.iter().map(|step| match *step {
-        Step::Fail(op, k) => Plan::Fail { op, countdown: k, more: 0 },
+        Step::Fail(op, k) => Plan::Fail { op, countdown: k, more: 0, full: false },
         Step::Kill(k) => Plan::Kill { op: None, countdown: k },
         Step::KillAt(op, k) => Plan::Kill { op: Some(op), countdown: k },
     }));
@@ -99,6 +108,11 @@ pub fn disarm() -> bool {
     HIT.load(Ordering::SeqCst)
 }
 
+/// Whether a fault was injected since the plan was armed (it stays armed).
+pub fn hit() -> bool {
+    HIT.load(Ordering::SeqCst)
+}
+
 pub fn reset_calls() {
     for c in &CALLS {
         c.store(0, Ordering::SeqCst);
@@ -110,31 +124,38 @@ pub fn calls(op: Op) -> u64 {
     CALLS[op as usize].load(Ordering::SeqCst)
 }
 
-fn fails(op: Op) -> bool {
+/// How a call of `op` ends: `None` forwards it; `Some(code)` fails it with that code.
+fn fails(op: Op) -> Option<c_int> {
     CALLS[op as usize].fetch_add(1, Ordering::SeqCst);
     let mut plan = PLAN.lock().unwrap();
     match plan.front_mut() {
-        Some(Plan::Fail { op: o, countdown, more }) if *o == op => {
+        Some(Plan::Fail { op: o, countdown, more, full }) if *o == op => {
             *countdown -= 1;
-            if *countdown == 0 {
-                HIT.store(true, Ordering::SeqCst);
-                if *more > 0 {
-                    (*countdown, *more) = (1, *more - 1);
-                } else {
-                    plan.pop_front();
-                }
-                return true;
+            if *countdown > 0 {
+                return None;
             }
-            false
+            HIT.store(true, Ordering::SeqCst);
+            let code = match op {
+                Op::Write if *full => ffi::SQLITE_FULL,
+                Op::Write => ffi::SQLITE_IOERR_WRITE,
+                Op::Sync => ffi::SQLITE_IOERR_FSYNC,
+                Op::Truncate => ffi::SQLITE_IOERR_TRUNCATE,
+            };
+            if *more > 0 {
+                (*countdown, *more) = (1, *more - 1);
+            } else {
+                plan.pop_front();
+            }
+            Some(code)
         }
         Some(Plan::Kill { op: o, countdown }) if o.map_or(op != Op::Truncate, |o| o == op) => {
             *countdown -= 1;
             if *countdown == 0 {
                 kill_self();
             }
-            false
+            None
         }
-        _ => false,
+        _ => None,
     }
 }
 
@@ -165,20 +186,20 @@ unsafe extern "C" fn x_read(f: *mut ffi::sqlite3_file, buf: *mut c_void, n: c_in
     unsafe { (methods(f).xRead.unwrap())(inner(f), buf, n, off) }
 }
 unsafe extern "C" fn x_write(f: *mut ffi::sqlite3_file, buf: *const c_void, n: c_int, off: i64) -> c_int {
-    if fails(Op::Write) {
-        return ffi::SQLITE_IOERR_WRITE;
+    if let Some(code) = fails(Op::Write) {
+        return code;
     }
     unsafe { (methods(f).xWrite.unwrap())(inner(f), buf, n, off) }
 }
 unsafe extern "C" fn x_truncate(f: *mut ffi::sqlite3_file, size: i64) -> c_int {
-    if fails(Op::Truncate) {
-        return ffi::SQLITE_IOERR_TRUNCATE;
+    if let Some(code) = fails(Op::Truncate) {
+        return code;
     }
     unsafe { (methods(f).xTruncate.unwrap())(inner(f), size) }
 }
 unsafe extern "C" fn x_sync(f: *mut ffi::sqlite3_file, flags: c_int) -> c_int {
-    if fails(Op::Sync) {
-        return ffi::SQLITE_IOERR_FSYNC;
+    if let Some(code) = fails(Op::Sync) {
+        return code;
     }
     unsafe { (methods(f).xSync.unwrap())(inner(f), flags) }
 }
