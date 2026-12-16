@@ -19,8 +19,8 @@ use crate::realization::{Position, RealizationError, realize, replay_record, upd
 use crate::resources::{Channel, End, MemoryResources, context, infallible};
 use crate::scheduler::{Candidate, Classifier, OfferCause, OfferEvent, OfferMeta, Scheduler};
 use crate::store::{
-    CheckpointRow, ExecutorRow, Exposure, FORMAT, Meta, NewInput, NewOutput, ReadTx, Receipt, RecordRow,
-    RightRow, Store, StoreFault, WriteTx,
+    CheckpointRow, CredentialRow, ExecutorRow, Exposure, FORMAT, Meta, NewInput, NewOutput, ReadTx, Receipt,
+    RecordRow, RightRow, Store, StoreFault, WriteTx,
 };
 use crate::value::{ChannelName, Context, Cre, Identity, Record, View};
 use stored::{
@@ -152,7 +152,19 @@ impl<S: Store, C: Clock, N: Notifier, P: Scheduler> Engine<S, C, N, P> {
 
     /// D6 acquire (§3.1): named, or offered through the Scheduler (`Ok(None)`: no candidate).
     pub fn acquire(&self, r: &AcquireRequest) -> Result<Option<Activation>, EngineError> {
+        self.acquire_as(None, r)
+    }
+
+    /// [`Engine::acquire`] under the Worker credential `credential` (§18; `None`: the global
+    /// token): refused as `CredentialDisabled` unless it is enabled, checked in the acquire's transaction;
+    /// the right records it.
+    pub fn acquire_as(
+        &self,
+        credential: Option<&str>,
+        r: &AcquireRequest,
+    ) -> Result<Option<Activation>, EngineError> {
         self.write(|tx| {
+            authorized(tx, credential)?;
             let now = self.clock.now_ms();
             let mut meta = meta(tx)?;
             let cre = match r.executor {
@@ -185,6 +197,7 @@ impl<S: Store, C: Clock, N: Notifier, P: Scheduler> Engine<S, C, N, P> {
                 view: view.encode(),
                 observed_at,
                 lease_expires,
+                credential: credential.map(str::to_string),
             })?;
             emit(&self.scheduler, tx, &mut meta, &cre, &OfferEvent::Acquired, now)?;
             tx.put_meta(&meta)?;
@@ -224,6 +237,18 @@ impl<S: Store, C: Clock, N: Notifier, P: Scheduler> Engine<S, C, N, P> {
 
     /// D6 commit (§3.2), or the empty commit (§3.3) for `steps = []`.
     pub fn commit(&self, r: &CommitRequest) -> Result<CommitResult, EngineError> {
+        self.commit_as(None, r)
+    }
+
+    /// [`Engine::commit`] under the Worker credential `credential` (§18): the request's credential
+    /// is checked enabled in the commit's transaction, first, and the right must have been
+    /// acquired under it; a disable serialized before it refuses it (`CredentialDisabled`), one
+    /// after it finds the commit applied (and revokes the right after it).
+    pub fn commit_as(
+        &self,
+        credential: Option<&str>,
+        r: &CommitRequest,
+    ) -> Result<CommitResult, EngineError> {
         // Legality (§3.3) depends only on the right's view, `n` and the steps: checked before the
         // write transaction, outside the serialized section (§10), on the right as read now. The
         // transaction uses the result only for the same `(x, n, view)`, after the same premises
@@ -242,8 +267,10 @@ impl<S: Store, C: Clock, N: Notifier, P: Scheduler> Engine<S, C, N, P> {
                 })
         };
         let committed = self.write(|tx| {
+            authorized(tx, credential)?;
             let now = self.clock.now_ms();
             let right = held(tx, &r.executor, &r.worker, r.x)?;
+            authorized_right(credential, &right)?;
             if right.n != r.n {
                 return Err(EngineError::StaleRight);
             }
@@ -415,9 +442,16 @@ impl<S: Store, C: Clock, N: Notifier, P: Scheduler> Engine<S, C, N, P> {
 
     /// D6 release (§3.4). `retry_after_ms` is a hint to the Scheduler only.
     pub fn release(&self, r: &ReleaseRequest) -> Result<(), EngineError> {
+        self.release_as(None, r)
+    }
+
+    /// [`Engine::release`] under the Worker credential `credential` (§18).
+    pub fn release_as(&self, credential: Option<&str>, r: &ReleaseRequest) -> Result<(), EngineError> {
         self.write(|tx| {
+            authorized(tx, credential)?;
             let now = self.clock.now_ms();
-            held(tx, &r.executor, &r.worker, r.x)?;
+            let right = held(tx, &r.executor, &r.worker, r.x)?;
+            authorized_right(credential, &right)?;
             let mut meta = meta(tx)?;
             tx.delete_right(&r.executor)?;
             let cause = OfferCause::Released { retry_after_ms: r.retry_after_ms };
@@ -490,13 +524,25 @@ impl<S: Store, C: Clock, N: Notifier, P: Scheduler> Engine<S, C, N, P> {
 
     /// Renews the listed rights held by `worker` with unexpired leases (§3.5); physical only.
     pub fn heartbeat(&self, r: &HeartbeatRequest) -> Result<HeartbeatResult, EngineError> {
+        self.heartbeat_as(None, r)
+    }
+
+    /// [`Engine::heartbeat`] under the Worker credential `credential` (§18): it is checked enabled
+    /// in the renewal's transaction, and every listed right held must have been acquired under it.
+    pub fn heartbeat_as(
+        &self,
+        credential: Option<&str>,
+        r: &HeartbeatRequest,
+    ) -> Result<HeartbeatResult, EngineError> {
         let (result, expired_any) = self.write(|tx| {
+            authorized(tx, credential)?;
             let now = self.clock.now_ms();
             let mut result = HeartbeatResult::default();
             let mut expired_any = false;
             for (cre, x) in &r.rights {
                 match tx.right(cre)? {
                     Some(right) if right.worker == r.worker && right.x == *x => {
+                        authorized_right(credential, &right)?;
                         if expired(&right, now) {
                             end_expired(&self.scheduler, tx, cre, now)?;
                             expired_any = true;
@@ -700,7 +746,14 @@ impl<S: Store, C: Clock, N: Notifier, P: Scheduler> Engine<S, C, N, P> {
 
     /// The outcome of commit `(x, n)`, in one read transaction (§8).
     pub fn outcome(&self, x: u64, n: u64) -> Result<Outcome, EngineError> {
+        self.outcome_as(None, x, n)
+    }
+
+    /// [`Engine::outcome`] for the Worker credential `credential`, checked enabled in the same read
+    /// transaction (§18).
+    pub fn outcome_as(&self, credential: Option<&str>, x: u64, n: u64) -> Result<Outcome, EngineError> {
         self.read(|tx| {
+            authorized(tx, credential)?;
             let meta = meta(tx)?;
             let held = tx.right_by_x(x)?;
             if let Some(receipt) = tx.receipt(x, n)? {
@@ -736,12 +789,136 @@ impl<S: Store, C: Clock, N: Notifier, P: Scheduler> Engine<S, C, N, P> {
     }
 
     pub fn rights_of(&self, worker: &str) -> Result<Vec<RightSummary>, EngineError> {
-        self.read(|tx| Ok(tx.rights_of_worker(worker)?.into_iter().map(summary).collect()))
+        self.rights_of_as(None, worker)
+    }
+
+    /// [`Engine::rights_of`] for the Worker credential `credential`, checked enabled in the same
+    /// read transaction (§18).
+    pub fn rights_of_as(
+        &self,
+        credential: Option<&str>,
+        worker: &str,
+    ) -> Result<Vec<RightSummary>, EngineError> {
+        self.read(|tx| {
+            authorized(tx, credential)?;
+            Ok(tx.rights_of_worker(worker)?.into_iter().map(summary).collect())
+        })
     }
 
     /// Every right, for operators.
     pub fn rights(&self) -> Result<Vec<RightSummary>, EngineError> {
         self.read(|tx| Ok(tx.all_rights()?.into_iter().map(summary).collect()))
+    }
+
+    // ---- Worker credentials (§18) ---------------------------------------------------------------
+
+    /// Adds an enabled Worker credential, in one write transaction. A name is used once, ever: a
+    /// name that exists, enabled or disabled, with another token digest or classes, and a token
+    /// digest another credential has, are `CredentialExists`; the same request again answers the
+    /// existing credential (`created: false`), whatever its state. `classes` is a set: sorted, and
+    /// repeats dropped.
+    pub fn add_credential(
+        &self,
+        name: &str,
+        token_sha256: &[u8],
+        classes: Option<&[String]>,
+    ) -> Result<CredentialAdded, EngineError> {
+        check_credential(name, token_sha256, classes)?;
+        let classes =
+            classes.map(|c| c.iter().cloned().collect::<BTreeSet<_>>().into_iter().collect::<Vec<_>>());
+        self.write(|tx| {
+            if let Some(existing) = tx.credential(name)? {
+                if existing.token_sha256 == token_sha256 && existing.classes == classes {
+                    let credential = credential(tx, existing)?;
+                    return Ok(CredentialAdded { credential, created: false });
+                }
+                return Err(EngineError::CredentialExists);
+            }
+            if tx.credential_by_token(token_sha256)?.is_some() {
+                return Err(EngineError::CredentialExists);
+            }
+            let row = CredentialRow {
+                name: name.to_string(),
+                token_sha256: token_sha256.to_vec(),
+                classes: classes.clone(),
+                added: self.clock.now_ms(),
+                disabled: None,
+            };
+            tx.put_credential(&row)?;
+            Ok(CredentialAdded { credential: credential(tx, row)?, created: true })
+        })
+    }
+
+    /// Disables a Worker credential, permanently: in one write transaction it is marked disabled
+    /// and every right acquired under it is revoked (D6 revoke), so a commit under one of them is
+    /// either serialized before (applied) or after (refused). A repeat changes nothing.
+    pub fn disable_credential(&self, name: &str) -> Result<CredentialDisabled, EngineError> {
+        let disabled = self.write(|tx| {
+            let mut row = tx.credential(name)?.ok_or(EngineError::UnknownCredential)?;
+            if row.disabled.is_some() {
+                return Ok(CredentialDisabled { credential: credential(tx, row)?, revoked: Vec::new() });
+            }
+            let now = self.clock.now_ms();
+            row.disabled = Some(now);
+            tx.put_credential(&row)?;
+            let rights = tx.rights_of_credential(name)?;
+            let mut revoked = Vec::with_capacity(rights.len());
+            if !rights.is_empty() {
+                let mut meta = meta(tx)?;
+                for right in rights {
+                    tx.delete_right(&right.cre)?;
+                    offerable(&self.scheduler, tx, &mut meta, &right.cre, OfferCause::Revoked, now)?;
+                    revoked.push((right.cre, right.x));
+                }
+                tx.put_meta(&meta)?;
+            }
+            Ok(CredentialDisabled { credential: credential(tx, row)?, revoked })
+        })?;
+        if !disabled.revoked.is_empty() {
+            self.notifier.notify(Notice::Offerable);
+        }
+        Ok(disabled)
+    }
+
+    /// The recovery step after the store was replaced by a backup (§18): every enabled credential
+    /// is disabled and its rights revoked, in one write transaction, so no credential disabled after
+    /// the backup is enabled again. Credentials are then added afresh, under new names and tokens.
+    pub fn disable_all_credentials(&self) -> Result<CredentialsDisabled, EngineError> {
+        let done = self.write(|tx| {
+            let now = self.clock.now_ms();
+            let mut done = CredentialsDisabled::default();
+            let mut meta = meta(tx)?;
+            for mut row in tx.credentials()? {
+                if row.disabled.is_some() {
+                    continue;
+                }
+                row.disabled = Some(now);
+                tx.put_credential(&row)?;
+                for right in tx.rights_of_credential(&row.name)? {
+                    tx.delete_right(&right.cre)?;
+                    offerable(&self.scheduler, tx, &mut meta, &right.cre, OfferCause::Revoked, now)?;
+                    done.revoked.push((right.cre, right.x));
+                }
+                done.disabled.push(row.name);
+            }
+            tx.put_meta(&meta)?;
+            Ok(done)
+        })?;
+        if !done.revoked.is_empty() {
+            self.notifier.notify(Notice::Offerable);
+        }
+        Ok(done)
+    }
+
+    /// Every Worker credential, ascending by name, with the rights held under it, in one read
+    /// transaction.
+    pub fn credentials(&self) -> Result<Vec<Credential>, EngineError> {
+        self.read(|tx| tx.credentials()?.into_iter().map(|row| credential(tx, row)).collect())
+    }
+
+    /// The credential whose token has this SHA-256 digest, if any (enabled or disabled).
+    pub fn credential_for_token(&self, token_sha256: &[u8]) -> Result<Option<CredentialRow>, EngineError> {
+        self.read(|tx| Ok(tx.credential_by_token(token_sha256)?))
     }
 
     // ---- external boundary (§13) ----------------------------------------------------------------
@@ -829,8 +1006,22 @@ impl<S: Store, C: Clock, N: Notifier, P: Scheduler> Engine<S, C, N, P> {
     /// The lease rule of §3.5 applies: on an expired lease nothing is read; a write transaction
     /// checks again and, if it is still expired, ends the right and answers `stale_right`.
     pub fn pending_inputs(&self, executor: &Cre, worker: &str, x: u64) -> Result<Vec<Input>, EngineError> {
+        self.pending_inputs_as(None, executor, worker, x)
+    }
+
+    /// [`Engine::pending_inputs`] under the Worker credential `credential`: it is checked enabled
+    /// in the read's transaction, and the right must have been acquired under it (§18).
+    pub fn pending_inputs_as(
+        &self,
+        credential: Option<&str>,
+        executor: &Cre,
+        worker: &str,
+        x: u64,
+    ) -> Result<Vec<Input>, EngineError> {
         let inputs = self.read(|tx| {
+            authorized(tx, credential)?;
             let right = held(tx, executor, worker, x)?;
+            authorized_right(credential, &right)?;
             if expired(&right, self.clock.now_ms()) {
                 return Ok(None);
             }
@@ -845,19 +1036,22 @@ impl<S: Store, C: Clock, N: Notifier, P: Scheduler> Engine<S, C, N, P> {
         match inputs {
             Some(inputs) => Ok(inputs),
             // Expired when read: refused and ended in one write transaction, which checks again.
-            None => self.pending_inputs_expired(executor, worker, x),
+            None => self.pending_inputs_expired(credential, executor, worker, x),
         }
     }
 
     fn pending_inputs_expired(
         &self,
+        credential: Option<&str>,
         executor: &Cre,
         worker: &str,
         x: u64,
     ) -> Result<Vec<Input>, EngineError> {
         let inputs = self.write(|tx| {
+            authorized(tx, credential)?;
             let now = self.clock.now_ms();
             let right = held(tx, executor, worker, x)?;
+            authorized_right(credential, &right)?;
             if expired(&right, now) {
                 end_expired(&self.scheduler, tx, executor, now)?;
                 return Ok(None);
@@ -915,9 +1109,16 @@ impl<S: Store, C: Clock, N: Notifier, P: Scheduler> Engine<S, C, N, P> {
     /// The lease rule of §3.5 applies: on an expired lease the right is ended in the same
     /// transaction and nothing else is written; the result is `stale_right`.
     pub fn post_output(&self, r: &OutputRequest) -> Result<bool, EngineError> {
+        self.post_output_as(None, r)
+    }
+
+    /// [`Engine::post_output`] under the Worker credential `credential` (§18).
+    pub fn post_output_as(&self, credential: Option<&str>, r: &OutputRequest) -> Result<bool, EngineError> {
         let stored = self.write(|tx| {
+            authorized(tx, credential)?;
             let now = self.clock.now_ms();
             let right = held(tx, &r.executor, &r.worker, r.x)?;
+            authorized_right(credential, &right)?;
             if expired(&right, now) {
                 end_expired(&self.scheduler, tx, &r.executor, now)?;
                 return Ok(None);
@@ -1013,6 +1214,7 @@ impl<S: Store, C: Clock, N: Notifier, P: Scheduler> Engine<S, C, N, P> {
                 executors: state.executors,
                 channels: state.channels,
                 rights: state.rights,
+                right_credentials: state.credentials,
                 executable: state.executable,
             })
         })
@@ -1285,6 +1487,54 @@ fn held<T: ReadTx + ?Sized>(tx: &T, executor: &Cre, worker: &str, x: u64) -> Res
     }
 }
 
+/// The Worker credential of a request (§18), checked inside the caller's transaction: `None` (the
+/// unrestricted token) or an enabled credential; otherwise `CredentialDisabled`.
+fn authorized<T: ReadTx + ?Sized>(tx: &T, credential: Option<&str>) -> Result<(), EngineError> {
+    let Some(name) = credential else { return Ok(()) };
+    match tx.credential(name)? {
+        Some(row) if row.disabled.is_none() => Ok(()),
+        _ => Err(EngineError::CredentialDisabled { credential: name.to_string() }),
+    }
+}
+
+/// Provenance (§18): a held right is used only under the credential it was acquired under, the
+/// unrestricted token's rights only with that token. Checked after [`authorized`], so the
+/// credential is enabled as well. (A disable revokes the rights under it in its own transaction.)
+fn authorized_right(credential: Option<&str>, right: &RightRow) -> Result<(), EngineError> {
+    if right.credential.as_deref() == credential { Ok(()) } else { Err(EngineError::OtherCredential) }
+}
+
+/// A credential's forms (§18): a name of 1 to 64 characters without `/`, a 32-byte digest, and
+/// classes, if any, 1 to 64 of 1 to 256 bytes each.
+fn check_credential(name: &str, token_sha256: &[u8], classes: Option<&[String]>) -> Result<(), EngineError> {
+    let invalid = |m: &str| Err(EngineError::InvalidCredential(m.into()));
+    if name.is_empty() || name.chars().count() > 64 || name.contains('/') {
+        return invalid("name: 1 to 64 characters, no '/'");
+    }
+    if token_sha256.len() != 32 {
+        return invalid("token_sha256: 32 bytes");
+    }
+    if let Some(classes) = classes {
+        if classes.is_empty() || classes.len() > 64 || classes.iter().any(|c| c.is_empty() || c.len() > 256) {
+            return invalid("classes: 1 to 64, each 1 to 256 bytes");
+        }
+    }
+    Ok(())
+}
+
+/// A credential row with the rights held under it.
+fn credential<T: ReadTx + ?Sized>(tx: &T, row: CredentialRow) -> Result<Credential, EngineError> {
+    let rights = tx.rights_of_credential(&row.name)?.into_iter().map(summary).collect();
+    Ok(Credential {
+        name: row.name,
+        token_sha256: row.token_sha256,
+        classes: row.classes,
+        added: row.added,
+        disabled: row.disabled,
+        rights,
+    })
+}
+
 /// `now + lease_ms`, below `2^63` like every stored integer.
 fn lease_end(now: u64, lease_ms: u64) -> u64 {
     now.saturating_add(lease_ms).min(COUNTER_BOUND)
@@ -1318,6 +1568,7 @@ fn summary(r: RightRow) -> RightSummary {
         n: r.n,
         observed_at: r.observed_at,
         lease_expires: r.lease_expires,
+        credential: r.credential,
     }
 }
 
@@ -1473,6 +1724,8 @@ struct State {
     executors: Vec<(Cre, crate::Payload)>,
     channels: Vec<SnapshotChannel>,
     rights: Vec<(SnapshotRight, Option<u64>)>,
+    /// The Worker credential of each right acquired under one (§18): access control, not logical.
+    credentials: BTreeMap<Cre, String>,
     executable: Vec<Cre>,
 }
 
@@ -1495,10 +1748,14 @@ fn state<T: ReadTx + ?Sized>(tx: &T) -> Result<State, EngineError> {
             })
         })
         .collect::<Result<_, StoreFault>>()?;
+    let mut credentials = BTreeMap::new();
     let rights = tx
         .all_rights()?
         .into_iter()
         .map(|r| {
+            if let Some(name) = r.credential {
+                credentials.insert(r.cre, name);
+            }
             let right = SnapshotRight {
                 executor: r.cre,
                 view: decode(&r.view, "view")?,
@@ -1510,7 +1767,7 @@ fn state<T: ReadTx + ?Sized>(tx: &T) -> Result<State, EngineError> {
             Ok((right, r.lease_expires))
         })
         .collect::<Result<_, StoreFault>>()?;
-    Ok(State { executors, channels, rights, executable: tx.executable_executors()? })
+    Ok(State { executors, channels, rights, credentials, executable: tx.executable_executors()? })
 }
 
 fn record(row: &RecordRow) -> Result<Record, StoreFault> {

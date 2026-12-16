@@ -38,8 +38,13 @@ impl Default for StoreConfig {
 pub struct ServerConfig {
     pub listen: String,
     pub max_request_bytes: u64,
-    /// Created with a random token if it does not exist.
+    /// The unrestricted Worker token: every Worker name and class, under no credential of the
+    /// store, so no disable stops it (engine.md §18). Created with a random token if it does not
+    /// exist. Read only with `unrestricted_worker_token`.
     pub worker_token_file: PathBuf,
+    /// Whether the `worker_token_file` token is accepted. `false`: only the store's credentials
+    /// act on the Engine API, so disabling them all stops every commit (api.md §2.1).
+    pub unrestricted_worker_token: bool,
     /// Created with a random token if it does not exist.
     pub admin_token_file: PathBuf,
     /// One file per alias, named after it, holding that alias's token; read at each request.
@@ -47,10 +52,12 @@ pub struct ServerConfig {
     /// Optional: a credential accepted only on the exposure operations (`/v1/admin/exposure`);
     /// it cannot revoke, restore or inspect. Created with a random token if set and missing.
     pub exposure_token_file: Option<PathBuf>,
-    /// Optional: scoped Worker credentials (api.md §2.1), a JSON file
-    /// `{"credentials": [{"name", "token_file", "classes"?}]}`. Each credential acquires only
-    /// executors of its `classes` (all, if absent) and acts only as Workers named `name` or
-    /// `name/…`. The `worker_token_file` token stays a credential for every class and name.
+    /// Optional: initial Worker credentials (api.md §2.1), a JSON file
+    /// `{"credentials": [{"name", "token_file", "classes"?}]}`, added to the store's credentials at
+    /// start as `POST /v1/admin/worker-credentials` adds them: one already there alike is kept as
+    /// it is (disabled stays disabled); a name or token used otherwise refuses the start. Each
+    /// credential acquires only executors of its `classes` (all, if absent) and acts only as
+    /// Workers named `name` or `name/…`.
     pub worker_credentials_file: Option<PathBuf>,
 }
 
@@ -60,6 +67,7 @@ impl Default for ServerConfig {
             listen: "127.0.0.1:7400".into(),
             max_request_bytes: 16 * 1024 * 1024,
             worker_token_file: "./worker.token".into(),
+            unrestricted_worker_token: true,
             admin_token_file: "./admin.token".into(),
             external_token_dir: "./aliases".into(),
             exposure_token_file: None,
@@ -276,6 +284,7 @@ path = "./state.db"
 listen = "127.0.0.1:7400"
 max_request_bytes = 16777216
 worker_token_file = "./worker.token"
+unrestricted_worker_token = true
 admin_token_file = "./admin.token"
 external_token_dir = "./aliases"
 

@@ -11,3 +11,16 @@ The counter example (`examples/python/counter.py`, three counters to 10), checkp
 records, a restore to 20 and a rerun (generation 1, 33 records), then `forget 12 1` and `verify`.
 It holds the base checkpoint at the horizon 12 and checkpoints at 23 and 33, all in the old format;
 the WAL was folded into the file afterwards. `tests/pre_e02.rs` opens copies of it.
+
+`develop-v7.db` is a store written by `entelia-server` built at `72f87bd` (`develop` before E-10,
+schema 7, no Worker credentials), by `make-develop-v7.sh`:
+
+```sh
+make-develop-v7.sh <entelia-server at 72f87bd> <empty dir> <repository> <python with the SDK's dependencies>
+```
+
+The counter example runs for about a second (its limit raised so the counters stay executable),
+every right is revoked, and `gen:0` is acquired with the unrestricted token by the Worker `old`
+with a lease of ten minutes; the server is killed and the WAL folded into the file. It holds
+1 753 records and that one right. `tests/credentials.rs` opens a copy of it (`store-sqlite.md`
+§4.1, upgrade to version 8).

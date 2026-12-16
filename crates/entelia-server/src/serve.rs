@@ -110,12 +110,12 @@ fn write_private(path: &Path, text: &str) -> std::io::Result<()> {
     options.open(path)?.write_all(text.as_bytes())
 }
 
-/// The scoped Worker credentials of `path` (api.md §2.1): names distinct, without `/` (so no
-/// credential's Workers are another's), each token from its own file; classes need a classifier.
-fn worker_credentials(
-    path: &std::path::Path,
-    classifier: &str,
-) -> Result<Vec<crate::http::WorkerCredential>, String> {
+/// The initial Worker credentials of `path` (api.md §2.1): names of 1 to 64 characters without `/`
+/// (so no credential's Workers are another's), distinct, each token from its own file; classes
+/// need a classifier. Returns `(name, token, classes)`.
+type Initial = (String, String, Option<Vec<String>>);
+
+fn worker_credentials(path: &std::path::Path, classifier: &str) -> Result<Vec<Initial>, String> {
     #[derive(serde::Deserialize)]
     #[serde(deny_unknown_fields)]
     struct File {
@@ -156,28 +156,58 @@ fn worker_credentials(
         } else {
             c.token_file
         };
-        out.push(crate::http::WorkerCredential {
-            name: Some(c.name),
-            token: token(&token_file)?,
-            classes: c.classes,
-        });
+        out.push((c.name, token(&token_file)?, c.classes));
     }
     Ok(out)
 }
 
-/// Builds the application: opens the Engine, reads the tokens, applies the start rule for
-/// unleased rights (`engine.md` §11), before any request is accepted.
-pub fn build(config: Config) -> Result<Arc<App>, String> {
-    let mut workers = vec![crate::http::WorkerCredential {
-        name: None,
-        token: token(&config.server.worker_token_file)?,
-        classes: None,
-    }];
-    if let Some(path) = &config.server.worker_credentials_file {
-        workers.extend(worker_credentials(path, &config.acquire.classifier)?);
+/// Adds the initial credentials to the store's (engine.md §18), each as an admin add would: one
+/// already there alike is kept as it is; a name or a token used otherwise refuses the start.
+fn load_credentials(
+    engine: &ServerEngine,
+    initial: Vec<Initial>,
+    unrestricted: Option<&str>,
+) -> Result<(), String> {
+    for (name, token, classes) in initial {
+        let digest = crate::http::sha256(&token);
+        if unrestricted.is_some_and(|t| crate::http::sha256(t) == digest) {
+            return Err(format!("credential {name:?}: its token is the unrestricted Worker token"));
+        }
+        match engine.add_credential(&name, &digest, classes.as_deref()) {
+            Ok(added) if added.created => {
+                tracing::info!(credential = %name, "added an initial Worker credential")
+            }
+            Ok(added) if added.credential.disabled.is_some() => {
+                tracing::warn!(credential = %name, "an initial Worker credential is disabled; it stays disabled")
+            }
+            Ok(_) => {}
+            Err(entelia_engine::engine::EngineError::CredentialExists) => {
+                return Err(format!(
+                    "credential {name:?}: the store has a credential of this name, or of this token, \
+                     that differs (a name and a token are used once, ever)"
+                ));
+            }
+            Err(e) => return Err(format!("credential {name:?}: {e:?}")),
+        }
     }
+    Ok(())
+}
+
+/// Builds the application: opens the Engine, reads the tokens, adds the initial credentials,
+/// applies the start rule for unleased rights (`engine.md` §11), before any request is accepted.
+pub fn build(config: Config) -> Result<Arc<App>, String> {
+    let worker_token = config
+        .server
+        .unrestricted_worker_token
+        .then(|| token(&config.server.worker_token_file))
+        .transpose()?;
+    let initial = match &config.server.worker_credentials_file {
+        Some(path) => worker_credentials(path, &config.acquire.classifier)?,
+        None => Vec::new(),
+    };
     let waiters = Waiters::default();
     let engine = open_engine(&config, waiters.clone())?;
+    load_credentials(&engine, initial, worker_token.as_deref())?;
     let admin_token = token(&config.server.admin_token_file)?;
     let exposure_token = config.server.exposure_token_file.as_deref().map(token).transpose()?;
     start_rule(&engine, config.lease.unleased_on_start)?;
@@ -189,7 +219,8 @@ pub fn build(config: Config) -> Result<Arc<App>, String> {
         external_token_dir: config.server.external_token_dir.clone(),
         config,
         waiters,
-        workers,
+        worker_token,
+        credential_cache: std::sync::Mutex::new(std::collections::HashMap::new()),
         admin_token,
         exposure_token,
         stopped: AtomicBool::new(false),

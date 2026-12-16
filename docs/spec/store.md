@@ -39,13 +39,14 @@ the Engine ([`engine.md`](engine.md) §1.3); a backend stores and returns them e
 | **Meta** (one) | — | `format: u32`, `generation: u64`, `journal_length: u64`, `next_right: u64`, `next_seq: u64`, `m0: bytes`, `horizon: u64`, `base_digest: bytes`, `x_floor: u64`, `input_floor: u64` | EM/DEM state and physical counters; the horizon and its bookkeeping ([`engine.md`](engine.md) §3.7) |
 | **Executor** | `cre: Cre` | `data: bytes`, `decl: bytes?`, `executable: bool`, `offer_key: u64?` (set for every executable executor; §2.1 invariants), `not_before: u64?`, `sched_state: bytes`, `touched: bool`, `last_acquired: u64?`, `class: text?` (engine.md §7.1) | data: EM; decl, executable: derived; rest: physical (offer metadata, [`scheduler.md`](scheduler.md)) |
 | **Channel** | `name: ChannelName` | `ref: bytes`, `plus_owner: Cre`, `plus_h: bytes`, `minus_owner: Cre`, `minus_h: bytes` | EM |
-| **Right** | `cre: Cre` | `worker: text`, `x: u64` (unique), `n: u64`, `view: bytes`, `observed_at: u64`, `lease_expires: u64?` | DEM; lease physical |
+| **Right** | `cre: Cre` | `worker: text`, `x: u64` (unique), `n: u64`, `view: bytes`, `observed_at: u64`, `lease_expires: u64?`, `credential: text?` | DEM; lease and credential (the Worker credential it was acquired under, [`engine.md`](engine.md) §18) physical |
 | **Record** | `index: u64` | `generation: u64`, `actor: Cre`, `steps: bytes`, `decl: bytes?` | EM journal |
 | **Receipt** | `(x, n)` | `index: u64`, `generation: u64` | physical |
 | **Checkpoint** | `index: u64` | `state: bytes` | physical, derived |
 | **Exposure** | `alias: text` | `cre: Cre` (unique) | physical |
 | **Input** | `id: u64` | `alias: text`, `cre: Cre`, `body: bytes`, `submitted: u64`, `taken: (index, generation)?` | physical |
 | **Output** | `(cre, key: text)` | `seq: u64` (unique, increasing), `body: bytes`, `posted: u64`, `acked: bool` | physical |
+| **Credential** | `name: text` | `token_sha256: bytes` (unique), `classes: [text]?` (a sorted set), `added: u64`, `disabled: u64?` | access control ([`engine.md`](engine.md) §18), outside the logical state: no restore or resource replacement touches it |
 
 `Cre` and `ChannelName` are structured keys ([`engine.md`](engine.md) §1.1); a backend may store
 them in any injective form.
@@ -67,6 +68,9 @@ Read operations (available in read and write transactions):
 | `channels_of(cre)` | every Channel with `plus_owner = cre` or `minus_owner = cre` |
 | `right(cre)` / `right_by_x(x)` | Right or none |
 | `rights_of_worker(worker)` | every Right with that worker |
+| `rights_of_credential(name)` | every Right with that credential, ascending by `cre` |
+| `credential(name)`, `credential_by_token(digest)` | Credential or none |
+| `credentials()` | every Credential, ascending by `name` |
 | `expired_rights(now)` | `(cre, x)` of every Right with `lease_expires ≤ now` |
 | `records(from, to)` | Records with `from ≤ index ≤ to`, ascending |
 | `receipt(x, n)` | Receipt or none |
@@ -90,6 +94,7 @@ Write operations (write transactions only):
 | `clear_due_delays(now)` | `not_before := none` for every Executor with `not_before ≤ now` |
 | `put_channel(c)`, `delete_channel(name)` | upsert, delete |
 | `put_right(r)`, `delete_right(cre)`, `delete_all_rights()` | upsert, delete |
+| `put_credential(c)` | upsert by `name`; fails if another Credential has the same `token_sha256` |
 | `append_record(r)` | insert at `index = journal_length + 1`, which is the last stored record plus one, or `horizon + 1` (Meta) when none is stored above the horizon; fails otherwise |
 | `truncate_records(i)` | delete Records with `index > i` |
 | `put_receipt(x, n, r)` | insert; fails if `(x, n)` exists |
@@ -113,7 +118,8 @@ The contract states the queries, not the indexes. A conforming backend serves ea
 proportional to its result (plus a logarithmic factor) on any size of store, except the `all_*`
 operations and `exposures()`, which are linear: `executor`, `channel`, `right`, `right_by_x`,
 `receipt`, `input`, `exposure`, `channels_of`, `expired_rights`, `offer_candidates`, `records(from, to)`,
-`checkpoint_at_or_before`, `pending_inputs`, `pending_input_count`, `outputs`, `clear_due_delays`.
+`checkpoint_at_or_before`, `pending_inputs`, `pending_input_count`, `outputs`, `clear_due_delays`,
+`credential`, `credential_by_token`, `rights_of_credential`.
 Inputs fenced to another generation are not part of a `pending_inputs` or `pending_input_count`
 result, so they are not read either. For
 `offer_candidates` the result is the page plus the executors whose `not_before` has passed and not
@@ -217,6 +223,7 @@ per backend.
 | SC-14 | `replace_resources` replaces all executors and channels and leaves rights, records, receipts, inputs and outputs untouched |
 | SC-15 | Input ids and output `seq` increase across transactions and across reopen, deletions included; `last_input_id` |
 | SC-16 | Forgetting: `forget_records(h)` removes exactly `≤ h`, appends continue at `journal_length + 1`, `truncate_records(i ≥ h)` works after it; `delete_checkpoints_before`, `delete_receipts_below`, `delete_inputs_taken_through` (pending inputs stay) delete exactly their ranges; `ack_outputs_through` hides exactly its range and a repeated key is still refused; `min_receipt_x_after` |
+| SC-17 | Credentials: `put_credential` upserts by name, a second name with the same `token_sha256` fails with `Corrupt`; `credential`, `credential_by_token`, `credentials` (by name); `rights_of_credential` finds exactly the rights written with that credential; `replace_resources` and `delete_all_rights` leave credentials untouched |
 
 Process-kill and power-loss tests are backend-specific (they need the backend's files); each
 backend document states its own ([`store-sqlite.md`](store-sqlite.md) §6).

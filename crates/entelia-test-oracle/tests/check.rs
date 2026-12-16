@@ -56,6 +56,7 @@ impl History {
             requested: Some(cre.into()),
             lease_ms: lease_expires.map(|end| (end - send) as u64),
             answer: Answer::Known(answer),
+            credential: vec![None],
         });
         x
     }
@@ -383,6 +384,7 @@ fn a_lease_shorter_than_asked_fails() {
             observed_at,
             lease_expires: Some(send + 1.0),
         }),
+        credential: vec![None],
     });
     h.commit_answered("gen:0", "w", x, 0, send_a(), stale());
     let why = fails(h.check());
@@ -620,4 +622,145 @@ fn a_fenced_input_taken_in_another_generation_is_reported() {
     assert!(!problems(lines(json!([7]), Some(0))).iter().any(|p| p.contains("fenced")));
     assert!(!problems(lines(json!([]), Some(1))).iter().any(|p| p.contains("fenced")));
     assert!(!problems(lines(json!([]), None)).iter().any(|p| p.contains("fenced")));
+}
+
+// ---- Worker credentials (engine.md §18; E-10) ----------------------------------------------------
+
+impl History {
+    /// An acquire of `cre` under the credential `credential`, no lease.
+    fn acquire_under(&mut self, cre: &str, worker: &str, credential: &str) -> u64 {
+        let (x, view, observed_at) = self.reference.acquire(cre, worker).expect("reference acquire");
+        let answer = Acquired { executor: cre.into(), x, view, observed_at, lease_expires: None };
+        self.push(Kind::Acquire {
+            worker: worker.into(),
+            requested: Some(cre.into()),
+            lease_ms: None,
+            answer: Answer::Known(answer),
+            credential: vec![Some(credential.into())],
+        });
+        x
+    }
+
+    fn disable(&mut self, name: &str) {
+        self.push(Kind::DisableCredential { name: Some(name.into()), answer: Answer::Known(()) });
+    }
+}
+
+fn stale_right() -> CommitAnswer {
+    CommitAnswer::Refused { code: "stale_right".into(), index: None, premise: None }
+}
+
+/// A commit racing a disable: applied, it is placed before the disable, which then revokes the
+/// right, so a later commit is refused; that passes.
+#[test]
+fn a_commit_overlapping_a_disable_lands_before_it() {
+    let mut h = History::new();
+    let x = h.acquire_under("gen:0", "a/1", "a");
+    h.commit("gen:0", "a/1", x, 0, send_a());
+    h.reference.revoke("gen:0");
+    h.disable("a");
+    h.commit_answered("gen:0", "a/1", x, 1, json!([]), stale_right());
+    h.push(Kind::RefusedDisabled { credential: "a".into() });
+    h.snapshot();
+    // the commit and the disable overlap, the disable sent first
+    h.ops[1].send = h.ops[2].send - 1.0;
+    h.ops[1].recv = h.ops[2].recv + 1.0;
+    assert_eq!(passes(h.check()), vec![]);
+}
+
+/// A commit sent after the disable answered and applied: no order explains it.
+#[test]
+fn a_commit_applied_after_a_disable_fails() {
+    let mut h = History::new();
+    let x = h.acquire_under("gen:0", "a/1", "a");
+    h.disable("a");
+    // a faulty server applies it: the reference keeps the right
+    h.commit("gen:0", "a/1", x, 0, send_a());
+    h.snapshot();
+    let why = fails(h.check());
+    assert!(why.contains("disabled credential") || why.contains("refuses the commit"), "{why}");
+}
+
+#[test]
+fn an_acquire_under_a_disabled_credential_fails() {
+    let mut h = History::new();
+    h.disable("a");
+    let _ = h.acquire_under("gen:0", "a/1", "a");
+    h.snapshot();
+    let why = fails(h.check());
+    assert!(why.contains("disabled credential"), "{why}");
+}
+
+#[test]
+fn a_refusal_as_disabled_before_the_disable_fails() {
+    let mut h = History::new();
+    h.push(Kind::RefusedDisabled { credential: "a".into() });
+    h.disable("a");
+    let why = fails(h.check());
+    assert!(why.contains("before the credential"), "{why}");
+}
+
+/// The recovery step disables every credential, except those added after it.
+#[test]
+fn the_recovery_step_disables_every_credential_but_later_ones() {
+    let mut h = History::new();
+    let x = h.acquire_under("gen:0", "a", "a");
+    h.reference.revoke("gen:0");
+    h.push(Kind::DisableCredential { name: None, answer: Answer::Known(()) });
+    h.commit_answered("gen:0", "a", x, 0, json!([]), stale_right());
+    h.push(Kind::AddCredential { name: "c".into(), answer: Answer::Known(()) });
+    let _ = h.acquire_under("gen:1", "c", "c");
+    h.push(Kind::RefusedDisabled { credential: "a".into() });
+    h.snapshot();
+    assert_eq!(passes(h.check()), vec![]);
+}
+
+/// The recorder's log of a credential's acquire, its disable, a commit refused as disabled and one
+/// applied after the disable: read with their credentials, the last fails.
+#[test]
+fn a_recorded_disable_is_read_and_checked() {
+    let view = json!({"data": [{"msg": "YQ==", "count": 1}], "endpoints": [{"ep": {"chan": {"init": 0}, "sign": "+"}, "incoming": []}]});
+    let line = |id: u64, t: f64, send: Value| json!({"id": id, "t": t, "send": send}).to_string();
+    let answer = |id: u64, t: f64, status: u64, answer: Value| {
+        json!({"id": id, "t": t, "status": status, "answer": answer}).to_string()
+    };
+    let acquire = json!({"method": "POST", "path": "/v1/engine/acquire", "query": {}, "body": {"worker": "a/1", "executor": "gen:0"}});
+    let disable = json!({"method": "POST", "path": "/v1/admin/worker-credentials/a/disable", "query": {}, "body": null});
+    let commit = json!({"method": "POST", "path": "/v1/engine/commit", "query": {}, "body": {"executor": "gen:0", "worker": "a/1", "right": 0, "n": 0, "steps": []}});
+    let mut log = vec![
+        line(0, 10.0, acquire),
+        answer(
+            0,
+            11.0,
+            200,
+            json!({"executor": "gen:0", "right": 0, "n": 0, "view": view, "observed_at": 0, "credential": "a"}),
+        ),
+        line(1, 20.0, disable),
+        answer(1, 21.0, 200, json!({"credential": {}, "revoked": [{"executor": "gen:0", "right": 0}]})),
+        line(2, 30.0, commit.clone()),
+        answer(
+            2,
+            31.0,
+            403,
+            json!({"error": "forbidden", "message": "", "reason": "disabled", "credential": "a"}),
+        ),
+    ];
+    let (ops, problems) = entelia_test_oracle::check::read_history(&log.join("\n"), &json!({}));
+    assert!(problems.is_empty(), "{problems:?}");
+    assert!(
+        matches!(&ops[0].kind, Kind::Acquire { credential, .. } if *credential == vec![Some("a".to_string())])
+    );
+    assert!(matches!(&ops[1].kind, Kind::DisableCredential { name: Some(n), .. } if n == "a"));
+    assert!(matches!(&ops[2].kind, Kind::RefusedDisabled { credential } if credential == "a"));
+    passes(Checker::new(ops).run(Oracle::new(&m0())));
+    // a faulty server applies a commit after the disable
+    log.push(line(3, 40.0, commit));
+    log.push(answer(
+        3,
+        41.0,
+        200,
+        json!({"record": 1, "generation": 0, "inputs_ignored": [], "n": 1, "view": view}),
+    ));
+    let (ops, _) = entelia_test_oracle::check::read_history(&log.join("\n"), &json!({}));
+    fails(Checker::new(ops).run(Oracle::new(&m0())));
 }

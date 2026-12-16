@@ -143,6 +143,36 @@ def test_admin_operations(start_server):
     assert admin.snapshot()["generation"] == 1
 
 
+def test_worker_credentials_through_the_admin_client(start_server):
+    """E-10 (engine.md §18): a credential added, used, disabled with its right revoked, and refused;
+    the recorded history, disable included, is checked by the oracle when the test ends."""
+    import hashlib
+
+    server = start_server(ring(3))
+    admin = server.admin()
+    digest = hashlib.sha256(b"a-token").hexdigest()
+    added = admin.add_worker_credential("a", digest, classes=None)
+    assert (added["name"], added["state"]) == ("a", "enabled")
+    assert admin.add_worker_credential("a", digest) == added
+    engine = EngineClient(server.url, "a-token", hooks=server.hooks)
+    server.clients.append(engine)
+    right = engine.acquire("a/1", executor="gen:0", lease_ms=60_000)
+    result = engine.commit(right, [Comp(Payload.of("x"))])
+    listed = admin.worker_credentials()
+    assert listed["unrestricted_token"] is True and listed["quiesced"] is False
+    assert listed["credentials"][0]["rights"][0]["right"] == right.x
+    done = admin.disable_worker_credential("a")
+    assert done["credential"]["state"] == "disabled"
+    assert done["revoked"] == [{"executor": "gen:0", "right": right.x}]
+    with pytest.raises(errors.EnteliaError) as e:
+        engine.commit(result.right, [Comp(Payload.of("y"))])
+    assert (e.value.status, e.value.details.get("reason")) == (403, "disabled")
+    with pytest.raises(errors.EnteliaError) as e:
+        admin.add_worker_credential("b", digest)
+    assert e.value.status == 409
+    assert admin.disable_all_worker_credentials() == {"disabled": [], "revoked": []}
+
+
 def test_admin_exposure_and_snapshot_at_a_prefix(start_server):
     server = start_server(ring(3, exposed=1))
     engine, admin = server.engine(), server.admin()

@@ -3,9 +3,10 @@
 //! semantics: it parses, authenticates, applies the configured limits, and maps results and
 //! errors to the API's forms.
 
+use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use axum::extract::{FromRequest, FromRequestParts, Path, Query, Request, State};
@@ -39,9 +40,13 @@ pub struct App {
     pub engine: Arc<ServerEngine>,
     pub config: Config,
     pub waiters: Waiters,
-    /// The Worker credentials (api.md §2.1): the `worker_token_file` token, for every class and
-    /// Worker name, then the scoped ones of `worker_credentials_file`.
-    pub workers: Vec<WorkerCredential>,
+    /// The unrestricted Worker token (api.md §2.1), for every class and Worker name, if configured
+    /// (`server.unrestricted_worker_token`). The other Worker credentials are in the store.
+    pub worker_token: Option<String>,
+    /// Credentials found by token digest: their names and classes never change, and a disabled
+    /// one stays disabled, so both are kept; whether one is enabled is checked again in the
+    /// transaction of every request (engine.md §18).
+    pub credential_cache: Mutex<HashMap<Vec<u8>, (WorkerCredential, bool)>>,
     pub admin_token: String,
     /// Accepted on the exposure operations only (api.md §4).
     pub exposure_token: Option<String>,
@@ -55,12 +60,31 @@ pub struct App {
     pub draining: AtomicBool,
 }
 
-/// A Worker credential (api.md §2.1). `name: None` and `classes: None` is the unscoped token.
+/// A Worker credential (api.md §2.1). `name: None` and `classes: None` is the unrestricted token.
 #[derive(Clone, Debug)]
 pub struct WorkerCredential {
     pub name: Option<String>,
-    pub token: String,
     pub classes: Option<Vec<String>>,
+}
+
+/// The SHA-256 digest of a token.
+pub fn sha256(token: &str) -> Vec<u8> {
+    use sha2::{Digest, Sha256};
+    Sha256::digest(token.as_bytes()).to_vec()
+}
+
+/// Lower-case hex.
+pub fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// 64 hex digits (either case) as 32 bytes.
+pub fn parse_digest(text: &str) -> Result<Vec<u8>> {
+    let bad = || ApiError::malformed("token_sha256: 64 hex digits, the SHA-256 digest of the token");
+    if text.len() != 64 || !text.is_ascii() {
+        return Err(bad());
+    }
+    (0..32).map(|i| u8::from_str_radix(&text[2 * i..2 * i + 2], 16).map_err(|_| bad())).collect()
 }
 
 impl WorkerCredential {
@@ -182,6 +206,10 @@ impl From<EngineError> for ApiError {
             | EngineError::StoreUnavailable(_)
             | EngineError::OutcomeUnknown(_) => S::SERVICE_UNAVAILABLE,
             EngineError::InvalidInitialConfig(_) => S::BAD_REQUEST,
+            EngineError::CredentialDisabled { .. } | EngineError::OtherCredential => S::FORBIDDEN,
+            EngineError::CredentialExists => S::CONFLICT,
+            EngineError::UnknownCredential => S::NOT_FOUND,
+            EngineError::InvalidCredential(message) => return ApiError::malformed(message.clone()),
             // The Engine stops (store.md §3): whether the request took effect is unknown to the
             // caller (a commit may be applied with its checkpoint failed, engine.md §9).
             EngineError::Corrupt(_) | EngineError::VerifyFailed(_) => {
@@ -203,6 +231,14 @@ impl From<EngineError> for ApiError {
             }
             EngineError::BeyondRetention { horizon } => {
                 error.details = Some(json!({"horizon": horizon}));
+            }
+            EngineError::CredentialDisabled { credential } => {
+                error.message = format!("the Worker credential {credential:?} is disabled");
+                error.details = Some(json!({"credential": credential, "reason": "disabled"}));
+            }
+            EngineError::OtherCredential => {
+                error.message = "the right was acquired under another Worker credential".into();
+                error.details = Some(json!({"reason": "other_credential"}));
             }
             _ => {}
         }
@@ -298,16 +334,46 @@ fn require(headers: &HeaderMap, expected: &str) -> Result<()> {
     }
 }
 
-/// The worker plane's credential, checked before the request is read any further; the handler
-/// gets it to check the Worker name and the classes (api.md §2.1).
+/// The worker plane's credential, checked before the request is read any further: the
+/// unrestricted token, or a credential of the store found by its token's digest. A disabled one is
+/// `403 forbidden`; an enabled one is checked again in the request's transaction (engine.md §18).
+/// The handler gets it to check the Worker name and the classes (api.md §2.1).
 async fn worker_auth(State(app): State<Arc<App>>, mut request: Request, next: Next) -> Response {
-    let given = bearer(request.headers()).map(str::to_string);
-    let found = given
-        .and_then(|g| app.workers.iter().find(|c| !c.token.is_empty() && same_token(&g, &c.token)).cloned());
+    let Some(given) = bearer(request.headers()).map(str::to_string) else {
+        return ApiError::unauthorized().into_response();
+    };
+    if app.worker_token.as_deref().is_some_and(|t| !t.is_empty() && same_token(&given, t)) {
+        request.extensions_mut().insert(Arc::new(WorkerCredential { name: None, classes: None }));
+        return next.run(request).await;
+    }
+    let digest = sha256(&given);
+    let cached = app.credential_cache.lock().expect("the cache lock").get(&digest).cloned();
+    let found = match cached {
+        Some(found) => Some(found),
+        None => {
+            let lookup = digest.clone();
+            match app.call(move |e| e.credential_for_token(&lookup)).await {
+                Ok(Some(row)) => {
+                    let found = (
+                        WorkerCredential { name: Some(row.name), classes: row.classes },
+                        row.disabled.is_some(),
+                    );
+                    app.credential_cache.lock().expect("the cache lock").insert(digest, found.clone());
+                    Some(found)
+                }
+                Ok(None) => None,
+                Err(e) => return e.into_response(),
+            }
+        }
+    };
     match found {
-        Some(c) => {
+        Some((c, false)) => {
             request.extensions_mut().insert(Arc::new(c));
             next.run(request).await
+        }
+        Some((c, true)) => {
+            ApiError::from(EngineError::CredentialDisabled { credential: c.name.unwrap_or_default() })
+                .into_response()
         }
         None => ApiError::unauthorized().into_response(),
     }
@@ -446,6 +512,9 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/v1/admin/snapshot", get(snapshot))
         .route("/v1/admin/exposure", get(list_exposure))
         .route("/v1/admin/exposure/{alias}", put(set_exposure).delete(delete_exposure))
+        .route("/v1/admin/worker-credentials", get(list_credentials).post(add_credential))
+        .route("/v1/admin/worker-credentials/disable-all", post(disable_all_credentials))
+        .route("/v1/admin/worker-credentials/{name}/disable", post(disable_credential))
         .route_layer(from_fn_with_state(Arc::clone(&app), admin_auth));
     let exposure = Router::new()
         .route("/v1/exposure/{alias}", put(claim_exposure))
@@ -525,12 +594,17 @@ async fn acquire(
             notified.as_mut().enable();
         }
         let r = request.clone();
-        if let Some(a) = app.call(move |e| e.acquire(&r)).await? {
+        let as_ = cred.name.clone();
+        if let Some(a) = app.call(move |e| e.acquire_as(as_.as_deref(), &r)).await? {
             if !named {
                 // The wake-up this waiter may have taken could stand for more than one offer.
                 app.waiters.offers().notify_one();
             }
-            return Ok(Json(activation(&a)).into_response());
+            let mut body = activation(&a);
+            if let Some(name) = &cred.name {
+                body["credential"] = json!(name);
+            }
+            return Ok(Json(body).into_response());
         }
         let now = Instant::now();
         if named || now >= deadline || app.draining.load(Ordering::SeqCst) {
@@ -583,7 +657,8 @@ async fn commit(
             .map_err(ApiError::malformed)?,
         inputs: b.inputs,
     };
-    let result = app.call(move |e| e.commit(&request)).await?;
+    let as_ = cred.name.clone();
+    let result = app.call(move |e| e.commit_as(as_.as_deref(), &request)).await?;
     let mut body = json!({
         "record": result.record,
         "generation": result.generation,
@@ -623,7 +698,8 @@ async fn release(
         x: b.right,
         retry_after_ms: b.retry_after_ms,
     };
-    app.call(move |e| e.release(&request)).await?;
+    let as_ = cred.name.clone();
+    app.call(move |e| e.release_as(as_.as_deref(), &request)).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -653,7 +729,8 @@ async fn heartbeat(
         lease_ms: lease(&app, b.lease_ms)?,
         rights: b.rights.iter().map(|r| Ok((executor(&r.executor)?, r.right))).collect::<Result<_>>()?,
     };
-    let result = app.call(move |e| e.heartbeat(&request)).await?;
+    let as_ = cred.name.clone();
+    let result = app.call(move |e| e.heartbeat_as(as_.as_deref(), &request)).await?;
     Ok(Json(json!({"ended": result.ended.iter().map(|(c, x)| right_ref(c, *x)).collect::<Vec<_>>()})))
 }
 
@@ -670,7 +747,8 @@ async fn worker_rights(
     Q(q): Q<WorkerQuery>,
 ) -> Result<Json<Value>> {
     let w = cred.worker(&q.worker)?;
-    let rights = app.call(move |e| e.rights_of(&w)).await?;
+    let as_ = cred.name.clone();
+    let rights = app.call(move |e| e.rights_of_as(as_.as_deref(), &w)).await?;
     let rights: Vec<Value> = rights
         .iter()
         .map(|r| {
@@ -685,8 +763,13 @@ async fn worker_rights(
 }
 
 /// §3.5.
-async fn commit_outcome(State(app): State<Arc<App>>, P((x, n)): P<(u64, u64)>) -> Result<Json<Value>> {
-    let outcome = app.call(move |e| e.outcome(x, n)).await?;
+async fn commit_outcome(
+    State(app): State<Arc<App>>,
+    Extension(cred): Extension<Arc<WorkerCredential>>,
+    P((x, n)): P<(u64, u64)>,
+) -> Result<Json<Value>> {
+    let as_ = cred.name.clone();
+    let outcome = app.call(move |e| e.outcome_as(as_.as_deref(), x, n)).await?;
     Ok(Json(match outcome {
         Outcome::Applied { record, generation } => {
             json!({"status": "applied", "record": record, "generation": generation})
@@ -714,7 +797,8 @@ async fn pending_inputs(
     Q(q): Q<HeldQuery>,
 ) -> Result<Json<Value>> {
     let (cre, w, x) = (executor(&q.executor)?, cred.worker(&q.worker)?, q.right);
-    let inputs = app.call(move |e| e.pending_inputs(&cre, &w, x)).await?;
+    let as_ = cred.name.clone();
+    let inputs = app.call(move |e| e.pending_inputs_as(as_.as_deref(), &cre, &w, x)).await?;
     let inputs: Vec<Value> = inputs
         .iter()
         .map(|i| json!({"id": i.id, "input": wire::bytes(&i.body), "submitted_ms": i.submitted}))
@@ -748,7 +832,8 @@ async fn post_output(
         key: b.key,
         body: wire::parse_bytes(&b.output).map_err(ApiError::malformed)?,
     };
-    let stored = app.call(move |e| e.post_output(&request)).await?;
+    let as_ = cred.name.clone();
+    let stored = app.call(move |e| e.post_output_as(as_.as_deref(), &request)).await?;
     Ok(Json(json!({"stored": stored})))
 }
 
@@ -1022,10 +1107,121 @@ async fn list_rights(State(app): State<Arc<App>>, Q(q): Q<RightsQuery>) -> Resul
             if let Some(expires) = lease {
                 v["lease_expires_ms"] = json!(expires);
             }
+            if let Some(credential) = s.right_credentials.get(&r.executor) {
+                v["credential"] = json!(credential);
+            }
             v
         })
         .collect();
     Ok(Json(json!({"rights": listed})))
+}
+
+// ---- Worker credentials (api.md §5.1; engine.md §18) ---------------------------------------------
+
+fn credential_json(c: &entelia_engine::engine::Credential) -> Value {
+    let rights: Vec<Value> = c
+        .rights
+        .iter()
+        .map(|r| {
+            let mut v =
+                json!({"executor": wire::identity(&r.executor), "worker": r.worker, "right": r.x, "n": r.n});
+            if let Some(expires) = r.lease_expires {
+                v["lease_expires_ms"] = json!(expires);
+            }
+            v
+        })
+        .collect();
+    let mut v = json!({
+        "name": c.name,
+        "token_sha256": hex(&c.token_sha256),
+        "state": if c.disabled.is_some() { "disabled" } else { "enabled" },
+        "added_ms": c.added,
+        "rights": rights,
+    });
+    if let Some(classes) = &c.classes {
+        v["classes"] = json!(classes);
+    }
+    if let Some(at) = c.disabled {
+        v["disabled_ms"] = json!(at);
+    }
+    v
+}
+
+fn revoked_json(revoked: &[(Cre, u64)]) -> Vec<Value> {
+    revoked.iter().map(|(c, x)| right_ref(c, *x)).collect()
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CredentialBody {
+    name: String,
+    token_sha256: String,
+    classes: Option<Vec<String>>,
+}
+
+/// Adds an enabled credential: `201`, or `200` for a repeat of the same request. A name or a token
+/// digest used before, by any credential enabled or disabled, is `409 exists`; so is the digest of
+/// the unrestricted token.
+async fn add_credential(State(app): State<Arc<App>>, Body(b): Body<CredentialBody>) -> Result<Response> {
+    let digest = parse_digest(&b.token_sha256)?;
+    if b.classes.is_some() && app.config.acquire.classifier == "none" {
+        return Err(ApiError::malformed(
+            "classes: acquire.classifier is \"none\", so no executor has a class",
+        ));
+    }
+    if app.worker_token.as_deref().is_some_and(|t| sha256(t) == digest) {
+        return Err(ApiError::new(
+            StatusCode::CONFLICT,
+            "exists",
+            "the unrestricted Worker token has this digest",
+        ));
+    }
+    let added = app.call(move |e| e.add_credential(&b.name, &digest, b.classes.as_deref())).await?;
+    let status = if added.created { StatusCode::CREATED } else { StatusCode::OK };
+    if added.created {
+        tracing::info!(credential = %added.credential.name, "added a Worker credential");
+    }
+    Ok((status, Json(credential_json(&added.credential))).into_response())
+}
+
+/// Disables a credential, permanently, revoking its rights in the same transaction.
+async fn disable_credential(State(app): State<Arc<App>>, P(name): P<String>) -> Result<Json<Value>> {
+    let done = app.call(move |e| e.disable_credential(&name)).await?;
+    let digest = done.credential.token_sha256.clone();
+    let principal = WorkerCredential {
+        name: Some(done.credential.name.clone()),
+        classes: done.credential.classes.clone(),
+    };
+    app.credential_cache.lock().expect("the cache lock").insert(digest, (principal, true));
+    tracing::info!(credential = %done.credential.name, revoked = done.revoked.len(), "disabled a Worker credential");
+    Ok(Json(json!({"credential": credential_json(&done.credential), "revoked": revoked_json(&done.revoked)})))
+}
+
+/// The recovery step after the store was replaced by a backup (engine.md §18): disables every
+/// credential, revoking their rights, in one transaction.
+async fn disable_all_credentials(State(app): State<Arc<App>>) -> Result<Json<Value>> {
+    let done = app.call(|e| e.disable_all_credentials()).await?;
+    app.credential_cache.lock().expect("the cache lock").clear();
+    tracing::info!(
+        disabled = done.disabled.len(),
+        revoked = done.revoked.len(),
+        "disabled every Worker credential"
+    );
+    Ok(Json(json!({"disabled": done.disabled, "revoked": revoked_json(&done.revoked)})))
+}
+
+/// Every credential, with whether this server accepts the unrestricted token; `quiesced` when no
+/// Worker can use the Engine API's transitions through this server: every credential disabled and
+/// no unrestricted token.
+async fn list_credentials(State(app): State<Arc<App>>) -> Result<Json<Value>> {
+    let credentials = app.call(|e| e.credentials()).await?;
+    let unrestricted = app.worker_token.is_some();
+    let quiesced = !unrestricted && credentials.iter().all(|c| c.disabled.is_some());
+    Ok(Json(json!({
+        "unrestricted_token": unrestricted,
+        "quiesced": quiesced,
+        "credentials": credentials.iter().map(credential_json).collect::<Vec<_>>(),
+    })))
 }
 
 #[derive(Deserialize)]

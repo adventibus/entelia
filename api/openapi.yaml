@@ -16,7 +16,7 @@ tags:
   - name: external
     description: The outside world and exposed executors (cem.md K4, SEM S6); one token per alias.
   - name: admin
-    description: Revoke, restore, exposure, inspection (admin token). Not an observation for programs.
+    description: Revoke, restore, exposure, Worker credentials, inspection (admin token). Not an observation for programs.
 
 security:
   - bearer: []
@@ -175,6 +175,7 @@ paths:
               schema: {$ref: '#/components/schemas/CommitOutcome'}
         '400': {$ref: '#/components/responses/Malformed'}
         '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Error'}
         '503': {$ref: '#/components/responses/Unavailable'}
 
   /v1/engine/inputs:
@@ -694,8 +695,120 @@ paths:
                         view: {$ref: '#/components/schemas/View'}
                         observed_at: {type: integer, minimum: 0}
                         lease_expires_ms: {type: integer, minimum: 0}
+                        credential: {$ref: '#/components/schemas/CredentialName'}
         '400': {$ref: '#/components/responses/Malformed'}
         '401': {$ref: '#/components/responses/Unauthorized'}
+
+  /v1/admin/worker-credentials:
+    get:
+      tags: [admin]
+      operationId: listWorkerCredentials
+      summary: Every Worker credential of the store, and whether this server accepts the unrestricted token
+      description: |
+        Read in one read transaction (docs/spec/engine.md §18). `quiesced` is true when no Worker
+        can act on the Engine API through this server: every credential is disabled and no
+        unrestricted token is configured (`server.unrestricted_worker_token = false`).
+      responses:
+        '200':
+          description: The credentials, ascending by name.
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required: [unrestricted_token, quiesced, credentials]
+                properties:
+                  unrestricted_token: {type: boolean}
+                  quiesced: {type: boolean}
+                  credentials:
+                    type: array
+                    items: {$ref: '#/components/schemas/WorkerCredential'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+    post:
+      tags: [admin]
+      operationId: addWorkerCredential
+      summary: Adds an enabled Worker credential
+      description: |
+        A name and a token digest are used once, ever: a name or a `token_sha256` that any
+        credential has, enabled or disabled, or the unrestricted token's digest, is `409 exists`;
+        the same request again answers the existing credential (`200`), whatever its state.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [name, token_sha256]
+              properties:
+                name: {$ref: '#/components/schemas/CredentialName'}
+                token_sha256: {$ref: '#/components/schemas/TokenDigest'}
+                classes:
+                  description: Offer classes it may acquire (engine.md §7.1); absent, every class. A set.
+                  type: array
+                  minItems: 1
+                  maxItems: 64
+                  items: {type: string, minLength: 1, maxLength: 256}
+      responses:
+        '200':
+          description: The same credential was there already; nothing changed.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/WorkerCredential'}
+        '201':
+          description: Added, enabled.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/WorkerCredential'}
+        '400': {$ref: '#/components/responses/Malformed'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '409': {$ref: '#/components/responses/Error'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+
+  /v1/admin/worker-credentials/{name}/disable:
+    post:
+      tags: [admin]
+      operationId: disableWorkerCredential
+      summary: Disables a Worker credential, permanently, and revokes its rights in the same transaction
+      parameters:
+        - {name: name, in: path, required: true, schema: {$ref: '#/components/schemas/CredentialName'}}
+      responses:
+        '200':
+          description: Disabled; `revoked` lists the rights this request revoked (none for a repeat).
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required: [credential, revoked]
+                properties:
+                  credential: {$ref: '#/components/schemas/WorkerCredential'}
+                  revoked: {type: array, items: {$ref: '#/components/schemas/RightRef'}}
+        '400': {$ref: '#/components/responses/Malformed'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '404': {$ref: '#/components/responses/Error'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+
+  /v1/admin/worker-credentials/disable-all:
+    post:
+      tags: [admin]
+      operationId: disableAllWorkerCredentials
+      summary: The recovery step after a store was replaced by a backup; disables every credential and revokes their rights, in one transaction
+      responses:
+        '200':
+          description: The credentials this request disabled, and the rights it revoked.
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required: [disabled, revoked]
+                properties:
+                  disabled: {type: array, items: {$ref: '#/components/schemas/CredentialName'}}
+                  revoked: {type: array, items: {$ref: '#/components/schemas/RightRef'}}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '503': {$ref: '#/components/responses/Unavailable'}
 
   /v1/admin/snapshot:
     get:
@@ -732,7 +845,7 @@ components:
     bearer:
       type: http
       scheme: bearer
-      description: Worker token for /v1/engine, admin token for /v1/admin, the exposure token (when configured) for PUT /v1/exposure/{alias} only, the alias token for /v1/external/{alias}.
+      description: a Worker credential (one of the store, docs/spec/engine.md §18, or the unrestricted Worker token when configured) for /v1/engine, admin token for /v1/admin, the exposure token (when configured) for PUT /v1/exposure/{alias} only, the alias token for /v1/external/{alias}.
 
   parameters:
     Alias:
@@ -875,6 +988,35 @@ components:
         view: {$ref: '#/components/schemas/View'}
         observed_at: {type: integer, minimum: 0, description: 'Journal length at observation (D1 j).'}
         lease_expires_ms: {type: integer, minimum: 0}
+        credential:
+          description: The Worker credential the right was acquired under; absent for the unrestricted token.
+          allOf: [{$ref: '#/components/schemas/CredentialName'}]
+    CredentialName: {type: string, minLength: 1, maxLength: 64, pattern: '^[^/]+$'}
+    TokenDigest: {type: string, pattern: '^[0-9a-fA-F]{64}$', description: 'SHA-256 of the token, hex.'}
+    WorkerCredential:
+      type: object
+      additionalProperties: false
+      required: [name, token_sha256, state, added_ms, rights]
+      properties:
+        name: {$ref: '#/components/schemas/CredentialName'}
+        token_sha256: {$ref: '#/components/schemas/TokenDigest'}
+        classes: {type: array, items: {type: string}}
+        state: {enum: [enabled, disabled]}
+        added_ms: {type: integer, minimum: 0}
+        disabled_ms: {type: integer, minimum: 0}
+        rights:
+          description: The rights held under it.
+          type: array
+          items:
+            type: object
+            additionalProperties: false
+            required: [executor, worker, right, n]
+            properties:
+              executor: {$ref: '#/components/schemas/ExecutorId'}
+              worker: {$ref: '#/components/schemas/WorkerId'}
+              right: {$ref: '#/components/schemas/RightId'}
+              n: {type: integer, minimum: 0}
+              lease_expires_ms: {type: integer, minimum: 0}
     RightSummary:
       type: object
       additionalProperties: false
@@ -1104,7 +1246,7 @@ components:
           type: string
           enum: [malformed, unauthorized, forbidden, too_large, not_live, right_held, not_executable, stale_right,
                  illegal_step, limit_exceeded, bad_prefix, beyond_retention, generation_changed, unknown_alias, unknown_input, alias_in_use,
-                 rights_exhausted, realization_failed, store_unavailable, outcome_unknown]
+                 rights_exhausted, realization_failed, store_unavailable, outcome_unknown, exists, unknown_credential]
         message: {type: string}
     GenerationChanged:
       allOf:

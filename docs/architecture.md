@@ -380,6 +380,12 @@ Three credentials in the server: Workers, admin, one per exposed alias. They pro
 are not program contracts; Core's `H_admin` (C11.1) becomes the deployment's control of the `user`
 alias credential.
 
+Worker credentials (E-10, [`spec/engine.md`](spec/engine.md) §18) are held in the store, outside
+the logical model: rows that no restore changes, checked in the transaction of every Worker
+operation, recorded on every right, disabled permanently with the rights under them revoked in
+the same transaction. Besides them, an optional unrestricted Worker token
+(`unrestricted_worker_token`) can be turned off so that every Worker can be stopped.
+
 ### 3.13 Four encodings, kept apart (choice)
 
 | Encoding | Purpose | Defined in | Who depends on it |
@@ -447,6 +453,8 @@ path = "./state.db"
 listen = "127.0.0.1:7400"
 max_request_bytes = 16777216
 worker_token_file = "./worker.token"   # created with a random token (mode 0600) if absent
+# unrestricted_worker_token = true     # false: no worker_token_file token; Worker credentials only
+# worker_credentials_file = "./workers.json"  # initial Worker credentials (engine.md §18)
 admin_token_file = "./admin.token"     # likewise
 external_token_dir = "./aliases"   # one token file per alias
 # exposure_token_file = "./exposure.token"  # optional: PUT /v1/exposure/{alias} under a current right only

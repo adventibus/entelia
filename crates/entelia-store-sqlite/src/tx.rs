@@ -5,8 +5,8 @@
 use std::cell::RefCell;
 
 use entelia_engine::store::{
-    ChannelRow, CheckpointRow, ExecutorRow, Exposure, InputRow, Meta, NewInput, NewOutput, OutputRow, ReadTx,
-    Receipt, RecordRow, RightRow, StoreFault, WriteTx,
+    ChannelRow, CheckpointRow, CredentialRow, ExecutorRow, Exposure, InputRow, Meta, NewInput, NewOutput,
+    OutputRow, ReadTx, Receipt, RecordRow, RightRow, StoreFault, WriteTx,
 };
 use entelia_engine::{ChannelName, Cre};
 use rusqlite::{Connection, ErrorCode, OptionalExtension, Row, params};
@@ -258,16 +258,25 @@ fn channel_row(
     })
 }
 
-const RIGHT: &str = r#"cre, worker, x, n, view, observed_at, lease_expires"#;
+const RIGHT: &str = r#"cre, worker, x, n, view, observed_at, lease_expires, credential"#;
 
-type RawRight = (String, String, i64, i64, Vec<u8>, i64, Option<i64>);
+type RawRight = (String, String, i64, i64, Vec<u8>, i64, Option<i64>, Option<String>);
 
 fn raw_right(row: &Row<'_>) -> Raw<RawRight> {
-    Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?, row.get(5)?, row.get(6)?))
+    Ok((
+        row.get(0)?,
+        row.get(1)?,
+        row.get(2)?,
+        row.get(3)?,
+        row.get(4)?,
+        row.get(5)?,
+        row.get(6)?,
+        row.get(7)?,
+    ))
 }
 
 fn right_row(
-    (cre, worker, x, n, view, observed_at, lease_expires): RawRight,
+    (cre, worker, x, n, view, observed_at, lease_expires, credential): RawRight,
 ) -> Result<RightRow, StoreFault> {
     Ok(RightRow {
         cre: keys::parse_cre(&cre)?,
@@ -277,7 +286,34 @@ fn right_row(
         view,
         observed_at: uint(observed_at)?,
         lease_expires: opt_uint(lease_expires)?,
+        credential,
     })
+}
+
+const CREDENTIAL: &str = "name, token_sha256, scoped, added, disabled";
+
+type RawCredential = (String, Vec<u8>, i64, i64, Option<i64>);
+
+fn raw_credential(row: &Row<'_>) -> Raw<RawCredential> {
+    Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?))
+}
+
+/// A credential row with its classes (§4.7), sorted.
+fn credential_row(
+    conn: &Connection,
+    (name, token_sha256, scoped, added, disabled): RawCredential,
+) -> Result<CredentialRow, StoreFault> {
+    let classes = if flag(scoped)? {
+        let query = "SELECT class FROM worker_credential_class WHERE name = ?1 ORDER BY class";
+        let classes = all(conn, query, [&name], |row| row.get::<_, String>(0), Ok)?;
+        if classes.is_empty() {
+            return Err(StoreFault::corrupt(format!("the scoped credential {name:?} has no class")));
+        }
+        Some(classes)
+    } else {
+        None
+    };
+    Ok(CredentialRow { name, token_sha256, classes, added: uint(added)?, disabled: opt_uint(disabled)? })
 }
 
 type RawRecord = (i64, i64, String, (i64, Vec<u8>), Option<Vec<u8>>);
@@ -439,6 +475,34 @@ impl ReadTx for SqliteTx<'_> {
         self.op(|c| {
             let query = format!(r#"SELECT {RIGHT} FROM "right" WHERE worker = ?1 ORDER BY cre"#);
             all(c, &query, [worker], raw_right, right_row)
+        })
+    }
+
+    fn rights_of_credential(&self, name: &str) -> Result<Vec<RightRow>, StoreFault> {
+        self.op(|c| {
+            let query = format!(r#"SELECT {RIGHT} FROM "right" WHERE credential = ?1 ORDER BY cre"#);
+            all(c, &query, [name], raw_right, right_row)
+        })
+    }
+
+    fn credential(&self, name: &str) -> Result<Option<CredentialRow>, StoreFault> {
+        self.op(|c| {
+            let query = format!("SELECT {CREDENTIAL} FROM worker_credential WHERE name = ?1");
+            one(c, &query, [name], raw_credential, |raw| credential_row(c, raw))
+        })
+    }
+
+    fn credential_by_token(&self, token_sha256: &[u8]) -> Result<Option<CredentialRow>, StoreFault> {
+        self.op(|c| {
+            let query = format!("SELECT {CREDENTIAL} FROM worker_credential WHERE token_sha256 = ?1");
+            one(c, &query, [token_sha256], raw_credential, |raw| credential_row(c, raw))
+        })
+    }
+
+    fn credentials(&self) -> Result<Vec<CredentialRow>, StoreFault> {
+        self.op(|c| {
+            let query = format!("SELECT {CREDENTIAL} FROM worker_credential ORDER BY name");
+            all(c, &query, [], raw_credential, |raw| credential_row(c, raw))
         })
     }
 
@@ -844,11 +908,11 @@ impl WriteTx for SqliteTx<'_> {
 
     fn put_right(&mut self, r: &RightRow) -> Result<(), StoreFault> {
         self.op(|c| {
-            let query = r#"INSERT INTO "right" (cre, worker, x, n, view, observed_at, lease_expires)
-                           VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+            let query = r#"INSERT INTO "right" (cre, worker, x, n, view, observed_at, lease_expires, credential)
+                           VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
                            ON CONFLICT (cre) DO UPDATE SET worker = excluded.worker, x = excluded.x,
                              n = excluded.n, view = excluded.view, observed_at = excluded.observed_at,
-                             lease_expires = excluded.lease_expires"#;
+                             lease_expires = excluded.lease_expires, credential = excluded.credential"#;
             let cre = keys::cre(&r.cre);
             let values = params![
                 cre,
@@ -857,7 +921,8 @@ impl WriteTx for SqliteTx<'_> {
                 int(r.n)?,
                 r.view,
                 int(r.observed_at)?,
-                opt_int(r.lease_expires)?
+                opt_int(r.lease_expires)?,
+                r.credential
             ];
             execute(c, query, values)?;
             execute(c, "UPDATE executor SET has_right = 1 WHERE cre = ?1", [cre]).map(drop)
@@ -869,6 +934,29 @@ impl WriteTx for SqliteTx<'_> {
             let cre = keys::cre(cre);
             execute(c, r#"DELETE FROM "right" WHERE cre = ?1"#, [&cre])?;
             execute(c, "UPDATE executor SET has_right = 0 WHERE cre = ?1", [&cre]).map(drop)
+        })
+    }
+
+    fn put_credential(&mut self, r: &CredentialRow) -> Result<(), StoreFault> {
+        self.op(|c| {
+            let query = "INSERT INTO worker_credential (name, token_sha256, scoped, added, disabled)
+                         VALUES (?1, ?2, ?3, ?4, ?5)
+                         ON CONFLICT (name) DO UPDATE SET token_sha256 = excluded.token_sha256,
+                           scoped = excluded.scoped, added = excluded.added, disabled = excluded.disabled";
+            let values = params![
+                r.name,
+                r.token_sha256,
+                i64::from(r.classes.is_some()),
+                int(r.added)?,
+                opt_int(r.disabled)?
+            ];
+            execute(c, query, values)?;
+            execute(c, "DELETE FROM worker_credential_class WHERE name = ?1", [&r.name])?;
+            for class in r.classes.iter().flatten() {
+                let query = "INSERT OR IGNORE INTO worker_credential_class (name, class) VALUES (?1, ?2)";
+                execute(c, query, params![r.name, class])?;
+            }
+            Ok(())
         })
     }
 

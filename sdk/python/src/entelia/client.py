@@ -283,6 +283,30 @@ class AdminClient:
         """``{"generation", "exposure": [{"alias", "executor"}…]}``, ascending by alias."""
         return self.http.request("GET", "/v1/admin/exposure").json()
 
+    def add_worker_credential(self, name: str, token_sha256: str, classes: Sequence[str] | None = None) -> JSON:
+        """Adds an enabled Worker credential (engine.md §18): ``token_sha256`` is the SHA-256 of its
+        token, in hex; ``classes``, the offer classes it may acquire (every class if absent). A name
+        or a token used before by any credential, enabled or disabled, raises (``409 exists``); the
+        same request again answers the existing credential. Returns it."""
+        body: dict[str, Any] = {"name": name, "token_sha256": token_sha256}
+        if classes is not None:
+            body["classes"] = list(classes)
+        return self.http.request("POST", "/v1/admin/worker-credentials", body=body).json()
+
+    def disable_worker_credential(self, name: str) -> JSON:
+        """Disables a Worker credential, permanently, and revokes every right acquired under it, in
+        one transaction. Safe to repeat. Returns ``{"credential", "revoked"}``."""
+        return self.http.request("POST", f"/v1/admin/worker-credentials/{name}/disable").json()
+
+    def disable_all_worker_credentials(self) -> JSON:
+        """The recovery step after the store was replaced by a backup (engine.md §18): disables every
+        credential and revokes their rights. Returns ``{"disabled", "revoked"}``."""
+        return self.http.request("POST", "/v1/admin/worker-credentials/disable-all").json()
+
+    def worker_credentials(self) -> JSON:
+        """``{"unrestricted_token", "quiesced", "credentials": [{"name", "state", "rights", …}]}``."""
+        return self.http.request("GET", "/v1/admin/worker-credentials").json()
+
     def snapshot(self, prefix: int | None = None) -> JSON:
         """The logical snapshot; with ``prefix``, the executors and channels after the first
         ``prefix`` records, with ``generation``, ``journal_length`` and ``prefix`` and no rights,

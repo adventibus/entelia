@@ -280,3 +280,29 @@ fn usage_and_configuration_errors() {
     let out = run(d, &["serve", "--config", "server.toml"]);
     assert_eq!(out.status.code(), Some(1), "{}", String::from_utf8_lossy(&out.stderr));
 }
+
+/// `credentials`: add, list, disable and the recovery step `disable-all`, on the store directly.
+#[test]
+fn credentials_are_managed_on_the_store() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("m0.json"), ring(2, 0).to_string()).unwrap();
+    assert!(run(dir.path(), &["init", "--initial", "m0.json"]).status.success());
+    let digest = |c: char| c.to_string().repeat(64);
+    let ok = |args: &[&str]| {
+        let out = run(dir.path(), args);
+        assert!(out.status.success(), "{args:?}: {}", String::from_utf8_lossy(&out.stderr));
+        String::from_utf8(out.stdout).unwrap()
+    };
+    assert!(ok(&["credentials", "add", "a", &digest('a'), "t1"]).starts_with("added"));
+    assert!(ok(&["credentials", "add", "a", &digest('a'), "t1"]).starts_with("already there"));
+    let refused = run(dir.path(), &["credentials", "add", "b", &digest('a')]);
+    assert!(!refused.status.success(), "a token is used once");
+    ok(&["credentials", "add", "b", &digest('b')]);
+    assert!(ok(&["credentials", "disable", "a"]).contains("disabled"));
+    let listed = ok(&["credentials", "list"]);
+    assert!(listed.contains("a\tdisabled at") && listed.contains("b\tenabled"), "{listed}");
+    assert!(ok(&["credentials", "disable-all"]).starts_with("1 credentials disabled"));
+    assert!(!ok(&["credentials", "list"]).contains("enabled"));
+    assert!(!run(dir.path(), &["credentials", "add", "c", "zz"]).status.success());
+    assert!(!run(dir.path(), &["credentials", "frobnicate"]).status.success());
+}
