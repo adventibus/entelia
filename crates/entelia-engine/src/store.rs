@@ -74,6 +74,21 @@ pub struct RightRow {
     pub view: Vec<u8>,
     pub observed_at: u64,
     pub lease_expires: Option<u64>,
+    /// The Worker credential the right was acquired under (engine.md §18), `None` for the global
+    /// Worker token. Access control, outside the logical state.
+    pub credential: Option<String>,
+}
+
+/// A Worker credential (engine.md §18): access control on the API, outside the logical state, so
+/// a restore never changes it. `classes` is sorted and without repeats, `None` for every class.
+/// `disabled` is when it was disabled; it is never enabled again.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CredentialRow {
+    pub name: String,
+    pub token_sha256: Vec<u8>,
+    pub classes: Option<Vec<String>>,
+    pub added: u64,
+    pub disabled: Option<u64>,
 }
 
 /// A journal record at `index` (1-based).
@@ -206,6 +221,12 @@ pub trait ReadTx {
     fn right(&self, cre: &Cre) -> Result<Option<RightRow>, StoreFault>;
     fn right_by_x(&self, x: u64) -> Result<Option<RightRow>, StoreFault>;
     fn rights_of_worker(&self, worker: &str) -> Result<Vec<RightRow>, StoreFault>;
+    /// The rights acquired under the credential `name`, ascending by executor.
+    fn rights_of_credential(&self, name: &str) -> Result<Vec<RightRow>, StoreFault>;
+    fn credential(&self, name: &str) -> Result<Option<CredentialRow>, StoreFault>;
+    fn credential_by_token(&self, token_sha256: &[u8]) -> Result<Option<CredentialRow>, StoreFault>;
+    /// Every credential, ascending by name.
+    fn credentials(&self) -> Result<Vec<CredentialRow>, StoreFault>;
     /// `(cre, x)` of every right with `lease_expires ≤ now`.
     fn expired_rights(&self, now: u64) -> Result<Vec<(Cre, u64)>, StoreFault>;
     /// Records with `from ≤ index ≤ to`, ascending.
@@ -265,6 +286,8 @@ pub trait WriteTx: ReadTx {
     fn put_right(&mut self, right: &RightRow) -> Result<(), StoreFault>;
     fn delete_right(&mut self, cre: &Cre) -> Result<(), StoreFault>;
     fn delete_all_rights(&mut self) -> Result<(), StoreFault>;
+    /// Upsert by name; fails if another credential has the same `token_sha256`.
+    fn put_credential(&mut self, credential: &CredentialRow) -> Result<(), StoreFault>;
     /// Inserts at `index = journal_length + 1` of the stored records; fails otherwise.
     fn append_record(&mut self, record: &RecordRow) -> Result<(), StoreFault>;
     /// Deletes records with `index > i`.
@@ -287,7 +310,7 @@ pub trait WriteTx: ReadTx {
     /// first per key. Returns how many were newly acknowledged.
     fn ack_outputs_through(&mut self, cre: &Cre, through: u64) -> Result<u64, StoreFault>;
     /// Deletes every executor and channel and inserts the given ones. Rights, records,
-    /// receipts, inputs, outputs and exposures are untouched.
+    /// receipts, inputs, outputs, exposures and credentials are untouched.
     fn replace_resources(
         &mut self,
         executors: &[ExecutorRow],

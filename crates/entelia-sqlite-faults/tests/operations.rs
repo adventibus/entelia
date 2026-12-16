@@ -7,7 +7,7 @@
 //!   acknowledged; an exposure set; a checkpoint written; a forget; a restore;
 //! - an archive (its segment file, then its transaction) and a collection of released segments;
 //! - a backup (the database copy, then the segment files);
-//! - the schema upgrades 6 → 7 → 8 (the old build's own store, `pre-e02-v6.db`) and 4 → … → 8;
+//! - the schema upgrades 6 → … → 9 (the old build's own store, `pre-e02-v6.db`) and 4 → … → 9;
 //! - the deciding transaction of an indeterminate commit (store-sqlite.md §3).
 //!
 //! Each operation runs on a copy of one prepared store. **Kills**: a child process runs it and is
@@ -57,6 +57,9 @@ const SIGKILL: i32 = 9;
 const SIGXFSZ: i32 = 25;
 const FIXTURE_V6: &str =
     concat!(env!("CARGO_MANIFEST_DIR"), "/../entelia-store-sqlite/tests/fixtures/pre-e02-v6.db");
+
+const TO_VERSION_8: &str =
+    include_str!("../../entelia-store-sqlite/tests/fixtures/to-version-8.sql");
 
 /// The fault plan is global, and every test here opens stores through the wrapper.
 static SERIAL: Mutex<()> = Mutex::new(());
@@ -313,6 +316,7 @@ fn prepare(op: Operation, dir: &Path) -> PathBuf {
     drop(engine);
     if op == O::UpgradeFrom4 {
         let raw = Connection::open(&state).unwrap();
+        raw.execute_batch(TO_VERSION_8).unwrap();
         raw.execute_batch(
             "ALTER TABLE record DROP COLUMN digest; ALTER TABLE meta DROP COLUMN digest; ALTER TABLE receipt DROP COLUMN digest; ALTER TABLE input DROP COLUMN digest; ALTER TABLE output DROP COLUMN digest; DROP INDEX input_offer; ALTER TABLE input DROP COLUMN fence; DROP INDEX input_taken;
              DROP INDEX receipt_idx; ALTER TABLE output DROP COLUMN acked;

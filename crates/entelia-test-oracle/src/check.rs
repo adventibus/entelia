@@ -29,6 +29,14 @@
 //! No revoke is synthesized to fit the history. A `stale_right` answer must be explained by one
 //! of those events; it is never evidence of one.
 //!
+//! **Worker credentials** (engine.md §18; E-10), access control outside the model, are checked
+//! with it: a disable (or the recovery step that disables every credential) revokes, at its point,
+//! every right acquired under the credentials it disables; no acquire succeeds and no commit
+//! applies under a credential disabled at its point; and a refusal as `disabled` must come after
+//! the disable. The credential of a right is the acquire answer's `credential` (absent: the
+//! unrestricted token); a lost acquire is tried under each credential whose Workers its Worker
+//! name could be, and under the unrestricted token.
+//!
 //! **Operations whose answer was lost** (a 5xx, or no answer before the server died):
 //! - settled by a server fact when there is one (a commit by its outcome);
 //! - otherwise tried both ways, and reported as inferred.
@@ -74,6 +82,9 @@ pub enum Kind {
         requested: Option<String>,
         lease_ms: Option<u64>,
         answer: Answer<Acquired>,
+        /// The Worker credentials it may have been under (`None`: the unrestricted token): one,
+        /// from the answer; for a lost answer, every one its Worker name allows.
+        credential: Vec<Option<String>>,
     },
     AcquireRefused {
         worker: String,
@@ -152,6 +163,21 @@ pub enum Kind {
     Start {
         revoke_unleased: bool,
     },
+    /// A Worker credential added (`201`): enabled from its point, even after a `DisableAll`.
+    AddCredential {
+        name: String,
+        answer: Answer<()>,
+    },
+    /// A Worker credential disabled (engine.md §18): at its point it is disabled and every right
+    /// acquired under it revoked. `name: None`: every credential (the recovery step).
+    DisableCredential {
+        name: Option<String>,
+        answer: Answer<()>,
+    },
+    /// A request refused because its credential is disabled: the disable came before.
+    RefusedDisabled {
+        credential: String,
+    },
     /// Recorded, with no DEM meaning or not checked here (the External API, exposure, reads).
     Other {
         what: String,
@@ -209,9 +235,27 @@ struct Lease {
     earliest_end: Option<f64>,
 }
 
+/// The credentials' states as the checker knows them: those disabled, and whether the recovery
+/// step disabled every one before, except those added since.
+#[derive(Clone, Default, Hash)]
+struct Credentials {
+    disabled: BTreeSet<String>,
+    all: bool,
+    added_since: BTreeSet<String>,
+    /// The credential each right was acquired under, by right identity.
+    of_right: BTreeMap<u64, Option<String>>,
+}
+
+impl Credentials {
+    fn is_disabled(&self, name: &str) -> bool {
+        self.disabled.contains(name) || (self.all && !self.added_since.contains(name))
+    }
+}
+
 #[derive(Clone)]
 struct State {
     oracle: Oracle,
+    credentials: Credentials,
     /// `(x, n) → (record, generation)` of applied commits: the outcome contract (`api.md` §3.5).
     receipts: BTreeMap<(u64, u64), (u64, u64)>,
     leases: BTreeMap<u64, Lease>,
@@ -266,6 +310,7 @@ impl Checker {
     pub fn run(mut self, oracle: Oracle) -> Verdict {
         let state = State {
             oracle,
+            credentials: Credentials::default(),
             receipts: BTreeMap::new(),
             leases: BTreeMap::new(),
             x_floor: 0,
@@ -356,11 +401,40 @@ impl Checker {
         let mut s = state;
         s.now = now;
         let result = match &op.kind {
-            Kind::Acquire { worker, requested, lease_ms, answer } => match answer {
+            Kind::Acquire { worker, requested, lease_ms, answer, credential } => match answer {
                 Answer::Known(a) => {
-                    self.acquire_known(s, op, worker, requested, lease_ms, a).map(|s| vec![s])
+                    let credential = credential.first().cloned().flatten();
+                    if credential.as_deref().is_some_and(|c| s.credentials.is_disabled(c)) {
+                        Err(format!("right {} acquired under the disabled credential {credential:?}", a.x))
+                    } else {
+                        self.acquire_known(s, op, worker, requested, lease_ms, a).map(|mut s| {
+                            s.credentials.of_right.insert(a.x, credential);
+                            vec![s]
+                        })
+                    }
                 }
-                Answer::Unknown => Ok(self.acquire_lost(s, op, worker, requested, *lease_ms)),
+                Answer::Unknown => {
+                    let mut out = vec![];
+                    for c in credential {
+                        if c.as_deref().is_some_and(|c| s.credentials.is_disabled(c)) {
+                            continue;
+                        }
+                        let issued = s.oracle.issued_count() as u64;
+                        for mut t in self.acquire_lost(s.clone(), op, worker, requested, *lease_ms) {
+                            if t.oracle.issued_count() as u64 > issued {
+                                t.credentials.of_right.insert(issued, c.clone());
+                            }
+                            out.push(t);
+                        }
+                    }
+                    if out.is_empty() {
+                        // under a disabled credential only: refused, nothing happened
+                        let mut not = s;
+                        not.inferred.push(Inference::Lost { op: op.id, happened: false });
+                        out.push(not);
+                    }
+                    Ok(out)
+                }
             },
             Kind::AcquireRefused { worker, executor, code } => {
                 expect_with_expiries(s, op, |o| match o.clone().acquire(executor, worker) {
@@ -372,8 +446,13 @@ impl Checker {
             }
             Kind::Commit { executor, worker, x, n, steps, answer } => match answer {
                 Answer::Known(CommitAnswer::Applied { record, generation, view }) => {
-                    commit_applied(s, executor, worker, *x, *n, steps, *record, *generation, view)
-                        .map(|s| vec![s])
+                    match s.credentials.of_right.get(x).cloned().flatten() {
+                        Some(c) if s.credentials.is_disabled(&c) => {
+                            Err(format!("a commit applied under right {x} of the disabled credential {c:?}"))
+                        }
+                        _ => commit_applied(s, executor, worker, *x, *n, steps, *record, *generation, view)
+                            .map(|s| vec![s]),
+                    }
                 }
                 Answer::Known(CommitAnswer::NotApplied) => Ok(vec![s]),
                 Answer::Known(CommitAnswer::Refused { code, index, premise }) => {
@@ -694,6 +773,51 @@ impl Checker {
                 }
                 Ok(vec![s])
             }
+            Kind::AddCredential { name, answer } => {
+                let mut yes = s.clone();
+                if yes.credentials.all {
+                    yes.credentials.added_since.insert(name.clone());
+                }
+                match answer {
+                    Answer::Known(()) => Ok(vec![yes]),
+                    Answer::Unknown => Ok(vec![s, yes]),
+                }
+            }
+            Kind::DisableCredential { name, answer } => {
+                let mut yes = s.clone();
+                let disables = |c: &str| name.as_deref().is_none_or(|n| n == c);
+                for (c, _, x, _) in yes.oracle.rights() {
+                    if yes.credentials.of_right.get(&x).cloned().flatten().is_some_and(|r| disables(&r)) {
+                        yes.oracle.revoke(&c);
+                    }
+                }
+                match name {
+                    Some(n) => {
+                        yes.credentials.disabled.insert(n.clone());
+                    }
+                    None => {
+                        let since = std::mem::take(&mut yes.credentials.added_since);
+                        yes.credentials.disabled.extend(since);
+                        yes.credentials.all = true;
+                    }
+                }
+                match answer {
+                    Answer::Known(()) => Ok(vec![yes]),
+                    Answer::Unknown => {
+                        let mut not = s;
+                        not.inferred.push(Inference::Lost { op: op.id, happened: false });
+                        yes.inferred.push(Inference::Lost { op: op.id, happened: true });
+                        Ok(vec![not, yes])
+                    }
+                }
+            }
+            Kind::RefusedDisabled { credential } => {
+                if s.credentials.is_disabled(credential) {
+                    Ok(vec![s])
+                } else {
+                    Err(format!("refused as disabled before the credential {credential:?} was disabled"))
+                }
+            }
             Kind::Other { .. } => Ok(vec![s]),
         };
         match result {
@@ -909,6 +1033,7 @@ fn fingerprint(s: &State) -> u64 {
     for (x, l) in &s.leases {
         (x, l.earliest_end.map(f64::to_bits)).hash(&mut h);
     }
+    s.credentials.hash(&mut h);
     h.finish()
 }
 
@@ -966,7 +1091,8 @@ impl Rejection {
 /// - then `{"id", "t", "status", "answer"}`, or `{"id", "t", "error": "not_sent" | "lost"}`;
 /// - marks: `{"t", "mark": "down" | "up"}`.
 ///
-/// **Facts:** `{"outcomes": {"x/n": outcome}, "unleased_on_start": "revoke" | "keep"}`.
+/// **Facts:** `{"outcomes": {"x/n": outcome}, "unleased_on_start": "revoke" | "keep",
+/// "credentials": [name, …]}` (`credentials`: the initial set, optional).
 ///
 /// Returns the operations, and what made the evidence insufficient (empty if nothing did).
 /// A commit's steps in the JSON form of `api.md` §2.3, parsed (panics on a malformed step).
@@ -1025,6 +1151,25 @@ pub fn read_history_lines(
         outcomes.retain(|key, _| carried.get(key).copied().unwrap_or(0) <= 1);
     }
     let facts = &facts;
+    // Credential names, for the Worker names a lost acquire may have used (api.md §2.1): those the
+    // log adds or disables, and those of the facts (`credentials`: the initial set).
+    let mut names: BTreeSet<String> = facts["credentials"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .map(str::to_string)
+        .collect();
+    for (_, request) in sent.values() {
+        let path = request["path"].as_str().unwrap_or_default();
+        if path == "/v1/admin/worker-credentials" {
+            names.extend(request["body"]["name"].as_str().map(str::to_string));
+        } else if let Some(name) =
+            path.strip_prefix("/v1/admin/worker-credentials/").and_then(|p| p.strip_suffix("/disable"))
+        {
+            names.insert(name.to_string());
+        }
+    }
     let revoke_unleased = facts["unleased_on_start"].as_str() != Some("keep");
     let mut ops = vec![];
     let mut next_id = sent.keys().max().map_or(0, |m| m + 1);
@@ -1066,7 +1211,7 @@ pub fn read_history_lines(
         };
         fences.observe(&request, answer.as_ref());
         let steps = request["body"]["steps"].take(); // moved, never copied: the commit's data
-        let kind = classify(&request, steps, answer, facts, &mut problems, id);
+        let kind = classify(&request, steps, answer, facts, &names, &mut problems, id);
         ops.push(Op { id, send: t_send, recv, kind });
     }
     problems.extend(fences.problems());
@@ -1135,6 +1280,7 @@ fn classify(
     steps: Value,
     answer: Option<Value>,
     facts: &Value,
+    names: &BTreeSet<String>,
     problems: &mut Vec<String>,
     id: u64,
 ) -> Kind {
@@ -1147,14 +1293,35 @@ fn classify(
     // A 5xx answer leaves the outcome open; a 4xx that is no DEM refusal changed nothing.
     let lost = status.is_none_or(|s| s >= 500);
     let other = |what: &str| Kind::Other { what: format!("{method} {path}: {what}") };
+    // Refused because the request's credential is disabled (engine.md §18): on any Worker request.
+    if path.starts_with("/v1/engine/") && status == Some(403) {
+        let r = reply.cloned().unwrap_or_default();
+        if r["reason"] == "disabled" {
+            return Kind::RefusedDisabled { credential: s(&r["credential"]) };
+        }
+    }
     match (method, path) {
         ("POST", "/v1/engine/acquire") => {
             let worker = s(&body["worker"]);
             let requested = body["executor"].as_str().map(str::to_string);
             let lease_ms = body["lease_ms"].as_u64();
             match (lost, status, reply) {
-                (true, _, _) => Kind::Acquire { worker, requested, lease_ms, answer: Answer::Unknown },
+                (true, _, _) => {
+                    // a credential acts only as Workers named after it, or `name/…`
+                    let mut credential = vec![None];
+                    credential.extend(
+                        names
+                            .iter()
+                            .filter(|n| {
+                                worker == **n
+                                    || worker.strip_prefix(n.as_str()).is_some_and(|r| r.starts_with('/'))
+                            })
+                            .map(|n| Some(n.clone())),
+                    );
+                    Kind::Acquire { worker, requested, lease_ms, answer: Answer::Unknown, credential }
+                }
                 (_, Some(200), Some(r)) => Kind::Acquire {
+                    credential: vec![r["credential"].as_str().map(str::to_string)],
                     worker,
                     requested,
                     lease_ms,
@@ -1360,6 +1527,26 @@ fn classify(
                 }
             };
             Kind::Forget { before, expected, answer, changed }
+        }
+        ("POST", "/v1/admin/worker-credentials") => match (lost, status) {
+            (true, _) => Kind::AddCredential { name: s(&body["name"]), answer: Answer::Unknown },
+            (_, Some(201)) => Kind::AddCredential { name: s(&body["name"]), answer: Answer::Known(()) },
+            _ => other("an existing credential, or refused"),
+        },
+        ("POST", "/v1/admin/worker-credentials/disable-all") => match (lost, status) {
+            (true, _) => Kind::DisableCredential { name: None, answer: Answer::Unknown },
+            (_, Some(200)) => Kind::DisableCredential { name: None, answer: Answer::Known(()) },
+            _ => other("refused"),
+        },
+        ("POST", p) if p.starts_with("/v1/admin/worker-credentials/") && p.ends_with("/disable") => {
+            let name = p.trim_start_matches("/v1/admin/worker-credentials/").trim_end_matches("/disable");
+            match (lost, status) {
+                (true, _) => Kind::DisableCredential { name: Some(name.into()), answer: Answer::Unknown },
+                (_, Some(200)) => {
+                    Kind::DisableCredential { name: Some(name.into()), answer: Answer::Known(()) }
+                }
+                _ => other("refused"),
+            }
         }
         ("GET", p) if p.starts_with("/v1/engine/commits/") && status == Some(200) => {
             let parts: Vec<&str> = p.trim_start_matches("/v1/engine/commits/").split('/').collect();

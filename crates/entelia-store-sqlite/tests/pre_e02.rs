@@ -59,7 +59,7 @@ fn a_pre_e02_store_with_a_horizon_upgrades_and_answers_as_before() {
     let old = raw_checkpoints(&path);
     let (clock, notifier) = (ManualClock::new(0), RecordingNotifier::default());
     let engine = open(&path, &clock, &notifier);
-    assert_eq!(version(&path), 8);
+    assert_eq!(version(&path), 9);
     // Only the base is kept, sealed for its index.
     let kept = raw_checkpoints(&path);
     assert_eq!(kept, [(12, seal_checkpoint(12, &old[0].1))]);

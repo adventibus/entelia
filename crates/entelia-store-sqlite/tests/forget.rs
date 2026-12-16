@@ -446,6 +446,7 @@ fn a_version_5_store_upgrades_with_its_inputs_unfenced() {
     let before = engine.snapshot().unwrap();
     drop(engine);
     let raw = rusqlite::Connection::open(&path).unwrap();
+    raw.execute_batch(include_str!("fixtures/to-version-8.sql")).unwrap();
     raw.execute_batch(
         "ALTER TABLE record DROP COLUMN digest; ALTER TABLE meta DROP COLUMN digest; ALTER TABLE receipt DROP COLUMN digest; ALTER TABLE input DROP COLUMN digest; ALTER TABLE output DROP COLUMN digest; DROP INDEX input_offer; ALTER TABLE input DROP COLUMN fence; PRAGMA user_version = 5;",
     )
@@ -456,7 +457,7 @@ fn a_version_5_store_upgrades_with_its_inputs_unfenced() {
     let row = engine.store().read(|tx| tx.input(id)).unwrap().expect("kept");
     assert_eq!((row.body.as_slice(), row.fence, row.taken), (b"in".as_slice(), None, None));
     let raw = rusqlite::Connection::open(&path).unwrap();
-    assert_eq!(raw.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0)).unwrap(), 8);
+    assert_eq!(raw.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0)).unwrap(), 9);
     let index = "SELECT count(*) FROM sqlite_master WHERE type = 'index' AND name = 'input_offer'";
     assert_eq!(raw.query_row(index, [], |r| r.get::<_, i64>(0)).unwrap(), 1, "the offer index is added");
     // The upgraded store fences: refused at another generation, fenced by a restore.
@@ -484,6 +485,7 @@ fn a_version_4_store_upgrades_and_forgets() {
     let before = engine.snapshot().unwrap();
     drop(engine);
     let raw = rusqlite::Connection::open(&path).unwrap();
+    raw.execute_batch(include_str!("fixtures/to-version-8.sql")).unwrap();
     raw.execute_batch(
         "ALTER TABLE record DROP COLUMN digest; ALTER TABLE meta DROP COLUMN digest; ALTER TABLE receipt DROP COLUMN digest; ALTER TABLE input DROP COLUMN digest; ALTER TABLE output DROP COLUMN digest; DROP INDEX input_offer; ALTER TABLE input DROP COLUMN fence; DROP INDEX input_taken; DROP INDEX receipt_idx;
          ALTER TABLE output DROP COLUMN acked; ALTER TABLE segment DROP COLUMN kept_from;

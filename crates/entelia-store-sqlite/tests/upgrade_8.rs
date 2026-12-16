@@ -148,6 +148,7 @@ fn rows(path: &Path, digests: bool) -> Vec<String> {
 /// Takes the store back to version 7: the digest columns dropped.
 fn to_version_7(path: &Path) {
     let c = Connection::open(path).unwrap();
+    c.execute_batch(include_str!("fixtures/to-version-8.sql")).unwrap();
     for table in DIGESTS {
         c.execute_batch(&format!("ALTER TABLE \"{table}\" DROP COLUMN digest;")).unwrap();
     }
@@ -194,7 +195,7 @@ fn a_version_7_store_is_upgraded_with_the_digests_this_build_writes() {
     engine.verify().unwrap();
     assert!(engine.store().check_rows().unwrap() >= 10);
     drop(engine);
-    assert_eq!(version(&path), 8);
+    assert_eq!(version(&path), 9);
     settle(&path);
     assert_eq!(rows(&path, false), old, "every row as before");
     assert_eq!(rows(&path, true), written, "every digest the one this build writes");
@@ -237,7 +238,7 @@ fn the_old_builds_version_7_store_is_upgraded_and_verifies() {
     // the upgrade alone (the Engine's open would classify executors with its own classifier)
     drop(SqliteStore::open(&path).unwrap());
     settle(&path);
-    assert_eq!(version(&path), 8);
+    assert_eq!(version(&path), 9);
     assert_eq!(rows(&path, false), old, "every row as before");
     let (clock, notifier) = (ManualClock::new(0), RecordingNotifier::default());
     let engine =

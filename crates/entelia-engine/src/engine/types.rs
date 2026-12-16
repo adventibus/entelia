@@ -131,6 +131,43 @@ pub struct RightSummary {
     pub n: u64,
     pub observed_at: u64,
     pub lease_expires: Option<u64>,
+    /// The Worker credential it was acquired under (§18); `None`: the global Worker token.
+    pub credential: Option<String>,
+}
+
+/// A Worker credential (§18) and the rights acquired under it that are held now.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Credential {
+    pub name: String,
+    pub token_sha256: Vec<u8>,
+    pub classes: Option<Vec<String>>,
+    pub added: u64,
+    /// When it was disabled; `None`: enabled.
+    pub disabled: Option<u64>,
+    pub rights: Vec<RightSummary>,
+}
+
+/// What `add_credential` did: added it, or found the same credential already there.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CredentialAdded {
+    pub credential: Credential,
+    pub created: bool,
+}
+
+/// What `disable_all_credentials` did (the recovery step, §18): the credentials it disabled and
+/// the rights it revoked.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct CredentialsDisabled {
+    pub disabled: Vec<String>,
+    pub revoked: Vec<(Cre, u64)>,
+}
+
+/// What `disable_credential` did: the credential after it, and the rights it revoked (none for a
+/// repeat).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CredentialDisabled {
+    pub credential: Credential,
+    pub revoked: Vec<(Cre, u64)>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -205,6 +242,9 @@ pub struct Inspection {
     pub channels: Vec<SnapshotChannel>,
     /// Each right with its lease end, if leased.
     pub rights: Vec<(SnapshotRight, Option<u64>)>,
+    /// The Worker credential each right was acquired under, if one (§18); absent: the
+    /// unrestricted token.
+    pub right_credentials: std::collections::BTreeMap<Cre, String>,
     pub executable: Vec<Cre>,
 }
 
@@ -296,6 +336,20 @@ pub enum EngineError {
     StoreUnavailable(String),
     OutcomeUnknown(String),
     InvalidInitialConfig(String),
+    /// The request's Worker credential is disabled or unknown (§18): refused, nothing happened.
+    CredentialDisabled {
+        credential: String,
+    },
+    /// The right was acquired under another Worker credential (or the unrestricted token) than the
+    /// request's (§18): no credential uses another's right. Refused, nothing happened.
+    OtherCredential,
+    /// `add_credential`: the name was used before, by another credential, or the token is another
+    /// credential's (§18). Nothing happened.
+    CredentialExists,
+    /// No credential of that name (§18).
+    UnknownCredential,
+    /// A credential's name, token digest or classes outside their forms (§18).
+    InvalidCredential(String),
     /// The store is empty, of another format, or its content violates the format.
     Corrupt(String),
     /// `verify` found the materialized state different from the replayed journal.
@@ -338,7 +392,12 @@ impl EngineError {
             | EngineError::UnknownAlias
             | EngineError::UnknownInput
             | EngineError::AliasInUse
-            | EngineError::InvalidInitialConfig(_) => ErrorClass::Refused,
+            | EngineError::InvalidInitialConfig(_)
+            | EngineError::CredentialDisabled { .. }
+            | EngineError::OtherCredential
+            | EngineError::CredentialExists
+            | EngineError::UnknownCredential
+            | EngineError::InvalidCredential(_) => ErrorClass::Refused,
             EngineError::StaleRight => ErrorClass::InvalidRight,
             EngineError::LimitExceeded(_) => ErrorClass::RepresentationLimit,
             EngineError::RightsExhausted => ErrorClass::ResourceExhausted,
@@ -370,6 +429,10 @@ impl EngineError {
             EngineError::StoreUnavailable(_) => "store_unavailable",
             EngineError::OutcomeUnknown(_) => "outcome_unknown",
             EngineError::InvalidInitialConfig(_) => "invalid_initial_config",
+            EngineError::CredentialDisabled { .. } | EngineError::OtherCredential => "forbidden",
+            EngineError::CredentialExists => "exists",
+            EngineError::UnknownCredential => "unknown_credential",
+            EngineError::InvalidCredential(_) => "invalid_credential",
             // No API code of its own: the transition may have applied (a commit whose checkpoint
             // failed, engine.md §9), so the server answers `503 outcome_unknown` and stops (api.md
             // §2.1, store.md §3).

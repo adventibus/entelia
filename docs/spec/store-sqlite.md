@@ -25,7 +25,7 @@ Applied on every connection:
 | `wal_autocheckpoint` | default (1000 pages) | bounds the WAL file |
 | `trusted_schema` | `OFF` | no functions from the schema |
 
-`PRAGMA user_version` holds the schema version (`8`). Opening a store of version 1 to 7
+`PRAGMA user_version` holds the schema version (`9`). Opening a store of version 1 to 8
 upgrades it, one transaction per version (§4.1); any other value is refused.
 `PRAGMA application_id` counts decided indeterminate commits (§3) and has no other meaning.
 `create` writes the schema to a temporary file beside the store (with a rollback journal, so the
@@ -141,7 +141,7 @@ an exclusive transaction on `<store>.archive-lock` (§4.3). Not supported: netwo
 (SQLite's WAL needs shared memory on one host), and opening a store of an older version from
 several processes at once (the upgrade, §4.1, runs at the first open; open one process first).
 
-## 4. Schema (version 8)
+## 4. Schema (version 9)
 
 Keys are stored as text whose byte order is the contract's key order (`ORDER BY` serves the
 ordered operations and ties of `offer_candidates`): a variant digit, then each number zero-padded
@@ -199,10 +199,12 @@ CREATE TABLE "right" (
   n             INTEGER NOT NULL,
   view          BLOB    NOT NULL,
   observed_at   INTEGER NOT NULL,
-  lease_expires INTEGER
+  lease_expires INTEGER,
+  credential    TEXT                          -- version 9 (§4.8); NULL: the unrestricted token
 ) STRICT;
 CREATE INDEX right_lease ON "right" (lease_expires) WHERE lease_expires IS NOT NULL;
 CREATE INDEX right_worker ON "right" (worker);
+CREATE INDEX right_credential ON "right" (credential) WHERE credential IS NOT NULL;
 
 CREATE TABLE record (
   idx        INTEGER PRIMARY KEY,           -- 1-based; equals rowid
@@ -439,7 +441,45 @@ as they are: the upgrade rewrites every record row, so its time and its WAL grow
 table. Run `entelia-server verify` on the old build before upgrading; the pre-upgrade copy is kept
 (§4.1).
 
-### 4.1 Upgrade from versions 1 to 7
+### 4.8 Worker credentials (version 9)
+
+Version 9 adds the Worker credentials (engine.md §18) and the credential of each right:
+
+```sql
+CREATE TABLE worker_credential (
+  name         TEXT    PRIMARY KEY,
+  token_sha256 BLOB    NOT NULL UNIQUE CHECK (length(token_sha256) = 32),
+  scoped       INTEGER NOT NULL CHECK (scoped IN (0, 1)),   -- 1: classes listed below
+  added        INTEGER NOT NULL,
+  disabled     INTEGER                                     -- NULL: enabled
+) STRICT;
+CREATE TABLE worker_credential_class (
+  name  TEXT NOT NULL REFERENCES worker_credential (name),
+  class TEXT NOT NULL,
+  PRIMARY KEY (name, class)
+) STRICT, WITHOUT ROWID;
+ALTER TABLE "right" ADD COLUMN credential TEXT;
+CREATE INDEX right_credential ON "right" (credential) WHERE credential IS NOT NULL;
+```
+
+No row is ever deleted from `worker_credential`, and the `UNIQUE` token digest makes a token
+usable by one credential, ever. Restore, `replace_resources` and `delete_all_rights` do not touch
+either table. A backup (`VACUUM INTO`, §6) copies them like every table; putting a backup back
+therefore brings back the credentials as of the backup, which is why the recovery step of
+engine.md §18 disables them all.
+
+### 4.1 Upgrade from versions 1 to 8
+
+Version 9 adds the Worker credentials (§4.8). Opening a version-8 store, after the copy taken
+before every upgrade (`<store>.v8-<seconds>`), does, in one `BEGIN IMMEDIATE` transaction: create
+the two tables, empty; add `right.credential`, `NULL` on every existing row, so every right held
+at the upgrade was acquired under the unrestricted token and stays usable by it alone; create
+`right_credential`; set `user_version = 9`. Nothing logical changes. A version-8 build refuses
+the upgraded store (SQ-3). `tests/credentials.rs` opens `tests/fixtures/develop-v7.db`, a store
+written by the version-7 build (`develop` at `72f87bd`, by `make-develop-v7.sh`) with a right
+held, and checks that the upgraded store verifies (its state equals the replay of its journal),
+that the right is kept and is the unrestricted token's (no credential uses it; the unrestricted
+token commits and releases on it), and that credentials can be added.
 
 Version 8 adds the digests of record, meta, receipt, input and output rows (§4.7); opening a
 version-7 store computes them in one transaction.
@@ -527,7 +567,7 @@ of the store is killed (`SIGKILL`) at each `write` and `sync` call SQLite makes:
 the crash workload (acquires, commits with their checkpoints, heartbeats, releases, revokes, lease
 expiries, restores, forgets), and each of: an input submitted, fenced or not; a commit that takes an
 input; an output posted, outputs acknowledged; an exposure set; a checkpoint; a forget; a restore;
-an archive; a collection; a backup; the upgrades 6 → 8 and 4 → 8; the deciding transaction of an
+an archive; a collection; a backup; the upgrades 6 → 9 and 4 → 9; the deciding transaction of an
 indeterminate commit; a group-commit batch of several commits (§3.1). The segment files, which
 the store writes itself, are killed at a file-size limit. In a process that goes on, each `write`
 from each call on fails with `SQLITE_FULL` (a full disk, until it is freed), each `write` and each

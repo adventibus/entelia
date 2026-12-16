@@ -1,4 +1,4 @@
-//! Connection settings (`store-sqlite.md` §2), schema version 8 (§4) and the upgrades from 1–7.
+//! Connection settings (`store-sqlite.md` §2), schema version 9 (§4) and the upgrades from 1–8.
 
 use std::path::Path;
 
@@ -7,7 +7,7 @@ use rusqlite::{Connection, OpenFlags};
 use crate::OpenError;
 
 /// `PRAGMA user_version` of this schema.
-pub const VERSION: i64 = 8;
+pub const VERSION: i64 = 9;
 
 /// Opens a connection to a file store with the settings of §2.
 pub fn connect(path: &Path, flags: OpenFlags) -> Result<Connection, OpenError> {
@@ -74,7 +74,31 @@ pub fn upgrade(conn: &Connection) -> Result<(), OpenError> {
     if version(conn)? == 7 {
         upgrade_7(conn)?;
     }
+    if version(conn)? == 8 {
+        upgrade_8(conn)?;
+    }
     Ok(())
+}
+
+/// §4.8: Worker credentials; none yet, and every held right was acquired under the unrestricted
+/// token (`credential` NULL).
+fn upgrade_8(conn: &Connection) -> Result<(), OpenError> {
+    conn.execute_batch("BEGIN IMMEDIATE;")?;
+    let added = (|| -> Result<(), OpenError> {
+        // Another process may have upgraded the store since its version was read (§3.2).
+        if version(conn)? != 8 {
+            return Ok(());
+        }
+        conn.execute_batch(CREDENTIALS)?;
+        conn.execute_batch("PRAGMA user_version = 9;")?;
+        Ok(())
+    })();
+    match added {
+        Ok(()) => conn.execute_batch("COMMIT;")?,
+        // As in `upgrade_7`.
+        Err(_) => drop(conn.execute_batch("ROLLBACK;")),
+    }
+    added
 }
 
 /// §4.7: every record row, the meta row, and every receipt, input and output row carry a digest,
@@ -240,13 +264,33 @@ pub fn check_version(conn: &Connection) -> Result<(), OpenError> {
     Ok(())
 }
 
-/// Creates schema version 8 in one transaction.
+/// Creates schema version 9 in one transaction.
 pub fn create(conn: &Connection) -> Result<(), OpenError> {
     conn.execute_batch(&format!(
-        "BEGIN IMMEDIATE; {SCHEMA} {CHUNK} {SEGMENT} {HORIZON} {FENCE} {DIGEST} PRAGMA user_version = {VERSION}; COMMIT;"
+        "BEGIN IMMEDIATE; {SCHEMA} {CHUNK} {SEGMENT} {HORIZON} {FENCE} {DIGEST} {CREDENTIALS} PRAGMA user_version = {VERSION}; COMMIT;"
     ))?;
     Ok(())
 }
+
+/// Worker credentials (§4.8, engine.md §18): access control, outside the logical state. A row is
+/// never deleted: a name and a token digest are used once, ever. `disabled` is when it was disabled
+/// (`NULL`: enabled). The classes of a scoped credential are rows of `worker_credential_class`;
+/// `scoped = 0`: every class. Each right records the credential it was acquired under (`NULL`: the
+/// unrestricted token).
+const CREDENTIALS: &str = r#"CREATE TABLE worker_credential (
+  name         TEXT    PRIMARY KEY,
+  token_sha256 BLOB    NOT NULL UNIQUE CHECK (length(token_sha256) = 32),
+  scoped       INTEGER NOT NULL CHECK (scoped IN (0, 1)),
+  added        INTEGER NOT NULL,
+  disabled     INTEGER
+) STRICT;
+CREATE TABLE worker_credential_class (
+  name  TEXT NOT NULL REFERENCES worker_credential (name),
+  class TEXT NOT NULL,
+  PRIMARY KEY (name, class)
+) STRICT, WITHOUT ROWID;
+ALTER TABLE "right" ADD COLUMN credential TEXT;
+CREATE INDEX right_credential ON "right" (credential) WHERE credential IS NOT NULL;"#;
 
 /// Chunks of stored steps (§4.2), shared by every record that refers to them.
 const CHUNK: &str = "CREATE TABLE chunk (

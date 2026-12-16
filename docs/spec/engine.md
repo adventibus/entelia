@@ -106,11 +106,12 @@ The Engine's view of it:
 | meta | generation `η`, `next_right`, `next_seq`, journal length, `M0`, format; horizon `H`, base digest, `x_floor`, `input_floor` | `η`, `M0`: EM state [F]; `next_right` realizes `Issued` [I]; `H` realizes the forgotten points `F = {f < H}` (D13, D-R5) [F, policy I]; the rest physical |
 | executors | per live executor: identity, data; `decl` (declared context or none), `executable`; offer metadata (Scheduler-owned key, `not_before`, policy state) and `touched`, `last_acquired` | data: EM state [F]; `decl`, `executable`: derived from the journal [F, E12.3]; offer fields: physical [I] |
 | channels | per live channel: name, identity, and for each end its owner and `h` | EM state [F] |
-| rights | per executor with a right: worker, `x`, `n`, view, `j`; lease expiry | DEM state [F]; lease: physical [I] |
+| rights | per executor with a right: worker, `x`, `n`, view, `j`; lease expiry; the Worker credential it was acquired under (§18) | DEM state [F]; lease, credential: physical [I] |
 | journal | records `H+1..|J|` (all of them while `H = 0`) | EM state [F]; records `≤ H` are not kept (§3.7, D-R6) |
 | receipts | `(x, n) → (record index, generation)` | physical [I] |
 | checkpoints | the resource state and `decl`s at a journal index; the one at `H` is the **base** | physical, derived [I]; the base is D-R6's base summary [F] |
 | exposure, inbox, outbox | External API bookkeeping (§13) | physical [I] |
+| Worker credentials | name, token digest, classes, added, disabled (§18) | access control, outside the logical state [I] |
 
 **`Issued` [I].** Right identities are issued in order `0, 1, 2, …`; `next_right` is the next one.
 Then `Issued = {0, …, next_right − 1}`, `x ∉ Issued ⇔ x ≥ next_right`. Reading `next_right`,
@@ -955,6 +956,16 @@ impl<S: Store, C: Clock, N: Notifier, P: Scheduler> Engine<S, C, N, P> {
     pub fn post_output(&self, r: OutputRequest) -> Result<bool, EngineError>; // stored
     pub fn outputs(&self, alias: &str, after: u64, limit: u32) -> Result<Vec<Output>, EngineError>;
 
+    // Worker credentials (§18): each Worker operation above also as `*_as(credential, …)`
+    // (acquire_as, commit_as, release_as, heartbeat_as, pending_inputs_as, post_output_as,
+    // rights_of_as, outcome_as); the plain form is the unrestricted token's (`None`)
+    pub fn add_credential(&self, name: &str, token_sha256: &[u8], classes: Option<&[String]>)
+        -> Result<CredentialAdded, EngineError>;
+    pub fn disable_credential(&self, name: &str) -> Result<CredentialDisabled, EngineError>;
+    pub fn disable_all_credentials(&self) -> Result<CredentialsDisabled, EngineError>;
+    pub fn credentials(&self) -> Result<Vec<Credential>, EngineError>;
+    pub fn credential_for_token(&self, token_sha256: &[u8]) -> Result<Option<CredentialRow>, EngineError>;
+
     // inspection (read transactions; never an observation for programs, D-O)
     pub fn snapshot(&self) -> Result<LogicalSnapshot, EngineError>;
     pub fn inspect(&self) -> Result<Inspection, EngineError>;        // the state without the journal, leases
@@ -1007,6 +1018,10 @@ Every error has one class; a caller acts on the class (`ErrorClass` in the code,
 | `store_unavailable` | unavailable | any | the Store did not commit; nothing happened; the call may be retried | D7 |
 | `outcome_unknown` | uncertain | any write | the Store's commit is indeterminate; settle with `outcome` (§8) before retrying | D7 |
 | `invalid_initial_config` | refused | init | §12 | K5 |
+| `forbidden {reason: disabled, credential}` | refused | every Worker operation | the request's Worker credential is disabled or unknown (§18); nothing happened | [I] access control |
+| `forbidden {reason: other_credential}` | refused | commit, release, renew, pending inputs, output | the right was acquired under another credential, or the unrestricted token (§18) | [I] access control |
+| `exists` | refused | add a credential | the name, or the token digest, is used by another credential, enabled or disabled (§18) | [I] |
+| `unknown_credential` | refused | disable a credential | no credential of that name | [I] |
 | `Corrupt`, `VerifyFailed` (no API code) | defect | any | the store violates its format or a check of the Engine failed; a transition may have applied (§9); the server answers `outcome_unknown` and stops | — |
 
 **D-T at the DEM, as implemented.** A legal `LExec_n` under a held right is applied, unless one of
@@ -1032,7 +1047,62 @@ only `next_seq` can be caused by them; they can remove `limit_exceeded`.
 
 ---
 
-## 18. Correspondence
+## 18. Worker credentials [I] (E-10)
+
+Access control on the Engine API, outside the logical model (`architecture.md` §3.11): no state,
+step or rule of the DEM is added, and nothing here names a program, a package or a version. A
+**credential** is a name (1 to 64 characters, no `/`), the SHA-256 digest of its token, optional
+offer classes (§7.1; a set), the time it was added and, once disabled, the time it was disabled.
+Credentials are rows of the Store (`store.md` §2.1), so every Engine on the store reads the same
+table in the same transactions as its transitions, and a restart keeps it.
+
+- **Unrestricted token.** The server may also accept one *unrestricted* Worker token
+  (`server.unrestricted_worker_token`, `worker_token_file`): every Worker name and class, under no
+  credential of the table, so no disable stops it. A deployment that must be able to stop every
+  Worker runs without it (`unrestricted_worker_token = false`); the credential listing says
+  whether this server accepts it and whether it is **quiesced**: every credential disabled and no
+  unrestricted token. The setting is per server: every server on the store must be configured
+  alike for the listing of one to stand for all.
+- **Add** `{name, token_sha256, classes?}`: one write transaction. A name is used once, ever, and
+  so is a token digest: a name or a digest that any credential has, enabled or disabled, is
+  `exists`, and so is the unrestricted token's digest (checked by the server). The same request
+  again answers the existing credential, whatever its state: it never enables one.
+- **Disable** `name`: one write transaction marks it disabled (with the time) and revokes every
+  right acquired under it (each a D6 revoke, §3.5, the executor offered again). Permanent: there is
+  no enable and no reissue; re-hosting uses a new credential with a new token. A repeat changes
+  nothing; an unknown name is `unknown_credential`.
+- **List**: every credential, ascending by name: name, digest, classes, `enabled` or `disabled`
+  (with the time), and the rights held under it.
+- **Check.** Every Worker operation (acquire, commit, release, renew, pending inputs, output, the
+  Worker's rights, outcome) takes the request's credential (`None` for the unrestricted token) and
+  checks first, in its own transaction, that it is enabled; otherwise `forbidden` (`reason:
+  disabled`), nothing happened. A disable and a commit (or an acquire, a renewal) are therefore
+  serialized: the commit lands before the disable, which then revokes its right, or after it and
+  is refused. Never after it and applied.
+- **Provenance.** Every right records the credential it was acquired under (`None`: the
+  unrestricted token). Commit, release, renew, pending inputs and output on a right are accepted
+  only under that same credential: no other credential, and not the unrestricted token, uses an
+  existing right (`forbidden`, `reason: other_credential`), and a credential's right is never used
+  by the unrestricted token.
+- **Restore.** A restore (§3.6) never changes the table: it ends every right, as always, and a
+  disabled credential stays disabled. It revives no credential and no right.
+- **Initial set.** The server's `worker_credentials_file` is added at each start as *add* does:
+  one already there alike is kept as it is (a disabled one stays disabled); a name or a token used
+  otherwise refuses the start.
+- **Recovery after a backup.** A store replaced by an older backup (disaster recovery) holds the
+  table as of the backup, so a credential disabled after the backup is enabled there. The recovery
+  step, before serving Workers: **disable all** (`entelia-server credentials disable-all`, or
+  `POST /v1/admin/worker-credentials/disable-all`) disables every credential and revokes their
+  rights in one write transaction; then fresh credentials are added, under new names and tokens
+  (the old ones are used once, ever, and stay refused). The unrestricted token, if configured, is
+  replaced in its file.
+
+The upgrade of a store from before E-10 adds the table empty and records every held right as
+acquired under the unrestricted token ([`store-sqlite.md`](store-sqlite.md) §4.8).
+
+---
+
+## 19. Correspondence
 
 | Engine | Formal | Lean |
 |---|---|---|
