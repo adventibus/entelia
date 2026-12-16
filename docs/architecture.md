@@ -3,7 +3,7 @@
 **Status:** approved (2026-12-07), with the Phase 3 specifications. Architecture decisions are
 reopened only for a concrete engineering problem. Source of truth for component
 boundaries and every implementation decision the formal specification leaves open. Project
-definition: [`overview.md`](overview.md). Formal baseline: `entelia-formal` `v0.1.2` (`a2ff65c`).
+definition: [`overview.md`](overview.md). Formal baseline: `entelia-formal` `v0.1.2` (`1912d7b`).
 
 ## 0. Design criteria
 

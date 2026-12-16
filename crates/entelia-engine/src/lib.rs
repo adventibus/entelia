@@ -1,4 +1,4 @@
-//! Entelia Engine: the execution semantics of `entelia-formal` `v0.1.2` (`a2ff65c`).
+//! Entelia Engine: the execution semantics of `entelia-formal` `v0.1.2` (`1912d7b`).
 //!
 //! Specification: `docs/spec/engine.md`. This crate depends on no database, network stack, async
 //! runtime or framework (`docs/architecture.md` §0.1).
