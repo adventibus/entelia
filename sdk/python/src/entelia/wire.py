@@ -398,16 +398,20 @@ class CommitResult:
 
 @dataclass(frozen=True)
 class Outcome:
-    """A commit's outcome (api.md §3.5): ``applied``, ``rolled_back`` or ``not_applied``."""
+    """A commit's outcome (api.md §3.5): ``applied``, ``rolled_back``, ``not_applied`` or
+    ``beyond_retention`` (the answer needs history a forget deleted: known once, no longer
+    answerable, never "not applied"; the activation is over and the commit is not resent)."""
 
-    status: Literal["applied", "rolled_back", "not_applied"]
+    status: Literal["applied", "rolled_back", "not_applied", "beyond_retention"]
     record: int | None = None
     generation: int | None = None
     possible: bool | None = None
+    horizon: int | None = None
 
     @classmethod
     def from_json(cls, value: JSON) -> Outcome:
-        return cls(value["status"], value.get("record"), value.get("generation"), value.get("possible"))
+        return cls(value["status"], value.get("record"), value.get("generation"), value.get("possible"),
+                   value.get("horizon"))
 
 
 @dataclass(frozen=True)

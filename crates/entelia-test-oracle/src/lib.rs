@@ -19,6 +19,7 @@ pub mod em;
 pub mod values;
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
 use serde_json::{Map, Value, json};
 
@@ -40,8 +41,10 @@ pub enum Rejection {
     StaleRight,
     /// D6 commit premise 3: not `LExec_n` on the right's view. `index` is 1-based.
     IllegalStep { index: usize, premise: String },
-    /// E6 restore: `i > |J|`.
+    /// E6 restore: `i > |J|`; D13 forget: `i > |J|`.
     BadPrefix,
+    /// D13 restore: `i ∈ F`, a forgotten point (the API's `beyond_retention`).
+    Forgotten,
 }
 
 /// D1 / `Machine.lean` `Right`: `(w, x, n, Λ, j)`.
@@ -61,10 +64,24 @@ struct Right {
 pub struct Oracle {
     m0: Machine,
     m: Machine,
-    journal: Vec<Record>,
+    journal: em::Journal,
     eta: u64,
     rights: BTreeMap<Reference, Right>,
     issued: BTreeSet<u64>,
+    /// D13 `F`, the forgotten points. The journal is kept whole: the oracle is the abstract DEM,
+    /// whose state keeps `J` (a realization keeps less, D-R6).
+    forgotten: BTreeSet<u64>,
+}
+
+/// One journal record as the snapshot shows it (1-based index).
+fn record_json(i0: usize, j: &Record) -> Value {
+    json!({
+        "index": i0 + 1,
+        "generation": j.generation,
+        "actor": j.cre.to_json(),
+        "steps": j.steps.iter().map(em::TStep::to_json).collect::<Vec<_>>(),
+        "decl": j.decl.as_ref().map_or(Value::Null, View::to_json),
+    })
 }
 
 /// Parses an identity argument; an unparsable one names no executor.
@@ -101,10 +118,11 @@ impl Oracle {
         let oracle = Oracle {
             m0: state.clone(),
             m: state,
-            journal: vec![],
+            journal: em::Journal::default(),
             eta: 0,
             rights: BTreeMap::new(),
             issued: BTreeSet::new(),
+            forgotten: BTreeSet::new(),
         };
         oracle.check_valid_e();
         oracle
@@ -123,7 +141,7 @@ impl Oracle {
         assert!(self.m.valid4(), "Valid_E: M is not a valid M5 state");
         assert_eq!(em::replay(&self.m0, &self.journal), self.m, "Valid_E: Replay(M0, J) ≠ M");
         assert!(
-            self.journal.windows(2).all(|w| w[0].generation <= w[1].generation),
+            self.journal.iter().zip(self.journal.iter().skip(1)).all(|(a, b)| a.generation <= b.generation),
             "Valid_E: generations decrease"
         );
         assert!(self.journal.iter().all(|j| j.generation <= self.eta), "Valid_E: a record after η");
@@ -181,21 +199,33 @@ impl Oracle {
         n: u64,
         steps: &Value,
     ) -> Result<Option<Value>, Rejection> {
+        let local: Vec<LStep> =
+            steps.as_array().expect("steps: an array").iter().map(LStep::from_json).collect();
+        self.commit_steps(cre, worker, x, n, &local)
+    }
+
+    /// `commit` with its steps already parsed (the history checker parses each commit once).
+    pub fn commit_steps(
+        &mut self,
+        cre: &str,
+        worker: &str,
+        x: u64,
+        n: u64,
+        local: &[LStep],
+    ) -> Result<Option<Value>, Rejection> {
         let cre = identity(cre).ok_or(Rejection::StaleRight)?;
         let right = match self.rights.get(&cre) {
             Some(r) if r.worker == worker && r.x == x && r.n == n => r.clone(),
             _ => return Err(Rejection::StaleRight),
         };
         let a = self.live(cre).expect("D6 commit premise 2: a held right belongs to a live executor");
-        let local: Vec<LStep> =
-            steps.as_array().expect("steps: an array").iter().map(LStep::from_json).collect();
 
         if local.is_empty() {
             // E12.3 EmptyCommit: a live; only the journal changes. V is Λ (Rep, see `View`).
             self.journal.push(Record {
                 generation: self.eta,
                 cre,
-                steps: vec![],
+                steps: Arc::new(vec![]),
                 decl: Some(right.view.clone()),
             });
             self.rights.insert(cre, Right { n: n + 1, ..right.clone() });
@@ -203,10 +233,10 @@ impl Oracle {
             return Ok(Some(right.view.to_json()));
         }
 
-        let after = dem::lexec_n(n, &right.view, &local)
+        let after = dem::lexec_n(n, &right.view, local)
             .map_err(|(index, premise)| Rejection::IllegalStep { index, premise: premise.to_string() })?;
         assert!(
-            dem::term_side(&self.m, a, &right.view, &local),
+            dem::term_side(&self.m, a, &right.view, local),
             "TermCond fails under a held right; D-I says this cannot happen"
         );
         let ids = em::ids(&self.m0, &self.journal);
@@ -221,12 +251,12 @@ impl Oracle {
             n,
             obs: right.obs,
         };
-        let (w, rho) = dem::realize(&commit, &local);
+        let (w, rho) = dem::realize(&commit, local);
         // E3 commit: Exec(M, a, w, M'), cre = Id_J(a), J := J ‖ (η, cre, w, none).
         let next = em::exec(&self.m, a, &w).expect("Realize: w is an execution of a");
         assert_eq!(ids.exec.get(&a), Some(&cre), "E3 commit: Id_J(a) = cre");
         self.m = next;
-        self.journal.push(Record { generation: self.eta, cre, steps: w, decl: None });
+        self.journal.push(Record { generation: self.eta, cre, steps: Arc::new(w), decl: None });
         let result = match after {
             None => {
                 self.rights.remove(&cre);
@@ -269,12 +299,49 @@ impl Oracle {
         if prefix > self.journal.len() as u64 {
             return Err(Rejection::BadPrefix);
         }
+        if self.forgotten.contains(&prefix) {
+            return Err(Rejection::Forgotten);
+        }
+        // D13: `F := F ∩ {f < i}`
+        self.forgotten.retain(|f| *f < prefix);
         self.journal.truncate(prefix as usize);
         self.m = em::replay(&self.m0, &self.journal);
         self.eta += 1;
         self.rights.clear();
         self.check_valid_e();
         Ok(())
+    }
+
+    /// D13 forget: premise `i ≤ |J|` (`bad_prefix`); `F := F ∪ {i}`. Nothing else changes (D-R1).
+    pub fn forget(&mut self, i: u64) -> Result<(), Rejection> {
+        if i > self.journal.len() as u64 {
+            return Err(Rejection::BadPrefix);
+        }
+        self.forgotten.insert(i);
+        Ok(())
+    }
+
+    /// The Engine's `forget(before h)` (engine.md §3.7): the path `forget(H)`, …, `forget(h − 1)`
+    /// from the current horizon `H` (D-R5 `horizon_advance`), or nothing if `h ≤ H`.
+    pub fn forget_before(&mut self, h: u64) -> Result<(), Rejection> {
+        if h > self.journal.len() as u64 {
+            return Err(Rejection::BadPrefix);
+        }
+        for i in self.horizon()..h {
+            self.forget(i)?;
+        }
+        Ok(())
+    }
+
+    /// The horizon: the least point not forgotten (D-R5 `HorizonAt` when `F` is an initial
+    /// segment, as the Engine keeps it).
+    pub fn horizon(&self) -> u64 {
+        (0..).find(|f| !self.forgotten.contains(f)).expect("F is finite")
+    }
+
+    /// Whether point `i` is forgotten (`i ∈ F`).
+    pub fn is_forgotten(&self, i: u64) -> bool {
+        self.forgotten.contains(&i)
     }
 
     /// The right held for `cre`, as `(worker, x, n)`; `None` if it holds none.
@@ -333,21 +400,31 @@ impl Oracle {
     /// The logical snapshot of `engine.md` §14. Executors and owners are shown by their
     /// identity `Id_J`, channels by `CId_J`, both recomputed from the journal.
     pub fn snapshot(&self) -> Value {
+        let mut snapshot = self.snapshot_but_journal();
+        snapshot["journal"] = self.kept().map(|(i0, j)| record_json(i0, j)).collect();
+        snapshot
+    }
+
+    /// `snapshot() == theirs`, without building the journal's part whole: the records are
+    /// compared one at a time (a long history's journal is hundreds of MB as JSON).
+    pub fn snapshot_is(&self, theirs: &Value) -> bool {
+        let mine = self.snapshot_but_journal();
+        let (Some(mine), Some(theirs)) = (mine.as_object(), theirs.as_object()) else { return false };
+        let Some(journal) = theirs.get("journal").and_then(Value::as_array) else { return false };
+        theirs.len() == mine.len() + 1
+            && mine.iter().all(|(k, v)| theirs.get(k) == Some(v))
+            && journal.len() == self.kept().count()
+            && self.kept().zip(journal).all(|((i0, j), t)| record_json(i0, j) == *t)
+    }
+
+    /// The records a horizon representation keeps (D-R6 `drop H J`), with their 0-based index.
+    fn kept(&self) -> impl Iterator<Item = (usize, &Record)> {
+        let h = self.horizon() as usize;
+        self.journal.iter().enumerate().skip(h)
+    }
+
+    fn snapshot_but_journal(&self) -> Value {
         let ids = em::ids(&self.m0, &self.journal);
-        let journal: Vec<Value> = self
-            .journal
-            .iter()
-            .enumerate()
-            .map(|(i0, j)| {
-                json!({
-                    "index": i0 + 1,
-                    "generation": j.generation,
-                    "actor": j.cre.to_json(),
-                    "steps": j.steps.iter().map(em::TStep::to_json).collect::<Vec<_>>(),
-                    "decl": j.decl.as_ref().map_or(Value::Null, View::to_json),
-                })
-            })
-            .collect();
         let executors: Map<String, Value> =
             self.m.gamma.iter().map(|(a, d)| (ids.exec[a].text(), json!({"data": d.to_json()}))).collect();
         let end =
@@ -379,12 +456,12 @@ impl Oracle {
         assert!(self.issued.iter().copied().eq(0..next), "Issued is {{0, …, n − 1}}");
         json!({
             "generation": self.eta,
-            "journal": journal,
             "executors": executors,
             "channels": channels,
             "rights": rights,
             "issued": next,
             "executable": self.executable_em(),
+            "horizon": self.horizon(),
         })
     }
 }

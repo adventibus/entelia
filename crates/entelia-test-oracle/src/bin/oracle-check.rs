@@ -10,7 +10,7 @@
 use std::collections::BTreeMap;
 
 use entelia_test_oracle::Oracle;
-use entelia_test_oracle::check::{Checker, Kind, Verdict, oracle_m0, read_history};
+use entelia_test_oracle::check::{Checker, Kind, Verdict, oracle_m0, read_history_lines};
 use serde_json::{Value, json};
 
 fn main() {
@@ -22,7 +22,8 @@ fn main() {
     let read = |p: &str| std::fs::read_to_string(p).unwrap_or_else(|e| panic!("{p}: {e}"));
     let m0: Value = serde_json::from_str(&read(m0)).expect("m0: JSON");
     let facts: Value = serde_json::from_str(&read(facts)).expect("facts: JSON");
-    let (ops, problems) = read_history(&read(log), &facts);
+    let file = std::fs::File::open(log).unwrap_or_else(|e| panic!("{log}: {e}"));
+    let (ops, problems) = read_history_lines(std::io::BufRead::lines(std::io::BufReader::new(file)), &facts);
     let mut kinds: BTreeMap<String, u64> = BTreeMap::new();
     for op in &ops {
         let name = format!("{:?}", op.kind);

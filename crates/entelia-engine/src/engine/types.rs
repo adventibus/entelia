@@ -93,6 +93,14 @@ pub struct RestoreResult {
     pub journal_length: u64,
 }
 
+/// The result of `forget` (engine.md §3.7): the horizon after it, with the position.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ForgetResult {
+    pub horizon: u64,
+    pub generation: u64,
+    pub journal_length: u64,
+}
+
 /// The outcome of a commit `(x, n)` (engine.md §8).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Outcome {
@@ -107,6 +115,11 @@ pub enum Outcome {
     /// No receipt; `possible` iff a right `x` is held at a number `≤ n`.
     NotApplied {
         possible: bool,
+    },
+    /// The answer needs what a forget deleted (engine.md §8): known once, no longer answerable;
+    /// never a sign that the commit was not applied.
+    BeyondRetention {
+        horizon: u64,
     },
 }
 
@@ -130,8 +143,18 @@ pub struct Input {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum InputStatus {
     Pending,
-    Committed { record: u64, generation: u64 },
-    RolledBack { record: u64, generation: u64 },
+    Committed {
+        record: u64,
+        generation: u64,
+    },
+    RolledBack {
+        record: u64,
+        generation: u64,
+    },
+    /// Taken by a record at or below the horizon, or reclaimed with it (engine.md §13).
+    BeyondRetention {
+        horizon: u64,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -163,6 +186,8 @@ pub struct LogicalSnapshot {
     /// `Issued = {0, …, issued − 1}`.
     pub issued: u64,
     pub executable: Vec<Cre>,
+    /// The horizon `H`: `journal` holds records `H + 1 ..` (engine.md §3.7).
+    pub horizon: u64,
 }
 
 /// The current state without the journal, each right with its lease (`Engine::inspect`): the
@@ -245,6 +270,10 @@ pub enum EngineError {
     /// A legal execution beyond a limit of the representation; nothing applied.
     LimitExceeded(LimitExceeded),
     BadPrefix,
+    /// The point or record is below the horizon (engine.md §3.7); nothing happened.
+    BeyondRetention {
+        horizon: u64,
+    },
     /// A guarded restore found another generation than expected; nothing happened.
     GenerationChanged {
         generation: u64,
@@ -299,6 +328,7 @@ impl EngineError {
             | EngineError::NotExecutable
             | EngineError::IllegalStep(_)
             | EngineError::BadPrefix
+            | EngineError::BeyondRetention { .. }
             | EngineError::GenerationChanged { .. }
             | EngineError::UnknownAlias
             | EngineError::UnknownInput
@@ -325,6 +355,7 @@ impl EngineError {
             EngineError::IllegalStep(_) => "illegal_step",
             EngineError::LimitExceeded(_) => "limit_exceeded",
             EngineError::BadPrefix => "bad_prefix",
+            EngineError::BeyondRetention { .. } => "beyond_retention",
             EngineError::GenerationChanged { .. } => "generation_changed",
             EngineError::UnknownAlias => "unknown_alias",
             EngineError::UnknownInput => "unknown_input",

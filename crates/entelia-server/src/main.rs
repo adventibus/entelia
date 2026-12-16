@@ -1,4 +1,4 @@
-//! `entelia-server`: `init`, `serve`, `verify`, `backup` (`architecture.md` §2.3, §6).
+//! `entelia-server`: `init`, `serve`, `verify`, `backup`, `forget` (`architecture.md` §2.3, §6).
 
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -16,6 +16,7 @@ usage:
   entelia-server serve [--state <file>] [--config <file>]
   entelia-server verify [--state <file>] [--config <file>]
   entelia-server backup <destination> [--state <file>] [--config <file>]
+  entelia-server forget <before> <generation> [--state <file>] [--config <file>]
 
   --config  the configuration file (TOML); without it, every value is its default
   --state   the store file; overrides [store] path";
@@ -96,19 +97,24 @@ fn run(args: Args) -> Result<(), String> {
         "serve" => {
             config.validate()?;
             let runtime = tokio::runtime::Runtime::new().map_err(|e| e.to_string())?;
-            runtime.block_on(async {
+            let served = runtime.block_on(async {
                 let listener = tokio::net::TcpListener::bind(&config.server.listen)
                     .await
                     .map_err(|e| format!("cannot listen on {}: {e}", config.server.listen))?;
                 let app = serve::build(config.clone())?;
                 tracing::info!(listen = %config.server.listen, store = %config.store.path.display(), "serving");
                 serve::serve(app, listener).await.map_err(|e| e.to_string())
-            })
+            });
+            // Background work may be waiting for a backup or an old read (store-sqlite.md §4.3);
+            // what is left after this is abandoned as by a crash, which every transaction survives.
+            runtime.shutdown_timeout(std::time::Duration::from_secs(30));
+            served
         }
         "verify" => {
             let engine: ServerEngine = serve::open_engine(&config, Waiters::default())?;
             engine.verify().map_err(|e| format!("verify failed: {e:?}"))?;
-            println!("verified {}", config.store.path.display());
+            let segments = engine.store().check_archive().map_err(|e| format!("verify failed: {e}"))?;
+            println!("verified {} ({segments} archived segments checked whole)", config.store.path.display());
             Ok(())
         }
         "backup" => {
@@ -122,8 +128,10 @@ fn run(args: Args) -> Result<(), String> {
                 store: entelia_server::config::StoreConfig { path: dest.into(), ..config.store },
                 ..config
             };
-            let verified = serve::open_engine(&copy, Waiters::default())
-                .and_then(|engine: ServerEngine| engine.verify().map_err(|e| format!("{e:?}")));
+            let verified = serve::open_engine(&copy, Waiters::default()).and_then(|engine: ServerEngine| {
+                engine.verify().map_err(|e| format!("{e:?}"))?;
+                engine.store().check_archive().map(drop).map_err(|e| e.0)
+            });
             if let Err(e) = verified {
                 remove_store(Path::new(dest));
                 return Err(format!("the backup does not verify (removed): {e}"));
@@ -131,17 +139,42 @@ fn run(args: Args) -> Result<(), String> {
             println!("backed up to {dest} (verified)");
             Ok(())
         }
+        "forget" => {
+            // D13 forget as a horizon (engine.md §3.7): irreversible; take a backup first.
+            // The generation says which history is meant: after a restore the same index is another.
+            let [before, generation] = args.positional.as_slice() else {
+                return Err("forget needs a journal index and the generation it belongs to".into());
+            };
+            let before: u64 = before.parse().map_err(|_| format!("not a journal index: {before}"))?;
+            let generation: u64 =
+                generation.parse().map_err(|_| format!("not a generation: {generation}"))?;
+            let engine: ServerEngine = serve::open_engine(&config, Waiters::default())?;
+            let r = engine.forget(before, generation).map_err(|e| format!("forget failed: {e:?}"))?;
+            println!(
+                "horizon {} (journal length {}, generation {})",
+                r.horizon, r.journal_length, r.generation
+            );
+            // The forget is done whatever becomes of the files: a later collection removes them.
+            match engine.store().collect_archive() {
+                Ok(files) => println!("{files} archived segment files removed"),
+                Err(e) => eprintln!("archived segment files not removed yet: {e}"),
+            }
+            Ok(())
+        }
         other => Err(format!("unknown command {other}")),
     }
 }
 
-/// Removes a store file and SQLite's companion files.
+/// Removes a store file, SQLite's companion files and its archive.
 fn remove_store(path: &Path) {
-    for suffix in ["", "-wal", "-shm", "-journal"] {
+    for suffix in ["", "-wal", "-shm", "-journal", ".archive-lock"] {
         let mut name = path.as_os_str().to_owned();
         name.push(suffix);
         let _ = std::fs::remove_file(PathBuf::from(name));
     }
+    let mut archive = path.as_os_str().to_owned();
+    archive.push(".archive");
+    let _ = std::fs::remove_dir_all(PathBuf::from(archive));
 }
 
 fn main() -> ExitCode {

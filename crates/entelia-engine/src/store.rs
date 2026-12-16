@@ -23,6 +23,15 @@ pub struct Meta {
     /// The id of the classifier that computed every executor's `class` (engine.md §7.1); empty:
     /// none has run. Physical metadata, outside the logical state.
     pub classifier: String,
+    /// The horizon `H` (engine.md §3.7): the points below it are forgotten (D13, D-R5), records
+    /// `≤ H` are not kept, and the checkpoint at `H` is the base. `0`: nothing forgotten.
+    pub horizon: u64,
+    /// SHA-256 of the base checkpoint's stored bytes; empty while `horizon = 0`.
+    pub base_digest: Vec<u8>,
+    /// Receipts of rights below it were deleted by a forget (engine.md §8).
+    pub x_floor: u64,
+    /// Inputs below it without a row were deleted by a forget (engine.md §13).
+    pub input_floor: u64,
 }
 
 /// A live executor.
@@ -75,6 +84,13 @@ pub struct RecordRow {
     pub actor: Cre,
     pub steps: Vec<u8>,
     pub decl: Option<Vec<u8>>,
+}
+
+impl RecordRow {
+    /// The bytes a read holds for this record: its steps and its declaration.
+    pub fn bytes(&self) -> u64 {
+        (self.steps.len() + self.decl.as_ref().map_or(0, Vec::len)) as u64
+    }
 }
 
 /// `(x, n) → (record index, generation)`.
@@ -189,7 +205,14 @@ pub trait ReadTx {
     /// `(cre, x)` of every right with `lease_expires ≤ now`.
     fn expired_rights(&self, now: u64) -> Result<Vec<(Cre, u64)>, StoreFault>;
     /// Records with `from ≤ index ≤ to`, ascending.
-    fn records(&self, from: u64, to: u64) -> Result<Vec<RecordRow>, StoreFault>;
+    fn records(&self, from: u64, to: u64) -> Result<Vec<RecordRow>, StoreFault> {
+        self.records_within(from, to, u64::MAX)
+    }
+    /// Records with `from ≤ index ≤ to`, ascending, ending with the first record that brings the
+    /// bytes read (`steps` and `decl`, as `RecordRow::bytes` counts them) to `budget` or more: at
+    /// most `budget` bytes plus one record, and at least one record when one is in the range. A
+    /// shorter answer is not the end of the range; read on from the last index plus one.
+    fn records_within(&self, from: u64, to: u64, budget: u64) -> Result<Vec<RecordRow>, StoreFault>;
     fn receipt(&self, x: u64, n: u64) -> Result<Option<Receipt>, StoreFault>;
     fn checkpoint_at_or_before(&self, index: u64) -> Result<Option<CheckpointRow>, StoreFault>;
     /// Up to `limit` executors that are executable, hold no right, and have `not_before` absent
@@ -215,6 +238,10 @@ pub trait ReadTx {
     fn pending_inputs(&self, cre: &Cre) -> Result<Vec<InputRow>, StoreFault>;
     /// Outputs of `cre` with `seq > after_seq`, ascending, at most `limit`.
     fn outputs(&self, cre: &Cre, after_seq: u64, limit: u32) -> Result<Vec<OutputRow>, StoreFault>;
+    /// The least `x` with a receipt whose index is above `h`, if any.
+    fn min_receipt_x_after(&self, h: u64) -> Result<Option<u64>, StoreFault>;
+    /// The greatest input id ever issued, `0` if none; deletions do not lower it.
+    fn last_input_id(&self) -> Result<u64, StoreFault>;
 }
 
 /// Operations of write transactions (`store.md` §2.2). Reads see earlier writes.
@@ -239,6 +266,19 @@ pub trait WriteTx: ReadTx {
     fn put_receipt(&mut self, receipt: &Receipt) -> Result<(), StoreFault>;
     fn put_checkpoint(&mut self, checkpoint: &CheckpointRow) -> Result<(), StoreFault>;
     fn delete_checkpoints_after(&mut self, i: u64) -> Result<(), StoreFault>;
+    /// Deletes checkpoints with `index < i`.
+    fn delete_checkpoints_before(&mut self, i: u64) -> Result<(), StoreFault>;
+    /// Deletes records with `index ≤ h` (a forget, engine.md §3.7); appends continue at
+    /// `journal_length + 1`.
+    fn forget_records(&mut self, h: u64) -> Result<(), StoreFault>;
+    /// Deletes the receipts of rights `x' < x`.
+    fn delete_receipts_below(&mut self, x: u64) -> Result<(), StoreFault>;
+    /// Deletes the inputs taken by a record with index `≤ h`.
+    fn delete_inputs_taken_through(&mut self, h: u64) -> Result<(), StoreFault>;
+    /// Acknowledges the outputs of `cre` with `seq ≤ through`: their bodies are deleted and
+    /// `outputs` lists them no more; their keys stay, so `insert_output_if_absent` still keeps the
+    /// first per key. Returns how many were newly acknowledged.
+    fn ack_outputs_through(&mut self, cre: &Cre, through: u64) -> Result<u64, StoreFault>;
     /// Deletes every executor and channel and inserts the given ones. Rights, records,
     /// receipts, inputs, outputs and exposures are untouched.
     fn replace_resources(

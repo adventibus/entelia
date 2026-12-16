@@ -69,6 +69,18 @@ pub fn open_engine(config: &Config, waiters: Waiters) -> Result<ServerEngine, St
         .map_err(|e| format!("cannot open the Engine: {e:?}"))
 }
 
+/// Removes the archive files no row names (store-sqlite.md §4.3): of an archive interrupted before
+/// its transaction, or released by a forget. It may wait for a backup and for older reads, so no
+/// request or start waits for it. A failure leaves them for the next collection and changes
+/// nothing logical.
+pub fn collect(engine: &ServerEngine) {
+    match engine.store().collect_archive() {
+        Ok(files) if files > 0 => tracing::info!(files, "removed unreferenced archive files"),
+        Ok(_) => {}
+        Err(error) => tracing::warn!(error = %error, "collecting unreferenced archive files"),
+    }
+}
+
 /// The token in `path`, created with a random one (mode 0600 where supported) if absent.
 pub fn token(path: &Path) -> Result<String, String> {
     match std::fs::read_to_string(path) {
@@ -98,21 +110,86 @@ fn write_private(path: &Path, text: &str) -> std::io::Result<()> {
     options.open(path)?.write_all(text.as_bytes())
 }
 
+/// The scoped Worker credentials of `path` (api.md §2.1): names distinct, without `/` (so no
+/// credential's Workers are another's), each token from its own file; classes need a classifier.
+fn worker_credentials(
+    path: &std::path::Path,
+    classifier: &str,
+) -> Result<Vec<crate::http::WorkerCredential>, String> {
+    #[derive(serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct File {
+        credentials: Vec<Entry>,
+    }
+    #[derive(serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Entry {
+        name: String,
+        token_file: std::path::PathBuf,
+        classes: Option<Vec<String>>,
+    }
+    let text = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let file: File = serde_json::from_str(&text).map_err(|e| format!("{}: {e}", path.display()))?;
+    let mut names = std::collections::BTreeSet::new();
+    let mut out = Vec::new();
+    for c in file.credentials {
+        if c.name.is_empty()
+            || c.name.contains('/')
+            || c.name.chars().count() > 64
+            || !names.insert(c.name.clone())
+        {
+            return Err(format!(
+                "{}: credential name {:?}: 1 to 64 characters, no '/', distinct",
+                path.display(),
+                c.name
+            ));
+        }
+        if c.classes.is_some() && classifier == "none" {
+            return Err(format!(
+                "{}: credential {:?} has classes, but acquire.classifier is \"none\"",
+                path.display(),
+                c.name
+            ));
+        }
+        let token_file = if c.token_file.is_relative() {
+            path.parent().unwrap_or(std::path::Path::new(".")).join(&c.token_file)
+        } else {
+            c.token_file
+        };
+        out.push(crate::http::WorkerCredential {
+            name: Some(c.name),
+            token: token(&token_file)?,
+            classes: c.classes,
+        });
+    }
+    Ok(out)
+}
+
 /// Builds the application: opens the Engine, reads the tokens, applies the start rule for
 /// unleased rights (`engine.md` §11), before any request is accepted.
 pub fn build(config: Config) -> Result<Arc<App>, String> {
+    let mut workers = vec![crate::http::WorkerCredential {
+        name: None,
+        token: token(&config.server.worker_token_file)?,
+        classes: None,
+    }];
+    if let Some(path) = &config.server.worker_credentials_file {
+        workers.extend(worker_credentials(path, &config.acquire.classifier)?);
+    }
     let waiters = Waiters::default();
     let engine = open_engine(&config, waiters.clone())?;
-    let worker_token = token(&config.server.worker_token_file)?;
     let admin_token = token(&config.server.admin_token_file)?;
     let exposure_token = config.server.exposure_token_file.as_deref().map(token).transpose()?;
     start_rule(&engine, config.lease.unleased_on_start)?;
+    let engine = Arc::new(engine);
+    let collector = Arc::clone(&engine);
+    std::thread::spawn(move || collect(&collector));
     Ok(Arc::new(App {
-        engine: Arc::new(engine),
+        engine,
         external_token_dir: config.server.external_token_dir.clone(),
         config,
         waiters,
-        worker_token,
+        workers,
         admin_token,
         exposure_token,
         stopped: AtomicBool::new(false),
@@ -149,11 +226,45 @@ pub async fn reaper(app: Arc<App>) {
     }
 }
 
+/// The archiver (`store-sqlite.md` §4.3): every `archive.interval_ms`, moves the records at or
+/// below the latest checkpoint into segment files, `archive.segment_records` at most each. It
+/// never stops the server: a failure is logged and tried again at the next interval.
+pub async fn archiver(app: Arc<App>) {
+    let each = app.config.archive.segment_records;
+    let mut interval = tokio::time::interval(Duration::from_millis(app.config.archive.interval_ms));
+    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+        interval.tick().await;
+        let engine = Arc::clone(&app.engine);
+        let done = tokio::task::spawn_blocking(move || -> Result<(u64, u64), String> {
+            use entelia_engine::store::{ReadTx, Store};
+            let store = engine.store();
+            let sealed = store
+                .read(|tx| tx.checkpoint_at_or_before(u64::MAX))
+                .map_err(|e| format!("{e:?}"))?
+                .map_or(0, |c| c.index);
+            let (mut segments, mut last) = (0, 0);
+            while let Some((_, hi)) = store.archive(sealed, each).map_err(|e| e.0)? {
+                (segments, last) = (segments + 1, hi);
+            }
+            Ok((segments, last))
+        })
+        .await;
+        match done {
+            Ok(Ok((0, _))) => {}
+            Ok(Ok((segments, last))) => tracing::info!(segments, through = last, "archived"),
+            Ok(Err(e)) => tracing::warn!(error = %e, "archiver"),
+            Err(e) => tracing::warn!(error = %e, "archiver"),
+        }
+    }
+}
+
 /// Serves on `listener` until ctrl-c, SIGTERM or a corrupt store. Waiting acquires end at once
 /// (`204`); requests in progress finish. After a corrupt store it returns an error, so the process
 /// exits with a failure status.
 pub async fn serve(app: Arc<App>, listener: tokio::net::TcpListener) -> std::io::Result<()> {
     let reaper = tokio::spawn(reaper(Arc::clone(&app)));
+    let archiver = (app.config.archive.segment_records > 0).then(|| tokio::spawn(archiver(Arc::clone(&app))));
     let stopping = Arc::clone(&app);
     let shutdown = async move {
         tokio::select! {
@@ -164,6 +275,9 @@ pub async fn serve(app: Arc<App>, listener: tokio::net::TcpListener) -> std::io:
     };
     let result = axum::serve(listener, router(Arc::clone(&app))).with_graceful_shutdown(shutdown).await;
     reaper.abort();
+    if let Some(archiver) = archiver {
+        archiver.abort();
+    }
     result?;
     if app.stopped.load(std::sync::atomic::Ordering::SeqCst) {
         return Err(std::io::Error::other(

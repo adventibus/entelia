@@ -407,3 +407,132 @@ fn checkpoints<S: Store>(engine: &Engine<S, &ManualClock, &RecordingNotifier, Fi
     found.reverse();
     found
 }
+
+/// Replay and verification read the journal in batches (history-lifecycle.md §2): across batch
+/// boundaries, a restore gives the state a checkpointed restore gives, and a missing record in a
+/// later batch is still a gap.
+#[test]
+fn replay_across_record_batches_is_the_whole_replay() {
+    let batch = entelia_engine::engine::RECORD_BATCH;
+    let records = 2 * batch + 40;
+    for prefix in [batch - 1, batch, batch + 1, 2 * batch, records] {
+        let mut snapshots = Vec::new();
+        for interval in [0, 7] {
+            let (clock, notifier) = (ManualClock::new(0), RecordingNotifier::default());
+            let engine = start(&clock, &notifier, interval);
+            history(&engine, records);
+            engine.verify().unwrap();
+            engine.restore(prefix).unwrap();
+            engine.verify().unwrap();
+            snapshots.push(engine.snapshot().unwrap());
+        }
+        assert_eq!(snapshots[0], snapshots[1], "prefix {prefix}");
+    }
+    // a record missing from the second batch: a gap, never a shorter history
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("j.db");
+    let (clock, notifier) = (ManualClock::new(0), RecordingNotifier::default());
+    {
+        let store = SqliteStore::create(&path).unwrap();
+        TestEngine::init(&store, &Fifo, &&clock, &m0()).unwrap();
+        let engine = Engine::open_with(store, &clock, &notifier, Fifo, EngineConfig::default()).unwrap();
+        history(&engine, records);
+    }
+    rusqlite::Connection::open(&path)
+        .unwrap()
+        .execute("DELETE FROM record WHERE idx = ?1", [i64::try_from(batch + 3).unwrap()])
+        .unwrap();
+    let engine = Engine::open_with(
+        SqliteStore::open(&path).unwrap(),
+        &clock,
+        &notifier,
+        Fifo,
+        EngineConfig::default(),
+    );
+    let gap = match engine {
+        Err(e) => format!("{e:?}"),
+        Ok(engine) => format!("{:?}", engine.restore(records)),
+    };
+    assert!(gap.contains("gaps"), "{gap}");
+}
+
+/// A store that, before its next write transaction, truncates the journal and starts a new
+/// generation, as a restore between a checkpoint's read and its install would.
+struct Restoring {
+    inner: SqliteStore,
+    to: Mutex<Option<u64>>,
+}
+
+impl Store for Restoring {
+    type Read<'a> = SqliteTx<'a>;
+    type Write<'a> = SqliteTx<'a>;
+
+    fn read<T, E: From<StoreFault>>(
+        &self,
+        f: impl FnMut(&Self::Read<'_>) -> Result<T, E>,
+    ) -> Result<T, TxError<E>> {
+        self.inner.read(f)
+    }
+
+    fn write<T, E: From<StoreFault>>(
+        &self,
+        f: impl FnMut(&mut Self::Write<'_>) -> Result<T, E>,
+    ) -> Result<T, TxError<E>> {
+        if let Some(to) = self.to.lock().unwrap().take() {
+            self.inner
+                .write(|tx| {
+                    let mut meta = tx.meta()?.expect("initialized");
+                    tx.truncate_records(to)?;
+                    tx.delete_checkpoints_after(to)?;
+                    meta.journal_length = to;
+                    meta.generation += 1;
+                    tx.put_meta(&meta)?;
+                    Ok::<_, StoreFault>(())
+                })
+                .unwrap();
+        }
+        self.inner.write(f)
+    }
+}
+
+/// History-lifecycle.md §3: a checkpoint is read and encoded outside any write transaction, and
+/// installed only if the journal it was read from is still there. A restore in between leaves no
+/// checkpoint of a history that no longer exists; without one, the checkpoint is installed.
+#[test]
+fn a_checkpoint_read_before_a_restore_is_never_installed() {
+    let (clock, notifier) = (ManualClock::new(0), RecordingNotifier::default());
+    let inner = SqliteStore::memory().unwrap();
+    TestEngine::init(&inner, &Fifo, &&clock, &m0()).unwrap();
+    let store = Restoring { inner, to: Mutex::new(None) };
+    let engine = Engine::open_with(store, &clock, &notifier, Fifo, EngineConfig::default()).unwrap();
+    let e = |sign| Endpoint::new(ChannelName::Init(0), sign);
+    for round in 0..6u64 {
+        let cre = Identity::Gen(0);
+        let a = engine
+            .acquire(&AcquireRequest {
+                classes: None,
+                worker: "w".into(),
+                executor: Some(cre),
+                lease_ms: None,
+            })
+            .unwrap()
+            .unwrap();
+        let v = p(&[&format!("m{round}")]);
+        let d = a.view.data.clone();
+        let steps = vec![
+            LocalStep::Comp { data: d.checked_add(&v).unwrap() },
+            LocalStep::Write { p: e(Sign::Plus), d0: d, v },
+        ];
+        engine
+            .commit(&CommitRequest { executor: cre, worker: "w".into(), x: a.x, n: 0, steps, inputs: vec![] })
+            .unwrap();
+        engine
+            .release(&ReleaseRequest { executor: cre, worker: "w".into(), x: a.x, retry_after_ms: None })
+            .unwrap();
+    }
+    *engine.store().to.lock().unwrap() = Some(3);
+    engine.checkpoint().unwrap();
+    assert!(checkpoints(&engine).is_empty(), "the checkpoint at 6 was read from a history restored to 3");
+    engine.checkpoint().unwrap();
+    assert_eq!(checkpoints(&engine), [3]);
+}

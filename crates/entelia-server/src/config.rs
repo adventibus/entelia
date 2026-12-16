@@ -15,6 +15,7 @@ pub struct Config {
     pub scheduler: SchedulerConfig,
     pub acquire: AcquireConfig,
     pub checkpoint: CheckpointConfig,
+    pub archive: ArchiveConfig,
     pub log: LogConfig,
 }
 
@@ -46,6 +47,11 @@ pub struct ServerConfig {
     /// Optional: a credential accepted only on the exposure operations (`/v1/admin/exposure`);
     /// it cannot revoke, restore or inspect. Created with a random token if set and missing.
     pub exposure_token_file: Option<PathBuf>,
+    /// Optional: scoped Worker credentials (api.md §2.1), a JSON file
+    /// `{"credentials": [{"name", "token_file", "classes"?}]}`. Each credential acquires only
+    /// executors of its `classes` (all, if absent) and acts only as Workers named `name` or
+    /// `name/…`. The `worker_token_file` token stays a credential for every class and name.
+    pub worker_credentials_file: Option<PathBuf>,
 }
 
 impl Default for ServerConfig {
@@ -57,6 +63,7 @@ impl Default for ServerConfig {
             admin_token_file: "./admin.token".into(),
             external_token_dir: "./aliases".into(),
             exposure_token_file: None,
+            worker_credentials_file: None,
         }
     }
 }
@@ -122,6 +129,22 @@ pub struct AcquireConfig {
 impl Default for AcquireConfig {
     fn default() -> Self {
         Self { max_wait_ms: 30_000, recheck_ms: 1_000, classifier: "typed-state".into() }
+    }
+}
+
+/// Archival of the journal's oldest records into segment files (`store-sqlite.md` §4.3): every
+/// `interval_ms`, the records at or below the latest checkpoint go to segments of at most
+/// `segment_records`. `0`: off.
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields, default)]
+pub struct ArchiveConfig {
+    pub segment_records: u64,
+    pub interval_ms: u64,
+}
+
+impl Default for ArchiveConfig {
+    fn default() -> Self {
+        Self { segment_records: 0, interval_ms: 600_000 }
     }
 }
 
@@ -203,6 +226,9 @@ impl Config {
                 LEASE_BOUNDS.0, lease.min_ms, lease.max_ms, LEASE_BOUNDS.1
             ));
         }
+        if self.archive.segment_records > 0 && self.archive.interval_ms == 0 {
+            return fail("archive.interval_ms: must be at least 1".into());
+        }
         if lease.reaper_interval_ms == 0 {
             return fail("lease.reaper_interval_ms: must be at least 1".into());
         }
@@ -272,6 +298,10 @@ classifier = "typed-state"
 
 [checkpoint]
 interval_records = 10000
+
+[archive]
+segment_records = 0
+interval_ms = 600000
 
 [log]
 level = "info"

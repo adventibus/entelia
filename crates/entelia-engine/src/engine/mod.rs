@@ -69,6 +69,10 @@ impl<S: Store, C: Clock, N: Notifier, P: Scheduler> Engine<S, C, N, P> {
                     // the rows below are classified by `none`; another classifier reclassifies
                     // them when the Engine opens the store (§7.1)
                     classifier: Classifier::NONE.id.to_string(),
+                    horizon: 0,
+                    base_digest: Vec::new(),
+                    x_floor: 0,
+                    input_floor: 0,
                 };
                 for (cre, data) in &state.executors {
                     tx.put_executor(&new_executor(*cre, data, Classifier::NONE))?;
@@ -218,6 +222,23 @@ impl<S: Store, C: Clock, N: Notifier, P: Scheduler> Engine<S, C, N, P> {
 
     /// D6 commit (§3.2), or the empty commit (§3.3) for `steps = []`.
     pub fn commit(&self, r: &CommitRequest) -> Result<CommitResult, EngineError> {
+        // Legality (§3.3) depends only on the right's view, `n` and the steps: checked before the
+        // write transaction, outside the serialized section (§10), on the right as read now. The
+        // transaction uses the result only for the same `(x, n, view)`, after the same premises
+        // in the same order; otherwise it checks again. The answer is the one a check inside
+        // would give.
+        let prepared = if r.steps.is_empty() {
+            None
+        } else {
+            self.read(|tx| Ok(tx.right(&r.executor)?))
+                .ok()
+                .flatten()
+                .filter(|right| right.worker == r.worker && right.x == r.x && right.n == r.n)
+                .and_then(|right| {
+                    let view: View = decode(&right.view, "view").ok()?;
+                    Some((right.view, check(&view, r.n, &r.steps)))
+                })
+        };
         let committed = self.write(|tx| {
             let now = self.clock.now_ms();
             let right = held(tx, &r.executor, &r.worker, r.x)?;
@@ -263,7 +284,11 @@ impl<S: Store, C: Clock, N: Notifier, P: Scheduler> Engine<S, C, N, P> {
                 ));
             }
 
-            let local = check(&view, r.n, &r.steps).map_err(|refused| match refused {
+            let local = match &prepared {
+                Some((bytes, checked)) if *bytes == right.view => checked.clone(),
+                _ => check(&view, r.n, &r.steps),
+            };
+            let local = local.map_err(|refused| match refused {
                 Refused::Illegal(illegal) => EngineError::IllegalStep(illegal),
                 Refused::Limit(limit) => EngineError::LimitExceeded(limit),
             })?;
@@ -512,6 +537,10 @@ impl<S: Store, C: Clock, N: Notifier, P: Scheduler> Engine<S, C, N, P> {
             if prefix > meta.journal_length {
                 return Err(EngineError::BadPrefix);
             }
+            if prefix < meta.horizon {
+                // D13: a forgotten point is not restorable
+                return Err(EngineError::BeyondRetention { horizon: meta.horizon });
+            }
             let (state, decls) = rebuild(tx, &meta, prefix)?;
             let previous: BTreeMap<Cre, Option<u64>> =
                 tx.all_executors()?.into_iter().map(|row| (row.cre, row.offer_key)).collect();
@@ -559,13 +588,125 @@ impl<S: Store, C: Clock, N: Notifier, P: Scheduler> Engine<S, C, N, P> {
         Ok(result)
     }
 
+    /// D13 forget as a horizon (§3.7): every point below `before` is forgotten, if `before` is
+    /// above the current horizon; `BadPrefix` beyond the journal. The records at or below the new
+    /// horizon, the checkpoints below it, the receipts below `x_floor` and the inputs those
+    /// records took are deleted; the base is the checkpoint at it. No EM state, right or issued
+    /// identity changes (D-R1).
+    ///
+    /// Nothing is deleted on trust. The new base is replayed, in a read transaction, from the
+    /// current base (checked against its digest) or `M0` through every record up to `before`,
+    /// and every checkpoint on the way, the one at `before` included, must equal the replay at
+    /// its index; otherwise `Corrupt` and nothing changes. The write transaction then installs
+    /// the base only if the history it was replayed from is still the store's (same horizon:
+    /// records at or below `before` change only by a restore or a forget); otherwise the replay
+    /// is done again, from the new horizon.
+    ///
+    /// Only the history the caller saw is forgotten: the generation must be
+    /// `expected_generation`, in the replay's read and in the write transaction that deletes;
+    /// otherwise `GenerationChanged`, and nothing happened.
+    pub fn forget(&self, before: u64, expected_generation: u64) -> Result<ForgetResult, EngineError> {
+        let same_history = |m: &Meta| {
+            if m.generation == expected_generation {
+                Ok(())
+            } else {
+                Err(EngineError::GenerationChanged { generation: m.generation })
+            }
+        };
+        let result = |m: &Meta| ForgetResult {
+            horizon: m.horizon,
+            generation: m.generation,
+            journal_length: m.journal_length,
+        };
+        for _ in 0..FORGET_ATTEMPTS {
+            let replayed = self.read(|tx| {
+                let meta = meta(tx)?;
+                same_history(&meta)?;
+                if before > meta.journal_length {
+                    return Err(EngineError::BadPrefix);
+                }
+                if before <= meta.horizon {
+                    return Ok(Err(result(&meta)));
+                }
+                let base = verified_base(tx, &meta, before)?;
+                Ok(Ok((meta.horizon, base)))
+            })?;
+            let (horizon, base) = match replayed {
+                Ok(read) => read,
+                Err(unchanged) => return Ok(unchanged),
+            };
+            let written = self.write(|tx| {
+                let mut meta = meta(tx)?;
+                same_history(&meta)?;
+                if before > meta.journal_length {
+                    return Err(EngineError::BadPrefix);
+                }
+                if before <= meta.horizon {
+                    return Ok(Some(result(&meta)));
+                }
+                if meta.horizon != horizon {
+                    return Ok(None); // another forget came first: replay from its base
+                }
+                // A checkpoint written at `before` since the replay is of the same history; it
+                // too must equal the replay.
+                let base_digest = match tx.checkpoint_at_or_before(before)? {
+                    Some(c) if c.index == before => {
+                        if decode_checkpoint(&c.state).ok() != decode_checkpoint(&base).ok() {
+                            return Err(EngineError::Corrupt(format!(
+                                "the checkpoint at {before} differs from the replay; nothing was forgotten"
+                            )));
+                        }
+                        digest(&c.state)
+                    }
+                    _ => {
+                        tx.put_checkpoint(&CheckpointRow { index: before, state: base.clone() })?;
+                        digest(&base)
+                    }
+                };
+                tx.forget_records(before)?;
+                tx.delete_checkpoints_before(before)?;
+                // Receipts: kept for every right that is held or has a commit above the horizon.
+                let mut x_floor = tx.min_receipt_x_after(before)?.unwrap_or(meta.next_right);
+                for right in tx.all_rights()? {
+                    x_floor = x_floor.min(right.x);
+                }
+                let x_floor = x_floor.max(meta.x_floor);
+                tx.delete_receipts_below(x_floor)?;
+                let input_floor = tx.last_input_id()? + 1;
+                tx.delete_inputs_taken_through(before)?;
+                meta.horizon = before;
+                meta.base_digest = base_digest;
+                meta.x_floor = x_floor;
+                meta.input_floor = input_floor;
+                tx.put_meta(&meta)?;
+                Ok(Some(result(&meta)))
+            })?;
+            if let Some(done) = written {
+                return Ok(done);
+            }
+        }
+        Err(EngineError::StoreUnavailable(
+            "the horizon moved during each of the forget's replays; nothing was forgotten".into(),
+        ))
+    }
+
     // ---- receipts and recovery (§8, §11) --------------------------------------------------------
 
     /// The outcome of commit `(x, n)`, in one read transaction (§8).
     pub fn outcome(&self, x: u64, n: u64) -> Result<Outcome, EngineError> {
         self.read(|tx| {
+            let meta = meta(tx)?;
+            let held = tx.right_by_x(x)?;
             if let Some(receipt) = tx.receipt(x, n)? {
                 let (record, generation) = (receipt.index, receipt.generation);
+                if record <= meta.horizon {
+                    // The record is forgotten. A held right has seen no restore since its
+                    // acquire (a restore ends every right), so its commits are all applied.
+                    return Ok(match held {
+                        Some(_) => Outcome::Applied { record, generation },
+                        None => Outcome::BeyondRetention { horizon: meta.horizon },
+                    });
+                }
                 let present = tx.records(record, record)?.first().is_some_and(|r| r.generation == generation);
                 return Ok(if present {
                     Outcome::Applied { record, generation }
@@ -573,12 +714,21 @@ impl<S: Store, C: Clock, N: Notifier, P: Scheduler> Engine<S, C, N, P> {
                     Outcome::RolledBack { record, generation }
                 });
             }
-            let possible = tx.right_by_x(x)?.is_some_and(|right| right.n <= n);
+            if x < meta.x_floor {
+                return Ok(Outcome::BeyondRetention { horizon: meta.horizon });
+            }
+            let possible = held.is_some_and(|right| right.n <= n);
             Ok(Outcome::NotApplied { possible })
         })
     }
 
     /// The rights a Worker holds (§11: finding an acquired right whose response was lost).
+    /// The offer class of a live executor (engine.md §7.1): physical metadata, `None` without a
+    /// classifier. Read by the server to check a Worker credential's scope (api.md §2.1).
+    pub fn offer_class(&self, executor: &Cre) -> Result<Option<String>, EngineError> {
+        self.read(|tx| Ok(tx.executor(executor)?.ok_or(EngineError::NotLive)?.class))
+    }
+
     pub fn rights_of(&self, worker: &str) -> Result<Vec<RightSummary>, EngineError> {
         self.read(|tx| Ok(tx.rights_of_worker(worker)?.into_iter().map(summary).collect()))
     }
@@ -608,7 +758,7 @@ impl<S: Store, C: Clock, N: Notifier, P: Scheduler> Engine<S, C, N, P> {
         })
     }
 
-    /// The exposure credential's binding (user-api.md §2.2): `alias` to `executor`, only by the
+    /// The exposure credential's binding (api.md §4): `alias` to `executor`, only by the
     /// holder of `executor`'s current right `(worker, x)`, and only if the alias is unbound or
     /// already bound to `executor` (no rebinding, no unbinding). One alias per executor.
     pub fn claim_exposure(
@@ -705,8 +855,22 @@ impl<S: Store, C: Clock, N: Notifier, P: Scheduler> Engine<S, C, N, P> {
 
     pub fn input_status(&self, alias: &str, id: u64) -> Result<InputStatus, EngineError> {
         self.read(|tx| {
-            let input = tx.input(id)?.filter(|i| i.alias == alias).ok_or(EngineError::UnknownInput)?;
+            let meta = meta(tx)?;
+            let Some(input) = tx.input(id)? else {
+                // reclaimed by a forget, or never issued
+                return if id < meta.input_floor {
+                    Ok(InputStatus::BeyondRetention { horizon: meta.horizon })
+                } else {
+                    Err(EngineError::UnknownInput)
+                };
+            };
+            if input.alias != alias {
+                return Err(EngineError::UnknownInput);
+            }
             let Some((record, generation)) = input.taken else { return Ok(InputStatus::Pending) };
+            if record <= meta.horizon {
+                return Ok(InputStatus::BeyondRetention { horizon: meta.horizon });
+            }
             let present = tx.records(record, record)?.first().is_some_and(|r| r.generation == generation);
             Ok(if present {
                 InputStatus::Committed { record, generation }
@@ -750,6 +914,16 @@ impl<S: Store, C: Clock, N: Notifier, P: Scheduler> Engine<S, C, N, P> {
         })
     }
 
+    /// The reader of an exposed executor's outputs acknowledges those with `seq ≤ through`: their
+    /// bodies are deleted and they are listed no more (§13). Returns how many were newly
+    /// acknowledged.
+    pub fn ack_outputs(&self, alias: &str, through: u64) -> Result<u64, EngineError> {
+        self.write(|tx| {
+            let cre = tx.exposure(alias)?.ok_or(EngineError::UnknownAlias)?.cre;
+            Ok(tx.ack_outputs_through(&cre, through)?)
+        })
+    }
+
     /// The committed data of the executor an alias is bound to, with the generation and the
     /// journal length, in one read transaction: K4 egress by observing committed data (CEM K4).
     /// `None` when the executor has ended. A read: no transition, no effect on executability.
@@ -769,11 +943,21 @@ impl<S: Store, C: Clock, N: Notifier, P: Scheduler> Engine<S, C, N, P> {
 
     /// The logical snapshot (§14).
     pub fn snapshot(&self) -> Result<LogicalSnapshot, EngineError> {
+        Ok(self.snapshot_within(u64::MAX)?.expect("no journal is longer than u64::MAX bytes"))
+    }
+
+    /// The logical snapshot (§14) when its journal is at most `budget` bytes (`RecordRow::bytes`);
+    /// `None` when it is longer, after reading at most `budget` bytes plus one record.
+    pub fn snapshot_within(&self, budget: u64) -> Result<Option<LogicalSnapshot>, EngineError> {
         self.read(|tx| {
             let meta = meta(tx)?;
-            let journal = tx.records(1, meta.journal_length)?.iter().map(record).collect::<Result<_, _>>()?;
+            let rows = tx.records_within(meta.horizon + 1, meta.journal_length, budget.saturating_add(1))?;
+            if rows.iter().map(RecordRow::bytes).sum::<u64>() > budget {
+                return Ok(None);
+            }
+            let journal = rows.iter().map(record).collect::<Result<_, _>>()?;
             let state = state(tx)?;
-            Ok(LogicalSnapshot {
+            Ok(Some(LogicalSnapshot {
                 generation: meta.generation,
                 journal,
                 executors: state.executors,
@@ -781,7 +965,8 @@ impl<S: Store, C: Clock, N: Notifier, P: Scheduler> Engine<S, C, N, P> {
                 rights: state.rights.into_iter().map(|(r, _)| r).collect(),
                 issued: meta.next_right,
                 executable: state.executable,
-            })
+                horizon: meta.horizon,
+            }))
         })
     }
 
@@ -821,6 +1006,9 @@ impl<S: Store, C: Clock, N: Notifier, P: Scheduler> Engine<S, C, N, P> {
             if prefix > meta.journal_length {
                 return Err(EngineError::BadPrefix);
             }
+            if prefix < meta.horizon {
+                return Err(EngineError::BeyondRetention { horizon: meta.horizon });
+            }
             let (state, _) = rebuild(tx, &meta, prefix)?;
             let channels = state
                 .channels
@@ -847,6 +1035,7 @@ impl<S: Store, C: Clock, N: Notifier, P: Scheduler> Engine<S, C, N, P> {
     pub fn journal_page(&self, from: u64, limit: u32) -> Result<JournalPage, EngineError> {
         self.read(|tx| {
             let m = meta(tx)?;
+            kept(&m, from)?;
             let records = records_from(tx, from, limit)?;
             Ok(JournalPage { generation: m.generation, journal_length: m.journal_length, records })
         })
@@ -862,7 +1051,10 @@ impl<S: Store, C: Clock, N: Notifier, P: Scheduler> Engine<S, C, N, P> {
 
     /// Records `from ..` (1-based), at most `limit`.
     pub fn journal(&self, from: u64, limit: u32) -> Result<Vec<(u64, Record)>, EngineError> {
-        self.read(|tx| records_from(tx, from, limit))
+        self.read(|tx| {
+            kept(&meta(tx)?, from)?;
+            records_from(tx, from, limit)
+        })
     }
 
     /// `Executable_EM`: every executable executor, with or without a right.
@@ -881,8 +1073,11 @@ impl<S: Store, C: Clock, N: Notifier, P: Scheduler> Engine<S, C, N, P> {
         Ok(index - last >= interval)
     }
 
-    /// Writes a checkpoint of the materialized state at the current journal length, in its own
-    /// write transaction (§9). Nothing is written at length 0 (`M0` serves) or if one exists there.
+    /// Writes a checkpoint of the materialized state at the current journal length (§9). Nothing
+    /// is written at length 0 (`M0` serves) or if one exists there. The state is read in a read
+    /// transaction and encoded outside any transaction; a short write transaction installs it
+    /// only if the journal it was read from is still there (same generation, not truncated
+    /// below it): commits never wait for the encoding (history-lifecycle.md §3).
     pub fn checkpoint(&self) -> Result<(), EngineError> {
         use std::sync::atomic::Ordering;
         let written = self.write_checkpoint();
@@ -902,10 +1097,11 @@ impl<S: Store, C: Clock, N: Notifier, P: Scheduler> Engine<S, C, N, P> {
     }
 
     fn write_checkpoint(&self) -> Result<(), EngineError> {
-        self.write(|tx| {
-            let index = meta(tx)?.journal_length;
+        let read = self.read(|tx| {
+            let meta = meta(tx)?;
+            let index = meta.journal_length;
             if index == 0 || tx.checkpoint_at_or_before(index)?.is_some_and(|c| c.index == index) {
-                return Ok(());
+                return Ok(None);
             }
             let mut state = MemoryResources::default();
             let mut decls = BTreeMap::new();
@@ -919,7 +1115,19 @@ impl<S: Store, C: Clock, N: Notifier, P: Scheduler> Engine<S, C, N, P> {
                 let c = channel(&row)?;
                 state.channels.insert(c.name, c);
             }
-            tx.put_checkpoint(&CheckpointRow { index, state: encode_checkpoint(&state, &decls) })?;
+            Ok(Some((meta.generation, index, state, decls)))
+        })?;
+        let Some((generation, index, state, decls)) = read else { return Ok(()) };
+        let row = CheckpointRow { index, state: encode_checkpoint(&state, &decls) };
+        drop((state, decls));
+        self.write(|tx| {
+            let now = meta(tx)?;
+            let present = tx.checkpoint_at_or_before(index)?.is_some_and(|c| c.index == index);
+            if now.generation != generation || now.journal_length < index || index < now.horizon || present {
+                // restored, truncated or forgotten meanwhile, or written by another: nothing to do
+                return Ok(());
+            }
+            tx.put_checkpoint(&row)?;
             Ok(())
         })
     }
@@ -932,31 +1140,22 @@ impl<S: Store, C: Clock, N: Notifier, P: Scheduler> Engine<S, C, N, P> {
             let meta = meta(tx)?;
             let failed = |what: String| Err(EngineError::VerifyFailed(what));
             // Checkpoints: none beyond the journal, and each equal to the replay at its index.
-            let mut checkpoints = BTreeMap::new();
+            let mut checkpoints = BTreeSet::new();
             let mut below = u64::MAX;
             while let Some(c) = tx.checkpoint_at_or_before(below)? {
-                if c.index > meta.journal_length || c.index == 0 {
+                if c.index > meta.journal_length || c.index == 0 || c.index < meta.horizon {
                     return failed(format!(
                         "a checkpoint at {} of a journal of {}",
                         c.index, meta.journal_length
                     ));
                 }
                 below = c.index - 1;
-                checkpoints.insert(c.index, c.state);
+                checkpoints.insert(c.index);
             }
-            let mut mismatch = None;
-            let (state, decls) =
-                replay_from_m0(tx, &meta, meta.journal_length, &mut |index, state, decls| {
-                    if let Some(bytes) = checkpoints.get(&index) {
-                        let declared: BTreeMap<Cre, Context> =
-                            decls.iter().filter_map(|(c, d)| d.clone().map(|d| (*c, d))).collect();
-                        if mismatch.is_none()
-                            && decode_checkpoint(bytes).ok() != Some((state.clone(), declared))
-                        {
-                            mismatch = Some(index);
-                        }
-                    }
-                })?;
+            if meta.horizon > 0 && !tx.records(1, meta.horizon)?.is_empty() {
+                return failed(format!("records at or below the horizon {}", meta.horizon));
+            }
+            let ((state, decls), mismatch) = checked_replay(tx, &meta, meta.journal_length, &checkpoints)?;
             if let Some(index) = mismatch {
                 return failed(format!("the checkpoint at {index} differs from the replay"));
             }
@@ -997,10 +1196,15 @@ impl<S: Store, C: Clock, N: Notifier, P: Scheduler> Engine<S, C, N, P> {
             if !tx.records(meta.journal_length.saturating_add(1), u64::MAX)?.is_empty() {
                 return failed("records beyond journal_length".into());
             }
-            if let Some(row) =
-                tx.records(1, meta.journal_length)?.iter().find(|r| r.generation > meta.generation)
-            {
-                return failed(format!("record {} of a later generation", row.index));
+            let mut later = None;
+            each_record(tx, meta.horizon + 1, meta.journal_length, |r| {
+                if later.is_none() && r.generation > meta.generation {
+                    later = Some(r.index);
+                }
+                Ok(())
+            })?;
+            if let Some(index) = later {
+                return failed(format!("record {index} of a later generation"));
             }
             for right in tx.all_rights()? {
                 // The right's commits so far have receipts; its next one has none.
@@ -1086,7 +1290,44 @@ fn summary(r: RightRow) -> RightSummary {
     }
 }
 
-/// Records `from ..` (1-based), at most `limit`.
+/// Records read at a time by replay and verification, at most (history-lifecycle.md §2).
+pub const RECORD_BATCH: u64 = 256;
+/// The bytes a batch holds, at most, plus one record: the store stops reading on the bytes it has
+/// actually read (`ReadTx::records_within`), whatever the sizes of the records before.
+pub const BATCH_BYTES: u64 = 8 << 20;
+/// The bytes of records one `/v1/admin/journal` page holds, at most, plus one record: a page can
+/// be shorter than its `limit`; the reader goes on from its last index plus one.
+pub const PAGE_BYTES: u64 = 16 << 20;
+/// The journal bytes a whole logical snapshot may carry; a longer journal is read by pages.
+pub const SNAPSHOT_BYTES: u64 = 64 << 20;
+
+/// Calls `each` on the records `from ..= to` in ascending order, a batch at a time, all inside the
+/// caller's transaction (one snapshot). A batch is at most `RECORD_BATCH` records and at most
+/// `BATCH_BYTES` plus one record (at least one). Stops at the first error.
+fn each_record<T: ReadTx + ?Sized>(
+    tx: &T,
+    from: u64,
+    to: u64,
+    mut each: impl FnMut(&RecordRow) -> Result<(), EngineError>,
+) -> Result<(), EngineError> {
+    let mut next = from;
+    while next <= to {
+        let last = next.saturating_add(RECORD_BATCH - 1).min(to);
+        let rows = tx.records_within(next, last, BATCH_BYTES)?;
+        // An empty range goes on after it; a short batch goes on after its last record.
+        let end = rows.last().map_or(last, |r| r.index);
+        for row in rows {
+            each(&row)?;
+        }
+        if end == u64::MAX {
+            break;
+        }
+        next = end + 1;
+    }
+    Ok(())
+}
+
+/// Records `from ..` (1-based), at most `limit` and at most `PAGE_BYTES` plus one record.
 fn records_from<T: ReadTx + ?Sized>(
     tx: &T,
     from: u64,
@@ -1094,8 +1335,106 @@ fn records_from<T: ReadTx + ?Sized>(
 ) -> Result<Vec<(u64, Record)>, EngineError> {
     let from = from.max(1);
     let to = from.saturating_add(u64::from(limit)).saturating_sub(1);
-    let rows = if limit == 0 { Vec::new() } else { tx.records(from, to)? };
+    let rows = if limit == 0 { Vec::new() } else { tx.records_within(from, to, PAGE_BYTES)? };
     Ok(rows.iter().map(|row| Ok((row.index, record(row)?))).collect::<Result<_, StoreFault>>()?)
+}
+
+/// Records from `from` are kept: with a horizon `H > 0`, `from > H` (engine.md §3.7).
+fn kept(meta: &Meta, from: u64) -> Result<(), EngineError> {
+    if meta.horizon > 0 && from <= meta.horizon {
+        return Err(EngineError::BeyondRetention { horizon: meta.horizon });
+    }
+    Ok(())
+}
+
+/// SHA-256 of a base checkpoint's stored bytes (engine.md §3.7).
+fn digest(state: &[u8]) -> Vec<u8> {
+    use sha2::{Digest, Sha256};
+    Sha256::digest(state).to_vec()
+}
+
+/// How often a forget replays when the history changes under it.
+const FORGET_ATTEMPTS: usize = 8;
+
+/// The encoded base at `before` (above the horizon), replayed from the checked start of the
+/// history; `Corrupt` if a checkpoint on the way, the one at `before` included, differs from the
+/// replay at its index (§3.7).
+fn verified_base<T: ReadTx + ?Sized>(tx: &T, meta: &Meta, before: u64) -> Result<Vec<u8>, EngineError> {
+    let mut checkpoints = BTreeSet::new();
+    let mut below = before;
+    while let Some(c) = tx.checkpoint_at_or_before(below)? {
+        if c.index <= meta.horizon {
+            break;
+        }
+        checkpoints.insert(c.index);
+        below = c.index - 1;
+    }
+    let ((state, decls), mismatch) = checked_replay(tx, meta, before, &checkpoints).map_err(|e| match e {
+        EngineError::VerifyFailed(m) => EngineError::Corrupt(m),
+        other => other,
+    })?;
+    if let Some(index) = mismatch {
+        return Err(EngineError::Corrupt(format!(
+            "the checkpoint at {index} differs from the replay; nothing was forgotten"
+        )));
+    }
+    let declared = decls.into_iter().filter_map(|(c, d)| d.map(|d| (c, d))).collect();
+    Ok(encode_checkpoint(&state, &declared))
+}
+
+/// Replays from the checked start of the history through record `to`, comparing the checkpoints
+/// at the indexes `checkpoints` with the replay there. Returns the state and the first index whose
+/// checkpoint differs.
+fn checked_replay<T: ReadTx + ?Sized>(
+    tx: &T,
+    meta: &Meta,
+    to: u64,
+    checkpoints: &BTreeSet<u64>,
+) -> Result<(Rebuilt, Option<u64>), EngineError> {
+    let (initial, from) = start(tx, meta)?;
+    let mut mismatch = None;
+    let mut fault = None;
+    let rebuilt = replay(tx, initial, from, to, &mut |index, state, decls| {
+        if mismatch.is_none() && fault.is_none() && checkpoints.contains(&index) {
+            // one checkpoint in memory at a time, read when the replay reaches it
+            match tx.checkpoint_at_or_before(index) {
+                Ok(Some(c)) if c.index == index => {
+                    let declared: BTreeMap<Cre, Context> =
+                        decls.iter().filter_map(|(c, d)| d.clone().map(|d| (*c, d))).collect();
+                    if decode_checkpoint(&c.state).ok() != Some((state.clone(), declared)) {
+                        mismatch = Some(index);
+                    }
+                }
+                Ok(_) => mismatch = Some(index),
+                Err(e) => fault = Some(e),
+            }
+        }
+    })?;
+    match fault {
+        Some(e) => Err(e.into()),
+        None => Ok((rebuilt, mismatch)),
+    }
+}
+
+/// The start of every full replay: `M0` at `0`, or with a horizon the base at `H`, checked
+/// against its digest (§3.7, §11).
+fn start<T: ReadTx + ?Sized>(tx: &T, meta: &Meta) -> Result<(Rebuilt, u64), EngineError> {
+    if meta.horizon == 0 {
+        return Ok(((decode_state(&meta.m0)?, BTreeMap::new()), 0));
+    }
+    let base = tx
+        .checkpoint_at_or_before(meta.horizon)?
+        .filter(|c| c.index == meta.horizon)
+        .ok_or_else(|| corrupt("the base checkpoint is missing"))?;
+    if digest(&base.state) != meta.base_digest {
+        return Err(EngineError::VerifyFailed(format!(
+            "the base at {} differs from its digest",
+            meta.horizon
+        )));
+    }
+    let (state, decls) = decode_checkpoint(&base.state)
+        .map_err(|e| EngineError::Corrupt(format!("the base does not decode: {e:?}")))?;
+    Ok(((state, decls.into_iter().map(|(cre, d)| (cre, Some(d))).collect()), meta.horizon))
 }
 
 /// The materialized state as the snapshot and the inspection show it.
@@ -1222,8 +1561,15 @@ type AtRecord<'a> = dyn FnMut(u64, &MemoryResources, &BTreeMap<Cre, Option<Conte
 fn rebuild<T: ReadTx + ?Sized>(tx: &T, meta: &Meta, prefix: u64) -> Result<Rebuilt, EngineError> {
     // From the latest checkpoint at or before the prefix (§9), or from M0.
     let Some(c) = tx.checkpoint_at_or_before(prefix)? else {
+        if meta.horizon > 0 {
+            return Err(corrupt("the base checkpoint is missing"));
+        }
         return replay_from_m0(tx, meta, prefix, &mut |_, _, _| {});
     };
+    // The base is trusted only as its digest says (§3.7): restore and state_at as verify does.
+    if c.index < meta.horizon || (c.index == meta.horizon && digest(&c.state) != meta.base_digest) {
+        return Err(EngineError::Corrupt(format!("the base at {} differs from its digest", meta.horizon)));
+    }
     let (state, decls) = decode_checkpoint(&c.state)
         .map_err(|e| EngineError::Corrupt(format!("checkpoint {} does not decode: {e:?}", c.index)))?;
     let decls = decls.into_iter().map(|(cre, decl)| (cre, Some(decl))).collect();
@@ -1249,11 +1595,12 @@ fn replay<T: ReadTx + ?Sized>(
     prefix: u64,
     at: &mut AtRecord<'_>,
 ) -> Result<Rebuilt, EngineError> {
-    let rows = if prefix == from { Vec::new() } else { tx.records(from + 1, prefix)? };
-    if rows.len() as u64 != prefix - from {
-        return Err(corrupt("the journal has gaps"));
-    }
-    for row in &rows {
+    let mut expected = from + 1;
+    each_record(tx, from + 1, prefix, |row| {
+        if row.index != expected {
+            return Err(corrupt("the journal has gaps"));
+        }
+        expected += 1;
         let record = record(row)?;
         replay_record(&mut state, &record, row.index)
             .map_err(|e| EngineError::Corrupt(format!("record {} does not replay: {e:?}", row.index)))?;
@@ -1267,6 +1614,10 @@ fn replay<T: ReadTx + ?Sized>(
             decls.remove(&record.actor);
         }
         at(row.index, &state, &decls);
+        Ok(())
+    })?;
+    if expected != prefix + 1 {
+        return Err(corrupt("the journal has gaps"));
     }
     Ok((state, decls))
 }

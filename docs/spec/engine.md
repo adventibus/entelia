@@ -103,13 +103,13 @@ The Engine's view of it:
 
 | Part | Content | Kind |
 |---|---|---|
-| meta | generation `η`, `next_right`, `next_seq`, journal length, `M0`, format | `η`, `M0`: EM state [F]; `next_right` realizes `Issued` [I]; `next_seq`: physical |
+| meta | generation `η`, `next_right`, `next_seq`, journal length, `M0`, format; horizon `H`, base digest, `x_floor`, `input_floor` | `η`, `M0`: EM state [F]; `next_right` realizes `Issued` [I]; `H` realizes the forgotten points `F = {f < H}` (D13, D-R5) [F, policy I]; the rest physical |
 | executors | per live executor: identity, data; `decl` (declared context or none), `executable`; offer metadata (Scheduler-owned key, `not_before`, policy state) and `touched`, `last_acquired` | data: EM state [F]; `decl`, `executable`: derived from the journal [F, E12.3]; offer fields: physical [I] |
 | channels | per live channel: name, identity, and for each end its owner and `h` | EM state [F] |
 | rights | per executor with a right: worker, `x`, `n`, view, `j`; lease expiry | DEM state [F]; lease: physical [I] |
-| journal | records `1..|J|` | EM state [F] |
+| journal | records `H+1..|J|` (all of them while `H = 0`) | EM state [F]; records `≤ H` are not kept (§3.7, D-R6) |
 | receipts | `(x, n) → (record index, generation)` | physical [I] |
-| checkpoints | the resource state and `decl`s at a journal index | physical, derived [I] |
+| checkpoints | the resource state and `decl`s at a journal index; the one at `H` is the **base** | physical, derived [I]; the base is D-R6's base summary [F] |
 | exposure, inbox, outbox | External API bookkeeping (§13) | physical [I] |
 
 **`Issued` [I].** Right identities are issued in order `0, 1, 2, …`; `next_right` is the next one.
@@ -265,14 +265,15 @@ unleased right issued by an acquire whose answer was lost (`worker.md` §4.2a).
 
 ### 3.6 Restore — `restore(i)`
 
-**D6 restore [F], E6:** premise `i ≤ |J|`. Effect: `k := (Replay(M0, J≤i), J≤i, η + 1)`; every
+**D6 restore [F], E6, D13:** premises `i ≤ |J|` and `i` restorable, that is `i ≥ H` (§3.7). Effect: `k := (Replay(M0, J≤i), J≤i, η + 1)`; every
 right ends (D-5); `Issued` is unchanged.
 
 0. With `expected_generation`: the generation is that one — else `generation_changed`, with the
    current generation; nothing happened. A repeated guarded restore therefore applies at most once.
-1. `i ≤ journal_length` — else `bad_prefix`.
-2. **Rebuild** [F, E5]. Start from `checkpoint_at_or_before(i)` at index `c`, or from `M0` with
-   `c = 0`; apply records `c + 1 … i` with `apply` (§5.4). Track, per executor, its last record
+1. `i ≤ journal_length` — else `bad_prefix`; `i ≥ H` — else `beyond_retention {horizon}`: a
+   forgotten point (D13), nothing happened.
+2. **Rebuild** [F, E5]. Start from `checkpoint_at_or_before(i)` at index `c` (with `H > 0` there is
+   always one, the base at `H`), or from `M0` with `c = 0`; apply records `c + 1 … i` with `apply` (§5.4). Track, per executor, its last record
    since its allocation, so that `decl` is that record's context if it is empty and none otherwise
    (none for an executor without a record). Result: executors with data and `decl`, channels with
    identities, owners and payloads.
@@ -297,6 +298,92 @@ right ends (D-5); `Issued` is unchanged.
 Result: `(generation = η + 1, journal_length = i)`. After the transaction the Engine notifies
 (§15). The restore is one write transaction, ordered against every other transition (§10); its
 duration is proportional to the records replayed since the checkpoint and the size of the state.
+Replay reads the records in batches of `RECORD_BATCH` inside the transaction, so its memory is a
+batch and the state, whatever the number of records (`verify` likewise, one checkpoint at a time).
+
+### 3.7 Forget — `forget(before H')`: the horizon [F, D13, D-R5, D-R6; I]
+
+**Formal.** D13 adds `forget(i)`, which removes `i` from the restorable points `R`; it changes no
+EM state, right or issued identity (D-R1, an EM stutter). A restore requires a restorable point.
+Which points are forgotten is not a model concern.
+
+**Policy [I].** The Engine forgets only by moving a **horizon** `H` (D-R5): the forgotten points are
+exactly `{f < H}`, `0 ≤ H ≤ |J|`, and `H` never decreases. `forget(before H')` with
+`H < H' ≤ |J|` is the path of `forget(H)`, …, `forget(H' − 1)` (`horizon_advance`); with `H' ≤ H`
+it changes nothing and succeeds; with `H' > |J|`, `bad_prefix`. So the current point `|J|` is never
+forgotten, and the restorable points are `{H, …, |J|}` (`restorable_horizon`). A restore keeps the
+horizon (`horizon_step`). D13's other forget sets are not offered: a subset of D13's transitions,
+every run of which is a DEM run.
+
+**The history meant [I].** `forget` names the generation in which `H'` was chosen
+(`expected_generation`, required). At any other it is `generation_changed`, and nothing happened: a
+restore since then makes the same index a point of another history, and the deletion is for good.
+This is checked in the replay's read and again in the transaction that deletes.
+
+**Representation [F, D-R6].** Under `H` the Engine keeps the base `Σ(M0, J≤H)` (a checkpoint at
+`H`: executors with data, channels with identities, owners and payloads, the declarations; §9) and
+the records `H+1..|J|`, beside the current state, `η`, the rights and `next_right`. The state at a
+restorable point `i` is the replay of records `H+1..i` from the base (`horizon_saved`); records read
+from `a > H` are the journal's (`horizon_records`). Records `≤ H` are not determined by the base
+and cannot be served.
+
+**Arrivals [F, D-R2 on views; I].** A held right's realization depends on its view and the
+arrivals at the endpoints of its view (`realizationWalk_congr`), never on records before its
+observation as such. The Engine never computes arrivals: a read's residual is obtained by
+cancellation from the actual payload (§5, K2.1). So forgetting is independent of the rights:
+**no horizon guard** (`H ≤` every right's `observed_at`) is required, and a right observed below
+`H` commits after the forget exactly as before (D-R1, `representationOnViews_complete`). The
+oracle, which computes `Arr` literally, keeps the full journal ([`verification.md`](verification.md) §4).
+
+**The base is verified before anything is deleted** [I]. A read transaction first replays the
+new base: from the current base, checked against its digest (or `M0` while `H = 0`), through every
+record up to `H'`. Every checkpoint on the way, the one at `H'` included, must equal the replay at
+its index. A digest that differs, a record that does not replay, or a checkpoint that differs is
+`Corrupt`, and nothing is deleted. The replay holds no write lock: commits go on meanwhile.
+
+**Transaction** (one write transaction, after the replay):
+
+1. The generation is the expected one — else `generation_changed`. `H' ≤ |J|` — else
+   `bad_prefix`; `H' ≤ H` — nothing to do, `Ok` with the current horizon.
+2. `H` is still the one replayed from. Otherwise another forget came first, and the replay is done
+   again from its base (up to 8 times, then `store_unavailable`, nothing changed). With step 1 the
+   history is the one replayed: records `≤ H'` change only by a restore, which increments `η`, or
+   by a forget.
+3. The base at `H'`: the replayed one, written as the checkpoint at `H'`; or the checkpoint already
+   there (written meanwhile), which must equal it (else `Corrupt`). Its digest (SHA-256 of its
+   stored bytes) goes to meta.
+4. `forget_records(H')`: records `≤ H'` deleted, with their stored steps and archived segments
+   that lie wholly at or below `H'` (store.md §2.2). `delete_checkpoints_before(H')`.
+5. **Receipts** [I]. `x_floor :=` the least `x` that is held or has a receipt above `H'`
+   (`min_receipt_x_after`), or `next_right` if none, and never below the current `x_floor`; `delete_receipts_below(x_floor)`. Receipts of `x ≥ x_floor` stay.
+6. **Inputs** [I]. `input_floor := last_input_id() + 1`; `delete_inputs_taken_through(H')`.
+   Pending inputs, and inputs taken above `H'`, stay.
+7. meta: `horizon := H'`, `base_digest`, `x_floor`, `input_floor`. `η`, `|J|`, `next_right`,
+   rights, executors and channels unchanged (D-R1). No offer event: executability is unchanged.
+
+Result: `(horizon, generation, journal_length)`. Segment files of deleted segment rows are
+removed after the transaction by the store's collection, once no read transaction can still name
+them (store-sqlite.md §4.3).
+
+**The base is trusted only as its digest says.** `verify` (§11), `restore` and `state_at` start
+from the base only after checking it against `base_digest`; a base that differs is `Corrupt` (for
+`verify`, `verify_failed`), and nothing changes.
+
+**Answers below the horizon.** A question whose answer needs a record `≤ H` answers
+`beyond_retention {horizon}` (or the status `beyond_retention`), an answer the abstract machine
+never gives, and which is never a sign that an effect did not happen:
+
+| Operation | Below the horizon |
+|---|---|
+| `restore(i)`, `state_at(i)`, `i < H` | `beyond_retention {horizon}`; nothing changes |
+| `journal(from)`, `from ≤ H`, `H > 0` | `beyond_retention {horizon}` |
+| `outcome(x, n)` | §8 |
+| `input_status(alias, id)` | §13 |
+
+**Not reversible.** Forgetting deletes history permanently: before `H` a corruption is no longer
+detectable (`verify` checks the base against its digest, §11), and only a backup taken before it
+holds the forgotten records. Lossless archival stays the default: the Engine forgets only on an
+explicit request (`entelia-server forget`, the admin API); no automatic policy is enabled.
 
 ---
 
@@ -565,17 +652,27 @@ channel `alloc(x, n, s)` the identity `at(η, r, s)`; a `dup` gives its channel 
 `CEM/ChannelNames.lean`).
 
 **Receipts [I, `architecture.md` §3.8].** Every commit, empty or not, writes `(x, n) → (r, η)` in
-its own transaction. Receipts are never deleted or changed, by restore or otherwise.
+its own transaction. Receipts are never changed, by restore or otherwise, and deleted only by a
+forget, for rights below `x_floor` (§3.7).
 
 `outcome(x, n)` in **one read transaction**:
 
 1. a receipt `(r, g)` exists:
-   - the journal has a record at `r` with generation `g` → `applied (r, g)`;
-   - otherwise → `rolled_back (r, g)`: a restore removed it.
-2. no receipt: `not_applied`, with `possible :=` a right with identity `x` is held with number `≤ n`.
+   - `r > H` and the journal has a record at `r` with generation `g` → `applied (r, g)`;
+   - `r > H` otherwise → `rolled_back (r, g)`: a restore removed it;
+   - `r ≤ H` and a right `x` is held → `applied (r, g)`: a restore ends every right, so no restore
+     came after the right's acquire, and each of its commits is still in the journal;
+   - `r ≤ H` otherwise → `beyond_retention`.
+2. no receipt and `x < x_floor` → `beyond_retention` (its receipts were reclaimed, §3.7);
+3. no receipt otherwise: `not_applied`, with `possible :=` a right with identity `x` is held with
+   number `≤ n`.
 
 A record at index `r` with generation `g` exists after a restore only if `r ≤` the restore's prefix,
-and records keep their generation, so the test is exact. `not_applied` with `possible = false` is
+and records keep their generation, so the test is exact above `H`. A forget deletes no receipt of
+`x ≥ x_floor`, and every right with a commit above `H` or still held has `x ≥ x_floor`, so
+`not_applied` is still exact: `beyond_retention` replaces only answers that need deleted records.
+A client treats `beyond_retention` as "known once, no longer answerable", never as "not applied":
+it does not resend the commit as new; it ends the activation (the SDK, `worker.md`). `not_applied` with `possible = false` is
 final: either `x` is not held, and it is never held again (D-2: never reissued), or it is held at a
 number above `n`, which it reached only by applying `(x, n)` — impossible without a receipt. The
 read sees every transaction acknowledged before it (Store guarantee 2), so no receipt can be missed.
@@ -589,8 +686,11 @@ owners and payloads, and each executor's `decl`. It is derived data, valid while
 are retained. Since a restore keeps the prefix it restores to, a checkpoint at `c ≤ i` survives
 `restore(i)`; checkpoints after `i` are dropped (§3.6).
 
-`checkpoint()` writes one in its own write transaction from the materialized state, at the
-current journal length (none at length 0, where `M0` serves, and none where one exists). The
+`checkpoint()` writes one of the materialized state at the current journal length (none at length
+0, where `M0` serves, and none where one exists). It reads the state in a read transaction, encodes
+it outside any transaction, and installs it in a short write transaction only if the generation is
+the one it read and the journal still reaches that index; otherwise (a restore came between) it
+writes nothing, which is not a failure. Commits never wait for the encoding. The
 Engine calls it after a commit when `|J|` has grown by `checkpoint_interval_records`
 (`EngineConfig`, §16; default 10 000, from the Phase 5 measurements) records since the last
 checkpoint at or before it; `0` means never, and
@@ -602,7 +702,11 @@ stops the Engine ([`store.md`](store.md) §3): the commit returns `Corrupt` nami
 applied. The Engine keeps no stop flag of its own; stopping on `Corrupt` is its caller's duty
 (the server stops serving, §17). [Implemented in Phase 5, increment 8.]
 
-Restore starts from `checkpoint_at_or_before(i)` (§3.6). `verify` always replays from `M0` and
+**The base.** With `H > 0` the checkpoint at `H` is the base (§3.7): it is never deleted while
+`H` stays, and checkpoints below it are deleted by the forget. A restore to `i ≥ H` keeps it.
+
+Restore starts from `checkpoint_at_or_before(i)` (§3.6). `verify` replays from `M0` (from the base
+when `H > 0`, after checking it against `base_digest`) and
 compares every retained checkpoint with the replay at its index; a checkpoint beyond the journal
 is a failure. A checkpoint is encoded `[state, [[cre, decl]…]]`: `state` as `M0`'s, then the
 declared context of each live executor that has one, in identity order (§1.3).
@@ -620,9 +724,44 @@ declared context of each live executor that has one, in identity order (§1.3).
 - **Workers compute concurrently**; only their transitions are serialized, and a commit is never
   rejected because of others' commits (D-T at the DEM, up to the limits listed in §17). The DEM's concurrency lies between
   commits, never inside one (D6).
+- **Legality before the transaction.** `check(view, n, steps)` (§3.3, LExec) depends only on the
+  right's view, its number and the steps. A commit reads the right and checks first, outside the
+  write transaction; the transaction uses that result only if the right it holds has the same
+  `x`, `n` and view, after the same premises in the same order (held, number, lease), and checks
+  again otherwise. The answer is the one a check inside would give; the serialized section keeps
+  only the realization, which reads the actual state.
 - **Notifications** are sent after commit, outside the transaction (§15).
-- **Several Engine instances** over one Store would be correct under the contract, because no
-  semantic state is in memory. Milestone 1 runs one Engine process and claims nothing more.
+- **Several Engines, one logical CEM** [F, CEM K4; I; O]. Any number of Engine instances, in one
+  process or several (several `entelia-server` processes over one store), realize one CEM: the
+  Store's serializable transactions are the only order, and no Engine keeps semantic state in
+  memory (only waiters, counters and its configuration). Therefore, with no further mechanism:
+  - one history: every record is appended by one transaction, at `|J| + 1` read in it;
+  - exclusive rights and fresh identities: `RightHeld` and `next_right`/`next_spawn` are read and
+    written in the acquiring transaction, whichever Engine runs it;
+  - at most one application per `(x, n)`: the receipt and the right's number are in the commit's
+    transaction; a commit sent to one Engine and retried at another finds the receipt;
+  - durability is the Store's; a commit's answer comes after its transaction commits, and an
+    indeterminate one is decided before a later transaction of any Engine, a read included
+    (store-sqlite.md §3.2);
+  - restore, revoke and forget by any Engine fence every other: a later transaction of any Engine
+    reads the new generation, the ended rights and the horizon (a stale Worker is refused
+    `stale_right`; an Engine has no state to become stale);
+  - replacing a Worker or an Engine: a Worker's right is held in the Store, not by the Engine it
+    talked to, so it continues through any Engine; an Engine that stops loses only its long-poll
+    waiters.
+  Notices reach only the waiters of the Engine that committed; the others find the change at their
+  next re-check (`acquire.recheck_ms`, §15). Background work (lease reaper, checkpoints,
+  archiving, collection) runs in every Engine and is idempotent: each is a transaction that
+  re-reads what it acts on. [O] With several servers, unleased rights should stay disallowed
+  (`lease.allow_unleased = false`, the default) or kept at start (`unleased_on_start = "keep"`):
+  otherwise a server that starts revokes the unleased rights Workers hold through the others.
+  **Safety, not write scalability**: one shared serializing Store bounds the transition rate
+  whatever the number of Engines; more Engines add availability of the HTTP front and spread
+  request handling, not commit throughput. Checked by the concurrent workload through three servers
+  over one store, against the history checker (`sdk/python/tests/test_concurrent.py`), and by
+  Engines in one process (`entelia-store-sqlite/tests/engines.rs`), and, for an indeterminate
+  commit read by another instance or process and a segment collected under another's read, by
+  `entelia-sqlite-faults/tests/instances.rs` and `entelia-store-sqlite/tests/forget.rs`.
 
 ---
 
@@ -645,8 +784,8 @@ declared context of each live executor that has one, in identity order (§1.3).
   learned of is found with `rights_of(worker)`, once its other acquires have returned, and released
   (or, if leased, expires); an indeterminate release or heartbeat is simply repeated (both
   are safe to repeat: a second release is `stale_right`).
-- **`verify()`** replays the journal from `M0` (never from a checkpoint: it checks them, §9) and
-  compares the result, `decl` and `executable` with the materialized state. Used by tests and by the server command
+- **`verify()`** replays the journal from `M0`, or with `H > 0` from the base after checking its
+  digest (never from another checkpoint: it checks them, §9), and compares the result, `decl` and `executable` with the materialized state. Used by tests and by the server command
   `entelia-server verify`.
 
 ---
@@ -679,14 +818,19 @@ transition premise reads it, and no definition of the model refers to it.
 | `submit_input(alias, bytes)` | new input id, `pending` for the exposed executor; notify (§15) |
 | `pending_inputs(cre, worker, x)` | the pending inputs, oldest first; requires the right `(worker, x)` held (read transaction) |
 | commit with `inputs` | marks pending ids as taken by the new record `(r, η)`; others in `inputs_ignored` (§3.2 step 10) |
-| `input_status(alias, id)` | `pending`; `committed (r, g)` if the journal holds `(r, g)`; `rolled_back (r, g)` otherwise — the receipt rule of §8 |
+| `input_status(alias, id)` | `pending`; `committed (r, g)` if the journal holds `(r, g)`; `rolled_back (r, g)` otherwise — the receipt rule of §8; `beyond_retention` if `r ≤ H`, or if the input was reclaimed by a forget (`id < input_floor`, no row) |
 | `post_output(cre, worker, x, key, bytes)` | one write transaction: checks the right `(worker, x)` held and records the output, keeping the first per `(cre, key)` |
 | `outputs(alias, after, limit)` | outputs of the exposed executor in posting order |
+| `ack_outputs(alias, through)` | the reader acknowledges every output of the exposed executor with `seq ≤ through`: their bodies are deleted and they are listed no more; their keys stay, so a repeated post of an acknowledged key is still not stored. Returns the number newly acknowledged |
 
 `post_output` is an interface contract of the outbox only: it says which outputs the outbox
 keeps and that a Worker without the right cannot add one. It is not a guarantee about external
 effects in general: a Worker may call other systems directly, the Engine cannot control those
 calls, and neither revoke nor restore undoes any effect (K4, D7).
+
+**Reclamation.** Output bodies are kept until their reader acknowledges them (the key, a few
+bytes, stays for deduplication); nothing else deletes them, restore and forget included. Inputs taken by records at or below the horizon are deleted by
+the forget (§3.7); pending inputs are never deleted. Receipts below `x_floor` likewise (§8).
 
 An input whose commit a restore removed stays `rolled_back`; it is not pending again (policy,
 `architecture.md` §3.9). A terminated executor's alias stays bound and its inputs stay pending
@@ -708,8 +852,11 @@ The common representation in which the Engine, the oracle and the formal-run vec
                                           "-": {"owner": cre, "h": payload}} … },
   "rights":    { cre: {"worker": w, "right": x, "n": n, "view": view, "observed_at": j} … },
   "issued":    next_right,
-  "executable": [cre, …] }
+  "executable": [cre, …],
+  "horizon":   H }
 ```
+
+The journal holds the kept records `H+1..|J|`.
 
 Physical metadata (leases, offer fields, receipts, inbox, outbox, checkpoints) is not in it.
 `issued` stands for `{0, …, issued − 1}`; the oracle keeps the set and is compared on that form.
@@ -717,7 +864,8 @@ Physical metadata (leases, offer fields, receipts, inbox, outbox, checkpoints) i
 Two more reads serve the admin listings ([`api.md`](api.md) §5), each in one read transaction and
 writing nothing:
 
-- **The state after a prefix** (`state_at(i)`, `0 ≤ i ≤ |J|`, else `BadPrefix`): the `executors`
+- **The state after a prefix** (`state_at(i)`, `H ≤ i ≤ |J|`, else `BadPrefix` above and
+  `BeyondRetention` below): the `executors`
   and `channels` above for `Replay(M0, J≤i)` (E5), replayed as restore does (§3.6 step 2, from the
   latest checkpoint at or before `i`, §9), with the current generation and journal length. It
   carries no `rights`, `issued` or `executable`: rights and `Issued` are not in the journal, so a
@@ -774,6 +922,8 @@ impl<S: Store, C: Clock, N: Notifier, P: Scheduler> Engine<S, C, N, P> {
     pub fn release(&self, r: ReleaseRequest) -> Result<(), EngineError>;
     pub fn revoke(&self, executor: &Cre) -> Result<bool, EngineError>;   // whether a right ended
     pub fn restore(&self, prefix: u64) -> Result<RestoreResult, EngineError>;
+    pub fn restore_if(&self, prefix: u64, expected_generation: Option<u64>) -> Result<RestoreResult, EngineError>;
+    pub fn forget(&self, before: u64, expected_generation: u64) -> Result<ForgetResult, EngineError>;
 
     // physical (§3.5, §8, §9, §13)
     pub fn heartbeat(&self, r: HeartbeatRequest) -> Result<HeartbeatResult, EngineError>;
@@ -831,8 +981,9 @@ Every error has one class; a caller acts on the class (`ErrorClass` in the code,
 | `stale_right` | invalid right | commit, release, pending inputs, output | no right `(worker, x[, n])` for the executor; or its lease has expired, and the right is then expired (§3.5): commit, pending inputs and output end it in their own transaction and write nothing else | D6, D-2 |
 | `illegal_step {index, premise}` | refused | commit | not an `LExec_n` on the right's view | D3 |
 | `limit_exceeded {index, limit}` | representation limit | commit | a legal execution whose step `index` would make a count exceed `2^64 − 1` (`limit: count`, §4) | none: D3 counts are unbounded |
-| `bad_prefix` | refused | restore | `i > |J|` | E6 |
-| `generation_changed` | refused | restore with `expected_generation` | the generation is another; details `{generation}` | [I] guard |
+| `bad_prefix` | refused | restore, forget, state at a prefix | `i > |J|` | E6 |
+| `beyond_retention` | refused | restore, state at a prefix, journal reads | the point or record is below the horizon (§3.7); details `{horizon}`; nothing happened | D13: a restore to a forgotten point is refused |
+| `generation_changed` | refused | restore with `expected_generation`; forget | the generation is another; details `{generation}` | [I] guard |
 | `unknown_alias`, `unknown_input`, `alias_in_use` | refused | External API, exposure | — | K4 |
 | `realization_failed` | defect | commit | a defensive check failed: an Engine or Store defect | D-T at the DEM |
 | `rights_exhausted` | resource exhausted | acquire; any transition that reports an offer event (§7) | `next_right`, or the event counter `next_seq`, reached its bound (§2); nothing written | D6 `x ∉ Issued` for `next_right`; none for `next_seq` |
@@ -872,7 +1023,9 @@ only `next_seq` can be caused by them; they can remove `limit_exceeded`.
 | §3.2 commit | D6 commit, D5, K3.1 | `DEMStep.commit`, `CEMStep`, `PrescribedNames` |
 | §3.3 empty commit | D6, D12, E12.3 | `DEMStep.commitEmpty`, `EmptyCommit` |
 | §3.4–3.5 release, revoke | D6 | `DEMStep.release`, `DEMStep.revoke` |
-| §3.6 restore | D6, E6 | `DEMStep.restore`, `Restore` |
+| §3.6 restore | D6, E6, D13 | `DEMStep.restore`, `Restore`, `Restorable` |
+| §3.7 forget, horizon, base | D13, D-R1, D-R5, D-R6 | `DEMStep.forget`, `HorizonAt`, `horizon_advance`, `horizonSaved`, `horizon_represents` |
+| §3.7 no horizon guard | D-R2 on views | `representationOnViews_complete`, `realizationWalk_congr` |
 | §4 legality | D3 | `LocalStep`, `applyLocalStep`, `LocalExecution`, `LocalExecutionAtCount`, `LocalView.Closed` |
 | §5 realization, `Upd^ρ` | D5, D-V2, D-I | `Realize`, `ViewAfterCommit` |
 | §5 read residual | D5 table, K2.1 | `arrivals` (replaced by cancellation; equivalence tested) |

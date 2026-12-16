@@ -5,7 +5,9 @@
 //! plays a faulty server.
 
 use entelia_test_oracle::Oracle;
-use entelia_test_oracle::check::{Acquired, Answer, Checker, CommitAnswer, Inference, Kind, Op, Verdict};
+use entelia_test_oracle::check::{
+    Acquired, Answer, Checker, CommitAnswer, Inference, Kind, Op, Verdict, parse_steps,
+};
 use serde_json::{Value, json};
 
 /// `gen:0` and `gen:1`, joined by `init(0)` (`+` at `gen:0`, `-` at `gen:1`).
@@ -72,7 +74,7 @@ impl History {
             worker: worker.into(),
             x,
             n,
-            steps,
+            steps: parse_steps(&steps),
             answer: Answer::Known(answer),
         });
     }
@@ -85,7 +87,7 @@ impl History {
             worker: worker.into(),
             x,
             n,
-            steps,
+            steps: parse_steps(&steps),
             answer: Answer::Known(CommitAnswer::Applied { record, generation, view: Answer::Known(view) }),
         });
     }
@@ -201,7 +203,7 @@ fn a_commit_after_its_release_fails() {
         worker: "w".into(),
         x,
         n: 0,
-        steps: send_a(),
+        steps: parse_steps(&send_a()),
         answer: Answer::Known(CommitAnswer::Applied { record: 1, generation: 0, view: Answer::Known(view) }),
     });
     let snapshot = other.snapshot();
@@ -219,7 +221,7 @@ fn a_stale_right_answer_needs_an_end_it_never_invents() {
         worker: "w".into(),
         x,
         n: 0,
-        steps: send_a(),
+        steps: parse_steps(&send_a()),
         answer: Answer::Known(CommitAnswer::Refused {
             code: "stale_right".into(),
             index: None,
@@ -239,7 +241,7 @@ fn a_stale_right_answer_needs_an_end_it_never_invents() {
         worker: "w".into(),
         x,
         n: 0,
-        steps: send_a(),
+        steps: parse_steps(&send_a()),
         answer: Answer::Known(CommitAnswer::Refused {
             code: "stale_right".into(),
             index: None,
@@ -315,14 +317,20 @@ fn a_restore_ends_every_right_and_outcomes_report_rolled_back() {
     let x = h.acquire("gen:0", "w", None);
     h.commit("gen:0", "w", x, 0, send_a());
     h.reference.restore(0).expect("restore");
-    h.push(Kind::Restore { prefix: 0, expected: None, answer: Answer::Known(Some((1, 0))), changed: None });
+    h.push(Kind::Restore {
+        prefix: 0,
+        expected: None,
+        answer: Answer::Known(Some((1, 0))),
+        changed: None,
+        forgotten: false,
+    });
     h.push(Kind::Outcome { x, n: 0, answer: json!({"status": "rolled_back", "record": 1, "generation": 0}) });
     h.push(Kind::Commit {
         executor: "gen:0".into(),
         worker: "w".into(),
         x,
         n: 1,
-        steps: json!([]),
+        steps: parse_steps(&json!([])),
         answer: Answer::Known(CommitAnswer::Refused {
             code: "stale_right".into(),
             index: None,
@@ -483,10 +491,16 @@ fn the_memo_tells_apart_states_that_differ_only_in_receipts() {
         worker: "w".into(),
         x,
         n: 0,
-        steps: send_a(),
+        steps: parse_steps(&send_a()),
         answer: Answer::Unknown,
     });
-    h.push(Kind::Restore { prefix: 0, expected: None, answer: Answer::Known(Some((g, l))), changed: None });
+    h.push(Kind::Restore {
+        prefix: 0,
+        expected: None,
+        answer: Answer::Known(Some((g, l))),
+        changed: None,
+        forgotten: false,
+    });
     h.push(Kind::Outcome { x, n: 0, answer: json!({"status": "rolled_back", "record": 1, "generation": 0}) });
     h.snapshot();
     assert_eq!(passes(h.check()), vec![Inference::Lost { op: 1, happened: true }]);
@@ -496,7 +510,8 @@ fn the_memo_tells_apart_states_that_differ_only_in_receipts() {
 /// `generation_changed` naming the current generation, or nothing, is admitted.
 #[test]
 fn a_guarded_restore_applies_only_at_its_generation() {
-    let restore = |expected, answer, changed| Kind::Restore { prefix: 0, expected, answer, changed };
+    let restore =
+        |expected, answer, changed| Kind::Restore { prefix: 0, expected, answer, changed, forgotten: false };
     // Applied at 0, then refused at 0 with generation 1: passes.
     let mut h = History::new();
     h.reference.restore(0).expect("restore");
@@ -518,6 +533,48 @@ fn a_guarded_restore_applies_only_at_its_generation() {
     let mut h = History::new();
     h.push(restore(Some(0), Answer::Known(None), Some(0)));
     fails(h.check());
+}
+
+/// A forget is of the history of its expected generation: elsewhere only a `generation_changed`
+/// naming the current generation, or nothing, is admitted.
+#[test]
+fn a_forget_applies_only_at_its_generation() {
+    let forget = |expected, answer, changed| Kind::Forget { before: 0, expected, answer, changed };
+    let restored = || {
+        let mut h = History::new();
+        h.reference.restore(0).expect("restore");
+        h.push(Kind::Restore {
+            prefix: 0,
+            expected: Some(0),
+            answer: Answer::Known(Some((1, 0))),
+            changed: None,
+            forgotten: false,
+        });
+        h
+    };
+    let mut h = restored();
+    h.push(forget(Some(0), Answer::Known(None), Some(1)));
+    h.push(forget(Some(1), Answer::Known(Some((0, 1, 0))), None));
+    h.snapshot();
+    assert_eq!(passes(h.check()), vec![]);
+    // Answered 200 at another generation than the expected one, or with none given.
+    for expected in [Some(0), None] {
+        let mut h = restored();
+        h.push(forget(expected, Answer::Known(Some((0, 1, 0))), None));
+        fails(h.check());
+    }
+    // A wrong horizon, generation or journal length in the answer.
+    for wrong in [(1, 1, 0), (0, 0, 0), (0, 1, 1)] {
+        let mut h = restored();
+        h.push(forget(Some(1), Answer::Known(Some(wrong)), None));
+        fails(h.check());
+    }
+    // generation_changed naming a generation that is not the current one, or at the expected one.
+    for (expected, changed) in [(0, 5), (1, 1)] {
+        let mut h = restored();
+        h.push(forget(Some(expected), Answer::Known(None), Some(changed)));
+        fails(h.check());
+    }
 }
 
 /// The guarded revoke: it ends the right only if it is the one named.

@@ -11,11 +11,16 @@
 __version__ = "0.1.0"
 
 from .declarative import (  # noqa: E402
+    ABSENT,
+    OWN,
+    Fragment,
     Idle,
+    Keyed,
     Message,
     Program,
     State,
     Transaction,
+    derived,
     field,
     handle,
     initial,
@@ -27,6 +32,6 @@ from .wire import Endpoint  # noqa: E402
 from .worker import Worker  # noqa: E402
 
 __all__ = [
-    "Endpoint", "Idle", "Message", "Program", "State", "Transaction", "Worker", "field", "handle",
+    "ABSENT", "OWN", "Endpoint", "Fragment", "Idle", "Keyed", "derived", "Message", "Program", "State", "Transaction", "Worker", "field", "handle",
     "initial", "invariant", "on_input", "transition",
 ]

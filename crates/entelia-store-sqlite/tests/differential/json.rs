@@ -134,7 +134,8 @@ pub fn record(index: u64, r: &Record) -> Value {
 
 /// The logical snapshot (`engine.md` §14).
 pub fn snapshot(s: &LogicalSnapshot) -> Value {
-    let journal: Vec<Value> = s.journal.iter().enumerate().map(|(i, r)| record(i as u64 + 1, r)).collect();
+    let journal: Vec<Value> =
+        s.journal.iter().enumerate().map(|(i, r)| record(s.horizon + i as u64 + 1, r)).collect();
     let executors: Map<String, Value> =
         s.executors.iter().map(|(c, d)| (identity(c), json!({"data": payload(d)}))).collect();
     let channels: Map<String, Value> = s
@@ -166,6 +167,7 @@ pub fn snapshot(s: &LogicalSnapshot) -> Value {
         "rights": rights,
         "issued": s.issued,
         "executable": s.executable.iter().map(identity).collect::<Vec<_>>(),
+        "horizon": s.horizon,
     })
 }
 

@@ -25,8 +25,8 @@ Applied on every connection:
 | `wal_autocheckpoint` | default (1000 pages) | bounds the WAL file |
 | `trusted_schema` | `OFF` | no functions from the schema |
 
-`PRAGMA user_version` holds the schema version (`2`). Opening a version-1 store upgrades it in one
-transaction (§4.1); any other value is refused.
+`PRAGMA user_version` holds the schema version (`5`). Opening a store of version 1 to 4
+upgrades it, one transaction per version (§4.1); any other value is refused.
 `PRAGMA application_id` counts decided indeterminate commits (§3) and has no other meaning.
 `create` writes the schema to a temporary file beside the store (with a rollback journal, so the
 closed file is complete), links it into place and syncs the directory, so a failed or concurrent
@@ -36,9 +36,10 @@ implicitly at `open`.
 
 ## 3. Transactions and concurrency
 
-- **One writer connection**, behind a mutex. `write(f)`: lock, `BEGIN IMMEDIATE`, run `f`,
-  `COMMIT`; on `Err` from `f`, `ROLLBACK`. Write transactions are therefore serial, in real-time order, which gives
-  strict serializability (§3.2 of the contract) directly. SQLite needs no retry, so `f` runs exactly once.
+- **One writer connection**, behind a mutex. Write transactions run on it one at a time, in
+  real-time order, which gives strict serializability (§3.2 of the contract) directly. SQLite needs
+  no retry, so `f` runs exactly once. The in-memory store: lock, `BEGIN IMMEDIATE`, run `f`,
+  `COMMIT`; on `Err` from `f`, `ROLLBACK`. The file store groups commits (§3.1).
 - **Read connections**, a small pool (default 4). `read(f)`: `BEGIN` (deferred), run `f`, `COMMIT`.
   In WAL mode a read transaction sees the snapshot of the last commit before its first read, which
   includes every write that returned before the read started (one process, one database file).
@@ -49,16 +50,18 @@ implicitly at `open`.
 - **Deciding an indeterminate commit** (contract §3, guarantee 2). The commit's WAL frames may be
   written without the shared WAL index counting them; readers would not see them, but recovery
   after a crash might. Reopening the writer alone does not decide this: the readers keep the
-  database open, so no recovery runs. Instead the store is marked *undecided* before `write`
-  returns, and **no read or write transaction starts until a deciding transaction has
-  committed**: the writer (reopened) commits a transaction that changes only the header's
-  `application_id`, a count of these decisions. Its frames are written where the undecided
+  database open, so no recovery runs. Instead, before any transaction of the failed batch
+  answers, the store is marked *undecided*, for this instance and for every other on the file
+  (§3.2), and the writer (reopened) at once tries to commit a *deciding transaction*: one that
+  changes only the header's `application_id`, a count of these decisions. **No read or write
+  transaction of any instance starts while a commit may be undecided**; it first commits a
+  deciding transaction itself. Its frames are written where the undecided
   commit's frames began and differ from them, so the WAL's checksum chain, and with it any later
   recovery, ends at the deciding transaction: the indeterminate commit is durably absent. Until the
   deciding transaction commits, transactions return `Unavailable`. (If `COMMIT` failed after the
   WAL index already counted the frames, the commit is visible and the deciding transaction makes it
-  durably present; either outcome is allowed.) One `SqliteStore` per file and process is assumed;
-  after a restart SQLite's recovery decides at open. Checked by an independent review with a
+  durably present; either outcome is allowed.) After a restart SQLite's recovery decides at
+  open. Checked by an independent review with a
   fault-injecting VFS against the bundled SQLite: without the deciding transaction the
   indeterminate commit reappeared after a simulated crash; with it, never. The in-memory store
   cannot reopen its connection: after an indeterminate commit or a failed `ROLLBACK` it refuses
@@ -70,7 +73,73 @@ implicitly at `open`.
 - The single writer is this backend's way to satisfy the contract. The Engine does not know it and
   must not depend on it ([`engine.md`](engine.md) §10).
 
-## 4. Schema (version 2)
+### 3.1 Group commit (file store) [I]
+
+With `synchronous = FULL` every `COMMIT` waits for an `fsync`, about a millisecond on an ordinary
+disk, against tens of microseconds for a transaction's work; one `COMMIT` per transaction bounds
+the store near a thousand write transactions a second, however many Workers wait. The file store
+therefore lets concurrent transactions share a `COMMIT`:
+
+- **A batch** is one SQLite transaction (`BEGIN IMMEDIATE`) on the writer connection. Each write
+  transaction of the batch runs, still one at a time under the writer mutex, inside its own
+  savepoint: `RELEASE` when `f` returns `Ok`, `ROLLBACK TO` when it returns `Err` or a statement
+  failed, so a refused transaction leaves nothing and the next one sees exactly the batch's
+  committed members.
+- **Closing.** After its savepoint, a transaction commits the batch unless another thread is
+  waiting for the writer and the batch holds fewer than 64 transactions; then the batch is left
+  open for that thread. A transaction whose batch is still open after 2 ms, with the writer free,
+  commits it itself, so a batch is never left open with no one to close it.
+- **Answers after `COMMIT`.** No transaction of a batch returns before the batch's `COMMIT` has
+  returned: a transaction that returned is durable and visible to every transaction that starts
+  after it, as without grouping (contract §3, guarantees 1 and 3; reads use other connections and
+  see only committed batches).
+- **A failed batch** fails each of its transactions. Failed `COMMIT`: `Unavailable` when SQLite
+  reports it not committed, `Indeterminate` otherwise, for every transaction that returned `Ok`,
+  and the store is undecided before any of them returns; the deciding transaction then decides the
+  whole batch. A transaction whose `f` returned `Err` answers `Unavailable` when its batch did not
+  commit: its refusal may rest on writes that are gone. A panic in `f` or a failed savepoint
+  statement rolls the batch back; its transactions answer `Unavailable`.
+- **What it is not.** Transactions are not executed in parallel; grouping removes waiting for the
+  disk, not the serial section. It changes no contract guarantee, and a single Worker gains nothing
+  (there is never a waiting thread). Measured in [`docs/plans/v0.1.2-measurements.md`](../plans/v0.1.2-measurements.md).
+- **Tested** by concurrent commits that must share `COMMIT`s with each applied once and its outcome
+  `applied` at once (`tests/group_commit.rs`), by a failed `sync` of a shared `COMMIT`
+  (`entelia-sqlite-faults`), and by the crash and fault suites, which run through the same path.
+
+### 3.2 Several processes [I]
+
+Several `SqliteStore` instances, in one process or several on one machine, may use one file (the
+several Engines of [`engine.md`](engine.md) §10). SQLite's locks serialize their write
+transactions (`BEGIN IMMEDIATE`; a writer waits up to `busy_timeout`, then the transaction is
+`Unavailable`); each instance's readers see every commit that returned before they began, whichever
+instance made it.
+
+An undecided commit (§3) must be decided before a later transaction of *any* instance: a reader
+of another instance writes nothing, so it would read the commit absent while a later recovery
+could still count its frames. The failing instance therefore marks it before any member of its
+batch answers: a new empty file `<store>.undecided/<d>-<process>-<n>`, `d` being the count of
+decisions when the batch began. Every transaction of every instance first checks for the
+directory (one `stat`); while it exists, the instance commits a deciding transaction before it
+starts, and then removes the marks whose `d` is below the new count (each covered: its batch ended
+before that decision began), each by its exact name, so a mark of a later failure is never lost;
+then the directory if empty. The failing instance's own immediate decision does the same, so a
+mark normally lasts only until then. If the mark cannot be made, no member of the batch may answer;
+the process stops (`abort`), as a crash would, the batch unanswered. A later commit of any
+instance also decides (its frames are written where the counted WAL ends); the mark makes a
+reader decide too, and `backup`, which is one. If this instance has a batch open (§3.1) when it
+finds a mark, it commits the batch first, then decides.
+
+A process killed inside `COMMIT` leaves no mark: its frames may be written and not counted, and
+its callers were never answered. The commit may then take effect later, at a recovery, as one
+still running; transactions need no decision before it. What must not rest on its absence is a
+deletion outside SQLite: a collection commits a deciding transaction first (§4.3).
+
+Segment files are written, collected and copied by a backup under one lock across processes,
+an exclusive transaction on `<store>.archive-lock` (§4.3). Not supported: network file systems
+(SQLite's WAL needs shared memory on one host), and opening a store of an older version from
+several processes at once (the upgrade, §4.1, runs at the first open; open one process first).
+
+## 4. Schema (version 5)
 
 Keys are stored as text whose byte order is the contract's key order (`ORDER BY` serves the
 ordered operations and ties of `offer_candidates`): a variant digit, then each number zero-padded
@@ -198,7 +267,131 @@ right; `put_executor` is `INSERT … ON CONFLICT (cre) DO UPDATE` of every colum
 `checkpoint_at_or_before(i)` is `ORDER BY idx DESC LIMIT 1` on the primary key.
 
 
-### 4.1 Upgrade from version 1
+### 4.2 Chunked steps (version 3)
+
+A record's `steps` (the encoded realized steps, engine.md §1.3) are stored physically in one of
+two forms, given by `record.steps_form`:
+
+- `0`: the bytes themselves. This is used for steps under 4 KiB and for every record written
+  before version 3.
+- `1`: a manifest of `chunk` ids, 8 bytes each, big-endian. The bytes are cut into
+  content-defined chunks:
+  - The cut points come from a gear rolling hash: a chunk ends where the hash's 12 high bits are
+    clear.
+  - Chunks are at least 1 KiB and at most 16 KiB, about 4 KiB on average.
+  - Each distinct chunk is stored once in `chunk (id, h, refs, bytes)`, found through `h` (a
+    64-bit FNV-1a, used only as an index key) and then matched on its bytes. `refs` counts the
+    manifest entries that use it.
+
+**Why.** Every step that carries data records the actor's whole data (`Comp.data`, `Write.d0`,
+`Read.u`). An executor whose data grows therefore makes the journal grow with the square of its
+length. Consecutive records share almost all their bytes, and content-defined cut points keep a
+change from moving the chunks around it. The space a record takes is then about the size of what
+changed.
+
+**Contract.** The form is below the `Store` contract and is lossless: `records` returns exactly the
+bytes `append_record` was given. The logical journal does not change, nor do replay, restore, the
+`/v1/admin/journal` rendering or `verify`.
+
+**Truncation.** `truncate_records(i)` lowers the `refs` of every chunk a removed record uses,
+deleting a chunk at zero, in the same transaction. Backup (`VACUUM INTO`) copies both tables.
+
+**Logical size.** This reduces the store's size, not the logical journal. Readers of
+`/v1/admin/journal` still receive every step's whole data.
+
+### 4.3 Archived segments (version 4)
+
+The oldest records may be moved, losslessly, out of `record` into immutable **segment files** in
+`<store>.archive/` (history-lifecycle.md §5). `segment (id, lo, hi, written, file, sha256)` names
+each one: the records `lo ..= hi` are in `file`. The other tables, receipts included, are
+unchanged.
+
+- **Reading.** `records(from, to)` reads the archived part of the range from the files, then the
+  rows. Every archived index is below every row's. Each record is checked against its SHA-256 as
+  it is read. A missing, short or changed file is `Corrupt`, never a shorter history: `verify`,
+  restore and `outcome()` fail rather than read a record as absent (never `rolled_back` for want
+  of a file).
+- **The file.** Blocks of up to 64 consecutive records, ended by the record that brings a block to
+  32 MiB of steps and declarations, each a zstd frame, so
+  the repetition between successive records compresses and a read decompresses only its blocks.
+  Then a table (each record's block, its place in the block, its SHA-256) and a footer (`lo`, the
+  count, the SHA-256 of the whole file). Layout: `segments.rs`.
+- **`SqliteStore::archive(upto, max)`.** It moves up to `max` records from the first one still
+  in `record`, none past `upto`. The caller passes a sealed bound: at or below its latest
+  checkpoint, so restores to recent prefixes do not read files. The steps:
+  1. List the range's `(index, generation)` pairs.
+  2. Write the file a block at a time. Memory is one block.
+  3. Sync it, rename it into place, and sync the directory (whose own entry in its parent was
+     synced when it was made).
+  4. Check every block against the hashes.
+  5. In one write transaction, if the rows are unchanged, insert the segment's row and delete
+     the rows, releasing their chunks (§4.2).
+
+  If a truncation came between, the rows have changed: nothing is installed and the file is
+  removed. A crash leaves the rows, perhaps with an unreferenced file.
+- **Truncation.** `truncate_records(i)` lowers `hi` of each segment past `i`: to `i`, or to
+  `lo − 1` (empty) when the segment lies wholly past `i`. A row is never deleted, so a file that
+  a row, or a backup's copy of the rows, ever named is removed only after a forget (§4.4). Later records are appended
+  after `i` as rows, and archived again later into new files.
+- **`check_archive()`** checks every named file whole, inside the read transaction that names
+  them. **`collect_archive()`** removes the files no row names: archives interrupted before their
+  transaction, and segments a forget released (§4.4).
+- **A file is collected only once its row is durably absent.** A collection that finds
+  unreferenced files commits a deciding transaction (§3), then lists them again. Otherwise an
+  archive killed inside its `COMMIT` (§3.2) could have its file removed and its row, the records'
+  only other place, recovered later.
+- **A file outlives every read that can name it.** A read transaction that began before a forget
+  deleted a segment's row still sees the row, in any process, and reads the file. So a collection,
+  having listed the unreferenced files, removes them only once no read transaction sees a state
+  older than its listing: SQLite's `wal_checkpoint(FULL)` succeeds only when every reader reads
+  the latest state (a reader of an older one holds the WAL frames, or the database pages, it
+  reads). Each attempt waits for readers 20 ms, and writers wait for a pending checkpoint only
+  that long; after 60 s of attempts the collection removes nothing and reports it.
+- **Backup.** `backup` copies the files the copy's rows name into `<dest>.archive/`, synced. The
+  copy then verifies on its own.
+- **One at a time, across processes.** `archive`, `collect_archive` and `backup` (from the rows'
+  copy to the last file copied) each hold the archive lock: an exclusive transaction on the SQLite
+  file `<store>.archive-lock`, which holds nothing. SQLite's locks exclude every other process and
+  connection, and end with the holder, even killed. So no file is collected while another process
+  writes one not yet named, or copies one a backup's rows name.
+- **Space.** Deleted rows leave free pages in the database file: it does not shrink without
+  `VACUUM`. The archive, not the file size, is what bounds the live tables.
+
+### 4.4 The horizon (version 5)
+
+A forget (engine.md §3.7) deletes history in the same write transaction as it moves the horizon.
+Version 5 adds `meta.horizon`, `meta.base_digest`, `meta.x_floor`, `meta.input_floor`,
+`segment.kept_from`, `output.acked`, and the indexes `input_taken` (inputs by the record that
+took them) and `receipt_idx` (receipts by record).
+
+- **`forget_records(h)`.** Deletes the rows `≤ h`, releasing their chunks (§4.2). A segment
+  wholly at or below `h`, or emptied by a truncation (`hi < lo`), loses its row; its file is then
+  unreferenced, and `collect_archive()` removes it. A segment that straddles `h` keeps its row and
+  file, with `kept_from = h + 1`: reads start there. Its file stays whole until a later forget
+  passes its end.
+- **Appending.** The next index is one more than the last stored record, in `record` or a
+  segment, or than `meta.horizon` when none is stored above it.
+- **Reclamation.** `delete_receipts_below`, `delete_inputs_taken_through` delete rows;
+  `ack_outputs_through` clears an output's body and sets `acked`, keeping its key, so
+  `(cre, key)` stays unique. `last_input_id` reads `sqlite_sequence` (the table is
+  `AUTOINCREMENT`), which deletions do not lower.
+- **Space.** Deleted rows free pages for reuse; the file shrinks only with `VACUUM` (or a backup,
+  which is a `VACUUM INTO`).
+- **Backups and collection.** A backup copies the rows in one snapshot, then the files they name,
+  all under the archive lock (§4.3): a collection waits for it, so a forget never makes a backup
+  fail.
+
+### 4.1 Upgrade from versions 1, 2, 3 and 4
+
+Version 5 adds the horizon (§4.4); opening a version-4 store adds its columns and indexes in one
+`BEGIN IMMEDIATE` transaction: nothing forgotten, no output acknowledged.
+
+Version 4 adds the `segment` table (§4.3); opening a version-3 store adds it in one `BEGIN
+IMMEDIATE` transaction, nothing archived. Version 3 adds `record.steps_form` (default `0`) and the `chunk` table (§4.2). Opening a version-2
+store adds them in one `BEGIN IMMEDIATE` transaction; existing records keep their bytes, and new
+records are chunked. The copy taken before an upgrade is named `<store>.v<old>-<seconds>`.
+
+Version 2 (from version 1, below):
 
 Version 2 adds offer classes (engine.md §7.1): `meta.classifier`, `executor.class` and the index
 `executor_offer_class`. Opening a version-1 store adds them in one `BEGIN IMMEDIATE` transaction

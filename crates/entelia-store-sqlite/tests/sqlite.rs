@@ -13,6 +13,10 @@ fn meta(generation: u64) -> Meta {
         next_right: 0,
         next_seq: 0,
         m0: vec![1, 2],
+        horizon: 0,
+        base_digest: vec![],
+        x_floor: 0,
+        input_floor: 0,
     }
 }
 
@@ -30,14 +34,14 @@ fn another_schema_version_is_refused_unchanged() {
     drop(store);
 
     let raw = rusqlite::Connection::open(&path).unwrap();
-    raw.execute_batch("PRAGMA user_version = 3").unwrap();
+    raw.execute_batch("PRAGMA user_version = 6").unwrap();
     drop(raw);
-    let error = SqliteStore::open(&path).err().expect("version 3 is refused");
-    assert!(error.0.contains("schema version 3"), "{error}");
+    let error = SqliteStore::open(&path).err().expect("version 6 is refused");
+    assert!(error.0.contains("schema version 6"), "{error}");
     let raw = rusqlite::Connection::open(&path).unwrap();
     let version: i64 = raw.query_row("PRAGMA user_version", [], |row| row.get(0)).unwrap();
-    assert_eq!(version, 3, "refusing changed nothing");
-    raw.execute_batch("PRAGMA user_version = 2").unwrap();
+    assert_eq!(version, 6, "refusing changed nothing");
+    raw.execute_batch("PRAGMA user_version = 5").unwrap();
     drop(raw);
     assert_eq!(generation(&SqliteStore::open(&path).unwrap()), Some(4));
 }

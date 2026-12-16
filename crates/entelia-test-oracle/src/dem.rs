@@ -6,7 +6,7 @@ use std::collections::BTreeMap;
 
 use serde_json::Value;
 
-use crate::em::{self, Ids, Label, Machine, Record, TStep};
+use crate::em::{self, Ids, Journal, Label, Machine, TStep};
 use crate::values::{ChanName, Endpoint, Payload, Reference, Sign, View};
 
 /// D3 / `LocalExecution.lean` `LocalStep`: local steps, on local names, naming no other executor.
@@ -183,7 +183,7 @@ fn alloc_index(r: Option<&Reference>) -> u64 {
 /// `max(j, i_J(p))` whose actor is not `cre`, of the values they wrote to `h(p̄)`. `i_J(p)` is
 /// read from `CId_J` of the current journal. Nothing is subtracted.
 pub fn arr(
-    journal: &[Record],
+    journal: &Journal,
     obs: u64,
     cre: Reference,
     cid: &BTreeMap<ChanName, Reference>,
@@ -201,7 +201,7 @@ pub fn arr(
 /// D4 / `Realization.lean` `ViewRelated(Λ, j, k, cre)`: with `a` the executor of identity `cre`,
 /// `Γ(a) = d`; every `p ∈ O^Λ` is `a`'s; `h(p̄) = h^Λ(p) + Arr(p)`; and a channel known at both
 /// ends has no arrivals.
-pub fn rel(m0: &Machine, view: &View, obs: u64, m: &Machine, journal: &[Record], cre: Reference) -> bool {
+pub fn rel(m0: &Machine, view: &View, obs: u64, m: &Machine, journal: &Journal, cre: Reference) -> bool {
     let ids = em::ids(m0, journal);
     ids.exec.iter().filter(|(_, c)| **c == cre).any(|(a, _)| {
         m.gamma.get(a) == Some(&view.data)
@@ -244,7 +244,7 @@ impl Renaming {
 /// The recorded arrivals `α` of the walk: it starts as `Arr_J(j, cre, ·)` and is reset to `0`
 /// on both ends of a local name when that name is allocated (`zeroAt`).
 struct Arrivals<'a> {
-    journal: &'a [Record],
+    journal: &'a Journal,
     obs: u64,
     cre: Reference,
     cid: &'a BTreeMap<ChanName, Reference>,
@@ -271,7 +271,7 @@ impl Arrivals<'_> {
 /// what the free choices of the walk are made from (K3.1, E4.1).
 pub struct Commit<'a> {
     pub m: &'a Machine,
-    pub journal: &'a [Record],
+    pub journal: &'a Journal,
     pub ids: &'a Ids,
     pub eta: u64,
     pub a: Label,

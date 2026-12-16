@@ -172,6 +172,102 @@ async fn external_inputs_and_outputs() {
     assert_eq!((status, e["error"].as_str()), (StatusCode::NOT_FOUND, Some("unknown_alias")));
 }
 
+/// Forget (api.md §5) and output acknowledgement (§4): the answers below the horizon, and the
+/// documented forms of every response.
+#[tokio::test(flavor = "multi_thread")]
+async fn forget_and_acknowledgement() {
+    let s = Server::start(&ring(2, 1), |_| {});
+    s.alias_token("x0", "x0-secret");
+    let mut rights = Vec::new();
+    for i in 0..4 {
+        let cre = if i % 2 == 0 { "gen:1" } else { "gen:0" }; // gen:0, exposed as x0, is held last
+        let (_, a) = s.acquire("w", Some(cre), Some(60_000)).await;
+        let steps = json!([{"op": "comp", "data": payload(&[&format!("e{}", i % 2), &format!("v{i}")])}]);
+        assert_eq!(s.commit(&a, "w", 0, steps).await.0, StatusCode::OK);
+        if i < 3 {
+            assert_eq!(s.release(&a, "w").await, StatusCode::NO_CONTENT);
+        }
+        rights.push(a);
+    }
+    let f = "/v1/admin/forget";
+    let (status, _) = s.call(Method::POST, f, f, Some(ADMIN_TOKEN), Some(&json!({"before": 2}))).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "the generation is required");
+    let other = json!({"before": 2, "expected_generation": 1});
+    let (status, e) = s.call(Method::POST, f, f, Some(ADMIN_TOKEN), Some(&other)).await;
+    assert_eq!(
+        (status, e["error"].as_str(), &e["generation"]),
+        (StatusCode::CONFLICT, Some("generation_changed"), &json!(0))
+    );
+    assert_eq!(s.snapshot().await["horizon"], 0);
+    let (status, e) = s
+        .call(Method::POST, f, f, Some(ADMIN_TOKEN), Some(&json!({"before": 9, "expected_generation": 0})))
+        .await;
+    assert_eq!((status, e["error"].as_str()), (StatusCode::UNPROCESSABLE_ENTITY, Some("bad_prefix")));
+    for _ in 0..2 {
+        let (status, body) = s
+            .call(
+                Method::POST,
+                f,
+                f,
+                Some(ADMIN_TOKEN),
+                Some(&json!({"before": 2, "expected_generation": 0})),
+            )
+            .await;
+        assert_eq!(
+            (status, body),
+            (StatusCode::OK, json!({"horizon": 2, "generation": 0, "journal_length": 4}))
+        );
+    }
+    let snapshot = s.snapshot().await;
+    assert_eq!(snapshot["horizon"], 2);
+    assert_eq!(
+        snapshot["journal"].as_array().unwrap().iter().map(|r| r["index"].clone()).collect::<Vec<_>>(),
+        [3, 4]
+    );
+    let r = "/v1/admin/restore";
+    let (status, e) = s.call(Method::POST, r, r, Some(ADMIN_TOKEN), Some(&json!({"prefix": 1}))).await;
+    assert_eq!(
+        (status, e["error"].as_str(), &e["horizon"]),
+        (StatusCode::UNPROCESSABLE_ENTITY, Some("beyond_retention"), &json!(2))
+    );
+    let (status, e) = s
+        .call(Method::GET, "/v1/admin/journal", "/v1/admin/journal?from=1&limit=10", Some(ADMIN_TOKEN), None)
+        .await;
+    assert_eq!((status, e["error"].as_str()), (StatusCode::UNPROCESSABLE_ENTITY, Some("beyond_retention")));
+    let (status, e) = s
+        .call(Method::GET, "/v1/admin/snapshot", "/v1/admin/snapshot?prefix=1", Some(ADMIN_TOKEN), None)
+        .await;
+    assert_eq!((status, e["error"].as_str()), (StatusCode::UNPROCESSABLE_ENTITY, Some("beyond_retention")));
+    let outcome = |a: &Value| format!("/v1/engine/commits/{}/0", a["right"]);
+    let t = "/v1/engine/commits/{right}/{n}";
+    let (_, o) = s.call(Method::GET, t, &outcome(&rights[0]), Some(WORKER_TOKEN), None).await;
+    assert_eq!(o, json!({"status": "beyond_retention", "horizon": 2}));
+    let (_, o) = s.call(Method::GET, t, &outcome(&rights[2]), Some(WORKER_TOKEN), None).await;
+    assert_eq!(o, json!({"status": "applied", "record": 3, "generation": 0}));
+
+    // Outputs of the exposed executor, acknowledged.
+    let out = |key: &str| json!({"executor": "gen:0", "worker": "w", "right": rights[3]["right"], "key": key, "output": b64(b"o")});
+    for key in ["k1", "k2"] {
+        assert_eq!(s.engine_post("outputs", &out(key)).await.1, json!({"stored": true}));
+    }
+    let a = "/v1/external/{alias}/outputs/ack";
+    let (status, body) = s
+        .call(Method::POST, a, "/v1/external/x0/outputs/ack", Some("x0-secret"), Some(&json!({"through": 1})))
+        .await;
+    assert_eq!((status, body), (StatusCode::OK, json!({"deleted": 1})));
+    let (_, outputs) = s
+        .call(
+            Method::GET,
+            "/v1/external/{alias}/outputs",
+            "/v1/external/x0/outputs?after=0",
+            Some("x0-secret"),
+            None,
+        )
+        .await;
+    assert_eq!(outputs["outputs"].as_array().unwrap().len(), 1);
+    assert_eq!(s.engine_post("outputs", &out("k1")).await.1, json!({"stored": false}));
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn admin_operations() {
     let s = Server::start(&ring(3, 0), |_| {});
@@ -379,7 +475,7 @@ async fn authentication_comes_before_anything_else() {
     // Every operation, without a token: 401, whatever the body or the path parameters.
     let bad_body = json!({"bogus": 1});
     let big = json!({"pad": "x".repeat(10_000)});
-    let routes: [(Method, &str, &str); 22] = [
+    let routes: [(Method, &str, &str); 24] = [
         (Method::POST, "/v1/engine/acquire", "/v1/engine/acquire"),
         (Method::POST, "/v1/engine/commit", "/v1/engine/commit"),
         (Method::POST, "/v1/engine/release", "/v1/engine/release"),
@@ -393,6 +489,8 @@ async fn authentication_comes_before_anything_else() {
         (Method::GET, "/v1/external/{alias}/outputs", "/v1/external/x0/outputs?after=q"),
         (Method::POST, "/v1/admin/revoke", "/v1/admin/revoke"),
         (Method::POST, "/v1/admin/restore", "/v1/admin/restore"),
+        (Method::POST, "/v1/admin/forget", "/v1/admin/forget"),
+        (Method::POST, "/v1/external/{alias}/outputs/ack", "/v1/external/x0/outputs/ack"),
         (Method::GET, "/v1/admin/exposure", "/v1/admin/exposure"),
         (Method::PUT, "/v1/admin/exposure/{alias}", "/v1/admin/exposure/x0"),
         (Method::GET, "/v1/admin/executable", "/v1/admin/executable"),

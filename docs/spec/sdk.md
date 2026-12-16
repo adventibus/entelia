@@ -13,7 +13,7 @@ everything again and trusts nothing the SDK computed.
 
 - **Program API** (§7, `from entelia import Program, State, …`): a program is its state class, its
   handlers, its transitions and its invariants. It is what developers write programs with, and
-  what `entelia-std` is written with.
+  what the standard Agent System (`adventibus/entelia-sel`) is written with.
 - **Raw API** (§1–§3, §5): wire values, the program-data codec, the HTTP clients and local
   executions with local legality — the Engine's semantics directly, for other program models,
   other runtimes and other languages.
@@ -34,8 +34,11 @@ program that needs a part the Program API does not derive (a custom codec, a pro
 | `entelia.declarative` | Program API | `Program`, `State`, `Message`, the decorators, `Transaction` (exported by `entelia`) |
 | `entelia.schema`, `entelia.rules`, `entelia.transaction` | Program API, internal | the parts `entelia.declarative` compiles: `State`/`Message` and their encoding; the decorators and `Idle`; the guard and handler contexts and `Transaction` |
 | `entelia.worker` | runtime | `Worker`: the K3 loop, leases, capacity, outcome handling |
+| `entelia.packages`, `entelia.initialization`, `entelia.worker_cli` | runtime | worker packages: found by entry point, initialized from descriptors, hosted by `entelia-worker` (§9) |
+| `entelia.testing` | tests | the test harness, a pytest plugin: a real server per test, the recorder, the oracle check (§8) |
 
-[P] Runtime dependencies: `httpx` (HTTP client), `cbor2` (encoding). Nothing else. No async
+[P] Runtime dependencies: `httpx` (HTTP client), `cbor2` (encoding), `pyyaml` (package manifests).
+Nothing else. No async
 framework is required: the Worker uses threads, one per activation.
 
 ## 1. Values — `entelia.wire` [F, D2, D3, K2.1, K3.1]
@@ -182,6 +185,7 @@ class StandardProgram(Generic[X]):
     def control(self, x: X) -> Ctl                         # control : X → S
     def is_initial(self, x: X) -> bool                     # Init ⊆ X
     def initial(self, **params) -> X                       # a constructor of initial states
+    def construct(self, params: dict) -> X                 # the same from data-model values (spawn by name)
     def decode_input(self, body: bytes) -> In | NotDecoded # typed external input (C9.2; Lean `Input`)
 
     # events and their policy (C9.2)
@@ -350,6 +354,13 @@ state `⟨τ', s⟩`; when `τ'` is a type the Worker hosts, `decode` of that ty
 and the decoded state encodes back to exactly that payload (the child's first commit checks it); for a
 type it does not host, only the typed form is checked and initiality is the author's obligation. After the spawn the child's data is that payload (Foundation 4.9), so the
 child starts in a state of its program (type preservation across the spawn).
+
+`Execution.spawn_data(v, sign, chan)` is the same two steps for a typed initial state `v` built
+elsewhere. `Transaction.spawn("type", params | f(ends), links=k)` uses it with the payload of
+`packages.initial_payload` (§9; worker-package.md §5): the type's descriptor, without its code, or
+its code. Spawning by name is a convenience over the same legal steps, not a new operation; the
+spawn check above applies unchanged, and for a type the Worker does not host the descriptor's
+verified claim is what makes the state initial.
 
 ### 4.5 Checks, guarantees and obligations
 
@@ -636,11 +647,116 @@ edge is refused); for declared programs and hand-written C9 twins with the same 
 (intake with deferred admission, control edges, guards, spawn naming its channels, dup, xfer,
 send, term, external input); the derived codec round-trips and decodes strictly; targets, graphs
 and invariants are enforced; declared programs run on a server, replayed on the oracle.
-`entelia-std` is written with the Program API, and its suite (end-to-end scenarios, contract
-checkers, oracle) is the larger check.
+The standard Agent System (`entelia-sel`) is written with the Program API, and its suite
+(end-to-end scenarios, contract checkers, oracle) is the larger check.
 
-## 8. Testing programs
+### 7.5 Construction: keyed machines, fragments, derived control [I]
+
+Declarations for programs whose control is more than one field. Each compiles into the same C9
+program: the control `control(x)`, the graphs `R_h`, `R_t` and the checks of every rule's
+successor state. None adds an execution rule, a scheduler or a runtime.
+
+- **Keyed machines.** `keyed = (Keyed("steps", status="st"), …)`: one control state per entry of a
+  map field (or of a list field, entries identified by `key=`). An entry the field lacks has
+  status `ABSENT`. A rule declares the edges it may take, `moves={"steps": [("waiting", "sent"),
+  (ABSENT, "waiting")]}`. After the rule's body, every entry whose status changed, appeared or
+  disappeared must have taken one of those edges. A rule may move any number of entries (a Stop, a
+  failure cleanup). A rule that declares no moves changes no status. Statuses are hashable values.
+- **Fragments.** A `Fragment` is a group of rules and helpers with `writes`, the state fields its
+  rules may change, and `needs`, the program methods they call. A program lists its fragments,
+  `fragments = (Caller, Intake, …)`. Its rules are its own, then each fragment's, in that order
+  (`OWN` in the list places its own rules elsewhere, e.g. after a fragment that sends answers),
+  and the first enabled transition in this order is taken. A fragment cannot be a base class of a
+  program, so changing inheritance cannot add or reorder rules. A rule of a fragment that changes a
+  field outside `writes` is refused. A fragment's rules run with the program as `self`. Two rules
+  with one name are refused.
+- **Derived control.** `control = derived(f)`: the control state is `f(x)`, a projection. The SDK
+  cannot invert it, so it never sets it. With a `target`, the body's successor must project into
+  it. Without one, it must project onto the same control state. A field control (`control =
+  "phase"`) keeps its meaning: the SDK applies a single target. The two are separate mechanisms.
+- **Trace.** `translate(…, trace=True)` fills `Commit.rules`: the handler of each event taken,
+  then the transition (a fragment's rules as `Fragment.rule`). It records the one selection the
+  commit makes (`handle_traced`), never a second match: tracing cannot change an execution.
+- **Order of checks.** A rule's successor is final first (a field control's target applied), then
+  checked: control edge, write scope, keyed moves. A keyed field has unique keys and every entry its
+  status, a hashable value; otherwise the rule is refused.
+- **`Program.describe()`**: the control, the keyed machines with the edges their rules declare,
+  the fragments with their scopes, and the rules in their order. It is for review, not a claim that
+  any edge is taken.
+
+Not provided: hierarchical states, a workflow engine, effects as `await`. A check over a view —
+for example, that the ends a state names are owned — is a condition on the observation a commit
+was built on and on the execution built from it. It says nothing about other executors' current
+states, messages that arrived after the observation, or external systems. It is added with the
+first program that needs it.
+
+`tests/test_construction.py`: entries admitted, reserved and moved together; undeclared moves
+(added, skipped, removed) refused; write scopes; fragments listed, not inherited; needs; rule order
+by the list; a derived control checked, never set; the trace; `describe`.
+
+**Defaulted fields** (Python SDK; the TypeScript SDK follows). `State.omit_defaults` names
+fields encoded only when they differ from their default: absent, such a field decodes to its
+default; present with its default, the encoding is not canonical and is refused, so encoding
+stays a bijection (`enc(dec(b)) = b`). A library's bookkeeping fields (the SEL's `ctr`, `calls`,
+`work`, …) so stay out of every initial state and of every package's initialization descriptor:
+the library can change them without changing a package's descriptor. An observer that reads raw
+states fills them in from the type's `State` (or treats an absent one as its default).
+
+**Invariant reads.** `@invariant(reads=(field, …))` declares the only fields an invariant reads.
+The SDK enforces it: the predicate sees a view of the state that refuses every other field
+(`ProgramError`). A creator may then rely on it: an invariant that reads no field a creator may
+set holds for every initial state built from parameters exactly when it holds for the default
+one, so the type can still ship an initialization descriptor (worker-package.md §5).
+
+## 8. Testing programs — `entelia.testing`
 
 Programs are tested against a real server started by the test (`entelia-server serve` on a
 temporary file). There is no in-process imitation of the Engine: one implementation of the
 semantics.
+
+`entelia.testing` is that harness as a pytest plugin (`pytest_plugins = ["entelia.testing"]`), for
+this repository's suites and for program repositories alike:
+
+- `start_server(m0, config=None, oracle=True)` → `Server`: a server on a fresh store initialized
+  from `m0` (api.md §6); its clients (`engine()`, `admin()`, `external(alias)`) go through the
+  **recorder** (`entelia.testing.recorder`), a proxy process that logs every request and answer
+  (verification.md §8); `restart()`, `stop(signal)` keep the recorded history whole.
+- At teardown the recorded history is checked on the oracle (`oracle-check`), every store must
+  still `verify`, and any failure in `HOOK_FAILURES` (also those Worker threads caught) fails the
+  test.
+- `RESPONSE_HOOKS`: functions that see every response of the clients a `Server` makes. This
+  repository's suites add the OpenAPI conformance check (`sdk/python/tests/conftest.py`).
+- Binaries: `ENTELIA_SERVER_BIN`, `ENTELIA_ORACLE_BIN`; inside an `entelia` checkout they are built
+  with cargo when unset.
+
+## 9. Worker packages — `entelia.packages`, `entelia.initialization`, `entelia-worker`
+
+The Python realization of the worker package contract (worker-package.md, which defines it). A
+package is an ordinary Python distribution: one entry point per program type in the group
+`entelia.programs`, a manifest `entelia.yaml` beside the package's module, and its initialization
+descriptors. `ENTELIA_CATALOG` adds packages known by their metadata only. The SDK knows nothing of
+what any package does.
+
+- `installed()`: every package known here, read from manifests without running code, checked
+  (worker-package.md §3): its programs are exactly its entry points; compatibility; no type in two
+  packages.
+- `hosted(names)`: the packages a Worker runs, checked (installed with code, one runtime). Only
+  their code is loaded. Their `requires` are not checked.
+- `program(type)`: an implementation, where its code is installed. `descriptor(type)`,
+  `initial_payload(type, params)`: a type's initial state from its descriptor without its code, or
+  else from its code (`initialization.programmatic`); either way the default initial state with the
+  given fields.
+- `unknown(types)`, `unmet(types)`: diagnostics, never refusals (worker-package.md §4).
+- `initialization`: `describe(program, params)` writes a descriptor; `verify(program, descriptor,
+  samples)` checks it against the implementation; `check(schema, value)`.
+- `State.field_schemas()` / `schema.value_schema(type)`: the schema of each field's encoded values,
+  following its codec exactly.
+- `entelia-worker [--packages a,b] <engine> <token file> [config.json] [worker id]`: a Worker for the
+  named packages (by default every package installed with its code), offered only their types
+  (acquire `types`, api.md §3.1). Its runtime is the factory the manifests name (`runtime.worker`,
+  `"module:function"`, called as `factory(engine, token, programs, config, **options)`), else the
+  SDK's `Worker`. `entelia-worker --list`: the known packages and their types.
+
+Tests: `tests/test_packages.py` (a package declared by a distribution's metadata on `sys.path`,
+hosted by `entelia-worker` against a real server), `tests/test_initialization.py` (a type known by its
+metadata only, spawned from its descriptor: the same commit as the class-based spawn).

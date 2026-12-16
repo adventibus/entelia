@@ -11,7 +11,8 @@ use entelia_engine::store::{
 use entelia_engine::{ChannelName, Cre};
 use rusqlite::{Connection, ErrorCode, OptionalExtension, Row, params};
 
-use crate::keys;
+use crate::segments::{self, Archived};
+use crate::{chunks, keys};
 
 pub struct SqliteTx<'c> {
     conn: &'c Connection,
@@ -21,6 +22,91 @@ pub struct SqliteTx<'c> {
 impl<'c> SqliteTx<'c> {
     pub(crate) fn new(conn: &'c Connection) -> Self {
         Self { conn, fault: RefCell::new(None) }
+    }
+
+    /// `(index, generation)` of up to `max` records from the first one still in `record`, none
+    /// past `upto`: what an archive would move (§4.3); empty if there are none.
+    pub(crate) fn archive_range(&self, upto: u64, max: u64) -> Result<Vec<(u64, u64)>, StoreFault> {
+        self.op(|c| {
+            let first: Option<i64> =
+                c.query_row("SELECT min(idx) FROM record", [], |r| r.get(0)).map_err(sql)?;
+            let Some(first) = first else { return Ok(Vec::new()) };
+            let lo = uint(first)?;
+            let hi = upto.min(lo.saturating_add(max.max(1) - 1));
+            if hi < lo {
+                return Ok(Vec::new());
+            }
+            let query = "SELECT idx, generation FROM record WHERE idx >= ?1 AND idx <= ?2 ORDER BY idx";
+            let raw = |row: &Row<'_>| -> Raw<(i64, i64)> { Ok((row.get(0)?, row.get(1)?)) };
+            let rows = all(c, query, params![int(lo)?, int(hi)?], raw, |(i, g)| Ok((uint(i)?, uint(g)?)))?;
+            if rows.iter().zip(lo..).any(|((i, _), expected)| *i != expected) {
+                return Err(StoreFault::corrupt("the journal has gaps"));
+            }
+            Ok(rows)
+        })
+    }
+
+    /// The records `from ..= to` still in `record`, as archived.
+    pub(crate) fn archived_rows(&self, from: u64, to: u64) -> Result<Vec<Archived>, StoreFault> {
+        self.op(|c| {
+            let query = "SELECT idx, generation, actor, steps, decl, steps_form FROM record
+                         WHERE idx >= ?1 AND idx <= ?2 ORDER BY idx";
+            let raw = |row: &Row<'_>| -> Raw<RawRecord> {
+                let form: i64 = row.get(5)?;
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?, (form, row.get(3)?), row.get(4)?))
+            };
+            all(c, query, params![int(from)?, int(to)?], raw, |(index, generation, actor, steps, decl)| {
+                Ok(Archived {
+                    index: uint(index)?,
+                    generation: uint(generation)?,
+                    actor,
+                    steps: chunks::get(c, steps.0, steps.1)?,
+                    decl,
+                })
+            })
+        })
+    }
+
+    /// Replaces the rows `range` names by the segment `file`'s row, if those rows are still there
+    /// with the same generations (no truncation came between); false otherwise, changing nothing.
+    pub(crate) fn install_segment(
+        &mut self,
+        range: &[(u64, u64)],
+        file: &str,
+        sha256: &[u8; 32],
+    ) -> Result<bool, StoreFault> {
+        self.op(|c| {
+            let (Some(first), Some(last)) = (range.first(), range.last()) else { return Ok(false) };
+            let (lo, hi) = (int(first.0)?, int(last.0)?);
+            let query = "SELECT idx, generation FROM record WHERE idx >= ?1 AND idx <= ?2 ORDER BY idx";
+            let raw = |row: &Row<'_>| -> Raw<(i64, i64)> { Ok((row.get(0)?, row.get(1)?)) };
+            let now = all(c, query, params![lo, hi], raw, |(i, g)| Ok((uint(i)?, uint(g)?)))?;
+            if now != range {
+                return Ok(false);
+            }
+            let query =
+                "SELECT steps_form, steps FROM record WHERE idx >= ?1 AND idx <= ?2 AND steps_form = 1";
+            let raw = |row: &Row<'_>| -> Raw<(i64, Vec<u8>)> { Ok((row.get(0)?, row.get(1)?)) };
+            for (form, stored) in all(c, query, params![lo, hi], raw, Ok)? {
+                chunks::release(c, form, &stored)?;
+            }
+            execute(c, "DELETE FROM record WHERE idx >= ?1 AND idx <= ?2", params![lo, hi])?;
+            let query = "INSERT INTO segment (lo, hi, written, file, sha256) VALUES (?1, ?2, ?2, ?3, ?4)";
+            execute(c, query, params![lo, hi, file, sha256.as_slice()])?;
+            Ok(true)
+        })
+    }
+
+    /// The segments' rows: `(lo, file, sha256)`.
+    pub(crate) fn segment_files(&self) -> Result<Vec<(u64, String, Vec<u8>)>, StoreFault> {
+        self.op(|c| {
+            let raw = |row: &Row<'_>| -> Raw<(i64, String, Vec<u8>)> {
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+            };
+            all(c, "SELECT lo, file, sha256 FROM segment ORDER BY lo", [], raw, |(lo, f, s)| {
+                Ok((uint(lo)?, f, s))
+            })
+        })
     }
 
     pub(crate) fn fault(&self) -> Option<StoreFault> {
@@ -194,7 +280,7 @@ fn right_row(
     })
 }
 
-type RawRecord = (i64, i64, String, Vec<u8>, Option<Vec<u8>>);
+type RawRecord = (i64, i64, String, (i64, Vec<u8>), Option<Vec<u8>>);
 
 const INPUT: &str = "id, alias, cre, body, submitted, taken_idx, taken_generation";
 
@@ -250,17 +336,30 @@ fn execute(conn: &Connection, query: &str, params: impl rusqlite::Params) -> Res
 }
 
 /// The `meta` row's columns, in query order.
-type RawMeta = (i64, i64, i64, i64, i64, Vec<u8>, String);
+type RawMeta = ((i64, i64, i64, i64, i64, Vec<u8>, String), (i64, Vec<u8>, i64, i64));
 
 impl ReadTx for SqliteTx<'_> {
     fn meta(&self) -> Result<Option<Meta>, StoreFault> {
         self.op(|c| {
-            let query =
-                "SELECT format, generation, journal_length, next_right, next_seq, m0, classifier FROM meta WHERE id = 1";
+            let query = "SELECT format, generation, journal_length, next_right, next_seq, m0, classifier,
+                        horizon, base_digest, x_floor, input_floor FROM meta WHERE id = 1";
             let raw = |row: &Row<'_>| -> Raw<RawMeta> {
-                Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?, row.get(5)?, row.get(6)?))
+                Ok((
+                    (
+                        row.get(0)?,
+                        row.get(1)?,
+                        row.get(2)?,
+                        row.get(3)?,
+                        row.get(4)?,
+                        row.get(5)?,
+                        row.get(6)?,
+                    ),
+                    (row.get(7)?, row.get(8)?, row.get(9)?, row.get(10)?),
+                ))
             };
-            one(c, query, [], raw, |(format, generation, journal_length, next_right, next_seq, m0, classifier)| {
+            one(c, query, [], raw, |(main, horizon)| {
+                let (format, generation, journal_length, next_right, next_seq, m0, classifier) = main;
+                let (horizon, base_digest, x_floor, input_floor) = horizon;
                 let format = u32::try_from(format).map_err(|_| StoreFault::corrupt("format out of range"))?;
                 Ok(Meta {
                     format,
@@ -270,6 +369,10 @@ impl ReadTx for SqliteTx<'_> {
                     next_seq: uint(next_seq)?,
                     m0,
                     classifier,
+                    horizon: uint(horizon)?,
+                    base_digest,
+                    x_floor: uint(x_floor)?,
+                    input_floor: uint(input_floor)?,
                 })
             })
         })
@@ -330,25 +433,71 @@ impl ReadTx for SqliteTx<'_> {
         })
     }
 
-    fn records(&self, from: u64, to: u64) -> Result<Vec<RecordRow>, StoreFault> {
+    fn records_within(&self, from: u64, to: u64, budget: u64) -> Result<Vec<RecordRow>, StoreFault> {
         self.op(|c| {
-            let query = "SELECT idx, generation, actor, steps, decl FROM record
+            // Archived records first (every archived index is below every row's, §4.3).
+            let mut out = Vec::new();
+            let mut read = 0u64;
+            if let (Some(lo), true) = (lookup(from), from <= to) {
+                let query =
+                    "SELECT lo, hi, file, kept_from FROM segment WHERE hi >= lo AND hi >= ?1 AND lo <= ?2 ORDER BY lo";
+                let raw = |row: &Row<'_>| -> Raw<(i64, i64, String, Option<i64>)> {
+                    Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+                };
+                let found = all(c, query, params![lo, bound(to)], raw, Ok)?;
+                if !found.is_empty() {
+                    let dir =
+                        segments::dir(c).ok_or_else(|| StoreFault::corrupt("archived segments in memory"))?;
+                    for (lo, hi, file, kept_from) in found {
+                        let (lo, hi) = (uint(lo)?, uint(hi)?);
+                        // a segment straddling the horizon serves only its kept records (§4.4)
+                        let first = from.max(kept_from.map(uint).transpose()?.unwrap_or(lo));
+                        if first > to.min(hi) {
+                            continue;
+                        }
+                        for r in segments::read(&dir.join(&file), lo, first, to.min(hi), budget - read)? {
+                            let row = RecordRow {
+                                index: r.index,
+                                generation: r.generation,
+                                actor: keys::parse_cre(&r.actor)?,
+                                steps: r.steps,
+                                decl: r.decl,
+                            };
+                            read = read.saturating_add(row.bytes());
+                            out.push(row);
+                        }
+                        if !out.is_empty() && read >= budget {
+                            return Ok(out);
+                        }
+                    }
+                }
+            }
+            let query = "SELECT idx, generation, actor, steps, decl, steps_form FROM record
                          WHERE idx >= ?1 AND idx <= ?2 ORDER BY idx";
             let raw = |row: &Row<'_>| -> Raw<RawRecord> {
-                Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?))
+                let form: i64 = row.get(5)?;
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?, (form, row.get(3)?), row.get(4)?))
             };
             // No record has an index of 2^63 or more; an upper bound there selects up to the end.
             let Some(from) = lookup(from) else { return Ok(Vec::new()) };
             let to = bound(to);
-            all(c, query, params![from, to], raw, |(index, generation, actor, steps, decl)| {
-                Ok(RecordRow {
+            // Row by row, so that no more than the budget (and one record) is ever held.
+            let mut statement = c.prepare_cached(query).map_err(sql)?;
+            let mut rows = statement.query_map(params![from, to], raw).map_err(sql)?;
+            while out.is_empty() || read < budget {
+                let Some(row) = rows.next() else { break };
+                let (index, generation, actor, steps, decl) = row.map_err(sql)?;
+                let row = RecordRow {
                     index: uint(index)?,
                     generation: uint(generation)?,
                     actor: keys::parse_cre(&actor)?,
-                    steps,
+                    steps: chunks::get(c, steps.0, steps.1)?,
                     decl,
-                })
-            })
+                };
+                read = read.saturating_add(row.bytes());
+                out.push(row);
+            }
+            Ok(out)
         })
     }
 
@@ -508,7 +657,7 @@ impl ReadTx for SqliteTx<'_> {
     fn outputs(&self, cre: &Cre, after_seq: u64, limit: u32) -> Result<Vec<OutputRow>, StoreFault> {
         self.op(|c| {
             let query = "SELECT seq, cre, key, body, posted FROM output
-                         WHERE cre = ?1 AND seq > ?2 ORDER BY seq LIMIT ?3";
+                         WHERE cre = ?1 AND seq > ?2 AND acked = 0 ORDER BY seq LIMIT ?3";
             let raw = |row: &Row<'_>| -> Raw<(i64, String, String, Vec<u8>, i64)> {
                 Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?))
             };
@@ -528,6 +677,23 @@ impl ReadTx for SqliteTx<'_> {
                     })
                 },
             )
+        })
+    }
+
+    fn min_receipt_x_after(&self, h: u64) -> Result<Option<u64>, StoreFault> {
+        self.op(|c| {
+            let query = "SELECT min(x) FROM receipt WHERE idx > ?1";
+            let x: Option<i64> = c.query_row(query, [bound(h)], |row| row.get(0)).map_err(sql)?;
+            x.map(uint).transpose()
+        })
+    }
+
+    fn last_input_id(&self) -> Result<u64, StoreFault> {
+        self.op(|c| {
+            // AUTOINCREMENT keeps the greatest id ever issued in sqlite_sequence, deletions included
+            let query = "SELECT seq FROM sqlite_sequence WHERE name = 'input'";
+            let seq: Option<i64> = c.query_row(query, [], |row| row.get(0)).optional().map_err(sql)?;
+            seq.map_or(Ok(0), uint)
         })
     }
 }
@@ -595,12 +761,15 @@ fn misuse(message: impl Into<String>) -> StoreFault {
 impl WriteTx for SqliteTx<'_> {
     fn put_meta(&mut self, m: &Meta) -> Result<(), StoreFault> {
         self.op(|c| {
-            let query = "INSERT INTO meta (id, format, generation, journal_length, next_right, next_seq, m0, classifier)
-                         VALUES (1, ?1, ?2, ?3, ?4, ?5, ?6, ?7)
+            let query = "INSERT INTO meta (id, format, generation, journal_length, next_right, next_seq, m0, classifier,
+                           horizon, base_digest, x_floor, input_floor)
+                         VALUES (1, ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
                          ON CONFLICT (id) DO UPDATE SET format = excluded.format,
                            generation = excluded.generation, journal_length = excluded.journal_length,
                            next_right = excluded.next_right, next_seq = excluded.next_seq, m0 = excluded.m0,
-                           classifier = excluded.classifier";
+                           classifier = excluded.classifier, horizon = excluded.horizon,
+                           base_digest = excluded.base_digest, x_floor = excluded.x_floor,
+                           input_floor = excluded.input_floor";
             let values = params![
                 i64::from(m.format),
                 int(m.generation)?,
@@ -608,7 +777,11 @@ impl WriteTx for SqliteTx<'_> {
                 int(m.next_right)?,
                 int(m.next_seq)?,
                 m.m0,
-                m.classifier
+                m.classifier,
+                int(m.horizon)?,
+                m.base_digest,
+                int(m.x_floor)?,
+                int(m.input_floor)?
             ];
             execute(c, query, values).map(drop)
         })
@@ -677,24 +850,39 @@ impl WriteTx for SqliteTx<'_> {
 
     fn append_record(&mut self, r: &RecordRow) -> Result<(), StoreFault> {
         self.op(|c| {
-            let last: i64 =
-                c.query_row("SELECT coalesce(max(idx), 0) FROM record", [], |row| row.get(0)).map_err(sql)?;
+            // the last record, in `record` or else in an archived segment (§4.3), or else the
+            // last forgotten one, the horizon (§4.4)
+            let query = "SELECT max(coalesce((SELECT max(idx) FROM record), 0),
+                                coalesce((SELECT max(hi) FROM segment WHERE hi >= lo), 0),
+                                coalesce((SELECT horizon FROM meta WHERE id = 1), 0))";
+            let last: i64 = c.query_row(query, [], |row| row.get(0)).map_err(sql)?;
             if int(r.index)? != last + 1 {
                 return Err(misuse(format!("append_record at {} after record {last}", r.index)));
             }
-            let query =
-                "INSERT INTO record (idx, generation, actor, steps, decl) VALUES (?1, ?2, ?3, ?4, ?5)";
+            let (form, steps) = chunks::put(c, &r.steps)?;
+            let query = "INSERT INTO record (idx, generation, actor, steps, decl, steps_form)
+                         VALUES (?1, ?2, ?3, ?4, ?5, ?6)";
             execute(
                 c,
                 query,
-                params![int(r.index)?, int(r.generation)?, keys::cre(&r.actor), r.steps, r.decl],
+                params![int(r.index)?, int(r.generation)?, keys::cre(&r.actor), steps, r.decl, form],
             )
             .map(drop)
         })
     }
 
     fn truncate_records(&mut self, i: u64) -> Result<(), StoreFault> {
-        self.op(|c| execute(c, "DELETE FROM record WHERE idx > ?1", [bound(i)]).map(drop))
+        self.op(|c| {
+            let query = "SELECT steps_form, steps FROM record WHERE idx > ?1 AND steps_form = 1";
+            let raw = |row: &Row<'_>| -> Raw<(i64, Vec<u8>)> { Ok((row.get(0)?, row.get(1)?)) };
+            for (form, stored) in all(c, query, [bound(i)], raw, Ok)? {
+                chunks::release(c, form, &stored)?;
+            }
+            execute(c, "DELETE FROM record WHERE idx > ?1", [bound(i)])?;
+            // archived records past `i`: their segment's valid end falls; its row and file stay
+            let query = "UPDATE segment SET hi = CASE WHEN ?1 < lo THEN lo - 1 ELSE ?1 END WHERE hi > ?1";
+            execute(c, query, [bound(i)]).map(drop)
+        })
     }
 
     fn put_receipt(&mut self, r: &Receipt) -> Result<(), StoreFault> {
@@ -714,6 +902,44 @@ impl WriteTx for SqliteTx<'_> {
 
     fn delete_checkpoints_after(&mut self, i: u64) -> Result<(), StoreFault> {
         self.op(|c| execute(c, "DELETE FROM checkpoint WHERE idx > ?1", [bound(i)]).map(drop))
+    }
+
+    fn delete_checkpoints_before(&mut self, i: u64) -> Result<(), StoreFault> {
+        self.op(|c| execute(c, "DELETE FROM checkpoint WHERE idx < ?1", [bound(i)]).map(drop))
+    }
+
+    fn forget_records(&mut self, h: u64) -> Result<(), StoreFault> {
+        self.op(|c| {
+            let h = bound(h);
+            let query = "SELECT steps_form, steps FROM record WHERE idx <= ?1 AND steps_form = 1";
+            let raw = |row: &Row<'_>| -> Raw<(i64, Vec<u8>)> { Ok((row.get(0)?, row.get(1)?)) };
+            for (form, stored) in all(c, query, [h], raw, Ok)? {
+                chunks::release(c, form, &stored)?;
+            }
+            execute(c, "DELETE FROM record WHERE idx <= ?1", [h])?;
+            // §4.4: a segment wholly at or below the horizon, or emptied by a truncation, loses its
+            // row (its file is then unreferenced and collected); one that straddles the horizon
+            // keeps its file and serves from h + 1
+            execute(c, "DELETE FROM segment WHERE hi <= ?1 OR hi < lo", [h])?;
+            let query = "UPDATE segment SET kept_from = ?1 + 1 WHERE lo <= ?1 AND (kept_from IS NULL OR kept_from <= ?1)";
+            execute(c, query, [h]).map(drop)
+        })
+    }
+
+    fn delete_receipts_below(&mut self, x: u64) -> Result<(), StoreFault> {
+        self.op(|c| execute(c, "DELETE FROM receipt WHERE x < ?1", [bound(x)]).map(drop))
+    }
+
+    fn delete_inputs_taken_through(&mut self, h: u64) -> Result<(), StoreFault> {
+        self.op(|c| execute(c, "DELETE FROM input WHERE taken_idx <= ?1", [bound(h)]).map(drop))
+    }
+
+    fn ack_outputs_through(&mut self, cre: &Cre, through: u64) -> Result<u64, StoreFault> {
+        self.op(|c| {
+            let query = "UPDATE output SET acked = 1, body = x'' WHERE cre = ?1 AND seq <= ?2 AND acked = 0";
+            let n = execute(c, query, params![keys::cre(cre), bound(through)])?;
+            Ok(n as u64)
+        })
     }
 
     fn replace_resources(

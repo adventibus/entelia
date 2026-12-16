@@ -9,6 +9,7 @@
 //! read off a label.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
 use serde_json::{Value, json};
 
@@ -234,13 +235,73 @@ pub fn exec(m: &Machine, a: Label, w: &[TStep]) -> Option<Machine> {
     Some(state)
 }
 
+/// The journal `J`, in chunks shared between clones. The history checker clones the oracle at
+/// every choice of its depth-first search, which is as deep as the history is long: a clone that
+/// copied the records would make its memory the product of the two. A clone here copies one
+/// pointer per chunk, and a push after a clone copies at most the last chunk.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Journal {
+    chunks: Vec<Arc<Vec<Record>>>,
+    len: usize,
+}
+
+/// Records per shared chunk.
+const CHUNK: usize = 64;
+
+impl Journal {
+    /// `|J|`.
+    pub fn len(&self) -> usize {
+        self.len
+    }
+
+    /// `J = []`.
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    /// Record `i0` (0-based).
+    pub fn get(&self, i0: usize) -> Option<&Record> {
+        self.chunks.get(i0 / CHUNK)?.get(i0 % CHUNK)
+    }
+
+    /// The records, oldest first.
+    pub fn iter(&self) -> impl Iterator<Item = &Record> + Clone {
+        self.chunks.iter().flat_map(|chunk| chunk.iter())
+    }
+
+    /// `J · [record]`.
+    pub fn push(&mut self, record: Record) {
+        if self.chunks.last().is_none_or(|chunk| chunk.len() == CHUNK) {
+            self.chunks.push(Arc::new(Vec::with_capacity(CHUNK)));
+        }
+        if let Some(last) = self.chunks.last_mut() {
+            Arc::make_mut(last).push(record);
+        }
+        self.len += 1;
+    }
+
+    /// `J.take(n)`.
+    pub fn truncate(&mut self, n: usize) {
+        if n >= self.len {
+            return;
+        }
+        self.chunks.truncate(n.div_ceil(CHUNK));
+        if n % CHUNK != 0 {
+            if let Some(last) = self.chunks.last_mut() {
+                Arc::make_mut(last).truncate(n % CHUNK);
+            }
+        }
+        self.len = n;
+    }
+}
+
 /// E3 / `History.lean` `Record`: `(η_j, cre_j, ε_j)`, and (E12.3) the declared context `V̄`
 /// exactly when `ε_j` is empty.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Record {
     pub generation: u64,
     pub cre: Reference,
-    pub steps: Vec<TStep>,
+    pub steps: Arc<Vec<TStep>>,
     pub decl: Option<View>,
 }
 
@@ -275,7 +336,7 @@ fn id_step(g: u64, i: u64, n: u64, ids: &mut Ids, t: &TStep) {
 /// E4.2 / `History.lean` `identities`: `Id_J` and `CId_J` by replay from genesis
 /// (`initialIdentities`: `gen` for every executor and channel of `M0`), records numbered from 1,
 /// steps from 1.
-pub fn ids(m0: &Machine, journal: &[Record]) -> Ids {
+pub fn ids(m0: &Machine, journal: &Journal) -> Ids {
     let mut ids = Ids {
         exec: m0.gamma.keys().map(|a| (*a, genesis_ref_of_label(*a))).collect(),
         chan: m0.l.iter().map(|e| (*e, genesis_ref_of_chan(*e))).collect(),
@@ -302,7 +363,7 @@ fn genesis_ref_of_chan(e: ChanName) -> Reference {
 }
 
 /// E5 `Replay(M₀, J)`: re-applies the recorded steps, record by record.
-pub fn replay(m0: &Machine, journal: &[Record]) -> Machine {
+pub fn replay(m0: &Machine, journal: &Journal) -> Machine {
     journal.iter().fold(m0.clone(), |state, record| apply_path(&state, &record.steps))
 }
 
@@ -316,13 +377,13 @@ pub fn ctx(m: &Machine, a: Label) -> Option<View> {
 
 /// E12.3 / `Worker.lean` `lastDeclaredContext`: the context carried by the last record of identity
 /// `cre`; `None` if there is no such record or the last one is non-empty.
-pub fn last_decl(cre: Reference, journal: &[Record]) -> Option<View> {
+pub fn last_decl(cre: Reference, journal: &Journal) -> Option<View> {
     journal.iter().fold(None, |acc, j| if j.cre == cre { j.decl.clone() } else { acc })
 }
 
 /// E12.3 / `Worker.lean` `Executable`: the live executors `a` with `Id_J(a) = cre` whose
 /// `lastDeclaredContext(cre)` is absent or differs from `context(M, a)`. Returned as identities.
-pub fn executable_em(m0: &Machine, m: &Machine, journal: &[Record]) -> BTreeSet<Reference> {
+pub fn executable_em(m0: &Machine, m: &Machine, journal: &Journal) -> BTreeSet<Reference> {
     let ids = ids(m0, journal);
     let mut result = BTreeSet::new();
     for a in m.gamma.keys() {

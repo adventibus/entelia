@@ -170,7 +170,8 @@ class ExternalClient:
         return self.http.request("POST", f"/v1/external/{alias}/inputs", body={"input": b64(body)}).json()["id"]
 
     def status(self, alias: str, id: int) -> dict[str, Any]:
-        """``{"status": "pending"}`` or ``{"status": "committed" | "rolled_back", "record", "generation"}``."""
+        """``{"status": "pending"}``, ``{"status": "committed" | "rolled_back", "record", "generation"}``
+        or ``{"status": "beyond_retention", "horizon"}``."""
         return self.http.request("GET", f"/v1/external/{alias}/inputs/{id}").json()
 
     def outputs(self, alias: str, after: int = 0, limit: int | None = None) -> list[dict[str, Any]]:
@@ -181,6 +182,11 @@ class ExternalClient:
         outputs = self.http.request("GET", f"/v1/external/{alias}/outputs", params=params).json()["outputs"]
         return [{**o, "output": unb64(o["output"])} for o in outputs]
 
+    def ack(self, alias: str, through: int) -> int:
+        """Acknowledges the outputs with ``seq <= through``: their bodies are deleted and they are
+        listed no more (api.md §4); returns how many were newly acknowledged. Safe to repeat."""
+        return self.http.request("POST", f"/v1/external/{alias}/outputs/ack", body={"through": through}).json()["deleted"]
+
 
     def data(self, alias: str) -> dict[str, Any]:
         """The alias's committed data (G1): ``{"generation", "journal_length", "data": Payload}``;
@@ -190,7 +196,7 @@ class ExternalClient:
 
 
 class ExposureClient:
-    """The exposure credential's one operation (G2, user-api.md §2.2)."""
+    """The exposure credential's one operation (api.md §4)."""
 
     def __init__(self, url: str, token: str | None = None, timeout: float = 60.0, *,
                  hooks: Sequence[Hook] = (), transport: httpx.BaseTransport | None = None) -> None:
@@ -234,6 +240,14 @@ class AdminClient:
         r = self.http.request("POST", "/v1/admin/restore", body=body).json()
         return r["generation"], r["journal_length"]
 
+    def forget(self, before: int, expected_generation: int) -> int:
+        """Forgets every point below ``before`` (api.md §5): restores below it are refused from
+        then on, and the history at or below it is deleted. Irreversible. ``expected_generation`` is
+        the generation in which ``before`` was chosen; at another one ``GenerationChanged`` is raised
+        and nothing is forgotten. Safe to repeat. Returns the horizon."""
+        body = {"before": before, "expected_generation": expected_generation}
+        return self.http.request("POST", "/v1/admin/forget", body=body).json()["horizon"]
+
     def set_exposure(self, alias: str, executor: str) -> None:
         self.http.request("PUT", f"/v1/admin/exposure/{alias}", body={"executor": executor})
 
@@ -267,6 +281,6 @@ class AdminClient:
         """The logical snapshot; with ``prefix``, the executors and channels after the first
         ``prefix`` records, with ``generation``, ``journal_length`` and ``prefix`` and no rights,
         ``issued`` or ``executable`` (api.md §5). Read only; a prefix beyond the journal raises
-        ``BadPrefix``."""
+        ``BadPrefix``, one below the horizon ``BeyondRetention``."""
         params = {"prefix": prefix} if prefix is not None else None
         return self.http.request("GET", "/v1/admin/snapshot", params=params).json()

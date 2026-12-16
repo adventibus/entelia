@@ -3,7 +3,8 @@
 //! acquires among many executors. Results are recorded in `docs/measurements/phase-5.md`.
 //!
 //! `cargo run --release -p entelia-store-sqlite --example measure [-- [quick] [section…]]`, where a
-//! section is a number 1–5; none selects all.
+//! section is a number 1–6; none selects all. Section 6 (history growth, `history-lifecycle.md`
+//! §7) takes `ENTELIA_MEASURE_TURNS` (default 2 000) and `ENTELIA_MEASURE_TURN_BYTES` (200).
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -127,11 +128,18 @@ fn main() {
         .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
         .unwrap_or_else(|_| "unknown".into());
     println!("store directory on a {filesystem} filesystem");
-    let all: [fn(&tempfile::TempDir, bool, u64); 5] = [section1, section2, section3, section4, section5];
+    if std::env::var_os("ENTELIA_MEASURE_KEEP").is_some() {
+        println!("stores kept in {}", dir.path().display());
+    }
+    let all: [fn(&tempfile::TempDir, bool, u64); 6] =
+        [section1, section2, section3, section4, section5, section6];
     for (k, run) in (1..).zip(all) {
         if want(k) {
             run(&dir, quick, scale);
         }
+    }
+    if std::env::var_os("ENTELIA_MEASURE_KEEP").is_some() {
+        let _ = dir.keep(); // for inspecting the stores afterwards
     }
 }
 
@@ -157,15 +165,23 @@ fn section1(dir: &tempfile::TempDir, _quick: bool, scale: u64) {
 }
 
 fn section2(dir: &tempfile::TempDir, _quick: bool, scale: u64) {
-    // 2. Concurrent Workers.
-    for workers in [4u64, 16] {
-        let engine =
-            Arc::new(open(&dir.path().join(format!("par{workers}")).tap_mkdir(), &ring(1_000, 0), 0));
+    // 2. Concurrent Workers, through one Engine or several over the same file (engine.md §10).
+    for (workers, engines) in [(4u64, 1usize), (16, 1), (16, 3)] {
+        let at = dir.path().join(format!("par{workers}-{engines}")).tap_mkdir();
+        let first = open(&at, &ring(1_000, 0), 0);
+        let mut all = vec![Arc::new(first)];
+        for _ in 1..engines {
+            let store = SqliteStore::open(&at.join("state.db")).unwrap();
+            all.push(Arc::new(
+                Engine::open_with(store, SystemClock, NoNotifier, Fair::default(), EngineConfig::default())
+                    .unwrap(),
+            ));
+        }
         let per = 2_000 / scale / workers;
         let start = Instant::now();
         let handles: Vec<_> = (0..workers)
             .map(|w| {
-                let engine = Arc::clone(&engine);
+                let engine = Arc::clone(&all[w as usize % engines]);
                 std::thread::spawn(move || {
                     let mut done = 0;
                     for round in 0..per {
@@ -177,7 +193,7 @@ fn section2(dir: &tempfile::TempDir, _quick: bool, scale: u64) {
             .collect();
         let done: usize = handles.into_iter().map(|h| h.join().unwrap()).sum();
         println!(
-            "\n{workers} Workers over 1 000 executors: {:.0} activations/s ({done} activations)",
+            "\n{workers} Workers over 1 000 executors, {engines} Engine(s): {:.0} activations/s ({done} activations)",
             done as f64 / start.elapsed().as_secs_f64()
         );
     }
@@ -262,6 +278,185 @@ fn section5(dir: &tempfile::TempDir, quick: bool, _scale: u64) {
         let restore = t.elapsed();
         println!("| {n} | {} | {} | {} |", ms(write), size / 1024, ms(restore));
     }
+}
+
+/// The process's peak resident memory so far (KiB), from `/proc/self/status`; 0 elsewhere.
+fn peak_kib() -> u64 {
+    std::fs::read_to_string("/proc/self/status")
+        .ok()
+        .and_then(|s| s.lines().find(|l| l.starts_with("VmHWM:")).map(str::to_string))
+        .and_then(|l| l.split_whitespace().nth(1).and_then(|v| v.parse().ok()))
+        .unwrap_or(0)
+}
+
+/// Bytes of the store's files (database and WAL) under `dir`.
+fn store_bytes(dir: &std::path::Path) -> u64 {
+    std::fs::read_dir(dir).unwrap().filter_map(|e| e.ok()?.metadata().ok()).map(|m| m.len()).sum()
+}
+
+fn env_u64(name: &str, default: u64) -> u64 {
+    std::env::var(name).ok().and_then(|v| v.parse().ok()).unwrap_or(default)
+}
+
+fn section6(dir: &tempfile::TempDir, quick: bool, scale: u64) {
+    // 6. History growth: one executor whose data grows every turn, as an Agent's transcript does;
+    // each commit carries the whole data (a `comp`), so the logical journal grows quadratically.
+    let turns = env_u64("ENTELIA_MEASURE_TURNS", 2_000) / if quick { scale } else { 1 };
+    let each = env_u64("ENTELIA_MEASURE_TURN_BYTES", 200) as usize;
+    let at = dir.path().join("history").tap_mkdir();
+    let engine = open(&at, &ring(2, 0), 0);
+    println!("\n## History growth: {turns} turns of one executor, {each} bytes more data each turn\n");
+    println!(
+        "| turns | commit p50 ms | commit p99 ms | data KiB | logical journal MiB | store MiB | store B/record |"
+    );
+    println!("|---|---|---|---|---|---|---|");
+    let window = (turns / 10).max(1);
+    let (mut samples, mut logical, mut data) = (Vec::new(), 0u64, Payload::default());
+    for turn in 0..turns {
+        let a = engine
+            .acquire(&AcquireRequest {
+                classes: None,
+                worker: "w".into(),
+                executor: Some(entelia_engine::Identity::Gen(0)),
+                lease_ms: Some(60_000),
+            })
+            .unwrap()
+            .expect("offered");
+        // varied words, as text is: a periodic filler would hide the chunk boundaries
+        const WORDS: [&str; 16] = [
+            "the", "file", "was", "read", "and", "its", "summary", "lists", "three", "changes", "to", "make",
+            "before", "tests", "run", "again",
+        ];
+        let mut entry = format!("{{\"turn\":{turn},\"text\":\"");
+        let mut r = turn.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+        while entry.len() < each.saturating_sub(2) {
+            r ^= r << 13;
+            r ^= r >> 7;
+            r ^= r << 17;
+            entry.push_str(WORDS[(r % 16) as usize]);
+            entry.push(' ');
+        }
+        entry.truncate(each.saturating_sub(2));
+        entry.push_str("\"}");
+        let next = a.view.data.checked_add(&p(&entry)).unwrap();
+        logical += entry.len() as u64 * (turn + 1);
+        data = next.clone();
+        let commit = CommitRequest {
+            executor: a.executor,
+            worker: "w".into(),
+            x: a.x,
+            n: 0,
+            steps: vec![LocalStep::Comp { data: next }],
+            inputs: vec![],
+        };
+        let t = Instant::now();
+        engine.commit(&commit).unwrap();
+        samples.push(t.elapsed());
+        engine
+            .release(&ReleaseRequest {
+                executor: a.executor,
+                worker: "w".into(),
+                x: a.x,
+                retry_after_ms: None,
+            })
+            .unwrap();
+        if (turn + 1) % window == 0 {
+            samples.sort();
+            let bytes = store_bytes(&at);
+            println!(
+                "| {} | {} | {} | {} | {:.1} | {:.1} | {} |",
+                turn + 1,
+                ms(percentile(&samples, 0.5)),
+                ms(percentile(&samples, 0.99)),
+                (turn + 1) * each as u64 / 1024,
+                logical as f64 / (1 << 20) as f64,
+                bytes as f64 / (1 << 20) as f64,
+                bytes / (turn + 1)
+            );
+            samples.clear();
+        }
+    }
+    drop(data);
+    let before = peak_kib();
+    let t = Instant::now();
+    engine.verify().unwrap();
+    let verify = t.elapsed();
+    let t = Instant::now();
+    engine.checkpoint().unwrap();
+    let checkpoint = t.elapsed();
+    // Archive everything below the checkpoint (history-lifecycle.md §5), then read it again.
+    let t = Instant::now();
+    let mut segments = 0;
+    while engine.store().archive(turns, 1024).unwrap().is_some() {
+        segments += 1;
+    }
+    let archiving = t.elapsed();
+    let archived: u64 = std::fs::read_dir(at.join("state.db.archive"))
+        .map(|d| d.filter_map(|e| e.ok()?.metadata().ok()).map(|m| m.len()).sum())
+        .unwrap_or(0);
+    let t = Instant::now();
+    engine.verify().unwrap();
+    let verify_archived = t.elapsed();
+    println!(
+        "\narchived {segments} segments in {} ms: {:.1} MiB of files for {:.1} MiB logical; verify over them {} ms",
+        ms(archiving),
+        archived as f64 / (1 << 20) as f64,
+        logical as f64 / (1 << 20) as f64,
+        ms(verify_archived)
+    );
+    let t = Instant::now();
+    engine.restore(turns - 1).unwrap();
+    let near = t.elapsed();
+    let t = Instant::now();
+    engine.restore(turns / 2).unwrap();
+    let half = t.elapsed();
+    println!(
+        "\nverify {} ms; checkpoint {} ms; restore to |J| − 1 (from the checkpoint before it: none) {} ms; \
+         restore to |J|/2 {} ms; peak RSS {} MiB before verify, {} MiB after",
+        ms(verify),
+        ms(checkpoint),
+        ms(near),
+        ms(half),
+        before / 1024,
+        peak_kib() / 1024
+    );
+
+    // Forget (engine.md §3.7) the first three quarters of what is left, then collect the files
+    // wholly below the horizon. Sizes are of the files: database, WAL and archive.
+    let length = engine.position().unwrap().1;
+    let horizon = length * 3 / 4;
+    let archive_bytes = || -> u64 {
+        std::fs::read_dir(at.join("state.db.archive"))
+            .map(|d| d.filter_map(|e| e.ok()?.metadata().ok()).map(|m| m.len()).sum())
+            .unwrap_or(0)
+    };
+    let (store_before, archive_before) = (store_bytes(&at), archive_bytes());
+    let t = Instant::now();
+    engine.forget(horizon, engine.position().unwrap().0).unwrap();
+    let forget = t.elapsed();
+    let t = Instant::now();
+    let collected = engine.store().collect_archive().unwrap();
+    let collect = t.elapsed();
+    let t = Instant::now();
+    engine.verify().unwrap();
+    let verify_after = t.elapsed();
+    let t = Instant::now();
+    engine.restore(horizon).unwrap();
+    let restore_horizon = t.elapsed();
+    println!(
+        "
+forget below {horizon} of {length}: {} ms; {collected} archive files collected in {} ms; \
+         store {:.1} → {:.1} MiB (pages freed for reuse, not returned to the file system), archive \
+         {:.1} → {:.1} MiB; verify from the base {} ms; restore to the horizon {} ms",
+        ms(forget),
+        ms(collect),
+        store_before as f64 / (1 << 20) as f64,
+        store_bytes(&at) as f64 / (1 << 20) as f64,
+        archive_before as f64 / (1 << 20) as f64,
+        archive_bytes() as f64 / (1 << 20) as f64,
+        ms(verify_after),
+        ms(restore_horizon)
+    );
 }
 
 trait TapMkdir {

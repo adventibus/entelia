@@ -5,7 +5,7 @@ info:
   description: |
     Phase 3 draft for review (2026-12-07). Representation of the API; meaning, guarantees and errors
     are in docs/spec/api.md, which is authoritative where the two differ. Formal baseline:
-    entelia-formal v0.1.1 (157f1ae). Every Engine operation is a DEM transition (distributed.md D6)
+    entelia-formal 0.1.2. Every Engine operation is a DEM transition (distributed.md D6)
     or physical metadata outside the model (docs/architecture.md §3); the Engine never interprets
     messages or types. Any request may be answered 401 `unauthorized`, 413 `too_large` (body over the
     configured limit) or 503 `store_unavailable` / `outcome_unknown`; they are listed per operation
@@ -41,6 +41,7 @@ paths:
         '204': {description: 'Nothing offered within `wait_ms` (only without `executor`).'}
         '400': {$ref: '#/components/responses/Malformed'}
         '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Error'}
         '404': {$ref: '#/components/responses/Error'}
         '409': {$ref: '#/components/responses/Error'}
         '503': {$ref: '#/components/responses/Unavailable'}
@@ -63,6 +64,7 @@ paths:
               schema: {$ref: '#/components/schemas/CommitResult'}
         '400': {$ref: '#/components/responses/Malformed'}
         '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Error'}
         '409':
           description: '`stale_right`. Does not tell whether an earlier attempt of the same (right, n) was applied; see commitOutcome.'
           content:
@@ -100,6 +102,7 @@ paths:
         '204': {description: Released.}
         '400': {$ref: '#/components/responses/Malformed'}
         '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Error'}
         '409': {$ref: '#/components/responses/Error'}
         '503': {$ref: '#/components/responses/Unavailable'}
 
@@ -128,6 +131,7 @@ paths:
                     items: {$ref: '#/components/schemas/RightRef'}
         '400': {$ref: '#/components/responses/Malformed'}
         '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Error'}
         '503': {$ref: '#/components/responses/Unavailable'}
 
   /v1/engine/rights:
@@ -152,6 +156,7 @@ paths:
                     items: {$ref: '#/components/schemas/RightSummary'}
         '400': {$ref: '#/components/responses/Malformed'}
         '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Error'}
         '503': {$ref: '#/components/responses/Unavailable'}
 
   /v1/engine/commits/{right}/{n}:
@@ -196,6 +201,7 @@ paths:
                     items: {$ref: '#/components/schemas/PendingInput'}
         '400': {$ref: '#/components/responses/Malformed'}
         '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Error'}
         '409': {$ref: '#/components/responses/Error'}
         '503': {$ref: '#/components/responses/Unavailable'}
 
@@ -222,6 +228,7 @@ paths:
                   stored: {type: boolean}
         '400': {$ref: '#/components/responses/Malformed'}
         '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Error'}
         '409': {$ref: '#/components/responses/Error'}
         '503': {$ref: '#/components/responses/Unavailable'}
 
@@ -303,6 +310,39 @@ paths:
         '401': {$ref: '#/components/responses/Unauthorized'}
         '404': {$ref: '#/components/responses/Error'}
 
+  /v1/external/{alias}/outputs/ack:
+    post:
+      tags: [external]
+      operationId: ackOutputs
+      summary: Acknowledges the outputs with `seq ≤ through`; their bodies are deleted, their keys kept
+      parameters:
+        - $ref: '#/components/parameters/Alias'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [through]
+              properties:
+                through: {type: integer, minimum: 0}
+      responses:
+        '200':
+          description: The number of outputs newly acknowledged; a repeat acknowledges none.
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required: [deleted]
+                properties:
+                  deleted: {type: integer, minimum: 0}
+        '400': {$ref: '#/components/responses/Malformed'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '404': {$ref: '#/components/responses/Error'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+
   /v1/external/{alias}/data:
     get:
       tags: [external]
@@ -381,6 +421,45 @@ paths:
         '401': {$ref: '#/components/responses/Unauthorized'}
         '409':
           description: '`generation_changed`: the generation is not `expected_generation`; nothing done.'
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/GenerationChanged'}
+        '422': {$ref: '#/components/responses/Error'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+
+  /v1/admin/forget:
+    post:
+      tags: [admin]
+      operationId: forget
+      summary: DEM forget (D13) as a horizon; every point below `before` is forgotten, irreversibly
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [before, expected_generation]
+              properties:
+                before: {type: integer, minimum: 0}
+                expected_generation: {type: integer, minimum: 0, description: 'The generation in which `before` was chosen; at any other, 409 generation_changed, nothing forgotten.'}
+      responses:
+        '200':
+          description: The horizon after the request (unchanged when `before` is not above it).
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required: [horizon, generation, journal_length]
+                properties:
+                  horizon: {type: integer, minimum: 0}
+                  generation: {type: integer, minimum: 0}
+                  journal_length: {type: integer, minimum: 0}
+        '400': {$ref: '#/components/responses/Malformed'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '409':
+          description: '`generation_changed`: the generation is not `expected_generation`; nothing forgotten.'
           content:
             application/json:
               schema: {$ref: '#/components/schemas/GenerationChanged'}
@@ -529,6 +608,7 @@ paths:
                     items: {$ref: '#/components/schemas/Record'}
         '400': {$ref: '#/components/responses/Malformed'}
         '401': {$ref: '#/components/responses/Unauthorized'}
+        '422': {$ref: '#/components/responses/Error'}
 
   /v1/admin/executors:
     get:
@@ -636,7 +716,7 @@ paths:
         '400': {$ref: '#/components/responses/Malformed'}
         '401': {$ref: '#/components/responses/Unauthorized'}
         '422':
-          description: '`bad_prefix`: `prefix` is greater than the journal length.'
+          description: '`bad_prefix`: `prefix` is greater than the journal length; `beyond_retention` (with `horizon`): below the horizon.'
           content:
             application/json:
               schema: {$ref: '#/components/schemas/Error'}
@@ -874,6 +954,12 @@ components:
           properties:
             status: {const: not_applied}
             possible: {type: boolean}
+        - type: object
+          additionalProperties: false
+          required: [status, horizon]
+          properties:
+            status: {const: beyond_retention}
+            horizon: {type: integer, minimum: 1, description: 'The answer needs history a forget deleted: known once, no longer answerable; never "not applied". Do not resend the commit.'}
     PendingInput:
       type: object
       additionalProperties: false
@@ -896,6 +982,12 @@ components:
             status: {enum: [committed, rolled_back]}
             record: {type: integer, minimum: 1}
             generation: {type: integer, minimum: 0}
+        - type: object
+          additionalProperties: false
+          required: [status, horizon]
+          properties:
+            status: {const: beyond_retention}
+            horizon: {type: integer, minimum: 1}
     OutputRequest:
       type: object
       additionalProperties: false
@@ -969,9 +1061,10 @@ components:
       type: object
       description: The logical snapshot (docs/spec/engine.md §14).
       additionalProperties: false
-      required: [generation, journal, executors, channels, rights, issued, executable]
+      required: [generation, journal, executors, channels, rights, issued, executable, horizon]
       properties:
         generation: {type: integer, minimum: 0}
+        horizon: {type: integer, minimum: 0, description: 'Points below it are forgotten; `journal` holds records `horizon + 1 ..`.'}
         journal: {type: array, items: {type: object}}
         executors: {$ref: '#/components/schemas/SnapshotExecutors'}
         channels: {$ref: '#/components/schemas/SnapshotChannels'}
@@ -997,8 +1090,8 @@ components:
       properties:
         error:
           type: string
-          enum: [malformed, unauthorized, too_large, not_live, right_held, not_executable, stale_right,
-                 illegal_step, limit_exceeded, bad_prefix, generation_changed, unknown_alias, unknown_input, alias_in_use,
+          enum: [malformed, unauthorized, forbidden, too_large, not_live, right_held, not_executable, stale_right,
+                 illegal_step, limit_exceeded, bad_prefix, beyond_retention, generation_changed, unknown_alias, unknown_input, alias_in_use,
                  rights_exhausted, realization_failed, store_unavailable, outcome_unknown]
         message: {type: string}
     GenerationChanged:

@@ -84,6 +84,7 @@ class Transition(Generic[X]):
 
     state: X | StateAfter[X]
     fragment: Callable[[Execution], None] = lambda ex: None
+    rule: str | None = None  # the name of the rule that built it, for traces (sdk.md §7.5)
 
 
 Graph = Callable[[Ctl, Ctl], bool] | AbstractSet[tuple[Ctl, Ctl]]
@@ -166,6 +167,12 @@ class StandardProgram(Generic[X]):
     def initial(self, **params: Any) -> X:
         raise NotImplementedError(f"{type(self).__name__} defines no initial-state constructor")
 
+    def construct(self, params: dict[str, codec.Value]) -> X:
+        """The initial state for initialization parameters given as data-model values (a spawn by
+        type name, worker-package.md §5): by default ``initial(**params)``. Deterministic and free
+        of external effects; creating an external resource is execution, never initialization."""
+        return self.initial(**params)
+
     def decode_input(self, body: bytes) -> Any:
         """The typed input ``In``; ``NOT_DECODED``: not an input of this program (never offered)."""
         return NOT_DECODED
@@ -180,6 +187,11 @@ class StandardProgram(Generic[X]):
 
     def transition(self, view: View, x: X) -> Transition[X] | None:
         return None
+
+    def handle_traced(self, view: View, x: X, event: Event) -> tuple[X, str | None]:
+        """``handle``, with the name of the rule that took the event (for traces; ``None`` if
+        unnamed): the one selection the commit uses, never a second one."""
+        return self.handle(view, x, event), None
 
     def rest(self, view: View, x: X) -> bool:
         """Whether the executor may rest (an empty commit: it runs again only when its context
@@ -267,6 +279,7 @@ class Commit:
     inputs: list[int] = field(default_factory=list)
     states: list[Any] = field(default_factory=list)
     events: list[Event] = field(default_factory=list)
+    rules: list[str | None] = field(default_factory=list)  # with trace=True: a rule per event, then the transition's
 
 
 def _edge(program: StandardProgram, graph: Graph | None, kind: str, x: Any, x1: Any) -> None:
@@ -315,6 +328,7 @@ def translate(
     *,
     hosted: Mapping[str, StandardProgram] | None = None,
     checks: bool = True,
+    trace: bool = False,
 ) -> Commit:
     """One commit of ``B_τ[P]`` on the right's view ``Λ0`` under ``(x, n)``; ``inputs`` are the
     pending external inputs ``(id, body)``, oldest first (sdk.md §4.3)."""
@@ -339,7 +353,7 @@ def translate(
         value = program.decode_input(body)
         if value is not NOT_DECODED:  # an input that does not decode is never offered
             external.append(ExternalEvent(id, value))
-    states, events, taken = [x0], [], []
+    states, events, taken, rules = [x0], [], [], []
     declined: set[Event] = set()
     xi, bi = x0, view.data  # x_i and the bytes written for it: b_0 is the committed data
     while True:
@@ -364,7 +378,10 @@ def translate(
         if not program.admit(before, copy.deepcopy(xi), copy.deepcopy(event)):
             declined.add(event)  # deferred admission: the occurrence stays in h(p) (P-3)
             continue
-        x1, b1 = program.written(program.handle(before, copy.deepcopy(xi), copy.deepcopy(event)), checks)
+        handled, rule = program.handle_traced(before, copy.deepcopy(xi), copy.deepcopy(event))
+        if trace:
+            rules.append(rule)
+        x1, b1 = program.written(handled, checks)
         if checks:
             _edge(program, program.handler_graph, "handler", xi, x1)
         _invariant(program, x1, checks)
@@ -414,6 +431,8 @@ def translate(
             _edge(program, program.transition_graph, "transition", xi, x_t)
         _invariant(program, x_t, checks)
         states.append(x_t)
+        if trace:
+            rules.append(t.rule)
 
     # 4. The final state: x' when a transition is taken (even a falsy one or None), else x_k.
     if ex.view is not None:  # unless the fragment ended with term (Lean FinalFragment)
@@ -421,7 +440,7 @@ def translate(
 
     # 5. A step needs a handler step or a transition; otherwise the rest, or nothing.
     if events or t is not None:
-        return Commit("step", ex.steps, taken, states, events)
+        return Commit("step", ex.steps, taken, states, events, rules)
     # Never a rest instead of a dropped ``term``: a rest could leave the executor dormant for good.
     if not term_dropped and not program.exposed(copy.deepcopy(x0)) and program.rest(view, copy.deepcopy(x0)):
         return Commit("rest", states=[x0])

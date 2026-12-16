@@ -7,8 +7,10 @@
 //! - a simulated crash at that moment (the database and WAL files copied while the store is open,
 //!   then opened, which runs SQLite's recovery) sees a committed state: the commit present if it
 //!   was applied, absent if it was rolled back, either if it was indeterminate;
-//! - after an indeterminate commit, the next transaction (a read) is the deciding one; a fault in
-//!   it makes it `store_unavailable`, and the one after decides;
+//! - an indeterminate commit is decided before it answers (store-sqlite.md §3); if that decision
+//!   fails too, the next transaction decides, and a fault in it makes it `store_unavailable`, and
+//!   the one after decides (`a_failed_decision_is_made_by_a_later_transaction`; across instances
+//!   and processes, `instances.rs`);
 //! - the next transaction sees the commit present if applied, absent otherwise (indeterminate
 //!   included: store-sqlite.md §3 allows present only if the WAL index had already counted the
 //!   frames, which a failed `write` or `sync` never leaves), and so does a crash copy after it;
@@ -241,7 +243,7 @@ fn failed_writes() {
     for size in [10, 20_000] {
         let seen = inject(Op::Write, size, u64::MAX);
         eprintln!("write, {size} bytes: {seen:?}");
-        assert!(seen.indeterminate > 0 && seen.deciding_failed > 0, "{seen:?}");
+        assert!(seen.indeterminate > 0, "{seen:?}");
     }
 }
 
@@ -266,4 +268,212 @@ fn failed_syncs() {
 fn a_commit_never_truncates() {
     let seen = inject(Op::Truncate, 10, u64::MAX);
     assert_eq!(seen.applied + seen.rolled_back + seen.indeterminate, 0, "{seen:?}");
+}
+
+/// Group commit (store-sqlite.md §3.1): a failed `sync` of a `COMMIT` that several concurrent
+/// commits share fails every one of them alike, none answers applied, the decision makes them all
+/// absent, and a crash copy agrees. Batching depends on timing: runs are repeated until one
+/// shows a failed `COMMIT` shared by two commits or more.
+#[test]
+fn a_failed_sync_of_a_shared_commit_fails_each_member() {
+    const N: u64 = 8;
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    register();
+    let m0 = InitialConfig {
+        executors: (0..N).map(|k| (k, p(&[&format!("e{k}")]))).collect(),
+        channels: vec![],
+        exposure: vec![],
+    };
+    let mut shared = 0;
+    for attempt in 0..60 {
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path().join("state.db");
+        let store = SqliteStore::create(&state).unwrap();
+        TestEngine::init(&store, &Fifo, &&ManualClock::new(0), &m0).unwrap();
+        let (clock, notifier) = (ManualClock::new(0), RecordingNotifier::default());
+        let engine = Engine::open(store, &clock, &notifier, Fifo).unwrap();
+        let held: Vec<Activation> = (0..N)
+            .map(|k| {
+                let request = AcquireRequest {
+                    classes: None,
+                    worker: "w".into(),
+                    executor: Some(Identity::Gen(k)),
+                    lease_ms: None,
+                };
+                engine.acquire(&request).unwrap().unwrap()
+            })
+            .collect();
+        let commit_of = |a: &Activation| CommitRequest {
+            executor: a.executor,
+            worker: "w".into(),
+            x: a.x,
+            n: a.n,
+            steps: vec![LocalStep::Comp { data: a.view.data.checked_add(&p(&["c"])).unwrap() }],
+            inputs: vec![],
+        };
+        let barrier = std::sync::Barrier::new(N as usize + 1);
+        let results: Vec<_> = std::thread::scope(|scope| {
+            let threads: Vec<_> = held
+                .iter()
+                .map(|a| {
+                    let (engine, barrier, request) = (&engine, &barrier, commit_of(a));
+                    scope.spawn(move || {
+                        barrier.wait();
+                        engine.commit(&request).map(|_| ())
+                    })
+                })
+                .collect();
+            arm(Op::Sync, 1);
+            barrier.wait();
+            threads.into_iter().map(|t| t.join().unwrap()).collect()
+        });
+        assert!(disarm(), "attempt {attempt}: the fault was injected");
+        let failed = results.iter().filter(|r| r.is_err()).count();
+        for result in &results {
+            assert!(
+                matches!(
+                    result,
+                    Ok(()) | Err(EngineError::OutcomeUnknown(_) | EngineError::StoreUnavailable(_))
+                ),
+                "attempt {attempt}: {result:?}"
+            );
+        }
+        assert!(failed >= 1, "attempt {attempt}: the failed COMMIT answered every member applied");
+        // Decided: exactly the applied commits are present, now and after a crash.
+        let applied = (N as usize - failed) as u64;
+        assert_eq!(
+            engine.snapshot().unwrap().journal.len() as u64,
+            applied,
+            "attempt {attempt}: {results:?}"
+        );
+        let crash = tempfile::tempdir().unwrap();
+        assert_eq!(after_a_crash(&state, crash.path()), applied, "attempt {attempt}: crash copy");
+        engine.verify().unwrap();
+        // Every outcome agrees with its answer; the store continues.
+        for (a, result) in held.iter().zip(&results) {
+            let outcome = engine.outcome(a.x, a.n).unwrap();
+            assert_eq!(
+                matches!(outcome, entelia_engine::engine::Outcome::Applied { .. }),
+                result.is_ok(),
+                "attempt {attempt}: {outcome:?} for {result:?}"
+            );
+            if result.is_err() {
+                engine.commit(&commit_of(a)).unwrap();
+            }
+            release(&engine, a);
+        }
+        assert_eq!(engine.snapshot().unwrap().journal.len() as u64, N);
+        engine.verify().unwrap();
+        if failed >= 2 {
+            shared += 1;
+            if shared >= 3 {
+                eprintln!("{attempt} attempts; last: {failed} of {N} commits in the failed COMMIT");
+                return;
+            }
+        }
+    }
+    panic!("no failed COMMIT was shared by two commits in 60 attempts ({shared} were)");
+}
+
+/// A forget's write transaction under each `write` and `sync` fault (engine.md §3.7): it is
+/// applied (`Ok`), rolled back (`store_unavailable`) or indeterminate (`outcome_unknown`, decided
+/// before any later transaction); nothing is partial: the horizon is the old or the new one, the
+/// same now and after a crash, and `verify` passes from the base either way.
+#[test]
+fn a_forget_under_each_fault() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    register();
+    let prepare = |dir: &Path| {
+        let state = dir.join("state.db");
+        let store = SqliteStore::create(&state).unwrap();
+        TestEngine::init(&store, &Fifo, &&ManualClock::new(0), &m0()).unwrap();
+        state
+    };
+    let horizon_after_a_crash = |state: &Path| {
+        let into = tempfile::tempdir().unwrap();
+        let copy = into.path().join("copy.db");
+        std::fs::copy(state, &copy).unwrap();
+        let wal = state.with_extension("db-wal");
+        if wal.exists() {
+            std::fs::copy(&wal, into.path().join("copy.db-wal")).unwrap();
+        }
+        let (clock, notifier) = (ManualClock::new(0), RecordingNotifier::default());
+        let engine = Engine::open(SqliteStore::open(&copy).unwrap(), &clock, &notifier, Fifo).unwrap();
+        engine.verify().unwrap();
+        engine.snapshot().unwrap().horizon
+    };
+    let mut seen = Seen::default();
+    for op in [Op::Write, Op::Sync] {
+        for k in 1.. {
+            let dir = tempfile::tempdir().unwrap();
+            let state = prepare(dir.path());
+            let (clock, notifier) = (ManualClock::new(0), RecordingNotifier::default());
+            let engine = Engine::open(SqliteStore::open(&state).unwrap(), &clock, &notifier, Fifo).unwrap();
+            for i in 0..12 {
+                commit(&engine, &format!("r{i}"), 2_000).unwrap();
+            }
+            arm(op, k);
+            let result = engine.forget(8, engine.position().unwrap().0);
+            if !disarm() {
+                break; // past the forget's last call of `op`
+            }
+            let horizon = engine.snapshot().unwrap().horizon;
+            match &result {
+                Ok(r) => {
+                    assert_eq!((r.horizon, horizon), (8, 8), "{op:?} {k}");
+                    seen.applied += 1;
+                }
+                Err(EngineError::StoreUnavailable(_)) => {
+                    assert_eq!(horizon, 0, "{op:?} {k}: rolled back, yet forgotten");
+                    seen.rolled_back += 1;
+                }
+                Err(EngineError::OutcomeUnknown(_)) => {
+                    assert!(horizon == 0 || horizon == 8, "{op:?} {k}: {horizon}");
+                    seen.indeterminate += 1;
+                }
+                other => panic!("{op:?} {k}: {other:?}"),
+            }
+            assert_eq!(horizon_after_a_crash(&state), horizon, "{op:?} {k}: a crash copy disagrees");
+            engine.verify().unwrap();
+            // The store goes on: the forget again, then a commit.
+            assert_eq!(engine.forget(8, engine.position().unwrap().0).unwrap().horizon, 8);
+            commit(&engine, "after", 10).unwrap();
+            engine.verify().unwrap();
+        }
+    }
+    eprintln!("forget under faults: {seen:?}");
+    assert!(seen.indeterminate > 0, "{seen:?}");
+}
+
+/// The commit's `sync` fails, then its own decision's first `write`: it answers `outcome_unknown`
+/// undecided. The next transaction decides first; a fault in that decision refuses it
+/// `store_unavailable` with nothing run; the one after decides, and a crash agrees with it.
+#[test]
+fn a_failed_decision_is_made_by_a_later_transaction() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    register();
+    let dir = tempfile::tempdir().unwrap();
+    let state = dir.path().join("state.db");
+    let store = SqliteStore::create(&state).unwrap();
+    TestEngine::init(&store, &Fifo, &&ManualClock::new(0), &m0()).unwrap();
+    let (clock, notifier) = (ManualClock::new(0), RecordingNotifier::default());
+    let engine = Engine::open(store, &clock, &notifier, Fifo).unwrap();
+    commit(&engine, "before", 10).unwrap();
+    let a = named(&engine);
+    entelia_sqlite_faults::arm_steps(&[
+        entelia_sqlite_faults::Step::Fail(Op::Sync, 1),
+        entelia_sqlite_faults::Step::Fail(Op::Write, 1),
+    ]);
+    let result = commit_with(&engine, &a, "faulted", 10);
+    assert!(disarm());
+    assert!(matches!(result, Err(EngineError::OutcomeUnknown(_))), "{result:?}");
+    arm(Op::Write, 1);
+    let deciding = engine.snapshot();
+    assert!(disarm(), "the next transaction decides first");
+    assert!(matches!(deciding, Err(EngineError::StoreUnavailable(_))), "{deciding:?}");
+    let length = engine.snapshot().unwrap().journal.len() as u64;
+    assert_eq!(length, 1, "decided absent: the WAL index never counted the frames");
+    let crash = tempfile::tempdir().unwrap();
+    assert_eq!(after_a_crash(&state, crash.path()), length);
+    engine.verify().unwrap();
 }

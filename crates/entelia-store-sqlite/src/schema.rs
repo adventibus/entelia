@@ -1,4 +1,4 @@
-//! Connection settings (`store-sqlite.md` §2), schema version 2 (§4) and the upgrade from 1.
+//! Connection settings (`store-sqlite.md` §2), schema version 5 (§4) and the upgrades from 1–4.
 
 use std::path::Path;
 
@@ -7,7 +7,7 @@ use rusqlite::{Connection, OpenFlags};
 use crate::OpenError;
 
 /// `PRAGMA user_version` of this schema.
-pub const VERSION: i64 = 2;
+pub const VERSION: i64 = 5;
 
 /// Opens a connection to a file store with the settings of §2.
 pub fn connect(path: &Path, flags: OpenFlags) -> Result<Connection, OpenError> {
@@ -44,16 +44,39 @@ pub fn version(conn: &Connection) -> Result<i64, OpenError> {
 
 pub fn upgrade(conn: &Connection) -> Result<(), OpenError> {
     if version(conn)? == 1 {
-        conn.execute_batch(
+        upgrade_1(conn)?;
+    }
+    if version(conn)? == 2 {
+        // §4.2: chunked steps; existing records stay as they are (`steps_form = 0`).
+        conn.execute_batch(&format!(
             "BEGIN IMMEDIATE;
+             ALTER TABLE record ADD COLUMN steps_form INTEGER NOT NULL DEFAULT 0 CHECK (steps_form IN (0, 1));
+             {CHUNK}
+             PRAGMA user_version = 3;
+             COMMIT;"
+        ))?;
+    }
+    if version(conn)? == 3 {
+        // §4.3: archived segments; nothing is archived yet.
+        conn.execute_batch(&format!("BEGIN IMMEDIATE; {SEGMENT} PRAGMA user_version = 4; COMMIT;"))?;
+    }
+    if version(conn)? == 4 {
+        // §4.4: the horizon; nothing is forgotten yet, no output acknowledged.
+        conn.execute_batch(&format!("BEGIN IMMEDIATE; {HORIZON} PRAGMA user_version = 5; COMMIT;"))?;
+    }
+    Ok(())
+}
+
+fn upgrade_1(conn: &Connection) -> Result<(), OpenError> {
+    conn.execute_batch(
+        "BEGIN IMMEDIATE;
              ALTER TABLE meta ADD COLUMN classifier TEXT NOT NULL DEFAULT '';
              ALTER TABLE executor ADD COLUMN class TEXT;
              CREATE INDEX executor_offer_class ON executor (class, offer_key, cre)
                WHERE executable = 1 AND has_right = 0 AND not_before IS NULL AND class IS NOT NULL;
              PRAGMA user_version = 2;
              COMMIT;",
-        )?;
-    }
+    )?;
     Ok(())
 }
 
@@ -66,11 +89,47 @@ pub fn check_version(conn: &Connection) -> Result<(), OpenError> {
     Ok(())
 }
 
-/// Creates schema version 2 in one transaction.
+/// Creates schema version 5 in one transaction.
 pub fn create(conn: &Connection) -> Result<(), OpenError> {
-    conn.execute_batch(&format!("BEGIN IMMEDIATE; {SCHEMA} PRAGMA user_version = {VERSION}; COMMIT;"))?;
+    conn.execute_batch(&format!(
+        "BEGIN IMMEDIATE; {SCHEMA} {CHUNK} {SEGMENT} {HORIZON} PRAGMA user_version = {VERSION}; COMMIT;"
+    ))?;
     Ok(())
 }
+
+/// Chunks of stored steps (§4.2), shared by every record that refers to them.
+const CHUNK: &str = "CREATE TABLE chunk (
+  id    INTEGER PRIMARY KEY,
+  h     INTEGER NOT NULL,
+  refs  INTEGER NOT NULL CHECK (refs > 0),
+  bytes BLOB    NOT NULL
+) STRICT;
+CREATE INDEX chunk_h ON chunk (h);";
+
+/// Archived segments (§4.3): records `lo ..= hi` are in `file` (under `<store>.archive`), not in
+/// `record`. A truncation lowers `hi` (to `lo - 1` when it removes them all); only a
+/// forget deletes a row (§4.4), so until then a file a row named stays.
+const SEGMENT: &str = "CREATE TABLE segment (
+  id      INTEGER PRIMARY KEY,
+  lo      INTEGER NOT NULL CHECK (lo > 0),
+  hi      INTEGER NOT NULL CHECK (hi >= lo - 1),
+  written INTEGER NOT NULL,
+  file    TEXT    NOT NULL UNIQUE,
+  sha256  BLOB    NOT NULL
+) STRICT;
+CREATE INDEX segment_lo ON segment (lo);";
+
+/// The horizon (§4.4, engine.md §3.7): the meta fields; the first kept index of an archived
+/// segment that straddles the horizon (`NULL`: its `lo`); acknowledged outputs; inputs by the
+/// record that took them.
+const HORIZON: &str = "ALTER TABLE meta ADD COLUMN horizon INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE meta ADD COLUMN base_digest BLOB NOT NULL DEFAULT x'';
+ALTER TABLE meta ADD COLUMN x_floor INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE meta ADD COLUMN input_floor INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE segment ADD COLUMN kept_from INTEGER;
+ALTER TABLE output ADD COLUMN acked INTEGER NOT NULL DEFAULT 0 CHECK (acked IN (0, 1));
+CREATE INDEX input_taken ON input (taken_idx) WHERE taken_idx IS NOT NULL;
+CREATE INDEX receipt_idx ON receipt (idx);";
 
 const SCHEMA: &str = r#"
 CREATE TABLE meta (
@@ -131,7 +190,8 @@ CREATE TABLE record (
   generation INTEGER NOT NULL,
   actor      TEXT    NOT NULL,
   steps      BLOB    NOT NULL,
-  decl       BLOB
+  decl       BLOB,
+  steps_form INTEGER NOT NULL DEFAULT 0 CHECK (steps_form IN (0, 1))
 ) STRICT;
 
 CREATE TABLE receipt (
