@@ -1097,6 +1097,12 @@ table in the same transactions as its transitions, and a restart keeps it.
   (the old ones are used once, ever, and stay refused). The unrestricted token, if configured, is
   replaced in its file.
 
+- **Integrity.** Damage to what decides access never authenticates or authorizes anyone. The Store
+  detects a credential, right or exposure that is changed, missing or older than the last written
+  ([`store-sqlite.md`](store-sqlite.md) §4.9), and the Engine an executor whose stored class is not
+  its data's when a credential limited to classes acquires: `Corrupt`, nothing happened, the
+  server stops.
+
 The upgrade of a store from before E-10 adds the table empty and records every held right as
 acquired under the unrestricted token ([`store-sqlite.md`](store-sqlite.md) §4.8).
 

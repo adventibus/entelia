@@ -306,3 +306,31 @@ fn credentials_are_managed_on_the_store() {
     assert!(!run(dir.path(), &["credentials", "add", "c", "zz"]).status.success());
     assert!(!run(dir.path(), &["credentials", "frobnicate"]).status.success());
 }
+
+/// A store whose rows that decide access are damaged (`store-sqlite.md` §4.9): `verify` says so, a
+/// backup of it is refused and removed, the credentials cannot be changed, and no server starts on it.
+#[test]
+fn a_store_with_a_damaged_credential_is_refused_by_every_command() {
+    let dir = workdir();
+    let d = dir.path();
+    ok(&run(d, &["init", "--initial", "m0.json", "--config", "server.toml"]));
+    ok(&run(d, &["credentials", "add", "a", &"01".repeat(32), "--config", "server.toml"]));
+    ok(&run(d, &["credentials", "disable", "a", "--config", "server.toml"]));
+    ok(&run(d, &["verify", "--config", "server.toml"]));
+    let raw = rusqlite::Connection::open(d.join("state.db")).unwrap();
+    assert_eq!(raw.execute("UPDATE worker_credential SET disabled = NULL", []).unwrap(), 1);
+    drop(raw);
+    for command in [
+        vec!["verify"],
+        vec!["backup", "copy.db"],
+        vec!["credentials", "list"],
+        vec!["credentials", "add", "b", &"02".repeat(32)],
+        vec!["serve"],
+    ] {
+        let out = run(d, &[&command[..], &["--config", "server.toml"]].concat());
+        let said = String::from_utf8_lossy(&out.stderr);
+        assert!(!out.status.success(), "{command:?}");
+        assert!(said.contains("the credential \\\"a\\\" differs from its digest"), "{command:?}: {said}");
+    }
+    assert!(!d.join("copy.db").exists(), "no backup of a damaged store is kept");
+}

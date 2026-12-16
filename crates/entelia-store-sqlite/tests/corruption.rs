@@ -2,7 +2,8 @@
 //! rest, then opened. Each damage is one changed byte, or one changed value, in a place the
 //! Engine reads: a record row (its steps, its generation, its actor), a chunk of a record's
 //! steps, an archived segment file, the meta row (each of its fields), an executor's data, a
-//! receipt, an input, an output; and a truncated database file. `open`, then `verify`,
+//! receipt, an input, an output, a right, an exposure (more of the rows that decide access in
+//! `access.rs`); and a truncated database file. `open`, then `verify`,
 //! `check_archive` and `check_rows` (what `entelia-server verify` runs) must report each one; never
 //! pass on a store that answers differently from the one written. An Engine reading a damaged
 //! receipt, input or output answers `Corrupt` and changes nothing. A damaged or truncated WAL is
@@ -298,6 +299,11 @@ fn damages() -> Vec<Damage> {
             Box::new(|p: &Path| change(p, "UPDATE output SET acked = 0 WHERE acked = 1")),
         ),
         (
+            "a right: its time",
+            Box::new(|p: &Path| change(p, r#"UPDATE "right" SET observed_at = observed_at - 1"#)),
+        ),
+        ("an exposure: its alias", Box::new(|p: &Path| change(p, "UPDATE exposure SET alias = 'v'"))),
+        (
             "the database file truncated to half",
             Box::new(|p: &Path| {
                 let file = std::fs::OpenOptions::new().write(true).open(p).unwrap();
@@ -327,9 +333,17 @@ fn every_damage_is_reported() {
                 // what a digest covers (§4.7) is reported by its digest, not by chance elsewhere
                 let by = if name.starts_with("a chunk") {
                     Some("differs from its key")
-                } else if ["a record row", "the meta row", "a receipt", "an input", "an output"]
-                    .iter()
-                    .any(|covered| name.starts_with(covered))
+                } else if [
+                    "a record row",
+                    "the meta row",
+                    "a receipt",
+                    "an input",
+                    "an output",
+                    "a right",
+                    "an exposure",
+                ]
+                .iter()
+                .any(|covered| name.starts_with(covered))
                 {
                     Some("differs from its digest")
                 } else {
@@ -346,14 +360,16 @@ fn every_damage_is_reported() {
     assert!(missed.is_empty(), "damage not reported, or not by its digest: {missed:?}");
 }
 
-/// Rows that no digest covers and `verify` does not derive (`store-sqlite.md` §5.2): a right's
-/// lease and an exposure's alias. Pinned, so that the limit is known and this test changes with it.
+/// Rows that no digest covers and `verify` does not derive (`store-sqlite.md` §5.2): an executor's
+/// scheduling columns. Pinned, so that the limit is known and this test changes with it.
 #[test]
-fn damage_to_rights_and_exposures_is_not_reported() {
+fn damage_to_scheduling_columns_is_not_reported() {
     let dir = tempfile::tempdir().unwrap();
     let template = prepare(dir.path());
-    let unchecked =
-        [r#"UPDATE "right" SET observed_at = observed_at - 1"#, "UPDATE exposure SET alias = 'v'"];
+    let unchecked = [
+        "UPDATE executor SET last_acquired = 77 WHERE cre LIKE '%0'",
+        "UPDATE executor SET offer_key = offer_key + 1 WHERE cre LIKE '%0'",
+    ];
     for sql in unchecked {
         let (_dir, path) = copy(&template);
         change(&path, sql);

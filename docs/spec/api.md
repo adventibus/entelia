@@ -75,7 +75,10 @@ long-lived special right (K4).
     held right the unrestricted token's (`store-sqlite.md` §4.1). E10-10: after the store is
     replaced by an older backup, the recovery step `POST /v1/admin/worker-credentials/disable-all`
     disables every credential (old tokens, including any disabled after the backup, are refused
-    from then on); fresh credentials are then added under new names and tokens.
+    from then on); fresh credentials are then added under new names and tokens. E10-11: damage to a
+    stored row that decides access, a missing one, or an older one put back never authenticates or
+    authorizes: the request answers `503 outcome_unknown` and the server stops
+    (`store-sqlite.md` §4.9).
   - **The unrestricted token (E10-08).** The `worker_token_file` token is accepted for every
     Worker name and class, under no credential of the table, so no disable stops it. It is kept
     for development and single-tenant deployments; a deployment that must be able to stop every

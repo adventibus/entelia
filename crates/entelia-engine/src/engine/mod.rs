@@ -187,6 +187,9 @@ impl<S: Store, C: Clock, N: Notifier, P: Scheduler> Engine<S, C, N, P> {
             }
             let x = next(&mut meta.next_right)?;
             let view = observe(tx, &cre)?.ok_or(EngineError::NotLive)?;
+            if r.classes.is_some() {
+                check_class(&meta, self.config.classifier, &row, &view.data)?;
+            }
             let observed_at = meta.journal_length;
             let lease_expires = r.lease_ms.map(|ms| lease_end(now, ms));
             tx.put_right(&RightRow {
@@ -785,7 +788,11 @@ impl<S: Store, C: Clock, N: Notifier, P: Scheduler> Engine<S, C, N, P> {
     /// The offer class of a live executor (engine.md §7.1): physical metadata, `None` without a
     /// classifier. Read by the server to check a Worker credential's scope (api.md §2.1).
     pub fn offer_class(&self, executor: &Cre) -> Result<Option<String>, EngineError> {
-        self.read(|tx| Ok(tx.executor(executor)?.ok_or(EngineError::NotLive)?.class))
+        self.read(|tx| {
+            let row = tx.executor(executor)?.ok_or(EngineError::NotLive)?;
+            check_class(&meta(tx)?, self.config.classifier, &row, &decode(&row.data, "data")?)?;
+            Ok(row.class)
+        })
     }
 
     pub fn rights_of(&self, worker: &str) -> Result<Vec<RightSummary>, EngineError> {
@@ -1422,6 +1429,11 @@ impl<S: Store, C: Clock, N: Notifier, P: Scheduler> Engine<S, C, N, P> {
                 if row.executable != executable_by_definition(&state, &row.cre, decl.as_ref()) {
                     return failed(format!("executable of {:?} differs from its definition", row.cre));
                 }
+                if let Err(EngineError::Corrupt(what)) =
+                    check_class(&meta, self.config.classifier, row, &materialized[&row.cre])
+                {
+                    return failed(what);
+                }
                 if row.executable && row.offer_key.is_none() {
                     return failed(format!("executable {:?} has no offer key", row.cre));
                 }
@@ -1502,6 +1514,21 @@ fn authorized<T: ReadTx + ?Sized>(tx: &T, credential: Option<&str>) -> Result<()
 /// credential is enabled as well. (A disable revokes the rights under it in its own transaction.)
 fn authorized_right(credential: Option<&str>, right: &RightRow) -> Result<(), EngineError> {
     if right.credential.as_deref() == credential { Ok(()) } else { Err(EngineError::OtherCredential) }
+}
+
+/// A scoped credential acquires by the executor's stored class (§7.1, §18), so a class that is not
+/// its data's is `Corrupt`: never an acquire outside the scope. Classes that another classifier
+/// computed are that one's (§7.1: the Engine that opens the store classifies them again).
+fn check_class(
+    meta: &Meta,
+    classifier: Classifier,
+    row: &ExecutorRow,
+    data: &crate::Payload,
+) -> Result<(), EngineError> {
+    if meta.classifier == classifier.id && row.class != (classifier.classify)(data) {
+        return Err(EngineError::Corrupt(format!("the class of {:?} is not its data's", row.cre)));
+    }
+    Ok(())
 }
 
 /// A credential's forms (§18): a name of 1 to 64 characters without `/`, a 32-byte digest, and

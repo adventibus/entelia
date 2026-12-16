@@ -7,7 +7,9 @@
 //!   acknowledged; an exposure set; a checkpoint written; a forget; a restore;
 //! - an archive (its segment file, then its transaction) and a collection of released segments;
 //! - a backup (the database copy, then the segment files);
-//! - the schema upgrades 6 → … → 9 (the old build's own store, `pre-e02-v6.db`) and 4 → … → 9;
+//! - a Worker credential added, and one disabled with the right held under it;
+//! - the schema upgrades 8 → 9 and 6 → … → 9 (the old builds' own stores, `develop-v8.db` and
+//!   `pre-e02-v6.db`) and 4 → … → 9;
 //! - the deciding transaction of an indeterminate commit (store-sqlite.md §3).
 //!
 //! Each operation runs on a copy of one prepared store. **Kills**: a child process runs it and is
@@ -58,8 +60,11 @@ const SIGXFSZ: i32 = 25;
 const FIXTURE_V6: &str =
     concat!(env!("CARGO_MANIFEST_DIR"), "/../entelia-store-sqlite/tests/fixtures/pre-e02-v6.db");
 
-const TO_VERSION_8: &str =
-    include_str!("../../entelia-store-sqlite/tests/fixtures/to-version-8.sql");
+const TO_VERSION_8: &str = include_str!("../../entelia-store-sqlite/tests/fixtures/to-version-8.sql");
+
+/// Written by the version-8 build (`fixtures/README.md`).
+const FIXTURE_V8: &str =
+    concat!(env!("CARGO_MANIFEST_DIR"), "/../entelia-store-sqlite/tests/fixtures/develop-v8.db");
 
 /// The fault plan is global, and every test here opens stores through the wrapper.
 static SERIAL: Mutex<()> = Mutex::new(());
@@ -86,13 +91,16 @@ enum Operation {
     Backup,
     UpgradeFrom6,
     UpgradeFrom4,
+    UpgradeFrom8,
+    AddCredential,
+    DisableCredential,
     /// A commit whose `COMMIT` fails at its `sync`, then the deciding transaction.
     Decide,
 }
 
 use Operation as O;
 
-const ALL: [Operation; 15] = [
+const ALL: [Operation; 18] = [
     O::Submit,
     O::SubmitFenced,
     O::CommitTakingInput,
@@ -107,6 +115,9 @@ const ALL: [Operation; 15] = [
     O::Backup,
     O::UpgradeFrom6,
     O::UpgradeFrom4,
+    O::UpgradeFrom8,
+    O::AddCredential,
+    O::DisableCredential,
     O::Decide,
 ];
 
@@ -116,7 +127,7 @@ impl Operation {
     }
 
     fn is_upgrade(self) -> bool {
-        matches!(self, O::UpgradeFrom6 | O::UpgradeFrom4)
+        matches!(self, O::UpgradeFrom6 | O::UpgradeFrom4 | O::UpgradeFrom8)
     }
 }
 
@@ -133,7 +144,7 @@ fn engine<'a>(state: &Path, clock: &'a ManualClock, notifier: &'a RecordingNotif
 fn run(op: Operation, state: &Path, arm: impl FnOnce()) -> Result<String, String> {
     let backup = state.with_file_name("backup.db");
     match op {
-        O::UpgradeFrom6 | O::UpgradeFrom4 => {
+        O::UpgradeFrom6 | O::UpgradeFrom4 | O::UpgradeFrom8 => {
             arm();
             return SqliteStore::open(state).map(drop).map(|()| "opened".into()).map_err(|e| e.0);
         }
@@ -215,7 +226,15 @@ fn run(op: Operation, state: &Path, arm: impl FnOnce()) -> Result<String, String
             arm();
             store.collect_archive().map(|r| format!("{r}")).map_err(|e| e.0)
         }
-        O::Backup | O::UpgradeFrom6 | O::UpgradeFrom4 => unreachable!(),
+        O::AddCredential => {
+            arm();
+            debug(engine.add_credential("d", &[4; 32], Some(&["t".into()])).map(|c| format!("{c:?}")))
+        }
+        O::DisableCredential => {
+            arm();
+            debug(engine.disable_credential("c").map(|c| format!("{c:?}")))
+        }
+        O::Backup | O::UpgradeFrom6 | O::UpgradeFrom4 | O::UpgradeFrom8 => unreachable!(),
     }
 }
 
@@ -253,11 +272,11 @@ fn noise(seed: u64, len: usize) -> Vec<u8> {
 /// each, the next 4 of 20 kB, stored in chunks; the rest small), checkpoints at 4, 8 and 12, the
 /// records 1–4 archived in one segment (larger than a backup's database copy), then `gen:0` held by `w` with an input pending and two outputs posted. For
 /// the collection, a forget below 10 has released the segment; for the upgrades, the store is
-/// the old build's (6) or this one taken back to version 4.
+/// an old build's (6, 8) or this one taken back to version 4.
 fn prepare(op: Operation, dir: &Path) -> PathBuf {
     let state = dir.join("state.db");
-    if op == O::UpgradeFrom6 {
-        std::fs::copy(FIXTURE_V6, &state).unwrap();
+    if op == O::UpgradeFrom6 || op == O::UpgradeFrom8 {
+        std::fs::copy(if op == O::UpgradeFrom6 { FIXTURE_V6 } else { FIXTURE_V8 }, &state).unwrap();
         return state;
     }
     {
@@ -308,6 +327,17 @@ fn prepare(op: Operation, dir: &Path) -> PathBuf {
             body: format!("output {k}").into_bytes(),
         };
         assert!(engine.post_output(&output).unwrap());
+    }
+    if op == O::DisableCredential {
+        // a credential with a right under it, which the disable revokes
+        engine.add_credential("c", &[3; 32], None).unwrap();
+        let request = AcquireRequest {
+            classes: None,
+            worker: "c".into(),
+            executor: Some(Identity::Gen(1)),
+            lease_ms: None,
+        };
+        engine.acquire_as(Some("c"), &request).unwrap().unwrap();
     }
     if op == O::Collect {
         engine.forget(FORGET, engine.position().unwrap().0).unwrap();
@@ -779,6 +809,21 @@ fn an_upgrade_from_4_killed_at_each_call() {
 }
 
 #[test]
+fn an_upgrade_from_8_killed_at_each_call() {
+    killed_at_each_call(O::UpgradeFrom8);
+}
+
+#[test]
+fn a_credential_added_killed_at_each_call() {
+    killed_at_each_call(O::AddCredential);
+}
+
+#[test]
+fn a_credential_disabled_killed_at_each_call() {
+    killed_at_each_call(O::DisableCredential);
+}
+
+#[test]
 fn a_decision_killed_at_each_call() {
     killed_at_each_call(O::Decide);
 }
@@ -863,7 +908,8 @@ fn faulted(op: Operation, template: &Path, expected: &Expected, fault: Fault) ->
         Err(e) => assert!(
             e.starts_with("StoreUnavailable")
                 || e.starts_with("OutcomeUnknown")
-                || matches!(op, O::Archive | O::Collect | O::Backup | O::UpgradeFrom6 | O::UpgradeFrom4),
+                || op.is_upgrade()
+                || matches!(op, O::Archive | O::Collect | O::Backup),
             "{op:?} {context}: answered {e}"
         ),
     }
@@ -993,6 +1039,17 @@ fn a_backup_on_a_full_or_failing_disk() {
 fn an_upgrade_on_a_full_or_failing_disk() {
     faulted_at_each_call(O::UpgradeFrom6);
     faulted_at_each_call(O::UpgradeFrom4);
+}
+
+#[test]
+fn an_upgrade_from_8_on_a_full_or_failing_disk() {
+    faulted_at_each_call(O::UpgradeFrom8);
+}
+
+#[test]
+fn credentials_on_a_full_or_failing_disk() {
+    faulted_at_each_call(O::AddCredential);
+    faulted_at_each_call(O::DisableCredential);
 }
 
 /// A segment file that cannot be written (`EFBIG` under a file-size limit, as `ENOSPC` would

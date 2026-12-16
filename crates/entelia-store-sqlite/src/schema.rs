@@ -80,8 +80,11 @@ pub fn upgrade(conn: &Connection) -> Result<(), OpenError> {
     Ok(())
 }
 
-/// §4.8: Worker credentials; none yet, and every held right was acquired under the unrestricted
-/// token (`credential` NULL).
+/// §4.8, §4.9: Worker credentials, none yet, and every held right was acquired under the
+/// unrestricted token (`credential` NULL); every right and exposure row carries a digest, and the
+/// `access` row says which rows there are. The upgrade computes them from the rows as they are. It
+/// is refused, and nothing is changed, if the meta row differs from its digest or the rights do not
+/// agree with it and with their executors: those rows cannot be what the old build wrote.
 fn upgrade_8(conn: &Connection) -> Result<(), OpenError> {
     conn.execute_batch("BEGIN IMMEDIATE;")?;
     let added = (|| -> Result<(), OpenError> {
@@ -90,6 +93,13 @@ fn upgrade_8(conn: &Connection) -> Result<(), OpenError> {
             return Ok(());
         }
         conn.execute_batch(CREDENTIALS)?;
+        conn.execute_batch(ACCESS)?;
+        seal_access(conn).map_err(|e| {
+            OpenError(format!(
+                "upgrade to schema 9 refused: {}; the store stays at version 8, unchanged",
+                e.message
+            ))
+        })?;
         conn.execute_batch("PRAGMA user_version = 9;")?;
         Ok(())
     })();
@@ -99,6 +109,59 @@ fn upgrade_8(conn: &Connection) -> Result<(), OpenError> {
         Err(_) => drop(conn.execute_batch("ROLLBACK;")),
     }
     added
+}
+
+/// Writes the digest of every right and exposure row, each executor's record of its right, and the
+/// `access` row (§4.9).
+fn seal_access(conn: &Connection) -> Result<(), entelia_engine::store::StoreFault> {
+    use crate::access::{Root, Set, position};
+    use crate::tx::{RightFields, exposure_digest, right_digest, sql};
+    use entelia_engine::store::StoreFault;
+    crate::tx::checked_meta(conn)?;
+    let mut root = Root { position: position(conn)?, ..Root::default() };
+    let query = r#"SELECT count(*) FROM executor e
+                   WHERE has_right <> EXISTS (SELECT 1 FROM "right" r WHERE r.cre = e.cre)"#;
+    let wrong: i64 = conn.query_row(query, [], |r| r.get(0)).map_err(sql)?;
+    if wrong > 0 {
+        return Err(StoreFault::corrupt(format!("{wrong} executors disagree with the rights held")));
+    }
+    let rights: Vec<RightFields> = conn
+        .prepare(r#"SELECT cre, worker, x, n, view, observed_at, lease_expires FROM "right""#)
+        .map_err(sql)?
+        .query_map([], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, None))
+        })
+        .map_err(sql)?
+        .collect::<Result<_, _>>()
+        .map_err(sql)?;
+    for right in rights {
+        let (cre, x, next_right) = (&right.0, right.2, root.position.2);
+        if x >= next_right {
+            return Err(StoreFault::corrupt(format!(
+                "the right {x} of {cre} was never issued (next: {next_right})"
+            )));
+        }
+        let digest = right_digest(&right);
+        conn.execute(r#"UPDATE "right" SET digest = ?2 WHERE cre = ?1"#, rusqlite::params![cre, digest])
+            .map_err(sql)?;
+        conn.execute("UPDATE executor SET right_digest = ?2 WHERE cre = ?1", rusqlite::params![cre, digest])
+            .map_err(sql)?;
+        root.change(Set::Rights, None, Some(&digest));
+    }
+    let exposures: Vec<(String, String)> = conn
+        .prepare("SELECT alias, cre FROM exposure")
+        .map_err(sql)?
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+        .map_err(sql)?
+        .collect::<Result<_, _>>()
+        .map_err(sql)?;
+    for (alias, cre) in exposures {
+        let digest = exposure_digest(&alias, &cre);
+        conn.execute("UPDATE exposure SET digest = ?2 WHERE alias = ?1", rusqlite::params![alias, digest])
+            .map_err(sql)?;
+        root.change(Set::Exposures, None, Some(&digest));
+    }
+    root.write(conn)
 }
 
 /// §4.7: every record row, the meta row, and every receipt, input and output row carry a digest,
@@ -267,8 +330,10 @@ pub fn check_version(conn: &Connection) -> Result<(), OpenError> {
 /// Creates schema version 9 in one transaction.
 pub fn create(conn: &Connection) -> Result<(), OpenError> {
     conn.execute_batch(&format!(
-        "BEGIN IMMEDIATE; {SCHEMA} {CHUNK} {SEGMENT} {HORIZON} {FENCE} {DIGEST} {CREDENTIALS} PRAGMA user_version = {VERSION}; COMMIT;"
+        "BEGIN IMMEDIATE; {SCHEMA} {CHUNK} {SEGMENT} {HORIZON} {FENCE} {DIGEST} {CREDENTIALS} {ACCESS}"
     ))?;
+    crate::access::Root::default().write(conn).map_err(|e| OpenError(e.message))?;
+    conn.execute_batch(&format!("PRAGMA user_version = {VERSION}; COMMIT;"))?;
     Ok(())
 }
 
@@ -282,7 +347,8 @@ const CREDENTIALS: &str = r#"CREATE TABLE worker_credential (
   token_sha256 BLOB    NOT NULL UNIQUE CHECK (length(token_sha256) = 32),
   scoped       INTEGER NOT NULL CHECK (scoped IN (0, 1)),
   added        INTEGER NOT NULL,
-  disabled     INTEGER
+  disabled     INTEGER,
+  digest       BLOB    NOT NULL
 ) STRICT;
 CREATE TABLE worker_credential_class (
   name  TEXT NOT NULL REFERENCES worker_credential (name),
@@ -291,6 +357,27 @@ CREATE TABLE worker_credential_class (
 ) STRICT, WITHOUT ROWID;
 ALTER TABLE "right" ADD COLUMN credential TEXT;
 CREATE INDEX right_credential ON "right" (credential) WHERE credential IS NOT NULL;"#;
+
+/// The integrity of the rows that decide access (§4.9): digests of the right and exposure rows
+/// (a credential's is in its table), each executor's record of its right's digest (32 zeros: no
+/// right), and the one `access` row.
+const ACCESS: &str = r#"ALTER TABLE "right" ADD COLUMN digest BLOB NOT NULL DEFAULT x'';
+ALTER TABLE exposure ADD COLUMN digest BLOB NOT NULL DEFAULT x'';
+ALTER TABLE executor ADD COLUMN right_digest BLOB NOT NULL
+  DEFAULT x'0000000000000000000000000000000000000000000000000000000000000000';
+CREATE TABLE access (
+  id             INTEGER PRIMARY KEY CHECK (id = 1),
+  generation     INTEGER NOT NULL,
+  journal_length INTEGER NOT NULL,
+  next_right     INTEGER NOT NULL,
+  credentials    INTEGER NOT NULL,
+  credential_sum BLOB    NOT NULL,
+  exposures      INTEGER NOT NULL,
+  exposure_sum   BLOB    NOT NULL,
+  rights         INTEGER NOT NULL,
+  right_sum      BLOB    NOT NULL,
+  digest         BLOB    NOT NULL
+) STRICT;"#;
 
 /// Chunks of stored steps (§4.2), shared by every record that refers to them.
 const CHUNK: &str = "CREATE TABLE chunk (

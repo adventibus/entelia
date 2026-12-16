@@ -287,6 +287,7 @@ Each is a named test in at least one of the layers above; the Phase 8 gate requi
 | the store is damaged at rest | `corruption.rs` (SQ-7); a server reading a damaged record, meta, receipt, input or output row stops (`faults.rs`) |
 | the WAL is damaged or cut at open | `wal.rs` (SQ-7): opened at a commit or refused, never a state no commit made |
 | power is lost, unsynced writes with it | `power_loss.rs` (SQ-9): at each `sync`, every acknowledged operation kept and the store verifying |
+| a row that decides access is damaged, missing, or an older one put back | `access.rs` (SQ-10): never an access; every read `Corrupt`, the server stops, the store no longer opens |
 | a version-7 store is opened | `upgrade_8.rs`: rows unchanged, digests as written by this build; a damaged chunk refuses it, unchanged |
 | a segment is collected while an older read names it | `forget.rs`, across two instances; archive, collection, backup and Engine replacement under load (`engines.rs`) |
 | notifications are lost | §6a notifications |

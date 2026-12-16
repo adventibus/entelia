@@ -121,7 +121,7 @@ fn run(args: Args) -> Result<(), String> {
             let segments = engine.store().check_archive().map_err(|e| format!("verify failed: {e}"))?;
             let rows = engine.store().check_rows().map_err(|e| format!("verify failed: {e}"))?;
             println!(
-                "verified {} ({segments} archived segments checked whole, {rows} receipt, input and output rows checked)",
+                "verified {} ({segments} archived segments checked whole, {rows} receipt, input, output and access rows checked)",
                 config.store.path.display()
             );
             Ok(())

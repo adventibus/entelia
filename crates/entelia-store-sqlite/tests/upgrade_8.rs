@@ -1,5 +1,6 @@
-//! The upgrade 7 → 8 (`store-sqlite.md` §4.1, §4.7). A version-7 store is this build's store with
-//! its digest columns dropped and `user_version = 7` (version 8 adds only those columns). Opened,
+//! The upgrade 7 → 8 (`store-sqlite.md` §4.1, §4.7), which the upgrade 8 → 9 follows (`upgrade_9.rs`).
+//! A version-7 store is this build's store taken back to version 8, with its digest columns dropped
+//! and `user_version = 7` (version 8 adds only those columns). Opened,
 //! it is upgraded: every row as before, its digests the very ones this build writes, the store
 //! verifying, and a copy of the version-7 store kept. A chunk that differs from its key refuses the
 //! upgrade, and the store stays at version 7, unchanged. And the old build's own store:
@@ -111,8 +112,12 @@ fn settle(path: &Path) {
     c.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(())).unwrap();
 }
 
-/// Every row of every table, sorted, its columns named; without the digest columns if `digests`
-/// is false.
+/// What versions 8 and 9 added to the older rows, and the tables version 9 added.
+const ADDED: [&str; 3] = ["digest", "right_digest", "credential"];
+const ADDED_TABLES: [&str; 3] = ["access", "worker_credential", "worker_credential_class"];
+
+/// Every row of every table, sorted, its columns named; without what versions 8 and 9 added if
+/// `digests` is false.
 fn rows(path: &Path, digests: bool) -> Vec<String> {
     let c = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
     let tables: Vec<String> = c
@@ -121,6 +126,7 @@ fn rows(path: &Path, digests: bool) -> Vec<String> {
         .query_map([], |r| r.get(0))
         .unwrap()
         .map(Result::unwrap)
+        .filter(|name: &String| digests || !ADDED_TABLES.contains(&name.as_str()))
         .collect();
     let mut out = vec![];
     for table in tables {
@@ -131,7 +137,7 @@ fn rows(path: &Path, digests: bool) -> Vec<String> {
                 Ok(columns
                     .iter()
                     .enumerate()
-                    .filter(|(_, name)| digests || name.as_str() != "digest")
+                    .filter(|(_, name)| digests || !ADDED.contains(&name.as_str()))
                     .map(|(i, name)| format!("{name}={:?}", r.get_ref(i).unwrap()))
                     .collect::<Vec<_>>()
                     .join(", "))
@@ -245,5 +251,5 @@ fn the_old_builds_version_7_store_is_upgraded_and_verifies() {
         Engine::open_with(SqliteStore::open(&path).unwrap(), &clock, &notifier, Fifo, CONFIG).unwrap();
     engine.verify().unwrap();
     assert_eq!(engine.position().unwrap().1, 1753);
-    assert_eq!(engine.store().check_rows().unwrap(), 1753, "every receipt checked");
+    assert_eq!(engine.store().check_rows().unwrap(), 1753 + 1, "every receipt checked, and the held right");
 }

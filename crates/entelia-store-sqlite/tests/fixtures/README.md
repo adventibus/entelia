@@ -24,3 +24,17 @@ every right is revoked, and `gen:0` is acquired with the unrestricted token by t
 with a lease of ten minutes; the server is killed and the WAL folded into the file. It holds
 1 753 records and that one right. `tests/upgrade_8.rs` and `tests/credentials.rs` open copies
 of it (`store-sqlite.md` §4.1, upgrade to versions 8 and 9).
+
+`develop-v8.db` is a store written by `entelia-server` built at `b18ac76` (`develop` before Worker
+credentials, schema 8: the row digests, no credentials), by the same script:
+
+```sh
+make-develop-v7.sh <entelia-server at b18ac76> <empty dir> <repository at b18ac76> <python with the SDK's dependencies>
+```
+
+It holds 545 records (a debug build, so fewer in its second) and the one right of `old`.
+`tests/upgrade_9.rs` and `entelia-sqlite-faults/tests/operations.rs` open copies of it (upgrade to
+version 9).
+
+`to-version-8.sql` takes a store of this build back to version 8, for the tests that build an older
+store from it.
