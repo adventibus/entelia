@@ -166,7 +166,7 @@ fn a_version_1_store_is_upgraded_and_classified() {
     drop(engine);
     let raw = rusqlite::Connection::open(&path).unwrap();
     let version: i64 = raw.query_row("PRAGMA user_version", [], |row| row.get(0)).unwrap();
-    assert_eq!(version, 6);
+    assert_eq!(version, 7);
     // The copy taken before the upgrade is still version 1, and a version-1 build could open it.
     let copies: Vec<_> = std::fs::read_dir(dir.path())
         .unwrap()

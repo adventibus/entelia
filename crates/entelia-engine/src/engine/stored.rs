@@ -153,8 +153,30 @@ fn state_item(state: &MemoryResources) -> Item {
 pub fn encode_checkpoint(index: u64, state: &MemoryResources, decls: &BTreeMap<Cre, Context>) -> Vec<u8> {
     let decls = decls.iter().map(|(cre, decl)| Item::Array(vec![cre.to_item(), decl.to_item()]));
     let content = cbor::encode(&Item::Array(vec![state_item(state), Item::Array(decls.collect())]));
-    let sum = checkpoint_sum(index, &content);
-    cbor::encode(&Item::Array(vec![Item::Uint(index), Item::Bytes(content), Item::Bytes(sum)]))
+    seal_checkpoint(index, &content)
+}
+
+/// The stored form of a checkpoint's `content` at `index`. The store's upgrade to schema 7 seals
+/// the base of a store written before checkpoints carried their index (store-sqlite.md §4.6).
+pub fn seal_checkpoint(index: u64, content: &[u8]) -> Vec<u8> {
+    let sum = checkpoint_sum(index, content);
+    cbor::encode(&Item::Array(vec![Item::Uint(index), Item::Bytes(content.to_vec()), Item::Bytes(sum)]))
+}
+
+/// The `content` of a checkpoint stored at `index`, if it was sealed for that index and is intact.
+pub fn checkpoint_content(index: u64, bytes: &[u8]) -> Result<Vec<u8>, DecodeError> {
+    let item = cbor::decode(bytes)?;
+    let [at, content, sum] = fixed(&item, "checkpoint")?;
+    let (Item::Uint(at), Item::Bytes(content), Item::Bytes(sum)) = (at, content, sum) else {
+        return Err(DecodeError::Shape("checkpoint: not [index, content, digest]"));
+    };
+    if *at != index {
+        return Err(DecodeError::Shape("checkpoint: written for another index"));
+    }
+    if *sum != checkpoint_sum(index, content) {
+        return Err(DecodeError::Shape("checkpoint: digest mismatch"));
+    }
+    Ok(content.clone())
 }
 
 fn checkpoint_sum(index: u64, content: &[u8]) -> Vec<u8> {
@@ -169,18 +191,8 @@ pub fn decode_checkpoint(
     index: u64,
     bytes: &[u8],
 ) -> Result<(MemoryResources, BTreeMap<Cre, Context>), DecodeError> {
-    let item = cbor::decode(bytes)?;
-    let [at, content, sum] = fixed(&item, "checkpoint")?;
-    let (Item::Uint(at), Item::Bytes(content), Item::Bytes(sum)) = (at, content, sum) else {
-        return Err(DecodeError::Shape("checkpoint: not [index, content, digest]"));
-    };
-    if *at != index {
-        return Err(DecodeError::Shape("checkpoint: written for another index"));
-    }
-    if *sum != checkpoint_sum(index, content) {
-        return Err(DecodeError::Shape("checkpoint: digest mismatch"));
-    }
-    let item = cbor::decode(content)?;
+    let content = checkpoint_content(index, bytes)?;
+    let item = cbor::decode(&content)?;
     let [state, decls] = fixed(&item, "checkpoint content")?;
     let state = state_from_item(state)?;
     let mut map = BTreeMap::new();

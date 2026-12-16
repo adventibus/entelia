@@ -4,6 +4,7 @@
 //! (§7), receipts (§8), restore (§3.6) and the external bookkeeping (§13).
 
 mod stored;
+pub use stored::{checkpoint_content, seal_checkpoint};
 mod types;
 
 use std::collections::{BTreeMap, BTreeSet};
