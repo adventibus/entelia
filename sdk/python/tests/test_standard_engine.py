@@ -419,6 +419,25 @@ def test_unfinished_work_goes_on_when_the_lease_of_a_killed_worker_ends(start_se
     joined(t)
 
 
+@pytest.mark.parametrize("isolation", ["thread", "process"])
+def test_unfinished_work_goes_on_when_a_stopping_worker_cuts_it_off(start_server, tmp_path, monkeypatch, isolation):
+    """Not killed: the Worker stops, and gives the right back itself, long before its lease ends."""
+    server, mark = staged(start_server), tmp_path / "mark"
+    monkeypatch.setattr(Staged, "hangs", str(mark))
+    w = worker(server, [Staged()], isolation=isolation, budget=Budget(stop_grace_ms=300), lease_ms=60_000, heartbeat_ms=200)
+    t = w.start()
+    until(mark.exists, 30, "two units are committed")
+    w.stop()
+    joined(t)
+    monkeypatch.setattr(Staged, "hangs", None)
+    assert states(server.admin())["gen:0"]["done"] == [4, 3]
+    w = worker(server, [Staged()])
+    t = w.start()
+    until(lambda: finished(server), 10, "the rest, at once")
+    w.stop()
+    joined(t)
+
+
 def test_an_executor_that_is_not_exposed_and_waits_for_an_input_does_not_spin(start_server):
     server, traffic = start_server(m0([("staged", Stages().to_value())])), Traffic()
     w = worker(server, [Staged()], hooks=[traffic], idle_retry_ms=400)

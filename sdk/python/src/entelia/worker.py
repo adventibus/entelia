@@ -639,6 +639,7 @@ class Worker:
                                         "defects", "transient", "retry_later", "engine", "inputs_ignored",
                                         "zombies")}
         self.previous = self._previous_health()
+        self._giving_up: list[threading.Thread] = []  # releases of reclaimed activations
         self.running = 0  # activations running now (for observation)
         self.peak = 0
 
@@ -673,6 +674,8 @@ class Worker:
                 t.join(0.2)
         self._done.set()
         beat.join()
+        for t in self._giving_up:  # each within its request's time limit; else its executor waits for the lease
+            t.join()
         self._write_health()
         if self.fatal is not None:
             if self.supervised:
@@ -1255,6 +1258,7 @@ class Worker:
             elif b.deadline_ms is not None and now - a.started >= b.deadline_ms / 1000:
                 log.warning("activation of %s past its deadline of %d ms: reclaimed", a.right.executor, b.deadline_ms)
                 self._reclaim(a, "deadline", Failure(DEFECT, "deadline", f"running past {b.deadline_ms} ms"))
+
     def _reclaim(self, act: Activation, reason: str, failure: Failure | None = None) -> None:
         """sdk.md §6.2: (1) nothing more is sent under the right; (2) it is released with the hint
         of its class, from a side thread (if that fails, its lease ends it); (3) the slot is freed;
@@ -1269,13 +1273,15 @@ class Worker:
             self._active.pop(act.right.x, None)
             self.running -= 1
             self.counters["reclaims"] += 1
-        hint: int | None = None
+        hint: int | None = 0  # cut off: there may be more to do, so at once, on another Worker if this one stops
         if failure is not None:
             action, hint = self._decide(act, failure, view_digest(act.view))
             if action == "refuse":
                 self._stuck(act, failure)
         if reason != "lost" and not act._ended:  # (2)
-            threading.Thread(target=self._give_up, args=(act.right, hint), daemon=True).start()
+            t = threading.Thread(target=self._give_up, args=(act.right, hint), daemon=True)
+            self._giving_up = [*(x for x in self._giving_up if x.is_alive()), t]
+            t.start()
         if self.isolation == "thread":  # (3), (4); in process mode the slot thread kills its child
             self._zombify(act)
 
