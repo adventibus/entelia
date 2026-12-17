@@ -319,23 +319,16 @@ checked when the test ends (§8b).
 
 | C9 | Test |
 |---|---|
-| translation (C9.3) | for sample programs, the steps of each commit equal C9.3's: intake fragments `[read, comp]` / `[comp]`, then `ô`, then the final `comp`, none after `term`; `admit` and `handle` receive the same pre-event view (a program that records the views it was given); the final state is `t.state` even when it is falsy (`0`, `""`, `[]`, `None`), and `x_k` when no transition is taken; `None` and nested `None` are states and inputs (generated codec values); the checks run on the state as written, and one commit taking `k` events writes what `k` commits write from the decoded committed states (generated key orders); a callable state is a state, `StateAfter` a function; a NaN input is taken by its id |
-| typed input | an external input whose body `decode_input` rejects is never offered and stays pending, and the Worker does not spin on it: activations that commit nothing release with the idle hint, so the executor is acquired a bounded number of times; one it accepts reaches `handle` decoded; a schedule cannot change its value; a rest while one is pending is refused (K4) |
-| P-1 | the data after every commit is exactly one typed state of `τ`; `decode(encode(x)) == x` on every written state; commits are legal (`check` agrees with the Engine); a program whose `encode` is not injective is refused locally |
-| several handlers | one commit takes in several events (channel and external, mixed); each handler sees the view after the previous reads; a batch event (a payload of several occurrences in one read) by a custom schedule |
-| handler-only commit | intake only, no transition: one record with reads and `comp`s, `x' = x_k` |
-| transition-only commit | no event admitted, a transition taken (also one that keeps the state): a step, not a rest |
-| neither | no event admitted, no transition: rest if `Rest(Λ0, x0)`, else nothing is committed and the right is released; `prefer_rest` makes the rest win over a possible step |
-| P-2 graph | a program without graphs is not checked (and claims nothing); a program with `Rh` and `Rt`; every committed expansion follows them (checked by decoding the journal's comps); a program whose handler or transition leaves the graph is refused locally and nothing is committed, also when it changes the state it was given in place; with a projection, the π-image of the expansion is a base run up to stuttering |
-| P-3 deferred admission | an event `admit` declines stays in `h(p)` and is taken by a later commit; it is never lost across Worker kill and restore to a prefix before it was read |
-| P-3 deferred work | an admitted event kept in `D` by its handler and acted on by a later transition, across a Worker kill between the two commits |
-| P-4 | a state-preserving handler leaves `control` unchanged; a handler that changes `control` outside `Rh` is refused |
-| P-5 atomic intake | a Worker killed after a read's handler ran and before commit: the occurrence is still in `h(p)` and the state unchanged; after commit, the read and the handler's state change are one record; an external input is marked taken by exactly that record, and rolled back with it by a restore |
-| P-6 invariants | an invariant checked on every state of the expansion; a violating edge is refused locally; across restores every committed state satisfies it |
-| typed spawn | `spawn_typed` emits exactly `comp(d + v); spawn(v, …)` and copies a typed initial state; a raw spawn of a non-typed payload, of a non-initial state of a hosted type, or of an undecodable one is refused locally; the child's first activation decodes an initial state of its type |
-| P-7 Worker replacement | a program's executors moved between Workers at random (kill, restart) continue from the committed state; no program state is kept in a Worker |
-| P-7 restore | after a restore, each executor's decoded state is the state its last kept record wrote (or its initial state), and the program continues from it |
-| schedule | a custom schedule (reverse order, external first, batches) changes the order of intake, never the meaning: each run's expansion still satisfies P-2, P-6 |
+| translation (C9.3) | the steps of each commit are `H₁ … H_k · T · F`: `[read, comp]` for a message, `[comp]` for an external input, the steps of the state function, the final `comp`, none after `term` (`test_standard.py`); a Worker written by hand makes the same commits from the same views (`test_interop.py`) |
+| external input | an input no handler takes stays pending, and the Worker does not spin on it; one that is taken is marked by exactly that record, and rolled back with it by a restore (`test_standard_engine.py`) |
+| P-1 | the data after every commit is one typed state of `τ`; decoding is strict and each state has one encoding (`test_schema.py`); commits are legal (`check` agrees with the Engine) |
+| P-2, P-6 | `check` sees every change of the state and refuses it locally; nothing is committed |
+| P-3 | a deferred message stays unread and is taken by a later commit, also across a Worker kill and a restore (`examples/python/recoverable.py`); deferred work kept in the state is done by a later activation |
+| P-5 | a Worker killed after a handler ran and before the commit: the message is unread and the state unchanged; after it, the read and the change are one record |
+| the empty commit | made exactly when the state function changed nothing on the present view and no message is left but deferred ones; a message that arrives before it is not lost; a program that takes inputs makes none |
+| spawn | `comp(d + v); spawn(v, …)` with an initial state `check` allows; the child's state may name its own end; a type known by its descriptor only gives the same commit (`test_initialization.py`) |
+| refusal | a commit over a budget: `@on_refusal` commits from the state committed last, and the messages taken in the dropped one are unread again |
+| P-7 | every scenario is run once for each of its commits, with the Worker lost right after it, and ends the same way (`crash_everywhere`); executors moved between Workers at random (kill, restart) and restored continue from the committed state |
 
 ### 8b. The recorded history and its check
 

@@ -12,10 +12,10 @@ import threading
 import time
 
 from entelia import codec
-from entelia.program import translate
 from entelia.wire import Comp, Payload, Spawn, View, Write
 
 import witnesses as w
+from functional import build as commit_of
 from api_leaf import ApiLeafWorker
 from core_checks import decoded
 from harness import ROOT, bootstrap, until
@@ -81,7 +81,7 @@ class Chaos:
         """Each API-only computation equals the SDK's translation of the Leaf witness on the same
         view (C9.3): the same steps, the same rest, or nothing to commit."""
         # x and n name only allocated channels and spawns, which a Leaf without a plan never makes
-        commit = translate(w.Leaf(), View.from_json(view), x, 0)
+        commit = commit_of(w.Leaf(), View.from_json(view), x, 0)
         expected = {"rest": [], "none": None}.get(commit.kind, [st.to_json() for st in commit.steps])
         if steps != expected:
             self.failures.append(f"the API-only Leaf on {x}: {steps!r} != {expected!r}")

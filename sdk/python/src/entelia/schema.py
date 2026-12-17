@@ -1,5 +1,4 @@
-"""Program API, internal: ``State`` and ``Message``, records whose encoding is derived from their
-annotations (sdk.md §7.2). Exported by ``entelia``; see ``entelia.declarative``."""
+"""``State`` and ``Message``: records whose encoding is derived from their annotations (sdk.md §4.1)."""
 
 from __future__ import annotations
 
@@ -10,14 +9,24 @@ import enum
 import functools
 import types
 import typing
-from typing import Any, ClassVar
+from typing import Any, ClassVar, cast
 
 from . import codec
 from .errors import ProgramError
-from .program import NOT_DECODED
 from .wire import Endpoint, Payload
 
-__all__ = ["Message", "State", "field", "to_payload"]
+__all__ = ["NOT_DECODED", "Message", "State", "field", "to_payload"]
+
+
+class NotDecoded(enum.Enum):
+    NOT_DECODED = "NOT_DECODED"
+
+    def __repr__(self) -> str:
+        return "NOT_DECODED"
+
+
+NOT_DECODED = NotDecoded.NOT_DECODED
+"""What decoding returns for a value of another type. Out of band: ``None`` is a value like any other."""
 
 field = dataclasses.field
 
@@ -252,7 +261,7 @@ class _Endpoint(_Codec):
 class _Record(_Codec):
     """A ``State`` or ``Message``: a map of its fields (and, for a message, its tag)."""
 
-    def __init__(self, cls: type) -> None:
+    def __init__(self, cls: Any) -> None:
         self.cls = cls
 
     def fields(self) -> dict[str, _Codec]:
@@ -419,7 +428,7 @@ class _Record_Base:
             unknown = [n for n in names if n not in fs]
             if unknown:
                 raise TypeError(f"{cls.__name__}.omit_defaults names no field: {unknown}")
-            cached = {n: fs[n].default if fs[n].default is not dataclasses.MISSING else fs[n].default_factory()
+            cached = {n: fs[n].default if fs[n].default is not dataclasses.MISSING else cast(Any, fs[n]).default_factory()
                       for n in names}
             setattr(cls, "_omitted_defaults", cached)
         return cached

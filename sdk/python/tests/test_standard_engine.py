@@ -478,7 +478,7 @@ def test_an_ignored_input_is_a_broken_protocol_in_an_applied_commit(start_server
     w.stop()
     joined(t)
     h = w.health()
-    assert states(admin)["gen:0"]["got"] == [1, 2] and h["counters"]["refusals"] == 0 and not h["stuck"]
+    assert states(admin)["gen:0"]["got"] == [1, 2] and not h["stuck"]
     assert any("is applied, but its external inputs" in r.getMessage() for r in caplog.records)
 
 
@@ -521,3 +521,45 @@ def test_raw_lists_only_inputs_it_was_given_once(start_server):
     w.stop()
     joined(t)
     assert Careless.said == {"unknown": 1, "twice in one": 1, "empty": 1, "again": 1}
+
+
+def test_an_input_is_rolled_back_with_the_commit_that_took_it(start_server):
+    """A restore to before that commit takes the mark back too: the input is not offered again, and is sent again
+    by who sent it."""
+    server = start_server(m0([("taker", Taken().to_value())], exposure={"t": 0}))
+    admin, ext = server.admin(), server.external("t")
+
+    def served():
+        w = worker(server, [Taker()])
+        t = w.start()
+        until(lambda: states(admin)["gen:0"]["got"] == [5], what="taken")
+        w.stop()
+        joined(t)
+
+    first = ext.submit("t", body(5))
+    served()
+    record = ext.status("t", first)["record"]
+    admin.restore(record - 1)
+    assert states(admin)["gen:0"]["got"] == []
+    again = ext.submit("t", body(5))
+    served()
+    assert ext.status("t", again)["status"] == "committed"
+    assert (ext.status("t", first)["status"], ext.status("t", first)["record"]) == ("rolled_back", record)
+
+
+def test_a_worker_is_offered_only_the_types_it_hosts(start_server, caplog):
+    server = start_server(m0([("slowly", Steps(n=5).to_value()), ("taker", Taken().to_value())]))
+    engine, admin = server.engine(), server.admin()
+    assert engine.acquire("probe", lease_ms=5000, types=["nothing"]) is None
+    r = engine.acquire("probe", lease_ms=5000, types=["taker"])
+    assert r is not None and r.executor == "gen:1"
+    engine.release(r)
+    w = worker(server, [Slowly()])
+    assert w.offer_types == ["slowly"]
+    caplog.set_level("INFO", logger="entelia.worker")
+    t = w.start()
+    until(lambda: states(admin)["gen:0"]["n"] == 6, what="its own")
+    time.sleep(0.5)  # time enough for further acquires
+    w.stop()
+    joined(t)
+    assert not any("no program for" in r.getMessage() for r in caplog.records)

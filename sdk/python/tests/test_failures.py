@@ -1,7 +1,7 @@
 """SDK-05, failure classes (sdk.md §6.4), against a real server: ``RetryLater`` gets its exact hint; transient failures follow the transient backoff
-and never become refusals; defects take the refusal path after three attempts on the same view,
-and the count starts again on a new view; ``TooLarge`` takes the refusal path; the classification
-table is complete."""
+and never become refusals; after three attempts on the same view a defect leaves the executor stuck,
+and the count starts again on a new view; ``TooLarge`` goes to the program's ``@on_refusal``; the
+classification table is complete."""
 
 from __future__ import annotations
 
@@ -10,7 +10,7 @@ import logging
 import httpx
 import pytest
 
-from entelia import BudgetExceeded, Refusal, RetryLater, Transient, errors, transition
+from entelia import BudgetExceeded, Refusal, RetryLater, Transient, errors
 from entelia.execution import IllegalStep
 from entelia.failures import (
     DEFECT,
@@ -29,7 +29,7 @@ from entelia.failures import (
 )
 from entelia.worker import Worker
 
-from .p0_programs import Brittle, BrittleNoRefusal, Raiser
+from .p0_programs import Brittle, Fan, Raiser
 from .standard_programs import m0
 from .test_budgets import Traffic, state
 from .test_worker import Answers, joined, until, worker
@@ -118,7 +118,7 @@ def test_retry_later_gets_its_exact_hint(start_server, caplog):
 def test_transient_failures_back_off_and_never_become_refusals(start_server, caplog):
     """Seven transient failures (a 429, a refused connection, ``Transient``): hints follow the
     transient backoff (here 40 ms doubling to 160 ms, jittered to half), the executor is degraded
-    meanwhile, the refusal path is never taken though there were more than ``defect_attempts``,
+    meanwhile, and never stuck though there were more than ``defect_attempts``,
     nothing says 'failed', and the program completes once its backend heals."""
     request = httpx.Request("GET", "http://backend")
     too_many = httpx.HTTPStatusError("429", request=request, response=httpx.Response(429, request=request))
@@ -141,34 +141,17 @@ def test_transient_failures_back_off_and_never_become_refusals(start_server, cap
     assert all(b // 2 <= h <= b for h, b in zip(hints, bases)), hints
     assert seen_degraded and seen_degraded[-1]["code"] in ("http_429", "network", "transient")
     h = w.health()
-    assert h["counters"]["transient"] == 7 and h["counters"]["defects"] == 0 and h["counters"]["refusals"] == 0
+    assert h["counters"]["transient"] == 7 and h["counters"]["defects"] == 0
     assert h["degraded"] == [] and h["stuck"] == [], "healed: no longer degraded"
     assert not any("failed" in r.getMessage() for r in caplog.records)
 
 
-def test_a_defect_takes_the_refusal_transition_at_the_third_attempt(start_server):
+def test_a_repeated_defect_leaves_the_executor_stuck_and_unchanged(start_server, caplog):
     server = start_server(m0([("p0.brittle", fan())]))
     admin = server.admin()
     traffic = Traffic()
-    w = worker(server, [Brittle], isolation="thread", hooks=[traffic], error_retry_ms=30, max_error_retry_ms=500,
-               **QUICK)
-    t = w.start()
-    until(lambda: state(admin, "gen:0")["phase"] == "failed", what="the refusal transition")
-    w.stop()
-    joined(t)
-    assert state(admin, "gen:0")["reason"] == "ValueError"
-    assert traffic.hints("gen:0")[:2] == [30, 60]
-    [refusal] = traffic.applied("gen:0")
-    assert refusal["n"] == 0, "on the same view, under the same (x, n) as the failed attempt"
-    assert w.health()["counters"]["refusals"] == 1 and w.health()["stuck"] == []
-
-
-def test_without_a_refusal_transition_the_executor_is_stuck_and_unchanged(start_server, caplog):
-    server = start_server(m0([("p0.brittle2", fan())]))
-    admin = server.admin()
-    traffic = Traffic()
     caplog.set_level(logging.ERROR, logger="entelia.worker")
-    w = worker(server, [BrittleNoRefusal], isolation="thread", hooks=[traffic], error_retry_ms=30,
+    w = worker(server, [Brittle], isolation="thread", hooks=[traffic], error_retry_ms=30,
                max_error_retry_ms=100, **QUICK)
     t = w.start()
     until(lambda: len(traffic.hints("gen:0")) >= 5, what="five attempts")
@@ -182,32 +165,24 @@ def test_without_a_refusal_transition_the_executor_is_stuck_and_unchanged(start_
 
 def test_defect_counts_start_again_on_a_new_view():
     """Counted per view: two defects on view A, one on view B (a new message, say), then two more
-    on B: the refusal path only at the third on B."""
+    on B: stuck only at the third on B."""
     w = Worker("http://127.0.0.1:1", [Brittle], isolation="thread", error_retry_ms=10, max_error_retry_ms=1_000)
     act = type("A", (), {"right": type("R", (), {"executor": "gen:0"})(), "program_type": "p0.brittle"})()
     f = Failure(DEFECT, "ValueError", "boom")
     steps = [w._decide(act, f, d) for d in ["A", "A", "B", "B", "B", "B", "A"]]
-    assert steps == [("release", 10), ("release", 20), ("release", 10), ("release", 20), ("refuse", 1_000),
-                     ("refuse", 1_000), ("release", 10)]
+    assert steps == [("failed", 10), ("failed", 20), ("failed", 10), ("failed", 20), ("stuck", 1_000),
+                     ("stuck", 1_000), ("failed", 10)]
 
 
-def test_a_too_large_answer_takes_the_refusal_path(start_server):
-    """``413 too_large`` from the server (injected): a refusal; the refusal transition is taken."""
-    server = start_server(m0([("p0.brittle", fan(n=0, phase="ok"))]))
+def test_a_too_large_answer_goes_to_on_refusal(start_server):
+    """``413 too_large`` from the server (injected): nothing of the commit was applied, and the program is told."""
+    server = start_server(m0([("p0.fan", fan(n=1, out={"chan": {"init": 0}, "sign": "+"})), ("p0.sink", {})], channels=[(0, 1)]))
     admin = server.admin()
-
-    class Works(Brittle):
-        type = "p0.brittle"
-
-        @transition(source="ok", target="ok", when=lambda g: g.state.n == 0)
-        def work(self, tx):
-            tx.state.n = 1
-
     first = Answers("/v1/engine/commit", lambda r, k: httpx.Response(
         413, json={"error": "too_large", "message": "injected"}, request=r) if k == 1 else None)
-    w = worker(server, [Works], isolation="thread", transport=first, **QUICK)
+    w = worker(server, [Fan], isolation="thread", transport=first, **QUICK)
     t = w.start()
     until(lambda: state(admin, "gen:0")["phase"] == "failed", what="refused")
     w.stop()
     joined(t)
-    assert state(admin, "gen:0")["reason"] == "too_large" and state(admin, "gen:0")["n"] == 0
+    assert state(admin, "gen:0")["reason"] == "too_large" and state(admin, "gen:0")["n"] == 1

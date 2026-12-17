@@ -7,9 +7,8 @@ import time
 
 import pytest
 
-from entelia import StopWorker, codec
+from entelia import StandardExecutor, State, StopWorker, codec, state
 from entelia.errors import ProgramError
-from entelia.program import StandardProgram, Transition
 from entelia.wire import Payload
 from entelia.worker import Backoff, Worker, current
 
@@ -19,23 +18,25 @@ MODES = ("thread", "process")
 FAST = {"wait_ms": 200, "backoff": Backoff(0.02, 0.2), "error_retry_ms": 50, "max_error_retry_ms": 100}
 
 
-class Step(StandardProgram[dict]):
+class Asked(State):
+    at: list[int] | None = None
+    said: str | None = None
+
+
+class Step(StandardExecutor[Asked]):
     """One commit; then, in the next, records what the Engine says of it."""
 
     type = "ask.step"
 
-    def transition(self, view, x):
-        ctx = current()
-        if x["at"] is None:
-            return Transition({"at": [ctx.right, ctx.n], "said": None})
-        if x["said"] is None:
+    @state
+    def step(self, ctx):
+        act, s = current(), ctx.state
+        if s.at is None:
+            s.at = [act.right, act.n]
+            ctx.commit()
             with pytest.raises(ProgramError, match="not this activation's"):     # no way to look at other executors
-                ctx.outcome(ctx.right + 1, 0)
-            return Transition({**x, "said": ctx.outcome(*x["at"]).status})
-        return None
-
-    def rest(self, view, x):
-        return True
+                act.outcome(act.right + 1, 0)
+            ctx.state.said = act.outcome(*ctx.state.at).status
 
 
 class Old(Step):

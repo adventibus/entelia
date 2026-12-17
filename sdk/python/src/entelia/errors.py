@@ -5,8 +5,8 @@ from __future__ import annotations
 from typing import Any
 
 
-def _rebuild(cls: type, message: str, state: dict[str, Any]) -> BaseException:
-    e = cls.__new__(cls)
+def _rebuild(cls: type[BaseException], message: str, state: dict[str, Any]) -> BaseException:
+    e: BaseException = cls.__new__(cls)
     e.args = (message,)
     e.__dict__.update(state)
     return e
@@ -186,11 +186,9 @@ class EngineDefect(_Portable, Exception):
 
 
 class ProgramError(_Portable, Exception):
-    """A program defect found by the SDK, not an API error: a local check failed (legality, or a
-    C9 check of a Standard Program, sdk.md §4.5) or the Engine refused the execution. Nothing
-    was sent, or nothing was applied. A refusal (sdk.md §6.4): the Worker takes the refusal path,
-    the program's refusal transition if one applies, else it releases with the longest hint and
-    reports the executor stuck (worker.md §4.6)."""
+    """A program defect found by the SDK, not an API error: a local check failed (legality, the program's
+    ``check``) or the Engine refused the execution. Nothing was sent, or nothing was applied. A refusal
+    (sdk.md §6.4): the Worker releases with the longest hint and reports the executor stuck (worker.md §4.6)."""
 
     code = "program_error"
 
@@ -198,9 +196,8 @@ class ProgramError(_Portable, Exception):
 # ---- failure classes (sdk.md §6.4, SDK-05) ---------------------------------------------------------
 #
 # What a program raises, or the SDK raises for it, decides only **when the Worker stops computing
-# and releases** and with which ``retry_after_ms`` hint. None of them changes state: the one state
-# change a failure can lead to is a refusal transition the program declares (``refused``), taken
-# like any other C9 transition, where its guard allows.
+# and releases** and with which ``retry_after_ms`` hint. None of them changes state. A program
+# that can do something about a commit the Engine or its budget refuses does it itself, in ``@on_refusal``.
 
 
 class RetryLater(_Portable, Exception):
@@ -231,9 +228,8 @@ class Transient(_Portable, Exception):
 
 
 class Refusal(_Portable, Exception):
-    """This state on this view cannot progress by retrying. The Worker takes the refusal path: the
-    program's declared refusal transition, if one applies; otherwise the executor is released with
-    the longest hint and reported ``stuck``. ``code`` is a stable code, never a traceback."""
+    """This state on this view cannot progress by retrying. The executor is
+    released with the longest hint and reported ``stuck``. ``code`` is a stable code, never a traceback."""
 
     code = "refused"
 

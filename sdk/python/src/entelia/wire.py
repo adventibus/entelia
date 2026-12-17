@@ -35,6 +35,8 @@ class Payload:
     __slots__ = ("_items",)
     zero: ClassVar[Payload]
 
+    _items: tuple[tuple[bytes, int], ...]
+
     def __init__(self, items: Iterable[Msg] | Mapping[Msg, int] = ()) -> None:
         counts: dict[bytes, int] = {}
         pairs = items.items() if isinstance(items, Mapping) else ((m, 1) for m in items)

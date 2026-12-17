@@ -6,8 +6,8 @@ installed packages and their types.
 
 ``config.json`` is given to the Worker runtime; these keys also set Worker options (sdk.md §6):
 ``lease_ms``, ``wait_ms``, ``max_activations``, ``isolation`` (default ``"process"``),
-``stall_ms`` (or its deprecated name ``activation_limit_ms``), ``max_zombies``, ``health_file``,
-``require_failure_contracts``, ``budget`` (the operator's ceiling, a map of ``Budget`` fields) and
+``stall_ms``, ``max_zombies``, ``health_file``,
+``budget`` (the operator's ceiling, a map of ``Budget`` fields) and
 ``budgets`` (per program type, overriding the program's own). The CLI's Worker is supervised: at
 the zombie cap of thread mode it exits with status 75 for its supervisor to restart it."""
 
@@ -49,8 +49,7 @@ def main(argv: list[str] | None = None) -> None:
         sys.exit(f"entelia-worker: {e}")
     cfg: dict[str, Any] = json.loads(Path(a.config).read_text()) if a.config else {}
     kw: dict[str, Any] = {k: cfg[k] for k in ("lease_ms", "wait_ms", "max_activations", "isolation", "stall_ms",
-                                              "activation_limit_ms", "max_zombies", "health_file",
-                                              "require_failure_contracts") if k in cfg}
+                                              "max_zombies", "health_file") if k in cfg}
     if "budget" in cfg:
         kw["budget"] = Budget(**cfg["budget"])
     if "budgets" in cfg:

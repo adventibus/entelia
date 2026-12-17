@@ -146,7 +146,7 @@ def compares_views(client: EngineClient) -> EngineClient:
             if mine != theirs:
                 os.write(2, f"VIEWS DIFFER {right.executor} ({right.x}, {right.n}): {mine} / {theirs}\n".encode())
                 raise AssertionError("the Engine's view after a commit is not the one the Worker computed")
-            client.views_compared = getattr(client, "views_compared", 0) + 1
+            setattr(client, "views_compared", getattr(client, "views_compared", 0) + 1)
         return result
     client.commit_body = commit_body  # type: ignore[method-assign]
     return client
@@ -194,7 +194,7 @@ class Server:
     m0: dict[str, Any] = field(default_factory=dict)
     # With the oracle: every client goes through the recorder, which logs the whole history
     # (recorder.py), and ``oracle-check`` checks it when the test ends.
-    recorder: Recorded | None = None
+    recorder: Any = None  # ``Recorded``, once started
     recorder_port: int = 0
     recorder_control: int = 0
     recorder_process: subprocess.Popen[bytes] | None = None

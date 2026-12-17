@@ -193,16 +193,13 @@ checkpoints. Journal only would make every view a replay; state only cannot rest
 
 | Level | Content | Formal |
 |---|---|---|
-| 0 | API client and wire types; program data encoding | K4; K2.1, K2.3 |
-| 1 | local executions: view tracking, step builder, local legality, canonical names `(x, n, i)` | D2, D3, K3.2 |
-| 2 | Standard Program Model and its translation | Core C9 |
-| Program API | declared programs (state class, handlers, transitions, invariants), compiled to level 2 | Core C9 |
+| raw (`entelia.raw`, with `wire`, `codec`, `client`) | API client and wire types; program data encoding; local executions: view tracking, step builder, local legality, canonical names `(x, n, i)` | K4; K2.1, K2.3; D2, D3, K3.2 |
+| standard (`entelia`) | `StandardExecutor`: the Standard Program Model in ordinary Python | Core C9 |
 | — | Worker runtime: the K3 loop, leases, capacity, outcome of lost commits | K3, E12 |
 
-Each level composes the one below and adds no semantics. Developers see two: the **Program API**
-and the **Raw API** (levels 0–1); level 2 is what the Program API compiles to (`sdk.md` §7). The
+The standard level is written with the raw one and adds no semantics to the Engine's. The
 Core and SEL programs are not part of the SDK or of this repository: they are the worker packages
-of `adventibus/entelia-sel`, written with the Program API. The SDK provides only what any program
+of `adventibus/entelia-sel`, written with the standard level. The SDK provides only what any program
 distribution needs: package discovery and `entelia-worker` (`sdk.md` §9), and the test harness
 (`sdk.md` §8). The SDK checks local legality before
 sending; the Engine checks again. Python is the first SDK, not a requirement: the API document and

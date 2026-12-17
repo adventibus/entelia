@@ -18,8 +18,8 @@ activation, the activation yields between commits; time without a commit, a hard
 stop grace reclaim it.
 
 **Failures** (sdk.md §6.4, ``entelia.failures``): retry-later, transient, refusal, defect; a
-refusal (or a defect repeated on the same view) takes the program's declared refusal transition,
-or reports the executor ``stuck``. The SDK never changes a state on its own.
+refusal, or a defect repeated on the same view, leaves the executor as it is and reports it ``stuck``.
+The Worker never changes a state on its own.
 
 Failures of the Engine are handled as worker.md §4 says: a lost or uncertain commit response is
 settled by the outcome query before anything is resent; unavailability is retried with backoff;
@@ -51,7 +51,7 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, Protocol
 
-from . import codec, errors
+from . import codec, errors, wire
 from .budget import UNSET, Budget, Meter, effective
 from .client import EngineClient
 from .errors import (  # noqa: F401 — ActivationOver, CommitApplied and BudgetSpent are part of this module's API
@@ -65,7 +65,6 @@ from .errors import (  # noqa: F401 — ActivationOver, CommitApplied and Budget
 )
 from .execution import Execution, IllegalStep, check
 from .failures import DEFECT, ENGINE, LONGEST, OVER, REFUSAL, RETRY_LATER, TRANSIENT, Failure, classify, default_classify
-from .program import StandardProgram, run_standard, translate_refusal
 from .wire import Alloc, Dup, Input, Payload, Read, Right, Spawn, Step, View, Write
 
 log = logging.getLogger("entelia.worker")
@@ -213,8 +212,7 @@ def _messages(steps: Sequence[Step]) -> int:
     return sum(isinstance(s, (Read, Write)) for s in steps)
 
 
-def prepare_commit(act: Any, steps: Sequence[Step] | Execution, encoded: list[str] | None,
-                   checks: bool) -> tuple[list[Step], list[str]]:
+def prepare_commit(act: Any, steps: Sequence[Step] | Execution, encoded: list[str] | None) -> tuple[list[Step], list[str]]:
     """The local checks of a commit before it is sent: legality (``check``) and the per-commit
     ``steps`` and ``messages`` bounds; the steps' encoding, made once and sent as it is."""
     if isinstance(steps, Execution):
@@ -223,7 +221,7 @@ def prepare_commit(act: Any, steps: Sequence[Step] | Execution, encoded: list[st
         if encoded is None and meter is not None and len(meter.encoded) == len(steps):
             encoded = meter.encoded
     steps = list(steps)
-    if steps and checks:
+    if steps:
         try:
             check(act.view, act.right.n, steps)
         except IllegalStep as e:
@@ -370,7 +368,7 @@ class Activation:
             if encoded is None or len(encoded) != len(steps):
                 encoded = [json.dumps(s.to_json(), separators=(",", ":")) for s in steps]
         else:
-            steps, encoded = prepare_commit(self, steps, encoded, self._worker.checks)
+            steps, encoded = prepare_commit(self, steps, encoded)
         inputs = list(inputs)
         body = EngineClient.encode_commit(self.right, encoded, inputs)
         bound = self.budget.bytes
@@ -422,8 +420,8 @@ class Activation:
 @dataclass
 class Outcome:
     """How an activation's program ended (``_execute``): ``done``, ``idle`` (nothing to do),
-    ``yield``, ``over``, ``failed`` (with ``hint``), ``refused`` (the refusal transition was
-    committed), ``stuck`` (the refusal path found none) or ``stopped`` (``StopWorker``). ``notes`` are log lines for the parent."""
+    ``yield``, ``over``, ``failed`` (with ``hint``), ``stuck`` (trying again would not help) or
+    ``stopped`` (``StopWorker``). ``notes`` are log lines for the parent."""
 
     kind: str = "done"
     hint: int | None = None
@@ -442,18 +440,14 @@ def view_digest(view: View) -> str:
 
 def _execute(host: Any, program: Any, act: Any, decide: Callable[[Failure, str], tuple[str, int | None]]) -> Outcome:
     """Runs one activation's program with its hooks (on the slot thread, or in a process slot's
-    child) and classifies how it ended. A failure is decided by ``decide`` (the Worker's counts);
-    on the refusal path, the program's refusal transition is built and committed here."""
+    child) and classifies how it ended. A failure is decided by ``decide`` (the Worker's counts)."""
     out = Outcome()
     executor = act.right.executor
     token = _current.set(ActivationContext(act))
     try:
         try:
             host.on_activation(program, act.view.data)
-            if isinstance(program, StandardProgram):
-                run_standard(program, act, host.hosted, checks=host.checks)
-            else:
-                program.run(act)
+            program.run(act)
             if act.right.n == 0 and not act.ended:  # nothing committed: nothing to do on this view
                 out.kind = "idle"
             if act.yielded or (not act.ended and act.spent):
@@ -468,7 +462,8 @@ def _execute(host: Any, program: Any, act: Any, decide: Callable[[Failure, str],
                 out.kind = "over"
                 out.notes.append((logging.INFO, f"activation of {executor} over: {e}"))
             else:
-                _fail(host, program, act, f, decide, out)
+                out.failure = f
+                out.kind, out.hint = decide(f, view_digest(act.view))
     finally:
         try:
             host.on_activation_end()
@@ -476,28 +471,6 @@ def _execute(host: Any, program: Any, act: Any, decide: Callable[[Failure, str],
             out.notes.append((logging.WARNING, f"on_activation_end for {executor} failed: {e!r}"))
         _current.reset(token)
     return out
-
-
-def _fail(host: Any, program: Any, act: Any, f: Failure, decide: Callable, out: Outcome) -> None:
-    action, hint = decide(f, view_digest(act.view))
-    out.kind, out.failure, out.hint = "failed", f, hint
-    if action != "refuse":
-        return
-    out.kind = "stuck"
-    if not isinstance(program, StandardProgram) or act.ended:
-        return
-    try:
-        commit = translate_refusal(program, act.view, act.right.x, act.right.n, f, hosted=host.hosted,
-                                   checks=host.checks, meter=Meter(act.budget))
-        if commit is None:
-            return
-        act.commit(commit.steps, encoded=commit.encoded, refusal=True)
-        out.kind, out.hint = "refused", None
-        out.notes.append((logging.WARNING, f"{program.type} on {act.right.executor}: refusal transition "
-                                           f"{commit.rules[-1]!r} committed for {f.kind} {f.code}"))
-    except Exception as e:  # noqa: BLE001 — no refusal: the executor is stuck
-        out.notes.append((logging.ERROR, f"{program.type} on {act.right.executor}: the refusal transition "
-                                         f"could not be committed: {type(e).__name__}: {e}"))
 
 
 @dataclass
@@ -533,19 +506,16 @@ class Worker:
         max_transient_retry_ms: int = 60_000,
         defect_attempts: int = 3,
         backoff: Backoff | None = None,
-        checks: bool = True,
         heartbeat_ms: int | None = None,
         isolation: str = "process",
         supervised: bool = False,
         budget: Budget | None = None,
         budgets: Mapping[str, Budget] | None = None,
         stall_ms: Any = UNSET,
-        activation_limit_ms: Any = UNSET,
         max_zombies: int | None = None,
         child_max_activations: int = 1_000,
         health_file: str | os.PathLike | None = None,
         on_fatal: Callable[[WorkerFatal], None] | None = None,
-        require_failure_contracts: bool = False,
         client: EngineClient | None = None,
         offer_types: bool = True,
     ) -> None:
@@ -555,8 +525,6 @@ class Worker:
             if program.type in self.programs:
                 raise ValueError(f"two programs for the type {program.type!r}")
             self.programs[program.type] = program
-        # The Standard Programs this Worker hosts: their spawns are checked to copy initial states.
-        self.hosted = {t: p for t, p in self.programs.items() if isinstance(p, StandardProgram)}
         # Offers of these types only (api.md §3.1): a Worker is not offered executors it cannot run.
         self.offer_types = sorted(self.programs) if offer_types and self.programs else None
         self.worker_id = worker_id or f"{socket.gethostname()}/{os.getpid()}/{random.getrandbits(32):08x}"
@@ -568,25 +536,18 @@ class Worker:
             raise ValueError(f"isolation: 'process' or 'thread', not {isolation!r}")
         if isolation == "process" and not hasattr(os, "fork"):
             raise ValueError("isolation='process' needs fork(); use isolation='thread' here")
-        # stall_ms, and its deprecated name activation_limit_ms: the Worker's ceiling on it
-        if activation_limit_ms is not UNSET:
-            if stall_ms is not UNSET:
-                raise ValueError("give stall_ms, not also its deprecated name activation_limit_ms")
-            warnings.warn("activation_limit_ms is deprecated: use stall_ms", DeprecationWarning, stacklevel=2)
-            stall_ms = activation_limit_ms
         if stall_ms is not UNSET and stall_ms is not None and (type(stall_ms) is not int or stall_ms <= 0):
             raise ValueError("stall_ms: a positive time, or None for no limit")
         ceiling = budget or Budget()
         if stall_ms is not UNSET:
             ceiling = dataclasses.replace(ceiling, stall_ms=stall_ms)
         self.ceiling = ceiling.check("Worker budget")
-        # stall_ms=None at the Worker: no stall bound at all (the former activation_limit_ms=None)
+        # stall_ms=None at the Worker: no stall bound at all
         self._no_stall = stall_ms is None
         self.overrides = {t: b.check(f"budgets[{t!r}]") for t, b in (budgets or {}).items()}
         self.budgets: dict[str, Budget] = {t: self._effective(t) for t in self.programs}
         self.default_budget = self._effective(None)
         self.stall_ms = self.default_budget.stall_ms
-        self.activation_limit_ms = self.stall_ms  # deprecated name, read-only
         self.lease_ms = lease_ms
         self.wait_ms = wait_ms
         self.unknown_type_retry_ms = unknown_type_retry_ms
@@ -599,7 +560,6 @@ class Worker:
             raise ValueError("defect_attempts: a positive integer")
         self.defect_attempts = defect_attempts
         self.backoff = backoff or Backoff()
-        self.checks = checks
         self.heartbeat_ms = heartbeat_ms or max(1, lease_ms // 3)
         if self.heartbeat_ms <= 0 or self.heartbeat_ms >= lease_ms:
             raise ValueError("heartbeat_ms must be shorter than lease_ms (worker.md §3: every lease_ms / 3)")
@@ -609,13 +569,6 @@ class Worker:
         self.child_max_activations = child_max_activations
         self.health_file = Path(health_file) if health_file is not None else None
         self.on_fatal = on_fatal
-        from .lint import failure_contract_problems  # noqa: PLC0415
-
-        problems = failure_contract_problems(self.programs.values())
-        if problems and require_failure_contracts:
-            raise ValueError("programs without a failure contract: " + "; ".join(problems))
-        for p in problems if supervised else ():
-            log.warning("%s", p)
         self._stopping = threading.Event()
         self._stop_time: float | None = None
         self._done = threading.Event()  # every slot has returned
@@ -635,7 +588,7 @@ class Worker:
         self.reports: dict[str, dict[str, Any] | None] = {}  # part -> its trouble, or None (``report``)
         self.stuck: dict[str, dict[str, Any]] = {}
         self.degraded: dict[str, dict[str, Any]] = {}
-        self.counters = {k: 0 for k in ("activations", "commits", "yields", "reclaims", "refusals", "stuck",
+        self.counters = {k: 0 for k in ("activations", "commits", "yields", "reclaims", "stuck",
                                         "defects", "transient", "retry_later", "engine", "inputs_ignored",
                                         "zombies")}
         self.previous = self._previous_health()
@@ -728,8 +681,8 @@ class Worker:
     # ---- health (sdk.md §6.4) -----------------------------------------------------------------
 
     def health(self) -> dict[str, Any]:
-        """The Worker's report: its slots, zombies, the executors it found ``stuck`` (refusal path
-        without a refusal transition), ``degraded`` (transient failures in a row); counters; and ``previous``, the report a former run of this
+        """The Worker's report: its slots, zombies, the executors it found ``stuck`` (trying
+        again would not help), ``degraded`` (transient failures in a row); counters; and ``previous``, the report a former run of this
         Worker left in ``health_file`` (failure counts reset on restart; this keeps them traceable)."""
         with self._lock:
             zombies = sum(t.is_alive() for t in self._zombies)
@@ -902,7 +855,7 @@ class Worker:
     def _activate(self, right: Right, slot: Any = None) -> None:
         decoded = codec.decode_typed(right.view.data)
         program = self.programs.get(decoded[0]) if decoded else None
-        budget = self.budgets.get(decoded[0]) if program is not None else self.default_budget
+        budget = self.budgets.get(decoded[0]) if decoded and program is not None else self.default_budget
         act = Activation(self, right, getattr(self._slot_state, "sent", time.monotonic()), budget)
         act.thread = threading.current_thread()
         act.program_type = decoded[0] if decoded else None
@@ -920,10 +873,8 @@ class Worker:
                 out = slot.run(act, program.type)
                 if out is not None and out.failure_exc is not None:
                     f = classify(out.failure_exc, None)
-                    out.kind, out.failure = "failed", f
-                    action, out.hint = self._decide(act, f, view_digest(act.view))
-                    if action == "refuse":
-                        out.kind = "stuck"
+                    out.failure = f
+                    out.kind, out.hint = self._decide(act, f, view_digest(act.view))
             else:
                 out = _execute(self, program, act, lambda f, d: self._decide(act, f, d))
         finally:
@@ -940,7 +891,7 @@ class Worker:
         out = out or Outcome("failed", hint=self._hint_defect(1))
         for level, message in out.notes:
             log.log(level, "%s", message)
-        hint = out.hint or 0  # 0: there may be more to do, so at once
+        hint: int | None = out.hint or 0  # 0: there may be more to do, so at once
         if out.stop is not None:
             hint = self.unknown_type_retry_ms  # for a Worker that can host it
             with self._lock:
@@ -952,15 +903,13 @@ class Worker:
             hint = self._idle_hint(act)
         elif out.kind == "yield":
             self._count("yields")
-        if out.kind in ("done", "idle", "yield", "refused") or (
+        if out.kind in ("done", "idle", "yield") or (
                 out.kind == "over" and not act.lost.is_set() and act.program_type in self.programs):
             with self._lock:  # progress: the failures of this executor are over
                 self._records.pop(executor, None)
                 self.degraded.pop(executor, None)
                 self.stuck.pop(executor, None)
-        if out.kind == "refused":
-            self._count("refusals")
-        elif out.kind == "stuck":
+        if out.kind == "stuck":
             self._stuck(act, out.failure)
         if not act.ended:
             self._release(act.right, hint)
@@ -1001,8 +950,8 @@ class Worker:
         return min(self.error_retry_ms * 2 ** (k - 1), self.max_error_retry_ms)
 
     def _decide(self, act: Activation, f: Failure, digest: str) -> tuple[str, int | None]:
-        """What a failure of ``act`` leads to (sdk.md §6.4): ``("release", hint)`` or
-        ``("refuse", hint)``, the refusal path. Logs it as what it is."""
+        """What a failure of ``act`` leads to (sdk.md §6.4): ``failed``, to be tried
+        again after the hint, or ``stuck``. Logs it as what it is."""
         executor, ptype = act.right.executor, act.program_type
         where = f"{ptype} on {executor} (view {digest}, worker {self.worker_id})"
         with self._lock:
@@ -1014,7 +963,7 @@ class Worker:
                 log.warning("%s: a limit of the implementation: %s", where, f.message)
             else:
                 log.info("%s: retry later in %d ms: %s", where, hint, f.message)
-            return "release", hint
+            return "failed", hint
         if f.kind == TRANSIENT:
             self._count("transient")
             with self._lock:
@@ -1034,21 +983,21 @@ class Worker:
                     rec.last_warned = now
             if warn:  # rate-limited: the first, then at powers of two or once a minute
                 log.warning("%s: transient (%s, %d in a row), retried in %d ms: %s", where, f.code, k, hint, f.message)
-            return "release", hint
+            return "failed", hint
         if f.kind == ENGINE:
             self._count("engine")
             with self._lock:
                 rec.engine += 1
                 k = rec.engine
             log.error("%s: an Engine defect: %s", where, f.message)
-            return "release", self._hint_defect(k)
+            return "failed", self._hint_defect(k)
         if f.kind == REFUSAL:
             with self._lock:
                 first = (digest, f.code) not in rec.logged
                 rec.logged.add((digest, f.code))
             if first:
-                log.error("%s: refused (%s): %s; the refusal path", where, f.code, f.message)
-            return "refuse", self.max_error_retry_ms
+                log.error("%s: refused (%s): %s; stuck", where, f.code, f.message)
+            return "stuck", self.max_error_retry_ms
         # a defect: counted on its view
         self._count("defects")
         with self._lock:
@@ -1058,12 +1007,12 @@ class Worker:
                 rec.digest, rec.defects = digest, 1
             k = rec.defects
         if k >= self.defect_attempts:
-            log.error("program %s failed on %s %d times on view %s (worker %s): %s; the refusal path", ptype, executor,
+            log.error("program %s failed on %s %d times on view %s (worker %s): %s; stuck", ptype, executor,
                       k, digest, self.worker_id, f.message)
-            return "refuse", self.max_error_retry_ms
+            return "stuck", self.max_error_retry_ms
         log.warning("program %s failed on %s (attempt %d on view %s, worker %s): %s", ptype, executor, k, digest,
                     self.worker_id, f.message)
-        return "release", self._hint_defect(k)
+        return "failed", self._hint_defect(k)
 
     def _release(self, right: Right, hint: int | None = 0) -> None:
         """Gives the right back. ``hint``: when to offer the executor again, at once unless the caller knows
@@ -1125,7 +1074,7 @@ class Worker:
                         continue
                     self._settled(act, steps, inputs, outcome, messages, len(body))
                     return
-                if result.ended:
+                if result.ended or result.right is None:
                     act.ended = True
                 else:
                     act.right = result.right
@@ -1281,8 +1230,8 @@ class Worker:
             self.counters["reclaims"] += 1
         hint: int | None = 0  # cut off: there may be more to do, so at once, on another Worker if this one stops
         if failure is not None:
-            action, hint = self._decide(act, failure, view_digest(act.view))
-            if action == "refuse":
+            kind, hint = self._decide(act, failure, view_digest(act.view))
+            if kind == "stuck":
                 self._stuck(act, failure)
         if reason != "lost" and not act._ended:  # (2)
             t = threading.Thread(target=self._give_up, args=(act.right, hint), daemon=True)
@@ -1303,7 +1252,7 @@ class Worker:
                 index = int(t.name.rsplit("-", 1)[-1]) if t.name.startswith("slot-") else len(self._slots)
                 self._start_slot(index)
         try:  # best effort: stops a busy loop, never a thread blocked in a C call
-            ctypes.pythonapi.PyThreadState_SetAsyncExc(ctypes.c_ulong(t.ident), ctypes.py_object(Reclaimed))
+            ctypes.pythonapi.PyThreadState_SetAsyncExc(ctypes.c_ulong(t.ident or 0), ctypes.py_object(Reclaimed))
         except Exception:  # noqa: BLE001
             pass
         alive = sum(z.is_alive() for z in self._zombies)

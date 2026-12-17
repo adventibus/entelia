@@ -30,22 +30,19 @@ Four checks stay apart: the schema says parameters are well formed; initiality i
 reached is the Worker's, at execution.
 
 A schema check is not initiality. A descriptor is the package author's claim that every state it
-builds from schema-valid parameters is initial (``is_initial`` and the invariant hold, and it
-decodes and encodes back). The author's tests discharge that claim against the implementation
+builds from schema-valid parameters is initial (``check(None, state)`` takes it, and it decodes and
+encodes back). The author's tests discharge that claim against the implementation
 (``describe``, ``verify``). The Worker hosting the type decodes the state at every activation. A type
 whose initial states cannot be described this way has no descriptor: only a creator with its code
 makes it (programmatic initialization, e.g. a trusted provider whose Worker hosts or installs it).
 
-**Programmatic initialization** (``programmatic``) calls the program's own constructor,
-``construct(params)`` with the parameters as data-model values (by default ``initial(**params)``;
-a typed program decodes each by its field's codec first); a program with required inputs needs no
-default state. It must be deterministic and free of external effects (no backend call, no
-resource creation, no clock or randomness): creating an external resource is the executor's
-execution, under its Tool contract. The SDK computes it twice and refuses a construction whose
-bytes differ; the result is checked initial, invariant-preserving and codec round-trip exact.
+**Programmatic initialization** (``programmatic``) uses the program's own state class, with the
+parameters decoded by their fields' codecs. The defaults must be deterministic and free of external
+effects (no backend call, no clock or randomness): creating an external resource is the executor's
+execution. The SDK computes it twice and refuses a construction whose bytes differ.
 
-Endpoint parameters are the creator's to link (``InitLinked``): ``Transaction.spawn(type, f)`` gives
-``f`` the child's own ends allocated in the commit, and ``f`` names them.
+Endpoint parameters are the creator's to link (``InitLinked``): ``ctx.spawn(type, f)`` gives ``f`` the
+child's own end allocated in the commit, and ``f`` names it.
 """
 
 from __future__ import annotations
@@ -53,12 +50,10 @@ from __future__ import annotations
 import copy
 import json
 import re
-from collections.abc import Iterable
 from typing import Any
 
 from . import codec
 from .errors import ProgramError
-from .rules import Predicate
 from .standard import StandardExecutor
 from .wire import Endpoint, Payload
 
@@ -249,29 +244,15 @@ def describe(program: Any, params: dict[str, dict] | None = None) -> dict:
     return {"type": prog.type, "params": params, "state": decoded[1]}
 
 
-def unsettled(program: Any, params: Iterable[str]) -> list[Predicate]:
-    """The predicates of ``program`` (a declared ``Program``, class or instance) that a descriptor
-    with the parameters ``params`` does not settle: those that may read one of them. Every other
-    predicate has the same value in all the states the descriptor builds, so ``is_initial`` and the
-    invariant of the default state decide it. Of those returned, the author shows that the
-    parameters' schemas make them hold, or the type has no descriptor."""
-    prog = program() if isinstance(program, type) else program
-    given = set(params)
-    return [p for p in prog.predicates() if given and (p.reads is None or given & set(p.reads))]
-
-
 def _initial(prog: Any, params: dict[str, Any]) -> Payload:
-    """The initial data the implementation gives for ``params`` (encoded field values). Of a
-    ``StandardExecutor``: its state with these fields and the defaults of the others, if ``check``
-    takes it as initial. Of a declared ``Program``: its ``construct(params)``."""
-    if not isinstance(prog, StandardExecutor):
-        return prog.initial_state(prog.construct(params))[1]
+    """The initial data the program gives for ``params`` (encoded field values): its state with these fields and
+    the defaults of the others, if ``check`` takes it as initial."""
     return prog.initial(prog.State(**prog.State.decode_fields(params)))
 
 
 def programmatic(program: Any, params: dict[str, Any]) -> Payload:
-    """The construction with the implementation (``_initial``), computed twice (the bytes must agree: deterministic), and checked initial
-    (``is_initial``, the invariant, encoding back to the same bytes). ``InitError`` if refused."""
+    """The construction with the implementation (``_initial``), computed twice: the bytes must agree. ``InitError``
+    if it is refused."""
     prog = program() if isinstance(program, type) else program
     if not isinstance(params, dict):
         raise InitError("parameters are a map")
@@ -280,8 +261,6 @@ def programmatic(program: Any, params: dict[str, Any]) -> Payload:
         again = _initial(prog, copy.deepcopy(params))
     except InitError:
         raise
-    except NotImplementedError:
-        raise InitError(f"{prog.type}: no initial-state constructor") from None
     except Exception as e:  # noqa: BLE001 — a constructor refusing its parameters refuses the spawn
         raise InitError(f"{prog.type}: {e}") from None
     if first != again:
@@ -291,7 +270,7 @@ def programmatic(program: Any, params: dict[str, Any]) -> Payload:
 
 def verify(program: Any, descriptor: dict, samples: list[dict[str, Any]]) -> None:
     """For each sample of parameters: the descriptor's state is the one the implementation gives
-    (``programmatic``) — so initial, satisfying the invariant, and byte-identical — or
+    (``programmatic``), so initial and byte-identical, or
     ``ProgramError``. Endpoint values in samples may be any well-formed reference."""
     prog = program() if isinstance(program, type) else program
     if descriptor.get("type") != prog.type:

@@ -21,7 +21,7 @@ import pytest
 from entelia import Budget, WorkerFatal
 from entelia.worker import Worker
 
-from .p0_programs import BACKENDS, Backend, Counter, Grouped, Hang, LateCommit, Looker, Ticker
+from .p0_programs import BACKENDS, Backend, Brittle, Counter, Grouped, Hang, LateCommit, Looker, Ticker
 from .standard_programs import m0
 from .test_budgets import Traffic, state
 from .test_worker import FAST, joined, until, worker
@@ -252,19 +252,17 @@ def test_a_supervised_worker_exits_75_past_the_zombie_cap(start_server, tmp_path
 def test_the_health_file_carries_stuck_executors_across_restarts(start_server, tmp_path):
     """Failure counts are a per-Worker policy and reset on restart; the health file keeps the
     stuck executors traceable: a restarted Worker reports the former ``since`` and a restart count."""
-    from .p0_programs import BrittleNoRefusal
-
     health = tmp_path / "health.json"
-    server = start_server(m0([("p0.brittle2", {"phase": "ok", "n": 0, "out": None, "size": 1, "reason": ""})]))
+    server = start_server(m0([("p0.brittle", {"phase": "ok", "n": 0, "out": None, "size": 1, "reason": ""})]))
     kw = dict(isolation="thread", health_file=health, error_retry_ms=20, max_error_retry_ms=100, **QUICK)
-    w = worker(server, [BrittleNoRefusal], **kw)
+    w = worker(server, [Brittle], **kw)
     t = w.start()
     until(lambda: w.health()["stuck"], what="stuck")
     w.stop()
     joined(t)
     since = w.health()["stuck"][0]["since"]
     assert json.loads(health.read_text())["stuck"][0]["executor"] == "gen:0"
-    w2 = worker(server, [BrittleNoRefusal], **kw)
+    w2 = worker(server, [Brittle], **kw)
     t2 = w2.start()
     until(lambda: w2.health()["stuck"], what="stuck again")
     w2.stop()
@@ -272,20 +270,3 @@ def test_the_health_file_carries_stuck_executors_across_restarts(start_server, t
     [s] = w2.health()["stuck"]
     assert s["since"] == since and s["restarts"] == 1
     assert w2.health()["previous"]["stuck"][0]["executor"] == "gen:0"
-
-
-def test_the_failure_contract_check():
-    from entelia.lint import failure_contract_problems
-
-    from .p0_programs import Brittle, BrittleNoRefusal, Fan
-    from .programs import Counter as Level1Counter
-
-    assert failure_contract_problems([Brittle, BrittleNoRefusal, Fan, Hang, Counter, Ticker()]) == []
-    assert failure_contract_problems([Level1Counter()]) == [
-        "test.counter: no failure contract (declare a refusal transition, or state 'failure_contract')"]
-    with pytest.raises(ValueError, match="no failure contract"):
-        Worker("http://127.0.0.1:1", [Level1Counter()], isolation="thread", require_failure_contracts=True)
-    Worker("http://127.0.0.1:1", [Brittle], isolation="thread", require_failure_contracts=True)
-
-
-_ = FAST

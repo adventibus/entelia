@@ -135,14 +135,20 @@ python -m my_workers --engine http://localhost:7400         # any number of Work
 ```
 
 ```python
-from entelia.program import StandardProgram, handler, transition
-from entelia.worker import Worker
+from entelia import StandardExecutor, State, Worker, state
 
-class Counter(StandardProgram):          # Level 2; Level 1 builds raw local executions
+class Count(State):
+    n: int = 0
+
+class Counter(StandardExecutor[Count]):
     type = "example.counter"
-    ...
 
-Worker(engine="http://localhost:7400", programs=[Counter]).run()
+    @state
+    def step(self, ctx):
+        if ctx.state.n < 10:
+            ctx.state.n += 1
+
+Worker("http://localhost:7400", [Counter], token=token).run()
 ```
 
 Adding a program never changes the Engine: the Worker decodes the type from the executor's data

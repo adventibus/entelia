@@ -19,8 +19,6 @@ PARENT, CHILD = "ex.spawner", "ex.greeter"
 
 class Spawner:
     type = PARENT
-    failure_contract = ("no refusal transition: a failing activation commits nothing and is retried; "
-                        "an executor that cannot progress is reported stuck, unchanged")
 
     def run(self, act: Activation) -> None:
         _, x = act.state
@@ -45,8 +43,6 @@ class Spawner:
 
 class Greeter:
     type = CHILD
-    failure_contract = ("no refusal transition: a failing activation commits nothing and is retried; "
-                        "an executor that cannot progress is reported stuck, unchanged")
 
     def run(self, act: Activation) -> None:
         _, x = act.state

@@ -20,8 +20,6 @@ TYPE = "ex.crashy"
 
 class Crashy:
     type = TYPE
-    failure_contract = ("no refusal transition: a failing activation commits nothing and is retried; "
-                        "an executor that cannot progress is reported stuck, unchanged")
     marker: Path | None = None  # set by whoever runs the crashing Worker
 
     def run(self, act: Activation) -> None:

@@ -686,11 +686,11 @@ def test_t10_an_external_call_needs_nothing_from_the_sdk():
     assert crash_everywhere(build, System.run, holds) == 3
 
 
-def test_t12_the_sdk_imports_neither_sel_nor_the_old_interface():
-    code = ("import sys; before=set(sys.modules); import entelia.raw; raw={m for m in sys.modules if m.startswith('entelia')};"
-            "assert 'entelia.standard' not in raw; import entelia.standard;"
-            "assert not [m for m in sys.modules if m.startswith('entelia_')]")
+def test_t12_the_levels_import_downwards_only():
+    """SEL from neither level, and the raw level nothing of the standard one."""
+    code = "import sys, entelia.standard; assert not [m for m in sys.modules if m.startswith('entelia_')]"
     subprocess.run([sys.executable, "-c", code], check=True)
+    assert not [n for n in ("StandardExecutor", "State", "Message") if hasattr(raw, n)]
 
 
 def test_the_raw_level_alone():

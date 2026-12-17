@@ -11,7 +11,7 @@ Three kinds of time are kept apart, because they answer different questions:
   never interrupts a computation or an external call in progress: a model call longer than the
   quantum finishes, its commit is sent, and the activation yields after it.
 - ``deadline_ms``: a hard deadline on an activation's whole age. ``None``: none.
-- ``stall_ms``: the time an activation may go without a commit (formerly ``activation_limit_ms``).
+- ``stall_ms``: the time an activation may go without a commit.
   Past it the activation is reclaimed. ``None``: no stall bound.
 
 """

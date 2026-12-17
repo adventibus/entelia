@@ -5,8 +5,8 @@ raises.
 |---|---|---|
 | ``retry_later`` | release with the exact hint (capped at ``max_error_retry_ms``); info log | no |
 | ``transient`` | release with the transient backoff (1 s doubling, cap 60 s, jitter) or the given hint; ``degraded`` | no; never a refusal |
-| ``refusal`` | the refusal path: the program's declared refusal transition where its guard allows, else the longest hint and ``stuck`` | — |
-| ``defect`` | the doubling hint; after ``defect_attempts`` on the same view, the refusal path | yes |
+| ``refusal`` | the longest hint, and ``stuck`` | — |
+| ``defect`` | the doubling hint; after ``defect_attempts`` on the same view, ``stuck`` | yes |
 | ``engine`` | an Engine defect: doubling hint, error log | no |
 | ``over`` | the activation is over (its right ended, or it yields): release if still held | no |
 
@@ -124,7 +124,8 @@ def default_classify(exc: BaseException) -> Failure | None:
 
     A timeout or a lost answer of a call that may already have had its effect must not reach this
     function: the program records it as unknown and does not repeat it."""
-    status, headers = None, None
+    status: int | None = None
+    headers: Any = None
     try:
         import httpx  # noqa: PLC0415
     except ImportError:  # pragma: no cover

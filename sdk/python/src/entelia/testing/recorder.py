@@ -101,7 +101,7 @@ def handler(upstream: str, log: Log):
             headers = {k: v for k, v in self.headers.items() if k.lower() not in ("host", "connection", "keep-alive")}
             with turn:
                 target = next(targets)
-            conn = http.client.HTTPConnection(target.hostname, target.port, timeout=600)
+            conn = http.client.HTTPConnection(target.hostname or "", target.port, timeout=600)
             try:
                 try:
                     conn.connect()

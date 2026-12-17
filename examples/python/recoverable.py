@@ -1,59 +1,54 @@
-"""A recoverable program (Level 2): Worker failure and restore lose nothing committed (P-7, D7).
+"""A recoverable program: Worker failure and restore lose nothing committed (P-7, D7).
 
-The tally sums the numbers it reads from its channel, one per commit: it admits a number only
-while it holds fewer than ``window`` (deferred admission, P-3), and a transition widens the
-window by one once it is full. Its whole state is in its data, decoded at
-every activation; nothing is kept in a Worker. A Worker killed at any moment loses only the
-activation it was running: its right is revoked when the lease expires, and another Worker
-continues from the last committed state. A restore to a prefix of the journal brings the state
-the prefix wrote back, and the messages read after it are unread again, so the tally reaches the
-same total.
+The tally sums the numbers it reads from its channel: it takes a number only while it holds fewer than
+``window``, leaves the others unread, and widens the window by one once it is full. Its whole state is in its
+data, decoded at every activation; nothing is kept in a Worker. A Worker killed at any moment loses only what
+it had not committed: its right ends when the lease expires, and another Worker continues from the last
+committed state. A restore to a prefix of the journal brings back the state the prefix wrote, and the messages
+read after it are unread again, so the tally reaches the same total.
 """
 
 from __future__ import annotations
 
-from entelia.program import ChannelEvent, StandardProgram, Transition
+from entelia import HandlerContext, StandardExecutor, State, TransitionContext, Unhandled, handle, state
 
 TALLY, FEEDER = "ex.tally", "ex.feeder"
 
 
-class Tally(StandardProgram[dict]):
+class TallyState(State):
+    items: list[int] = []
+    total: int = 0
+    window: int = 1
+
+
+class Tally(StandardExecutor[TallyState]):
     type = TALLY
-    failure_contract = ("no refusal transition: a failing activation commits nothing and is retried; "
-                        "an executor that cannot progress is reported stuck, unchanged")
 
-    def invariant(self, x):
-        return x["total"] == sum(x["items"]) and len(x["items"]) <= x["window"]
+    def check(self, before: TallyState | None, after: TallyState) -> bool:
+        return after.total == sum(after.items) and len(after.items) <= after.window
 
-    def admit(self, view, x, event):
-        return len(x["items"]) < x["window"]
+    @handle()
+    def number(self, ctx: HandlerContext[TallyState], message: Unhandled) -> None:
+        if len(ctx.state.items) >= ctx.state.window:
+            return ctx.defer()
+        n = int(message.payload.decode())
+        ctx.state.items.append(n)
+        ctx.state.total += n
 
-    def handle(self, view, x, event: ChannelEvent):
-        [(m, _)] = event.value.items()
-        n = int(m.decode())
-        return {**x, "items": x["items"] + [n], "total": x["total"] + n}
-
-    def transition(self, view, x):
-        if len(x["items"]) < x["window"] or not any(view.endpoints.values()):
-            return None
-        return Transition({**x, "window": x["window"] + 1})
-
-    def rest(self, view, x):
-        return True
+    @state
+    def widen(self, ctx: TransitionContext[TallyState]) -> None:
+        if len(ctx.state.items) == ctx.state.window and ctx.view.messages():
+            ctx.state.window += 1
 
 
-class Feeder(StandardProgram[dict]):
-    """Holds the other end of the tally's channel; declines everything and rests."""
+class FeederState(State):
+    pass
+
+
+class Feeder(StandardExecutor[FeederState]):
+    """Holds the other end of the tally's channel; takes nothing and rests."""
 
     type = FEEDER
-    failure_contract = ("no refusal transition: a failing activation commits nothing and is retried; "
-                        "an executor that cannot progress is reported stuck, unchanged")
-
-    def admit(self, view, x, event):
-        return False
-
-    def rest(self, view, x):
-        return True
 
 
 PROGRAMS = [Tally, Feeder]
@@ -62,7 +57,7 @@ PROGRAMS = [Tally, Feeder]
 def initial(numbers=range(1, 21)):
     from common import m0
 
-    return m0([(TALLY, {"items": [], "total": 0, "window": 1}), (FEEDER, {})], [(1, 0, [], [str(n) for n in numbers])])
+    return m0([(TALLY, TallyState().to_value()), (FEEDER, {})], [(1, 0, [], [str(n) for n in numbers])])
 
 
 if __name__ == "__main__":

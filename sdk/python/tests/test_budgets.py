@@ -11,7 +11,7 @@ from collections import defaultdict
 import httpx
 import pytest
 
-from entelia import DEFAULT_BUDGET, Budget, Program, transition
+from entelia import DEFAULT_BUDGET, Budget, StandardExecutor, state as control_state
 from entelia.budget import effective
 from entelia.worker import Worker
 
@@ -146,10 +146,12 @@ def test_a_built_commit_is_never_dropped_for_an_activation_budget(start_server):
     class Again(Looker):
         type = "p0.again"
 
-        @transition(when=lambda g: g.state.pad < 8)
-        def look(self, tx):
-            tx.state.result = BACKENDS["looker"]()
-            tx.state.pad += 1
+        @control_state()
+        def look(self, ctx):
+            while ctx.state.pad < 8:
+                ctx.state.result = BACKENDS["looker"]()
+                ctx.state.pad += 1
+                ctx.commit()
 
     server = start_server(m0([("p0.again", {"phase": "idle", "result": "", "outcome": "", "pad": 0})]))
     admin = server.admin()
@@ -171,24 +173,24 @@ def test_a_built_commit_is_never_dropped_for_an_activation_budget(start_server):
     ("messages", Budget(messages=3), 4, 1),
     ("bytes", Budget(bytes=3_000), 3, 1_000),
 ])
-def test_a_commit_over_a_per_commit_bound_is_never_sent_and_takes_the_refusal(start_server, bound, budget, n, size):
+def test_a_commit_over_a_per_commit_bound_is_never_sent_and_the_program_is_told(start_server, bound, budget, n, size):
     server = start_server(m0([("p0.fan", fan_state(out=OUT, n=n, size=size)), SINK], channels=[(0, 1)]))
     admin = server.admin()
     traffic = Traffic()
     w = worker(server, [Fan], hooks=[traffic], budgets={"p0.fan": budget})
     t = w.start()
-    until(lambda: state(admin, "gen:0")["phase"] == "failed", what="the refusal transition")
+    until(lambda: state(admin, "gen:0")["phase"] == "failed", what="the refusal")
     w.stop()
     joined(t)
     assert state(admin, "gen:0")["reason"] == "budget_exceeded"
     [refusal] = traffic.applied("gen:0")  # the fan-out was never sent; the refusal was
     assert not any(s["op"] == "write" for s in refusal["steps"])
-    assert w.health()["counters"]["refusals"] == 1
+    assert w.health()["stuck"] == []
 
 
 def test_the_default_byte_bound_refuses_locally_what_the_server_would_refuse(start_server):
     """A commit near the server's 16 MiB bound is refused by the default 8 MiB budget before it is
-    built: no ``413``, nothing sent but the refusal transition."""
+    built: no ``413``, nothing sent but what the program does about it."""
     server = start_server(m0([("p0.fan", fan_state(out=OUT, n=1, size=9 * 1024 * 1024)), SINK], channels=[(0, 1)]))
     admin = server.admin()
     traffic = Traffic()
@@ -235,7 +237,7 @@ def test_a_committed_state_over_the_byte_bound_is_refused_before_decoding(start_
 
 def test_budget_declarations_are_checked():
     with pytest.raises(ValueError, match="above activation_messages"):
-        class Bad(Program[Count]):
+        class Bad(StandardExecutor[Count]):
             type = "p0.bad"
             budget = Budget(messages=10, activation_messages=5)
     with pytest.raises(ValueError, match="server's bound"):
@@ -245,9 +247,8 @@ def test_budget_declarations_are_checked():
     with pytest.raises(ValueError, match="positive integer"):
         Worker("http://127.0.0.1:1", [Forever], budget=Budget(steps=-1))
 
-    class Modest(Program[Count]):
+    class Modest(StandardExecutor[Count]):
         type = "p0.modest"
-        failure_contract = "never fails"
         budget = Budget(commits=10, quantum_ms=5_000)
 
     # the program's declaration over the defaults; the Worker's ceiling lowers it; an operator's
@@ -264,14 +265,8 @@ def test_budget_declarations_are_checked():
         10_000, 1_000, 8 << 20, 64, 10_000, 64 << 20, 60_000, 600_000, 30_000, 5_000)
 
 
-def test_stall_ms_and_its_deprecated_alias():
+def test_stall_ms():
     w = Worker("http://127.0.0.1:1", [Forever], isolation="thread", stall_ms=700)
     assert w.budgets["p0.forever"].stall_ms == 700 == w.stall_ms
-    with pytest.warns(DeprecationWarning, match="activation_limit_ms"):
-        w = Worker("http://127.0.0.1:1", [Forever], isolation="thread", activation_limit_ms=800)
-    assert w.budgets["p0.forever"].stall_ms == 800 == w.activation_limit_ms
-    with pytest.warns(DeprecationWarning):
-        w = Worker("http://127.0.0.1:1", [Forever], isolation="thread", activation_limit_ms=None)
-    assert w.budgets["p0.forever"].stall_ms is None, "None: no stall bound, as before"
-    with pytest.raises(ValueError, match="not also"):
-        Worker("http://127.0.0.1:1", [Forever], stall_ms=1, activation_limit_ms=1)
+    w = Worker("http://127.0.0.1:1", [Forever], isolation="thread", stall_ms=None)
+    assert w.budgets["p0.forever"].stall_ms is None, "no stall bound"

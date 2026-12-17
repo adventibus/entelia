@@ -19,7 +19,7 @@ import dataclasses
 from collections.abc import Callable, Iterable
 from typing import Any
 
-from .. import codec, errors
+from .. import codec, errors, raw
 from ..budget import effective
 from ..execution import check
 from ..schema import to_payload
@@ -71,8 +71,8 @@ class _Act:
 
 
 class System:
-    def __init__(self, programs: Iterable[type]) -> None:
-        self.programs = {p.type: p for p in programs}
+    def __init__(self, programs: Iterable[type[raw.Executor]]) -> None:
+        self.programs: dict[str, Any] = {p.type: p for p in programs}
         self.executors: dict[str, _Entity] = {}
         self.incoming: dict[Endpoint, Payload] = {}
         self.inputs: dict[str, list[Input]] = {}
@@ -94,7 +94,7 @@ class System:
         self.incoming[e] = self.incoming[e.dual] = Payload()
         return e, e.dual
 
-    def add(self, name: str, program: type, state: Any = None, owns: Iterable[Endpoint] = (), **fields: Any) -> str:
+    def add(self, name: str, program: Any, state: Any = None, owns: Iterable[Endpoint] = (), **fields: Any) -> str:
         self.executors[name] = _Entity(program.initial(state, **fields), set(owns))
         return name
 
@@ -111,8 +111,13 @@ class System:
     # ---- reading ------------------------------------------------------------------------------------
 
     def state(self, name: str) -> Any:
-        type_, value = codec.decode_typed(self.executors[name].data)
+        type_, value = self._typed(name)
         return self.programs[type_].State.from_value(value)
+
+    def _typed(self, name: str) -> tuple[str, Any]:
+        found = codec.decode_typed(self.executors[name].data)
+        assert found is not None, f"{name} has no program"
+        return found
 
     def named(self, type_: str) -> list[str]:
         """The live executors of a type."""
@@ -131,7 +136,7 @@ class System:
                 out.append(n)
         return out
 
-    def sent(self, message: type) -> list[Any]:
+    def sent(self, message: Any) -> list[Any]:
         """Every message of a type ever written, in the order of the journal."""
         raws = [m for _, _, steps in self.journal for s in steps if isinstance(s, Write) for m, c in s.value.items() for _ in range(c)]
         return [x for m in raws if isinstance(x := message.from_bytes(m), message)]
@@ -160,7 +165,7 @@ class System:
     def activate(self, name: str) -> None:
         """One activation, with a new instance of the program, as on another Worker."""
         e = self.executors[name]
-        program = self.programs[codec.decode_typed(e.data)[0]]()
+        program = self.programs[self._typed(name)[0]]()
         commits = len(self.journal)
         idle = False
         try:
@@ -197,7 +202,7 @@ class System:
         e = self.executors[name]
         if self.inputs.get(name) or e.not_before <= self.time:
             return False
-        type_, value = codec.decode_typed(e.data)
+        type_, value = self._typed(name)
         p = self.programs[type_]()
         return getattr(p, "accepts_input", lambda s: False)(p.State.from_value(value))
 
@@ -291,7 +296,7 @@ class Outside:
         self.endpoints.discard(endpoint)
         self.system.executors[other].endpoints.add(endpoint)
 
-    def read(self, message: type, endpoint: Endpoint | None = None) -> list[Any]:
+    def read(self, message: Any, endpoint: Endpoint | None = None) -> list[Any]:
         """Takes and returns the messages of a type."""
         out = []
         for p in sorted(self.endpoints, key=Endpoint.sort_key) if endpoint is None else [endpoint]:

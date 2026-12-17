@@ -229,7 +229,7 @@ class ProcessSlot:
     def _end(self, grace_s: float, *, term: bool) -> None:
         pid, conn = self.pid, self.conn
         self.pid = self.conn = None
-        if pid is None:
+        if pid is None or conn is None:
             return
         try:
             if not term:
@@ -263,6 +263,7 @@ class ProcessSlot:
             return Outcome("failed", failure_exc=ChildExited("no child for the slot"))
         self.served += 1
         conn = self.conn
+        assert conn is not None  # ensure() made it
         try:
             conn.send(("run", program_type, act.right, act.budget, act.snapshot()))
         except (OSError, ValueError):
@@ -419,7 +420,7 @@ class RemoteActivation:
             raise errors.ActivationOver("the right has ended")
         if self.spent and not refusal:
             raise errors.BudgetSpent("the activation's budget is spent")
-        steps, encoded = prepare_commit(self, steps, encoded, self._worker.checks)
+        steps, encoded = prepare_commit(self, steps, encoded)
         self.right, ended = self._call("commit", steps, list(inputs), encoded, refusal)
         if ended:
             self._ended = True

@@ -4,10 +4,10 @@ for the typed states (architecture.md §3.7, bound by ``tests/vectors/encoding/`
 nothing from the SDK.
 
 It runs three programs by hand: the counter and the ping-pong player of ``programs.py``, and the
-Standard Program ``sp.relay`` of ``standard_programs.py`` translated by hand exactly as C9.3:
-intake fragments (``[read, comp]`` for a message, ``[comp]`` for an external input, its id in
-``inputs``), then the transition fragment, then the final ``comp``; a rest when nothing is left
-and the program may rest; otherwise release.
+executor ``sp.relay`` of ``standard_programs.py``, whose commits are C9's ``H₁ … H_k · T · F``: the
+handlers (``[read, comp]`` for a message, ``[comp]`` for an external input, its id in ``inputs``),
+then the steps of the state function and the final state; the empty commit when nothing is to do and
+no input is awaited; otherwise only a release.
 
 ``observe(method, path, body, status, answer)`` is called after every request (tests check the
 answer against the API document and record it for the oracle)."""
@@ -168,7 +168,7 @@ class InteropWorker:
         self.token = token
         self.worker_id = worker_id
         self.observe = observe
-        self.committed = 0
+        self.committed = self.began = 0  # commits; those before this activation
         self.idle_retry_ms = idle_retry_ms
         self.lease_ms = lease_ms
         self.releases: list[dict] = []  # every release body sent, with "committed": whether its activation committed
@@ -211,7 +211,7 @@ class InteropWorker:
     def activation(self, right: dict, n: int, view: dict) -> None:
         decoded = state_of(view["data"])
         program = self.hosted().get(decoded[0]) if decoded else None
-        before = self.committed
+        self.began = self.committed
         while program is not None:
             self.in_time()
             step = program(right, view, decoded[1])
@@ -234,7 +234,7 @@ class InteropWorker:
                 self.call("POST", "/v1/engine/outputs", {**right, **post})
         # An activation that committed nothing waits (or its type is not hosted here): release with
         # a hint, so the scheduler does not offer the executor straight back (worker.md §4.6).
-        idle = self.committed == before
+        idle = self.committed == self.began
         body = {**right, "retry_after_ms": self.idle_retry_ms} if idle else right
         self.releases.append({**body, "committed": not idle})
         self.call("POST", "/v1/engine/release", body)
@@ -244,7 +244,7 @@ class InteropWorker:
         return {"test.counter": self.counter, "test.pingpong": self.pingpong, "sp.relay": self.relay,
                 "sp.idle": self.idle}
 
-    # sp.idle (standard_programs.Idle): declines every event and rests
+    # sp.idle (standard_programs.Idle): leaves every message and rests
     def idle(self, right, view, x):
         return [], [], []
 
@@ -277,62 +277,47 @@ class InteropWorker:
             steps.append({"op": "write", "ep": ep, "rest": payload(new), "value": payload(ball)})
         return steps, [], []
 
-    # sp.relay (standard_programs.Relay), translated by hand as C9.3
+    # sp.relay (standard_programs.Relay), by hand: one commit in an activation, H₁ … H_k · T · F
     def relay(self, right, view, x):
-        tau = "sp.relay"
-        inputs = []
+        if self.committed > self.began:
+            return None
+        tau, was, inputs = "sp.relay", x, []
         if x["exposed"]:
             status, got = self.call("GET", "/v1/engine/inputs", query=right)
             assert status == 200, got
             inputs = got["inputs"]
         endpoints = sorted(view["endpoints"], key=lambda e: ep_key(e["ep"]))
-        steps, taken, declined, k = [], [], set(), 0
-        # 2. intake: channel occurrences in canonical endpoint and message order, then inputs
-        while True:
-            self.in_time()
-            event = None
-            for e in endpoints:
-                for m in sorted(counts(e["incoming"])):
-                    if (ep_key(e["ep"]), m) not in declined:
-                        event = ("chan", e, m)
-                        break
-                if event:
-                    break
-            if event is None:
-                for i in inputs:
-                    body = base64.b64decode(i["input"])
-                    if i["id"] not in taken and body.startswith(b"v:"):  # decode_input
-                        event = ("ext", i["id"], body[2:].decode())
-                        break
-            if event is None:
-                break
-            value = event[2].decode() if event[0] == "chan" else event[2]
-            if event[0] == "chan" and value == "late" and len(x["got"]) < 2:  # admit
-                declined.add((ep_key(event[1]["ep"]), event[2]))
-                continue
-            x = {**x, "got": x["got"] + [value]}  # handle
-            if event[0] == "chan":
-                e = event[1]
-                rest = minus(counts(e["incoming"]), {event[2]: 1})
-                steps.append({"op": "read", "ep": e["ep"], "rest": payload(rest), "value": payload({event[2]: 1})})
+        steps, taken = [], []
+
+        def take(value):
+            nonlocal x
+            x = {**x, "got": x["got"] + [value]}
+            return {"op": "comp", "data": payload(typed(tau, x))}
+
+        # the handlers: each message once, from a place that differs between rights, then the inputs
+        waiting = [(e, m, c) for e in endpoints for m, c in sorted(counts(e["incoming"]).items())]
+        at = right["right"] % len(waiting) if waiting else 0
+        for e, m, count in waiting[at:] + waiting[:at]:
+            for _ in range(count):
+                if m == b"late" and len(x["got"]) < 2:
+                    break  # left unread
+                rest = minus(counts(e["incoming"]), {m: 1})
+                steps.append({"op": "read", "ep": e["ep"], "rest": payload(rest), "value": payload({m: 1})})
                 e["incoming"] = payload(rest)
-            else:
-                taken.append(event[1])
-            steps.append({"op": "comp", "data": payload(typed(tau, x))})
-            k += 1
-        # 3. transition: forward what was not forwarded yet, through the endpoint "+"
+                steps.append(take(m.decode()))
+        for i in inputs:
+            body = base64.b64decode(i["input"])
+            if body.startswith(b"v:"):
+                steps.append(take(body[2:].decode()))
+                taken.append(i["id"])
+        # the state function: forward what was not forwarded yet, through the endpoint "+"
         out = [e["ep"] for e in endpoints if e["ep"]["sign"] == "+"]
-        transition = bool(out) and len(x["got"]) > x["sent"]
-        if transition:
-            d = typed(tau, x)
-            v = {"|".join(x["got"][x["sent"]:]).encode(): 1}
+        if out and len(x["got"]) > x["sent"]:
+            d, v = typed(tau, x), {"|".join(x["got"][x["sent"]:]).encode(): 1}
             x = {**x, "sent": len(x["got"])}
             steps.append({"op": "comp", "data": payload(plus(d, v))})
             steps.append({"op": "write", "ep": out[0], "rest": payload(d), "value": payload(v)})
-        # 4. the final state; 5. a step, or a rest, or nothing
-        if k or transition:
-            steps.append({"op": "comp", "data": payload(typed(tau, x))})
+            steps.append({"op": "comp", "data": payload(typed(tau, x))})  # the final state
+        if x != was:
             return steps, taken, []
-        if not x["exposed"]:
-            return [], [], []
-        return None
+        return None if x["exposed"] else ([], [], [])  # an empty commit: nothing to do until the view changes

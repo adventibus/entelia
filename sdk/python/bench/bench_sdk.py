@@ -1,17 +1,12 @@
-"""The SDK's own costs on one workload (sdk.md §6.6): configurations, the first five each a layer over the
-one before, against the same ``entelia-server``.
+"""The SDK's own costs on one workload (sdk.md §6.6), against the same ``entelia-server``:
 
-1. ``raw``: Level 0 only. Slot threads acquire, decode the state, build ``[comp]`` by hand,
-   commit and release (``EngineClient``).
-2. ``c9``: the same loop, the commit built by ``translate`` from a hand-written ``StandardProgram``.
-3. ``declarative``: the same loop, the commit built by ``translate`` from a Program API class.
-4. ``thread``: the SDK ``Worker`` (``isolation="thread"``) running the declarative program.
-5. ``process``: the SDK ``Worker`` (``isolation="process"``) running the declarative program.
-6. ``standard-thread``, ``standard-process``: as 4 and 5, the program a ``StandardExecutor``.
+1. ``client``: slot threads acquire, decode the state, build ``[comp]`` by hand, commit and release (``EngineClient``).
+2. ``raw-thread``, ``raw-process``: the SDK ``Worker`` in that isolation mode running a raw program (``entelia.raw``).
+3. ``standard-thread``, ``standard-process``: the same, the program a ``StandardExecutor``.
 
 Workload: ``executors`` counters, each counting to ``count`` (one increment per commit), on
 ``slots`` concurrent slots. ``--per-activation 1`` (the default) makes every activation one
-acquire, one commit and one release (the Worker modes use ``Budget(commits=1)``); ``--per-activation
+acquire, one commit and one release for the client, and two commits for a Worker (``Budget(commits=1)`` is looked at from the second); ``--per-activation
 N`` lets an activation commit up to ``N`` times, which shows the per-commit cost of a layer.
 
 Reported per configuration: commits per second, the latency of an activation (from the right being
@@ -41,52 +36,39 @@ import time
 from pathlib import Path
 from typing import Any
 
-CONFIGS = ["raw", "c9", "declarative", "thread", "process", "standard-thread", "standard-process"]
+CONFIGS = ["client", "raw-thread", "raw-process", "standard-thread", "standard-process"]
 TYPE = "bench.count"
 
 
 # ---- the programs ---------------------------------------------------------------------------------
 
 
-def programs(count: int):
-    from entelia import Program, State, transition
-    from entelia.program import StandardProgram, Transition
+def programs(count: int) -> dict[str, Any]:
+    from entelia import StandardExecutor, State, codec, raw, state
 
-    class C9Count(StandardProgram[dict]):
+    class RawCount(raw.Executor):
         type = TYPE
-        failure_contract = "never fails"
 
-        def transition(self, view, x):
-            return Transition({"n": x["n"] + 1}) if x["n"] < count else None
-
-        def rest(self, view, x):
-            return True
+        def execute(self, activation):
+            while (n := codec.decode_typed(activation.view.data)[1]["n"]) < count:
+                ex = raw.Execution(activation)
+                ex.comp(codec.typed(TYPE, {"n": n + 1}))
+                activation.commit(ex)
+            activation.commit(raw.Execution(activation))
 
     class CountState(State):
         n: int = 0
 
-    class DeclaredCount(Program[CountState]):
-        type = TYPE
-        failure_contract = "never fails"
-
-        @transition(when=lambda g: g.state.n < count)
-        def step(self, tx):
-            tx.state.n += 1
-
-    from entelia import standard
-
-    class StandardState(standard.State):
-        n: int = 0
-
-    class StandardCount(standard.StandardExecutor[StandardState]):
+    class StandardCount(StandardExecutor[CountState]):
         type = TYPE
 
-        @standard.state
+        @state
         def step(self, ctx):
-            if ctx.state.n < count:
+            while ctx.state.n < count:
                 ctx.state.n += 1
+                ctx.commit()
 
-    return C9Count(), DeclaredCount(), StandardCount()
+    return {"raw": RawCount, "standard": StandardCount}
 
 
 # ---- one configuration -----------------------------------------------------------------------------
@@ -136,11 +118,9 @@ class Sampler(threading.Thread):
 def run_one(config: str, url: str, token: str, args: argparse.Namespace) -> dict[str, Any]:
     from entelia import Budget, codec
     from entelia.client import EngineClient
-    from entelia.program import translate
     from entelia.wire import Comp
     from entelia.worker import Backoff, Worker
 
-    c9, declared, standard = programs(args.count)
     target = args.executors * args.count
     latencies: list[float] = []
     done = threading.Event()
@@ -156,9 +136,7 @@ def run_one(config: str, url: str, token: str, args: argparse.Namespace) -> dict
     sampler = Sampler()
     sampler.start()
     started = time.perf_counter()
-    if config in ("raw", "c9", "declarative"):
-        program = c9 if config == "c9" else declared
-
+    if config == "client":
         def loop(i: int) -> None:
             client = EngineClient(url, token, timeout=60)
             worker = f"bench-{i}"
@@ -169,12 +147,8 @@ def run_one(config: str, url: str, token: str, args: argparse.Namespace) -> dict
                 t0 = time.perf_counter()
                 k = 0
                 for _ in range(args.per_activation):
-                    if config == "raw":
-                        _, x = codec.decode_typed(right.view.data)
-                        steps = [Comp(codec.typed(TYPE, {"n": x["n"] + 1}))] if x["n"] < args.count else []
-                    else:
-                        c = translate(program, right.view, right.x, right.n)
-                        steps = c.steps if c.kind == "step" else []
+                    _, x = codec.decode_typed(right.view.data)
+                    steps = [Comp(codec.typed(TYPE, {"n": x["n"] + 1}))] if x["n"] < args.count else []
                     result = client.commit(right, steps)
                     if not steps:
                         break
@@ -203,7 +177,8 @@ def run_one(config: str, url: str, token: str, args: argparse.Namespace) -> dict
                 counted(1)
 
         client = EngineClient(url, token, timeout=60, hooks=[hook])
-        w = Timed(url, [standard if config.startswith("standard-") else declared], client=client, isolation=config.removeprefix("standard-"), max_activations=args.slots, wait_ms=200,
+        level, isolation = config.split("-")
+        w = Timed(url, [programs(args.count)[level]], client=client, isolation=isolation, max_activations=args.slots, wait_ms=200,
                   backoff=Backoff(0.02, 0.2), idle_retry_ms=1_000,
                   budgets={TYPE: Budget(commits=args.per_activation)})
         t = w.start()

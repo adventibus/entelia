@@ -18,8 +18,6 @@ ECHO = "ex.echo"
 
 class Echo:
     type = ECHO
-    failure_contract = ("no refusal transition: a failing activation commits nothing and is retried; "
-                        "an executor that cannot progress is reported stuck, unchanged")
 
     def run(self, act: Activation) -> None:
         inputs = act.inputs()

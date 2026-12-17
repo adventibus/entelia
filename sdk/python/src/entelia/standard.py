@@ -20,9 +20,8 @@ from typing import Any, ClassVar, Generic, TypeVar
 
 from . import codec, errors, raw
 from .errors import ProgramError, RetryLater
-from .program import NOT_DECODED
-from .schema import Message, State, to_payload
-from .wire import ChannelName, Endpoint, Payload, View
+from .schema import NOT_DECODED, Message, State, to_payload
+from .wire import ChannelName, Endpoint, Payload, Sign, View
 
 __all__ = ["HandlerContext", "IllegalTermination", "Message", "RetryLater", "StandardExecutor", "State", "TransitionContext",
            "Unhandled", "handle", "on_input", "on_refusal", "state"]
@@ -42,7 +41,7 @@ class IllegalTermination(ProgramError):
 
 def _mark(kind: str, key: Any) -> Callable[[Callable], Callable]:
     def deco(fn: Callable) -> Callable:
-        fn._entry = (kind, key)
+        setattr(fn, "_entry", (kind, key))
         return fn
     return deco
 
@@ -173,7 +172,7 @@ class _Context(Generic[S]):
         """The function has returned: its context is over, and after ``enter`` or ``terminate`` the state
         had to stay as it was (a change there would be committed, or lost, unnoticed)."""
         self._returned = True
-        if self._final is not None and self._run.state.to_value() != self._final:
+        if self._end is not None and self._final is not None and self._run.state.to_value() != self._final:
             raise ProgramError(f"the state was changed after ctx.{self._end[0]}()")
 
     @property
@@ -187,10 +186,10 @@ class _Context(Generic[S]):
 
     @property
     def view(self) -> _View:
-        return _View(self._open().ex.view)
+        return _View(self._open().view)
 
     def owns(self, endpoint: Endpoint | None) -> bool:
-        return endpoint is not None and endpoint in self._open().ex.view.endpoints
+        return endpoint is not None and endpoint in self._open().view.endpoints
 
     def enter(self, control: Any) -> None:
         """Ends the computation here: what it did is committed with ``control`` as the control state,
@@ -221,7 +220,7 @@ class TransitionContext(_Context[S]):
     def send(self, endpoint: Endpoint, message: Any) -> None:
         self._open().ex.send(endpoint, to_payload(message))
 
-    def spawn(self, program: Any, state: Any = None, *, sign: str = "+", **fields: Any) -> Endpoint:
+    def spawn(self, program: Any, state: Any = None, *, sign: Sign = "+", **fields: Any) -> Endpoint:
         """A new executor, and this executor's end of a channel to it. ``state`` is its initial
         state, or a function from its own end of that channel to the state; or give its fields.
         ``program`` is a class, or a type name with its initialization parameters as ``state``."""
@@ -232,13 +231,11 @@ class TransitionContext(_Context[S]):
             mine = Endpoint(ex.next_name(after=1), sign)
             params = state(mine.dual) if callable(state) else state if state is not None else fields
             return ex.spawn_data(initial_payload(program, params), sign)
-        if not issubclass(program, StandardExecutor):
-            return ex.spawn_typed(program, state if state is not None else program.State(**fields), sign)
         mine = Endpoint(ex.next_name(after=1), sign)
         child = state(mine.dual) if callable(state) else state if state is not None else program.State(**fields)
         return ex.spawn_data(program.initial(child), sign)
 
-    def duplicate(self, endpoint: Endpoint, sign: str = "+") -> Endpoint:
+    def duplicate(self, endpoint: Endpoint, sign: Sign = "+") -> Endpoint:
         """A new channel to the owner of the other end of ``endpoint``: this executor's end of it."""
         return self._open().ex.dup(endpoint, sign)
 
@@ -273,8 +270,8 @@ class _Run:
     def __init__(self, program: StandardExecutor, activation: raw.Activation) -> None:
         self.program, self.activation = program, activation
         found = codec.decode_typed(activation.view.data)
-        self.state = program.State.from_value(found[1]) if found is not None else NOT_DECODED
-        if self.state is NOT_DECODED:
+        self.state: Any = program.State.from_value(found[1]) if found is not None else NOT_DECODED
+        if found is None or self.state is NOT_DECODED:
             raise ProgramError(f"{program.type}: the data is not a state of this program")
         self.value = found[1]  # the state as encoded at the last step
         self.version = 0  # raised whenever the local view changes
@@ -287,6 +284,11 @@ class _Run:
         self.handled = False  # a handler step is in this execution
         self.base = 0  # the steps of the handlers
         self.inputs: list[int] = []
+
+    @property
+    def view(self) -> View:
+        assert self.ex.view is not None  # terminate ends the function, and its context with it
+        return self.ex.view
 
     @property
     def control(self) -> Any:
@@ -328,7 +330,7 @@ class _Run:
             return "deferred"
         new = self.checked()
         try:
-            if payload is not None:
+            if payload is not None and via is not None:
                 self.ex.read(via, Payload([payload]))
             self.ex.comp(codec.typed(self.program.type, new))
             fits = steps == 0 or self.ex.meter.room(INTAKE)
@@ -382,6 +384,8 @@ class StandardExecutor(raw.Executor, Generic[S]):
             for a in typing.get_args(base):
                 if isinstance(a, type) and issubclass(a, State):
                     cls.State = a
+        if cls.budget is not None:
+            cls.budget.check()
         cls._table = _entries(cls)
         for name in cls._table.values():
             if hasattr(StandardExecutor, name):
@@ -485,7 +489,8 @@ class StandardExecutor(raw.Executor, Generic[S]):
         fn = self._function(run)
         if fn is None:
             return True
-        version, ctx = run.version, TransitionContext(run)
+        version = run.version
+        ctx: TransitionContext = TransitionContext(run)
         if fn(ctx) is not None:
             raise ProgramError(f"{fn.__qualname__} returned a value; a state function returns nothing, or ctx.enter(...), ctx.terminate()")
         ctx._close()

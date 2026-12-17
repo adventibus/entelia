@@ -1,13 +1,12 @@
-"""The dispatcher of ``dispatcher.py``, declared with the Program API (sdk.md §7).
+"""A dispatcher and its jobs, with the SDK's standard level (docs/spec/sdk.md §4).
 
-Orders arrive on the dispatcher's source channel. A handler only queues them; a transition starts
-the oldest one by spawning a job, a child program in its initial state. The job reports back
-through the spawn channel and ends its own work; the dispatcher's handler records the report.
+Orders arrive on the dispatcher's source channel. Its handler only queues them; its state function starts
+each by spawning a job, a child program in its initial state. The job reports back through the channel it
+was spawned with and is done; the dispatcher's handler records the report.
 
-What the declaration gives, without restating it: the state class is the encoding and the initial
-state; ``@handle`` declares which messages are taken in and in which control states (C9 ``Admit``,
-``H``, ``R_h``); ``@transition`` declares the commits (``T``, ``R_t``); ``@invariant`` is checked on
-every state. A message no handler takes stays on its channel (deferred admission).
+What is committed is the state: the class is its encoding, and its defaults are the initial state. A handler
+takes a message into the state and sends nothing. A state function sends, spawns and commits. ``check`` is asked about
+every commit. A message no handler takes stays on its channel.
 
 The tutorial (docs/tutorial.md) walks through this file.
 """
@@ -16,7 +15,7 @@ from __future__ import annotations
 
 from enum import Enum
 
-from entelia import Endpoint, Message, Program, State, codec, handle, invariant, transition
+from entelia import Endpoint, HandlerContext, Message, StandardExecutor, State, TransitionContext, codec, handle, state
 
 DISPATCHER, JOB, SOURCE = "ex.orders", "ex.order_job", "ex.order_source"
 
@@ -48,35 +47,41 @@ class DispatcherState(State):
     received: int = 0
 
 
-class Dispatcher(Program[DispatcherState]):
+class Dispatcher(StandardExecutor[DispatcherState]):
     type = DISPATCHER
-    failure_contract = ("no refusal transition: a failing activation commits nothing and is retried; "
-                        "an executor that cannot progress is reported stuck, unchanged")
-    control = "phase"
+    control_field = "phase"
 
-    @handle(Order, target=Phase.BUSY)
-    def take_order(self, ctx, order):
+    def check(self, before: DispatcherState | None, after: DispatcherState) -> bool:
+        """Each order is in one place, once."""
+        orders = after.queue + after.running + after.done
+        return len(orders) == after.received and len(set(orders)) == len(orders)
+
+    @handle(Order)
+    def take_order(self, ctx: HandlerContext[DispatcherState], order: Order) -> None:
         ctx.state.queue.append(order.name)
         ctx.state.received += 1
 
-    @handle(Done, source=Phase.BUSY, target={Phase.BUSY, Phase.IDLE},
-            when=lambda ctx, done: done.name in ctx.state.running)
-    def record_done(self, ctx, done):
+    @handle(Done)
+    def record_done(self, ctx: HandlerContext[DispatcherState], done: Done) -> None:
+        ctx.state.running.remove(done.name)
+        ctx.state.done.append(done.name)
+
+    @state(Phase.IDLE)
+    def idle(self, ctx: TransitionContext[DispatcherState]) -> None:
+        if ctx.state.queue:
+            ctx.enter(Phase.BUSY)
+
+    @state(Phase.BUSY)
+    def busy(self, ctx: TransitionContext[DispatcherState]) -> None:
         s = ctx.state
-        s.running.remove(done.name)
-        s.done.append(done.name)
-        s.phase = Phase.BUSY if s.queue or s.running else Phase.IDLE
-
-    @transition(source=Phase.BUSY, when=lambda g: bool(g.state.queue))
-    def start_job(self, tx):
-        name = tx.state.queue.pop(0)
-        tx.state.running.append(name)
-        tx.spawn(Job, lambda ends: JobState(order=name, dispatcher=ends.spawn))
-
-    @invariant
-    def each_order_once(self, s):
-        orders = s.queue + s.running + s.done
-        return len(orders) == s.received and len(set(orders)) == len(orders)
+        while s.queue:
+            name = s.queue.pop(0)
+            s.running.append(name)
+            ctx.spawn(Job, lambda mine: JobState(order=name, dispatcher=mine))
+            ctx.commit()  # each job is its own commit: a Worker that dies here loses none already started
+            s = ctx.state
+        if not s.running:
+            ctx.enter(Phase.IDLE)
 
 
 # ---- a job ------------------------------------------------------------------------------------------
@@ -84,19 +89,19 @@ class Dispatcher(Program[DispatcherState]):
 
 class JobState(State):
     order: str = ""
-    dispatcher: Endpoint | None = None  # the job's end of the spawn channel
+    dispatcher: Endpoint | None = None  # the job's end of the channel it was spawned with
     reported: bool = False
 
 
-class Job(Program[JobState]):
+class Job(StandardExecutor[JobState]):
     type = JOB
-    failure_contract = ("no refusal transition: a failing activation commits nothing and is retried; "
-                        "an executor that cannot progress is reported stuck, unchanged")
 
-    @transition(when=lambda g: not g.state.reported)
-    def report(self, tx):
-        tx.state.reported = True
-        tx.send(tx.state.dispatcher, Done(tx.state.order))
+    @state
+    def report(self, ctx: TransitionContext[JobState]) -> None:
+        s = ctx.state
+        if s.dispatcher is not None and not s.reported:
+            s.reported = True
+            ctx.send(s.dispatcher, Done(s.order))
 
 
 # ---- the other end of the orders channel -------------------------------------------------------------
@@ -106,12 +111,10 @@ class SourceState(State):
     pass
 
 
-class Source(Program[SourceState]):
+class Source(StandardExecutor[SourceState]):
     """Holds the writing end of the orders channel; takes nothing in and rests."""
 
     type = SOURCE
-    failure_contract = ("no refusal transition: a failing activation commits nothing and is retried; "
-                        "an executor that cannot progress is reported stuck, unchanged")
 
 
 PROGRAMS = [Dispatcher, Job, Source]

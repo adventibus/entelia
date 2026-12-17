@@ -230,10 +230,10 @@ def test_program_failures_release_with_doubling_hints(start_server):
     joined(t)
     hints = {e: [b.get("retry_after_ms") for b in before if b["executor"] == e and b["path"].endswith("release")]
              for e in ("gen:0", "gen:1", "gen:2")}
-    # A defect (sdk.md §6.4): the doubling hint, then the refusal path at the third attempt on the
-    # same view; the program declares no refusal transition, so the longest hint, and it is stuck.
+    # A defect (sdk.md §6.4): the doubling hint, then at the third attempt on the
+    # same view: the longest hint, and it is stuck.
     assert hints["gen:0"][:4] == [50, 100, 200, 200], hints
-    # A step refused locally depends only on the view and the state: the refusal path at once.
+    # A step refused locally depends only on the view and the state: stuck at once.
     assert hints["gen:1"][:2] == [200, 200], hints
     assert set(hints["gen:2"]) == {777}, hints
     assert {s["executor"]: s["code"] for s in w.health()["stuck"]} == {"gen:0": "RuntimeError",
@@ -267,18 +267,6 @@ def test_a_representation_limit_is_not_a_program_failure(start_server, caplog):
     assert any("a limit of the implementation" in m and "step 2: the count limit" in m for m in messages), messages
     assert not any("failed" in m for m in messages), messages
     assert server.engine().outcome(0, 0).status == "applied"  # the first flood
-
-
-def test_without_local_checks_the_engine_refuses(start_server):
-    server = start_server(m0([("test.faulty", {"mode": "illegal"})]))
-    statuses: list[int] = []
-    w = worker(server, [Faulty()], checks=False, max_activations=1,
-               hooks=[lambda r: r.request.url.path.endswith("commit") and statuses.append(r.status_code)])
-    t = w.start()
-    until(lambda: statuses, what="a commit")
-    w.stop()
-    joined(t)
-    assert set(statuses) == {422}
 
 
 def test_capacity_bounds_concurrent_activations(start_server):
@@ -628,12 +616,12 @@ def test_a_garbled_acquire_answer_does_not_stall_settling(start_server):
 
 
 def test_a_hung_program_is_given_up_and_the_executor_continues(start_server):
-    """B′3: a program that commits nothing for ``activation_limit_ms`` loses its right, though
+    """B′3: a program that commits nothing for ``stall_ms`` loses its right, though
     heartbeats would renew it; another Worker continues; the hung program sends nothing later."""
     server = start_server(m0([("test.sleeper", {"count": 0})]))
     admin = server.admin()
     sent: list[str] = []
-    hung = worker(server, [Sleeper(5.0)], lease_ms=60_000, heartbeat_ms=200, activation_limit_ms=1_000,
+    hung = worker(server, [Sleeper(5.0)], lease_ms=60_000, heartbeat_ms=200, stall_ms=1_000,
                   max_activations=1, hooks=[lambda r: sent.append(r.request.url.path)])
     t = hung.start()
     until(lambda: admin.rights(), what="the hung activation")
@@ -789,6 +777,6 @@ def test_a_long_polled_right_is_not_assumed_lost(start_server):
 
 def test_lifecycle_settings_are_checked():
     for kw in [{"lease_ms": 0}, {"lease_ms": True}, {"lease_ms": 1_000, "heartbeat_ms": 1_000},
-               {"activation_limit_ms": 0}, {"heartbeat_ms": -1}]:
+               {"stall_ms": 0}, {"heartbeat_ms": -1}]:
         with pytest.raises(ValueError):
             Worker("http://127.0.0.1:1", [Counter()], **kw)

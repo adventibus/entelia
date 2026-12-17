@@ -12,7 +12,7 @@ import time
 from pathlib import Path
 from typing import Any
 
-from entelia import Endpoint, Message, Program, State, codec, current, handle, transition
+from entelia import Endpoint, StandardExecutor, State, codec, current, handle, on_refusal, state
 from entelia.wire import Payload
 
 # ---- an external system: counts its calls in memory and, if given, in a file ------------------
@@ -45,7 +45,7 @@ def file_calls(path: str) -> int:
     return len(Path(path).read_text().splitlines()) if os.path.exists(path) else 0
 
 
-# ---- Level 2 programs --------------------------------------------------------------------------------
+# ---- Standard programs ------------------------------------------------------------------------------
 
 
 class Count(State):
@@ -53,31 +53,29 @@ class Count(State):
     reason: str = ""
 
 
-class Forever(Program[Count]):
-    """A transition whose guard never turns false: it commits for ever (sdk.md §7.1)."""
+class Forever(StandardExecutor[Count]):
+    """It commits for ever; its budget makes it yield."""
 
     type = "p0.forever"
-    failure_contract = "never fails; it commits for ever, and its budget makes it yield"
 
-    @transition()
-    def step(self, tx):
-        tx.state.n += 1
+    @state()
+    def step(self, ctx):
+        while True:
+            ctx.state.n += 1
+            ctx.commit()
 
 
-class Slow(Program[Count]):
+class Slow(StandardExecutor[Count]):
     """Takes 0.3 s per commit, up to 12 commits."""
 
     type = "p0.slow"
-    failure_contract = "never fails"
 
-    @transition(when=lambda g: g.state.n < 12)
-    def step(self, tx):
-        time.sleep(0.3)
-        tx.state.n += 1
-
-
-class Ping(Message):
-    k: int = 0
+    @state()
+    def step(self, ctx):
+        while ctx.state.n < 12:
+            time.sleep(0.3)
+            ctx.state.n += 1
+            ctx.commit()
 
 
 class FanState(State):
@@ -88,43 +86,46 @@ class FanState(State):
     reason: str = ""
 
 
-class Fan(Program[FanState]):
-    """Sends ``n`` messages of ``size`` bytes each on its channel in one commit. A refusal
-    transition records the refusal's code."""
+class Fan(StandardExecutor[FanState]):
+    """Sends ``n`` messages of ``size`` bytes each on its channel in one commit. If that is refused, it
+    keeps why."""
 
     type = "p0.fan"
-    control = "phase"
+    control_field = "phase"
 
-    @transition(source="ok", target="sent", when=lambda g: g.state.n > 0)
-    def fan(self, tx):
-        for k in range(tx.state.n):
-            tx.send(tx.state.out, b"m" * tx.state.size + str(k).encode())
+    @state("ok")
+    def fan(self, ctx):
+        if ctx.state.n > 0:
+            for k in range(ctx.state.n):
+                ctx.send(ctx.state.out, b"m" * ctx.state.size + str(k).encode())
+            ctx.enter("sent")
 
-    @transition(source="ok", target="failed", on_refusal=True)
-    def failed(self, tx, error):
-        tx.state.reason = error.code
+    @on_refusal
+    def failed(self, ctx, error):
+        ctx.state.reason = error.code
+        ctx.enter("failed")
 
 
-class Chatty(Program[FanState]):
+class Chatty(StandardExecutor[FanState]):
     """Sends two messages per commit, nine commits."""
 
     type = "p0.chatty"
-    failure_contract = "never fails"
 
-    @transition(when=lambda g: g.state.size < 10)
-    def chat(self, tx):
-        tx.send(tx.state.out, b"a" + str(tx.state.size).encode())
-        tx.send(tx.state.out, b"b" + str(tx.state.size).encode())
-        tx.state.size += 1
+    @state()
+    def chat(self, ctx):
+        while ctx.state.size < 10:
+            ctx.send(ctx.state.out, b"a" + str(ctx.state.size).encode())
+            ctx.send(ctx.state.out, b"b" + str(ctx.state.size).encode())
+            ctx.state.size += 1
+            ctx.commit()
 
 
-class Reader(Program[Count]):
+class Reader(StandardExecutor[Count]):
     """Reads every message that arrives, one handler step each."""
 
     type = "p0.reader"
-    failure_contract = "never fails"
 
-    @handle(bytes)
+    @handle()
     def got(self, ctx, m):
         ctx.state.n += 1
 
@@ -134,72 +135,58 @@ class HangState(State):
     n: int = 0
 
 
-class Hang(Program[HangState]):
-    """Never returns from its transition (``spin``: a busy loop; ``recv``: blocked in a C call),
+class Hang(StandardExecutor[HangState]):
+    """Never returns from its state function (``spin``: a busy loop; ``recv``: blocked in a C call),
     or from its handler (``handler``: a busy loop on any message)."""
 
     type = "p0.hang"
-    failure_contract = "a hang is reclaimed, and the executor is retried"
 
-    @handle(bytes, when=lambda ctx, m: ctx.state.mode == "handler")
+    @handle()
     def stuck_handler(self, ctx, m):
+        if ctx.state.mode != "handler":
+            return ctx.defer()
         while True:
             pass
 
-    @transition(when=lambda g: g.state.mode in ("spin", "recv") and g.state.n == 0)
-    def hang(self, tx):
-        if tx.state.mode == "spin":
-            while True:
-                pass
-        a, _ = socket.socketpair()
-        a.recv(1)
+    @state()
+    def hang(self, ctx):
+        while ctx.state.mode == "spin":
+            pass
+        if ctx.state.mode == "recv":
+            a, _ = socket.socketpair()
+            a.recv(1)
 
 
-class Counter(Program[Count]):
+class Counter(StandardExecutor[Count]):
     """Counts to 5, then rests."""
 
     type = "p0.counter"
-    failure_contract = "never fails"
 
-    @transition(when=lambda g: g.state.n < 5)
-    def step(self, tx):
-        tx.state.n += 1
+    @state()
+    def step(self, ctx):
+        while ctx.state.n < 5:
+            ctx.state.n += 1
+            ctx.commit()
 
 
-class Brittle(Program[FanState]):
-    """``work`` raises ``ValueError`` for ever; the refusal transition records the code."""
+class Brittle(StandardExecutor[FanState]):
+    """Raises ``ValueError`` for ever."""
 
     type = "p0.brittle"
-    control = "phase"
 
-    @transition(source="ok", target="ok", when=lambda g: g.state.n == 0)
-    def work(self, tx):
-        raise ValueError("boom")
-
-    @transition(source="ok", target="failed", on_refusal=True)
-    def failed(self, tx, error):
-        tx.state.reason = error.code
-
-
-class BrittleNoRefusal(Program[FanState]):
-    type = "p0.brittle2"
-    control = "phase"
-    failure_contract = "a failing step is retried; the executor is reported stuck"
-
-    @transition(source="ok", target="ok", when=lambda g: g.state.n == 0)
-    def work(self, tx):
+    @state()
+    def work(self, ctx):
         raise ValueError("boom")
 
 
-class Fat(Program[FanState]):
+class Fat(StandardExecutor[FanState]):
     """Its committed state may be over the commit's bytes budget."""
 
     type = "p0.fat"
-    failure_contract = "refused when its state is over budget; reported stuck"
 
-    @transition(when=lambda g: g.state.n == 0)
-    def touch(self, tx):
-        tx.state.n = 1
+    @state()
+    def touch(self, ctx):
+        ctx.state.n = 1
 
 
 # ---- external calls -------------------------------------------------------------------------------
@@ -215,29 +202,28 @@ class Call(State):
 BACKENDS: dict[str, Backend] = {}
 
 
-class Looker(Program[Call]):
+class Looker(StandardExecutor[Call]):
     """A computation that may outlive its activation, then a call, only if the activation is live."""
 
     type = "p0.looker"
-    failure_contract = "a failing call is retried"
 
-    @transition(when=lambda g: g.state.phase == "idle")
-    def look(self, tx):
-        if tx.state.pad:
-            time.sleep(tx.state.pad / 1000)  # a computation that outlives the stall bound
-        current().check_live()
-        tx.state.result = BACKENDS["looker"]()
-        tx.state.phase = "done"
+    @state()
+    def look(self, ctx):
+        if ctx.state.phase == "idle":
+            if ctx.state.pad:
+                time.sleep(ctx.state.pad / 1000)  # a computation that outlives the stall bound
+            current().check_live()
+            ctx.state.result = BACKENDS["looker"]()
+            ctx.state.phase = "done"
 
 
-# ---- Level 1 programs -----------------------------------------------------------------------------
+# ---- on the Worker's own activation -----------------------------------------------------------------------------
 
 
 class Grouped:
     """Starts ``sleep 1000``, writes its pid, ignores SIGTERM and blocks (process slots only)."""
 
     type = "p0.grouped"
-    failure_contract = "a hang is reclaimed"
 
     def __init__(self, pidfile: str) -> None:
         self.pidfile = pidfile
@@ -255,7 +241,6 @@ class LateCommit:
     reclaimed program waking up); later activations commit at once."""
 
     type = "p0.late"
-    failure_contract = "never fails"
 
     def __init__(self, seconds: float, flag: str) -> None:
         self.seconds = seconds
@@ -278,7 +263,6 @@ class Ticker:
     """Commits every 0.1 s for ever, ignoring its budget (it catches nothing)."""
 
     type = "p0.ticker"
-    failure_contract = "never fails"
 
     def run(self, act) -> None:
         while True:
@@ -294,7 +278,6 @@ class Raiser:
     rests. ``k`` counts activations in this process (a test spy)."""
 
     type = "p0.raiser"
-    failure_contract = "transient failures are retried; others take the refusal path"
 
     def __init__(self, make) -> None:
         self.make = make

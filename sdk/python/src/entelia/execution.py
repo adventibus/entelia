@@ -234,23 +234,10 @@ class Execution:
     def term(self) -> None:
         self.add(Term())
 
-    def spawn_typed(self, program: Any, state: Any, sign: Sign = "+", chan: ChannelName | None = None) -> Endpoint:
-        """A child of the Standard Program ``program`` (an instance or the class) in ``state``,
-        which must be initial (sdk.md §4.4): exactly ``comp(d + v); spawn(v, chan, sign)`` with
-        ``v`` the typed state; both steps or, when either fails, neither. ``state`` may be a
-        function of the parent's end of the new channel (its dual is the child's end), for a
-        child whose state names that channel; the name is the spawn's canonical one."""
-        program = program() if isinstance(program, type) else program
-        if chan is None:
-            chan = self.next_name(after=1)  # the spawn follows the comp
-        if callable(state):
-            state = state(Endpoint(chan, sign))
-        return self.spawn_data(program.initial_state(state)[1], sign, chan)
-
     def spawn_data(self, v: Payload, sign: Sign = "+", chan: ChannelName | None = None) -> Endpoint:
         """``comp(d + v); spawn(v, chan, sign)`` for a typed initial state ``v`` built elsewhere (an
-        initialization descriptor, worker-package.md §5): both steps or neither. The fragment's
-        spawn check (§4.4) applies as to any spawn."""
+        initialization descriptor, worker-package.md §5): both steps or neither. That ``v`` is an
+        initial state is for its maker to see to (``StandardExecutor.initial``, a descriptor)."""
         if chan is None:
             chan = self.next_name(after=1)
         view, count = self.view, len(self.steps)
