@@ -7,7 +7,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use crate::resources::{Channel, End, Resources};
+use crate::execution::resources::{Channel, End, Resources};
 use crate::value::{
     ChannelName, Context, Cre, Endpoint, Identity, LocalStep, Payload, RealizedStep, Sign, View,
 };

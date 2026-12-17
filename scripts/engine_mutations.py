@@ -19,19 +19,21 @@ import sys
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parent.parent
-ENGINE = "crates/entelia-engine/src/engine/mod.rs"
-REALIZE = "crates/entelia-engine/src/realization.rs"
+DISPATCH = "crates/entelia-engine/src/kernel/dispatch.rs"
+COMMIT = "crates/entelia-engine/src/kernel/commit.rs"
+HISTORY = "crates/entelia-engine/src/kernel/history.rs"
+REALIZE = "crates/entelia-engine/src/execution/realization.rs"
 
 # name → (file, text, replacement)
 MUTANTS = {
     "acquire: a held right is ignored": (
-        ENGINE, "if tx.right(&cre)?.is_some() {\n                return Err(EngineError::RightHeld);",
+        DISPATCH, "if tx.right(&cre)?.is_some() {\n                return Err(EngineError::RightHeld);",
         "if tx.right(&cre)?.is_some_and(|r| r.n > 0) {\n                return Err(EngineError::RightHeld);"),
     "acquire: the observation point is one late": (
-        ENGINE, "let observed_at = meta.journal_length;", "let observed_at = meta.journal_length + 1;"),
+        DISPATCH, "let observed_at = meta.journal_length;", "let observed_at = meta.journal_length + 1;"),
     "commit: an earlier count is accepted": (
-        ENGINE, "if right.n != r.n {\n                return Err(EngineError::StaleRight);",
-        "if right.n < r.n {\n                return Err(EngineError::StaleRight);"),
+        COMMIT, "if right.n != r.n {\n            return Err(EngineError::StaleRight);",
+        "if right.n < r.n {\n            return Err(EngineError::StaleRight);"),
     "commit: the view keeps the program's local names": (
         REALIZE, "(Endpoint::new(rho.get(&p.chan).copied().unwrap_or(p.chan), p.sign), incoming.clone())",
         "(Endpoint::new(p.chan, p.sign), incoming.clone())"),
@@ -56,20 +58,20 @@ MUTANTS = {
     "term: the executor stays": (
         REALIZE, "resources.delete_executor(a)?;", "let _ = a;"),
     "restore: a generation is skipped": (  # kept as it was, the API's own check refuses the answer first
-        ENGINE, "meta.generation += 1;\n            meta.journal_length = prefix;",
+        HISTORY, "meta.generation += 1;\n            meta.journal_length = prefix;",
         "meta.generation += 2;\n            meta.journal_length = prefix;"),
-    "restore: rights survive": (ENGINE, "            tx.delete_all_rights()?;\n", ""),
+    "restore: rights survive": (HISTORY, "            tx.delete_all_rights()?;\n", ""),
     "restore: the state of the last record": (
-        ENGINE, "let (state, decls) = rebuild(tx, &meta, prefix)?;",
+        HISTORY, "let (state, decls) = rebuild(tx, &meta, prefix)?;",
         "let (state, decls) = rebuild(tx, &meta, meta.journal_length)?;"),
     "restore: a forgotten point is restorable as the horizon": (
-        ENGINE, "    ) -> Result<RestoreResult, EngineError> {\n        let result = self.write(|tx| {\n            let now = self.clock.now_ms();\n            let mut meta = meta(tx)?;",
+        HISTORY, "    ) -> Result<RestoreResult, EngineError> {\n        let result = self.write(|tx| {\n            let now = self.clock.now_ms();\n            let mut meta = meta(tx)?;",
         "    ) -> Result<RestoreResult, EngineError> {\n        let result = self.write(|tx| {\n            let now = self.clock.now_ms();\n            let mut meta = meta(tx)?;\n            let prefix = prefix.max(meta.horizon);"),
     "restore: beyond the journal means its end": (
-        ENGINE, "if prefix > meta.journal_length {\n                return Err(EngineError::BadPrefix);\n            }\n            if prefix < meta.horizon {\n                // D13",
+        HISTORY, "if prefix > meta.journal_length {\n                return Err(EngineError::BadPrefix);\n            }\n            if prefix < meta.horizon {\n                // D13",
         "let prefix = prefix.min(meta.journal_length);\n            if prefix < meta.horizon {\n                // D13"),
     "forget: nothing is forgotten at the journal's end": (
-        ENGINE, "if before <= meta.horizon {\n                    return Ok(Err(result(&meta)));",
+        HISTORY, "if before <= meta.horizon {\n                    return Ok(Err(result(&meta)));",
         "if before <= meta.horizon || before == meta.journal_length {\n                    return Ok(Err(result(&meta)));"),
 }
 
