@@ -537,7 +537,7 @@ The rules of this document, each with a small test:
 | T-11 | a message that arrives between the observation and the empty commit is handled |
 | T-12 | the SDK imports neither SEL nor the Engine's implementation |
 
-In the prototype all but T-07, T-08 and T-09 are written and pass.
+All are written and pass (T-07 to T-09 on the real Engine, in thread and process mode, 2026-12-17).
 
 Also Registry, which gives out capabilities, and Tool, with a call that must not be repeated, written as in §6. Each program:
 
