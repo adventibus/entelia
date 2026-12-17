@@ -176,6 +176,23 @@ fn run(args: Args) -> Result<(), String> {
     }
 }
 
+/// What a failed change of the credentials says: whether it happened, and what to do. A server that
+/// writes without a pause can keep this process from the store's write lock (store-sqlite.md §3.2).
+fn not_done(what: &str, error: &entelia_engine::engine::EngineError) -> String {
+    use entelia_engine::engine::EngineError as E;
+    match error {
+        E::StoreUnavailable(why) => format!(
+            "{what} failed: nothing was changed: the store is busy or unavailable ({why}); repeat the \
+             command, or use the admin API of the server that serves the store"
+        ),
+        E::OutcomeUnknown(why) => format!(
+            "{what}: it is unknown whether it took effect ({why}); repeat the command, or look at \
+             `credentials list`"
+        ),
+        _ => format!("{what} failed: {error:?}"),
+    }
+}
+
 /// The store's Worker credentials (engine.md §18), on the store directly; servers on the same store
 /// see the change at their next request. `disable-all` is the recovery step after the store was
 /// replaced by a backup: run it before serving, then add fresh credentials.
@@ -202,20 +219,19 @@ fn credentials(config: &Config, positional: &[String]) -> Result<(), String> {
             if classes.is_some() && config.acquire.classifier == "none" {
                 return Err("classes need a classifier; acquire.classifier is \"none\"".into());
             }
-            let added =
-                engine.add_credential(name, &digest, classes).map_err(|e| format!("add failed: {e:?}"))?;
+            let added = engine.add_credential(name, &digest, classes).map_err(|e| not_done("add", &e))?;
             println!("{}", if added.created { "added" } else { "already there, unchanged" });
             show(&added.credential);
             Ok(())
         }
         [disable, name] if disable == "disable" => {
-            let done = engine.disable_credential(name).map_err(|e| format!("disable failed: {e:?}"))?;
+            let done = engine.disable_credential(name).map_err(|e| not_done("disable", &e))?;
             println!("disabled; {} rights revoked", done.revoked.len());
             show(&done.credential);
             Ok(())
         }
         [all] if all == "disable-all" => {
-            let done = engine.disable_all_credentials().map_err(|e| format!("disable-all failed: {e:?}"))?;
+            let done = engine.disable_all_credentials().map_err(|e| not_done("disable-all", &e))?;
             println!("{} credentials disabled, {} rights revoked", done.disabled.len(), done.revoked.len());
             Ok(())
         }

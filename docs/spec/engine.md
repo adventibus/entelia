@@ -1071,6 +1071,12 @@ table in the same transactions as its transitions, and a restart keeps it.
   right acquired under it (each a D6 revoke, §3.5, the executor offered again). Permanent: there is
   no enable and no reissue; re-hosting uses a new credential with a new token. A repeat changes
   nothing; an unknown name is `unknown_credential`.
+  A disable holds once it has answered. To stop a Worker of a server that is under load, use **that
+  server's admin API**: the disable joins the batches its Workers' commits use and does not wait
+  behind them ([`store-sqlite.md`](store-sqlite.md) §3.2). `entelia-server credentials disable`, or
+  another server on the store, must first get the store's write lock, which is not fair: the
+  command may fail, with a non-zero exit, and says that nothing was disabled; repeat it, or use the
+  admin API.
 - **List**: every credential, ascending by name: name, digest, classes, `enabled` or `disabled`
   (with the time), and the rights held under it.
 - **Check.** Every Worker operation (acquire, commit, release, renew, pending inputs, output, the

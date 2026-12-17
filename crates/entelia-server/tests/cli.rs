@@ -374,3 +374,27 @@ fn a_store_with_a_damaged_credential_is_refused_by_every_command() {
     }
     assert!(!d.join("copy.db").exists(), "no backup of a damaged store is kept");
 }
+
+/// A disable that cannot get the store's write lock (`store-sqlite.md` §3.2) fails, says that nothing
+/// was disabled and what to do, and has disabled nothing; repeated once the lock is free, it succeeds.
+#[test]
+fn a_disable_that_does_not_get_the_write_lock_says_that_nothing_was_disabled() {
+    let dir = workdir();
+    let d = dir.path();
+    ok(&run(d, &["init", "--initial", "m0.json", "--config", "server.toml"]));
+    ok(&run(d, &["credentials", "add", "a", &"01".repeat(32), "--config", "server.toml"]));
+    let other = rusqlite::Connection::open(d.join("state.db")).unwrap();
+    for command in [&["credentials", "disable", "a"][..], &["credentials", "disable-all"]] {
+        let command = [command, &["--config", "server.toml"]].concat();
+        other.execute_batch("BEGIN IMMEDIATE").unwrap();
+        let out = run(d, &command);
+        let said = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(1), "{command:?}: {said}");
+        assert!(said.contains("nothing was changed"), "{command:?}: {said}");
+        assert!(said.contains("repeat the command, or use the admin API"), "{command:?}: {said}");
+        assert!(out.stdout.is_empty(), "{command:?}: {}", String::from_utf8_lossy(&out.stdout));
+        other.execute_batch("ROLLBACK").unwrap();
+        assert!(ok(&run(d, &["credentials", "list", "--config", "server.toml"])).contains("a\tenabled"));
+    }
+    assert!(ok(&run(d, &["credentials", "disable", "a", "--config", "server.toml"])).contains("disabled"));
+}

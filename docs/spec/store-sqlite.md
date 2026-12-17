@@ -123,6 +123,11 @@ without a pause, 40 s): the other's writes waited 1.8 s in the median, and 5 of 
 after `busy_timeout`; in another run a restore waited 2 131 ms while 1 938 submissions succeeded. This
 limits availability, not safety: nothing is lost or applied twice; the caller repeats. Within one instance
 writers share its batches (§3.1), so this does not concern the threads of one server.
+A disable of a Worker credential through the admin API of a server whose Workers commit without a pause
+took 4.7 ms in the median and 12 ms at most with 16 writers, 33 ms and 304 ms with 200; none of 1 200
+was refused (`entelia-server/tests/disable_under_load.rs`). Through another Engine (the command
+line, a second server) the same disable may be `Unavailable`: then nothing was disabled; repeat it,
+or use the admin API of the server that is writing (engine.md §18).
 
 An undecided commit (§3) must be decided before a later transaction of *any* instance: a reader
 of another instance writes nothing, so it would read the commit absent while a later recovery
