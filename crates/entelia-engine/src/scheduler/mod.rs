@@ -34,6 +34,9 @@ pub enum OfferEvent {
     Touched,
     /// An external input was submitted for it.
     InputPending,
+    /// An alias names it, or none does any more; or it is named and the Engine started, perhaps
+    /// with another policy or another setting of it.
+    Exposure,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -46,38 +49,45 @@ pub enum OfferCause {
     Restored,
 }
 
-/// One listed candidate of an offered acquire.
-#[derive(Clone, Debug)]
-pub struct Candidate<'a> {
-    pub executor: &'a Cre,
-    pub meta: &'a OfferMeta,
+/// What a policy may know of an executor when it is told an event, as it is after the event.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct OfferFacts {
+    /// An alias names it.
     pub exposed: bool,
+    /// Inputs it would be given now.
     pub pending_inputs: u32,
     /// Touched since its last acquire.
     pub touched: bool,
     pub last_acquired: Option<u64>,
 }
 
+/// One listed candidate of an offered acquire.
+#[derive(Clone, Debug)]
+pub struct Candidate<'a> {
+    pub executor: &'a Cre,
+    pub meta: &'a OfferMeta,
+}
+
 /// A scheduling policy. Both functions are pure: they run inside transaction functions, which a
 /// Store may run more than once.
 pub trait Scheduler: Send + Sync {
     /// Updates the metadata for an event. `seq` increases across all events.
-    fn on_event(&self, event: &OfferEvent, meta: &mut OfferMeta, now: u64, seq: u64);
+    fn on_event(&self, event: &OfferEvent, facts: &OfferFacts, meta: &mut OfferMeta, now: u64, seq: u64);
     /// Chooses one of the candidates (ascending key, `not_before` passed), or none.
     fn select(&self, candidates: &[Candidate<'_>], now: u64) -> Option<usize>;
     /// How many candidates `select` needs to see.
-    fn page_size(&self, exposed_count: u32) -> u32;
+    fn page_size(&self) -> u32;
 }
 
 impl<S: Scheduler + ?Sized> Scheduler for &S {
-    fn on_event(&self, event: &OfferEvent, meta: &mut OfferMeta, now: u64, seq: u64) {
-        (**self).on_event(event, meta, now, seq)
+    fn on_event(&self, event: &OfferEvent, facts: &OfferFacts, meta: &mut OfferMeta, now: u64, seq: u64) {
+        (**self).on_event(event, facts, meta, now, seq)
     }
     fn select(&self, candidates: &[Candidate<'_>], now: u64) -> Option<usize> {
         (**self).select(candidates, now)
     }
-    fn page_size(&self, exposed_count: u32) -> u32 {
-        (**self).page_size(exposed_count)
+    fn page_size(&self) -> u32 {
+        (**self).page_size()
     }
 }
 

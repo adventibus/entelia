@@ -84,7 +84,7 @@ impl<S: Store, C: Clock, N: Notifier, P: Scheduler> Engine<S, C, N, P> {
                 tell(
                     &self.scheduler,
                     tx,
-                    &mut meta.next_seq,
+                    &mut meta,
                     &cre,
                     &OfferEvent::Offerable { cause: OfferCause::Restored },
                     now,

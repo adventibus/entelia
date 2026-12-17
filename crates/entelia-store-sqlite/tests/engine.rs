@@ -13,7 +13,7 @@ use entelia_engine::engine::{
 use entelia_engine::legality::Premise;
 use entelia_engine::notify::{Notice, RecordingNotifier};
 use entelia_engine::scheduler::{
-    Adversarial, Candidate, Fair, Fifo, OfferCause, OfferEvent, OfferMeta, Random, Scheduler,
+    Adversarial, Candidate, Fair, Fifo, OfferCause, OfferEvent, OfferFacts, OfferMeta, Random, Scheduler,
 };
 use entelia_engine::{ChannelName, Cre, Endpoint, Identity, LocalStep, Payload, Sign, View};
 use entelia_store_sqlite::SqliteStore;
@@ -50,10 +50,10 @@ impl Policy {
 }
 
 impl Scheduler for Policy {
-    fn on_event(&self, event: &OfferEvent, meta: &mut OfferMeta, now: u64, seq: u64) {
+    fn on_event(&self, event: &OfferEvent, facts: &OfferFacts, meta: &mut OfferMeta, now: u64, seq: u64) {
         match self {
-            Policy::Random(seed) => Random { seed: *seed }.on_event(event, meta, now, seq),
-            other => other.each().on_event(event, meta, now, seq),
+            Policy::Random(seed) => Random { seed: *seed }.on_event(event, facts, meta, now, seq),
+            other => other.each().on_event(event, facts, meta, now, seq),
         }
     }
     fn select(&self, candidates: &[Candidate<'_>], now: u64) -> Option<usize> {
@@ -62,8 +62,8 @@ impl Scheduler for Policy {
             other => other.each().select(candidates, now),
         }
     }
-    fn page_size(&self, exposed_count: u32) -> u32 {
-        self.each().page_size(exposed_count)
+    fn page_size(&self) -> u32 {
+        self.each().page_size()
     }
 }
 
@@ -630,15 +630,15 @@ proptest! {
 struct Recorder(std::sync::Mutex<Vec<OfferEvent>>);
 
 impl Scheduler for Recorder {
-    fn on_event(&self, event: &OfferEvent, meta: &mut OfferMeta, now: u64, seq: u64) {
+    fn on_event(&self, event: &OfferEvent, facts: &OfferFacts, meta: &mut OfferMeta, now: u64, seq: u64) {
         self.0.lock().unwrap().push(event.clone());
-        Fifo.on_event(event, meta, now, seq);
+        Fifo.on_event(event, facts, meta, now, seq);
     }
     fn select(&self, candidates: &[Candidate<'_>], now: u64) -> Option<usize> {
         Fifo.select(candidates, now)
     }
-    fn page_size(&self, exposed_count: u32) -> u32 {
-        Fifo.page_size(exposed_count)
+    fn page_size(&self) -> u32 {
+        Fifo.page_size()
     }
 }
 
@@ -905,7 +905,7 @@ fn delays_hold_offers_back_and_are_cleared() {
     #[derive(Clone, Copy)]
     struct Delay;
     impl Scheduler for Delay {
-        fn on_event(&self, event: &OfferEvent, meta: &mut OfferMeta, now: u64, seq: u64) {
+        fn on_event(&self, event: &OfferEvent, _: &OfferFacts, meta: &mut OfferMeta, now: u64, seq: u64) {
             if let OfferEvent::Offerable { cause } = event {
                 meta.key = seq;
                 meta.not_before = match cause {
@@ -917,7 +917,7 @@ fn delays_hold_offers_back_and_are_cleared() {
         fn select(&self, c: &[Candidate<'_>], _: u64) -> Option<usize> {
             if c.is_empty() { None } else { Some(0) }
         }
-        fn page_size(&self, _: u32) -> u32 {
+        fn page_size(&self) -> u32 {
             4
         }
     }

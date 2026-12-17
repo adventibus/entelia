@@ -130,7 +130,7 @@ impl<S: Store, C: Clock, N: Notifier, P: Scheduler> Engine<S, C, N, P> {
         };
 
         for (cre, event) in &executed.events {
-            tell(&self.scheduler, tx, &mut meta.next_seq, cre, event, now)?;
+            tell(&self.scheduler, tx, &mut meta, cre, event, now)?;
         }
 
         tx.put_receipt(&Receipt { x: r.x, n: r.n, index, generation })?;

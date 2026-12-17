@@ -36,7 +36,7 @@ pub(super) fn end<P: Scheduler + ?Sized, W: LogicalWrite + OfferWrite + ?Sized>(
 ) -> Result<(), EngineError> {
     tx.delete_right(executor)?;
     if execution_state::offerable(tx, executor)? {
-        tell(scheduler, tx, &mut meta.next_seq, executor, &OfferEvent::Offerable { cause }, now)?;
+        tell(scheduler, tx, meta, executor, &OfferEvent::Offerable { cause }, now)?;
     }
     Ok(())
 }

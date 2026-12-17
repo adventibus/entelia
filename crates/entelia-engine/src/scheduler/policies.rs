@@ -1,6 +1,6 @@
 //! The policies of the tests (`scheduler.md` §6): safety must hold under every one.
 
-use super::{Candidate, OfferCause, OfferEvent, OfferMeta, Scheduler};
+use super::{Candidate, OfferCause, OfferEvent, OfferFacts, OfferMeta, Scheduler};
 
 /// The simplest policy, for tests of the mechanism: arrival order (`key := seq` on every
 /// `Offerable`), no delays, the first listed candidate.
@@ -8,7 +8,7 @@ use super::{Candidate, OfferCause, OfferEvent, OfferMeta, Scheduler};
 pub struct Fifo;
 
 impl Scheduler for Fifo {
-    fn on_event(&self, event: &OfferEvent, meta: &mut OfferMeta, _now: u64, seq: u64) {
+    fn on_event(&self, event: &OfferEvent, _: &OfferFacts, meta: &mut OfferMeta, _now: u64, seq: u64) {
         if let OfferEvent::Offerable { .. } = event {
             meta.key = seq;
             meta.not_before = None;
@@ -19,7 +19,7 @@ impl Scheduler for Fifo {
         if candidates.is_empty() { None } else { Some(0) }
     }
 
-    fn page_size(&self, _exposed_count: u32) -> u32 {
+    fn page_size(&self) -> u32 {
         1
     }
 }
@@ -40,7 +40,7 @@ fn mix(mut z: u64) -> u64 {
 }
 
 impl Scheduler for Random {
-    fn on_event(&self, event: &OfferEvent, meta: &mut OfferMeta, _now: u64, seq: u64) {
+    fn on_event(&self, event: &OfferEvent, _: &OfferFacts, meta: &mut OfferMeta, _now: u64, seq: u64) {
         if let OfferEvent::Offerable { .. } = event {
             // Below 2^63, like every stored integer.
             meta.key = mix(seq ^ mix(self.seed)) >> 1;
@@ -57,8 +57,8 @@ impl Scheduler for Random {
         Some(((h >> 3) % candidates.len() as u64) as usize)
     }
 
-    fn page_size(&self, exposed_count: u32) -> u32 {
-        exposed_count.saturating_add(8)
+    fn page_size(&self) -> u32 {
+        8
     }
 }
 
@@ -76,7 +76,7 @@ impl Default for Adversarial {
 }
 
 impl Scheduler for Adversarial {
-    fn on_event(&self, event: &OfferEvent, meta: &mut OfferMeta, now: u64, seq: u64) {
+    fn on_event(&self, event: &OfferEvent, _: &OfferFacts, meta: &mut OfferMeta, now: u64, seq: u64) {
         let OfferEvent::Offerable { cause } = event else { return };
         meta.key = seq;
         meta.not_before = match cause {
@@ -89,7 +89,7 @@ impl Scheduler for Adversarial {
         candidates.len().checked_sub(1)
     }
 
-    fn page_size(&self, exposed_count: u32) -> u32 {
-        exposed_count.saturating_add(16)
+    fn page_size(&self) -> u32 {
+        16
     }
 }

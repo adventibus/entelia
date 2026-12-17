@@ -33,7 +33,7 @@ impl<S: Store, C: Clock, N: Notifier, P: Scheduler> Engine<S, C, N, P> {
             let cre = match r.executor {
                 Some(cre) => cre,
                 None => {
-                    let choice = choose(&self.scheduler, tx, meta.generation, now, r.classes.as_deref())?;
+                    let choice = choose(&self.scheduler, tx, now, r.classes.as_deref())?;
                     match choice {
                         Some(cre) => cre,
                         None => return Ok(None),
@@ -66,7 +66,7 @@ impl<S: Store, C: Clock, N: Notifier, P: Scheduler> Engine<S, C, N, P> {
                 credential: credential.map(str::to_string),
             })?;
             execution_state::acquired(tx, row, now)?;
-            tell(&self.scheduler, tx, &mut meta.next_seq, &cre, &OfferEvent::Acquired, now)?;
+            tell(&self.scheduler, tx, &mut meta, &cre, &OfferEvent::Acquired, now)?;
             tx.put_meta(&meta)?;
             Ok(Some(Activation { executor: cre, x, n: 0, view, observed_at, lease_expires }))
         })

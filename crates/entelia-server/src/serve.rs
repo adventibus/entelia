@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use entelia_engine::clock::SystemClock;
 use entelia_engine::engine::{Engine, EngineConfig};
-use entelia_engine::scheduler::{Candidate, Fair, OfferEvent, OfferMeta, Random, Scheduler};
+use entelia_engine::scheduler::{Candidate, Fair, OfferEvent, OfferFacts, OfferMeta, Random, Scheduler};
 use entelia_store_sqlite::SqliteStore;
 use tokio::sync::Notify;
 
@@ -25,10 +25,10 @@ pub enum Policy {
 }
 
 impl Scheduler for Policy {
-    fn on_event(&self, event: &OfferEvent, meta: &mut OfferMeta, now: u64, seq: u64) {
+    fn on_event(&self, event: &OfferEvent, facts: &OfferFacts, meta: &mut OfferMeta, now: u64, seq: u64) {
         match self {
-            Policy::Fair(p) => p.on_event(event, meta, now, seq),
-            Policy::Random(p) => p.on_event(event, meta, now, seq),
+            Policy::Fair(p) => p.on_event(event, facts, meta, now, seq),
+            Policy::Random(p) => p.on_event(event, facts, meta, now, seq),
         }
     }
 
@@ -39,10 +39,10 @@ impl Scheduler for Policy {
         }
     }
 
-    fn page_size(&self, exposed_count: u32) -> u32 {
+    fn page_size(&self) -> u32 {
         match self {
-            Policy::Fair(p) => p.page_size(exposed_count),
-            Policy::Random(p) => p.page_size(exposed_count),
+            Policy::Fair(p) => p.page_size(),
+            Policy::Random(p) => p.page_size(),
         }
     }
 }

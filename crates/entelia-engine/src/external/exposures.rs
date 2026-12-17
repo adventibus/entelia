@@ -14,16 +14,32 @@ pub(crate) fn named<T: ReadTx + ?Sized>(tx: &T, alias: &str) -> Result<Cre, Engi
     Ok(tx.exposure(alias)?.ok_or(EngineError::UnknownAlias)?.cre)
 }
 
-/// Binds `alias` to a live executor, whatever it named before. One alias per executor.
-pub(crate) fn bind<W: ExternalWrite + ?Sized>(tx: &mut W, alias: &str, cre: &Cre) -> Result<(), EngineError> {
+/// Binds `alias` to a live executor, whatever it named before. One alias per executor. Returns the
+/// executors this exposed or no longer exposes.
+pub(crate) fn bind<W: ExternalWrite + ?Sized>(
+    tx: &mut W,
+    alias: &str,
+    cre: &Cre,
+) -> Result<Vec<Cre>, EngineError> {
     if tx.executor(cre)?.is_none() {
         return Err(EngineError::NotLive);
     }
     if tx.exposure_of(cre)?.is_some_and(|e| e.alias != alias) {
         return Err(EngineError::AliasInUse);
     }
+    let before = tx.exposure(alias)?.map(|e| e.cre);
+    if before == Some(*cre) {
+        return Ok(Vec::new());
+    }
     tx.put_exposure(&Exposure { alias: alias.into(), cre: *cre })?;
-    Ok(())
+    Ok(before.into_iter().chain([*cre]).collect())
+}
+
+/// Unbinds `alias`. Returns the executor this no longer exposes.
+pub(crate) fn unbind<W: ExternalWrite + ?Sized>(tx: &mut W, alias: &str) -> Result<Vec<Cre>, EngineError> {
+    let before = tx.exposure(alias)?.map(|e| e.cre);
+    tx.delete_exposure(alias)?;
+    Ok(before.into_iter().collect())
 }
 
 impl<S: Store, C: Clock, N: Notifier, P: Scheduler> Engine<S, C, N, P> {

@@ -26,7 +26,8 @@ use crate::notify::{Notice, Notifier};
 use crate::scheduler::offers::tell;
 use crate::scheduler::{Classifier, OfferCause, OfferEvent, Scheduler};
 use crate::store::{
-    CredentialRow, ExecutorRow, Exposure, ExternalWrite, FORMAT, LogicalWrite, Meta, ReadTx, Store, WriteTx,
+    CredentialRow, ExecutorRow, Exposure, ExternalWrite, FORMAT, LogicalWrite, Meta, OfferWrite, ReadTx,
+    Store, WriteTx,
 };
 use crate::types::{
     CommitResult, CredentialAdded, CredentialDisabled, CredentialsDisabled, EngineConfig, EngineError,
@@ -88,7 +89,7 @@ impl<S: Store, C: Clock, N: Notifier, P: Scheduler> Engine<S, C, N, P> {
                     tell(
                         scheduler,
                         tx,
-                        &mut meta.next_seq,
+                        &mut meta,
                         cre,
                         &OfferEvent::Offerable { cause: OfferCause::Created },
                         now,
@@ -123,6 +124,7 @@ impl<S: Store, C: Clock, N: Notifier, P: Scheduler> Engine<S, C, N, P> {
                 if meta.classifier != config.classifier.id {
                     reclassify(&store, config.classifier)?;
                 }
+                retime_exposed(&store, &scheduler, &clock)?;
                 Ok(Self { store, clock, notifier, scheduler, config, checkpoint_failures: AtomicU64::new(0) })
             }
         }
@@ -270,9 +272,12 @@ impl<S: Store, C: Clock, N: Notifier, P: Scheduler> Engine<S, C, N, P> {
 
     /// Binds `alias` to a live executor, or unbinds it (`None`). One alias per executor.
     pub fn set_exposure(&self, alias: &str, executor: Option<&Cre>) -> Result<(), EngineError> {
-        self.write(|tx| match executor {
-            Some(cre) => exposures::bind(tx, alias, cre),
-            None => Ok(tx.delete_exposure(alias)?),
+        self.write(|tx| {
+            let changed = match executor {
+                Some(cre) => exposures::bind(tx, alias, cre)?,
+                None => exposures::unbind(tx, alias)?,
+            };
+            retime(&self.scheduler, tx, &changed, self.clock.now_ms())
         })
     }
 
@@ -291,7 +296,8 @@ impl<S: Store, C: Clock, N: Notifier, P: Scheduler> Engine<S, C, N, P> {
             if tx.exposure(alias)?.is_some_and(|e| e.cre != *executor) {
                 return Err(EngineError::AliasInUse);
             }
-            exposures::bind(tx, alias, executor)
+            let changed = exposures::bind(tx, alias, executor)?;
+            retime(&self.scheduler, tx, &changed, self.clock.now_ms())
         })
     }
 
@@ -309,7 +315,7 @@ impl<S: Store, C: Clock, N: Notifier, P: Scheduler> Engine<S, C, N, P> {
             let now = self.clock.now_ms();
             let mut meta = meta(tx)?;
             let (id, cre) = inputs::submit(tx, &meta, alias, body, expected_generation, now)?;
-            tell(&self.scheduler, tx, &mut meta.next_seq, &cre, &OfferEvent::InputPending, now)?;
+            tell(&self.scheduler, tx, &mut meta, &cre, &OfferEvent::InputPending, now)?;
             tx.put_meta(&meta)?;
             Ok((id, cre))
         })?;
@@ -521,4 +527,45 @@ fn reclassify<S: Store>(store: &S, classifier: Classifier) -> Result<(), EngineE
             Ok(())
         })
         .map_err(EngineError::from)
+}
+
+/// Tells the Scheduler that the exposure of these executors changed.
+fn retime<P: Scheduler + ?Sized, W: LogicalWrite + OfferWrite + ?Sized>(
+    scheduler: &P,
+    tx: &mut W,
+    executors: &[Cre],
+    now: u64,
+) -> Result<(), EngineError> {
+    let mut meta = meta(tx)?;
+    let mut changed = false;
+    for cre in executors {
+        changed |= tell(scheduler, tx, &mut meta, cre, &OfferEvent::Exposure, now)?;
+    }
+    if changed {
+        tx.put_meta(&meta)?;
+    }
+    Ok(())
+}
+
+/// The times of exposed executors are the policy's, worked out at their events; an Engine that
+/// opens the store with another policy or interval works them out again. Only one that a Worker has
+/// acquired can have to wait.
+fn retime_exposed<S: Store, P: Scheduler, C: Clock>(
+    store: &S,
+    scheduler: &P,
+    clock: &C,
+) -> Result<(), EngineError> {
+    let acquired = store.read(|tx| {
+        let mut acquired = Vec::new();
+        for exposure in tx.exposures()? {
+            if tx.executor(&exposure.cre)?.is_some_and(|row| row.last_acquired.is_some()) {
+                acquired.push(exposure.cre);
+            }
+        }
+        Ok::<_, EngineError>(acquired)
+    })?;
+    if acquired.is_empty() {
+        return Ok(());
+    }
+    store.write(|tx| retime(scheduler, tx, &acquired, clock.now_ms())).map_err(EngineError::from)
 }
