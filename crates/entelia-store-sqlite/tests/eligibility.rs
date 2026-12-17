@@ -1,6 +1,7 @@
 //! `fair` says from when an executor may be offered (`scheduler.md` §3); what it means is the rule
 //! here, asked of every executor at every acquire: not exposed, or with a pending input, or touched,
-//! or never acquired, or idle for long enough; and no retry delay running. The test keeps that rule
+//! or its right not ended by a release without a hint, or idle for long enough; and no retry delay
+//! running. The test keeps that rule
 //! and compares: in random histories the same executors are eligible at every time, and an acquire
 //! takes the same one.
 
@@ -32,26 +33,34 @@ const CLASSES: Classifier = Classifier {
 
 // ---- the rule, asked at each acquire ----------------------------------------------------------------
 
-/// `fair`, with the key and the retry delay the rule works on kept beside its own metadata, in
+/// `fair`, with the key, the retry delay and the release without a hint the rule works on kept beside its own metadata, in
 /// front of its state, so that they are in the same transactions.
 #[derive(Clone, Copy)]
 struct Watched(Fair);
 
-/// `(key, not_before)` as the rule keeps them.
-type Kept = (u64, Option<u64>);
+/// What the rule keeps of the last `Offerable`.
+#[derive(Clone, Copy, Default)]
+struct Kept {
+    key: u64,
+    retry: Option<u64>,
+    /// A release without a hint: there was nothing more to do.
+    idle: bool,
+}
 
 fn unpack(state: &[u8]) -> (Kept, Vec<u8>) {
     if state.is_empty() {
-        return ((0, None), Vec::new());
+        return (Kept::default(), Vec::new());
     }
     let int = |at: usize| u64::from_be_bytes(state[at..at + 8].try_into().unwrap());
-    ((int(0), (state[8] == 1).then(|| int(9))), state[17..].to_vec())
+    let kept = Kept { key: int(0), retry: (state[8] == 1).then(|| int(9)), idle: state[17] == 1 };
+    (kept, state[18..].to_vec())
 }
 
-fn pack((key, not_before): Kept, state: &[u8]) -> Vec<u8> {
-    let mut out = key.to_be_bytes().to_vec();
-    out.push(not_before.is_some().into());
-    out.extend(not_before.unwrap_or(0).to_be_bytes());
+fn pack(kept: Kept, state: &[u8]) -> Vec<u8> {
+    let mut out = kept.key.to_be_bytes().to_vec();
+    out.push(kept.retry.is_some().into());
+    out.extend(kept.retry.unwrap_or(0).to_be_bytes());
+    out.push(kept.idle.into());
     out.extend(state);
     out
 }
@@ -62,13 +71,14 @@ impl Scheduler for Watched {
         meta.state = state;
         self.0.on_event(event, facts, meta, now, seq);
         if let OfferEvent::Offerable { cause } = event {
-            let not_before = match cause {
+            let retry = match cause {
                 OfferCause::Released { retry_after_ms: Some(h) } => {
                     Some(now.saturating_add((*h).min(self.0.max_retry_delay_ms)))
                 }
                 _ => None,
             };
-            kept = (seq, not_before);
+            let idle = matches!(cause, OfferCause::Released { retry_after_ms: None });
+            kept = Kept { key: seq, retry, idle };
         }
         meta.state = pack(kept, &meta.state);
     }
@@ -84,8 +94,11 @@ impl Scheduler for Watched {
 struct Offerable {
     kept: Kept,
     cre: Cre,
-    /// Exposed, without a pending input, not touched: the last acquire decides.
+    /// Exposed, without a pending input, not touched: after a release without a hint the last
+    /// acquire decides.
     idle_since: Option<u64>,
+    /// The same, but its right ended another way: it does not wait.
+    unfinished: bool,
 }
 
 fn offerable<T: ReadTx + ?Sized>(tx: &T, classes: Option<&[String]>) -> Result<Vec<Offerable>, StoreFault> {
@@ -99,18 +112,20 @@ fn offerable<T: ReadTx + ?Sized>(tx: &T, classes: Option<&[String]>) -> Result<V
             let idle = tx.exposure_of(&row.cre)?.is_some()
                 && tx.pending_input_count(&row.cre, generation)? == 0
                 && !row.touched;
-            let idle_since = row.last_acquired.filter(|_| idle);
-            all.push(Offerable { kept: unpack(&row.sched_state).0, cre: row.cre, idle_since });
+            let kept = unpack(&row.sched_state).0;
+            let idle_since = row.last_acquired.filter(|_| idle && kept.idle);
+            let unfinished = idle && !kept.idle && row.last_acquired.is_some();
+            all.push(Offerable { kept, cre: row.cre, idle_since, unfinished });
         }
     }
-    all.sort_by_key(|o| (o.kept.0, o.cre));
+    all.sort_by_key(|o| (o.kept.key, o.cre));
     Ok(all)
 }
 
 /// Whom the rule offers at `now`, in its order.
 fn by_rule(all: &[Offerable], fair: Fair, now: u64) -> Vec<Cre> {
     all.iter()
-        .filter(|o| o.kept.1.is_none_or(|t| t <= now))
+        .filter(|o| o.kept.retry.is_none_or(|t| t <= now))
         .filter(|o| o.idle_since.is_none_or(|t| now >= t.saturating_add(fair.idle_offer_interval_ms)))
         .map(|o| o.cre)
         .collect()
@@ -176,7 +191,7 @@ fn compare(engine: &TestEngine<'_>, fair: Fair, now: u64, classes: Option<&[&str
         let mut times: BTreeSet<u64> = [now, u64::MAX >> 2].into();
         for o in &all {
             let idle = o.idle_since.map(|t| t + fair.idle_offer_interval_ms);
-            for t in [o.kept.1, idle].into_iter().flatten() {
+            for t in [o.kept.retry, idle].into_iter().flatten() {
                 times.extend([t - 1, t]);
             }
         }
@@ -250,7 +265,7 @@ struct Met {
     acquired: u64,
     nothing: u64,
     waiting_idle: u64,
-    waiting_both: u64,
+    unfinished: u64,
     restored: u64,
 }
 
@@ -307,12 +322,10 @@ fn history(seed: u64, steps: u64, engines: &[TestEngine<'_>], clock: &ManualCloc
             _ => clock.advance(rng.below(60)),
         }
         compare(engine, FAIR, clock.now_ms(), None);
-        for row in engine.store().read(|tx| tx.all_executors()).unwrap() {
-            let ((_, retry), fair) = unpack(&row.sched_state);
-            let waits = row.not_before.is_some_and(|t| t > clock.now_ms()) && !fair.is_empty();
-            met.waiting_idle += u64::from(waits);
-            met.waiting_both += u64::from(waits && retry.is_some_and(|t| t > clock.now_ms()));
-        }
+        let (now, all) = (clock.now_ms(), engine.store().read(|tx| offerable(tx, None)).unwrap());
+        let waits = |o: &&Offerable| o.idle_since.is_some_and(|t| t + IDLE_MS > now);
+        met.waiting_idle += all.iter().filter(waits).count() as u64;
+        met.unfinished += all.iter().filter(|o| o.unfinished && o.kept.retry.is_none()).count() as u64;
     }
     engines[0].verify().unwrap();
 }
@@ -325,7 +338,7 @@ fn random_histories_offer_whom_the_rule_offers() {
         history(seed, 300, &[start(&ring(8, 4), &clock)], &clock, &mut met);
     }
     eprintln!("{met:?}");
-    let each = [met.acquired, met.nothing, met.waiting_idle, met.waiting_both, met.restored];
+    let each = [met.acquired, met.nothing, met.waiting_idle, met.unfinished, met.restored];
     assert!(each.iter().all(|n| *n > 50), "{met:?}");
 }
 
@@ -422,18 +435,61 @@ fn an_input_does_not_end_a_retry_delay() {
     let steps = vec![LocalStep::Comp { data: a.view.data.clone() }];
     let r = CommitRequest { executor: a.executor, worker: "w".into(), x: a.x, n: a.n, steps, inputs };
     a.n = engine.commit(&r).unwrap().next.unwrap().0;
-    release(&engine, &a, Some(50));
+    release(&engine, &a, None);
     clock.advance(50);
-    assert!(offered(None).is_none(), "the delay is over, the interval is not");
+    assert!(offered(None).is_none(), "the interval is not over");
     engine.set_exposure("y", Some(&g(0))).unwrap_err();
     engine.set_exposure("x0", None).unwrap();
     let a = offered(None).expect("not exposed");
-    release(&engine, &a, Some(50));
+    release(&engine, &a, None);
     engine.set_exposure("y", Some(&g(0))).unwrap();
-    clock.advance(50);
+    clock.advance(99);
     assert!(offered(None).is_none());
-    clock.advance(50);
+    clock.advance(1);
     assert!(offered(None).is_some());
+}
+
+/// A right that ended before its Worker said there was nothing to do: the exposed executor may have
+/// work left, committed and unfinished, so it is offered at once, or after the delay asked for.
+/// Binding an alias again, or an Engine that opens the store, does not make it wait either.
+#[test]
+fn unfinished_work_does_not_wait_for_the_interval() {
+    let clock = ManualClock::new(1_000);
+    let engine = start(&ring(1, 1), &clock);
+    let offered = || acquire(&engine, FAIR, &clock, None);
+    let commit_one = |a: &Activation| {
+        let steps = vec![LocalStep::Comp { data: a.view.data.clone() }];
+        let r =
+            CommitRequest { executor: a.executor, worker: "w".into(), x: a.x, n: a.n, steps, inputs: vec![] };
+        engine.commit(&r).unwrap();
+    };
+
+    let leased = AcquireRequest { lease_ms: Some(10), ..request(None, None) };
+    commit_one(&engine.acquire(&leased).unwrap().unwrap());
+    clock.advance(10);
+    assert_eq!(engine.expire_leases().unwrap(), [g(0)]);
+    engine.set_exposure("x0", None).unwrap();
+    engine.set_exposure("x0", Some(&g(0))).unwrap();
+    commit_one(&offered().expect("its lease expired"));
+
+    assert!(engine.revoke(&g(0)).unwrap());
+    let a = offered().expect("revoked");
+    commit_one(&a);
+
+    release(&engine, &a, Some(0));
+    let a = offered().expect("it asked to go on at once");
+    release(&engine, &a, Some(30));
+    clock.advance(29);
+    assert!(offered().is_none(), "the delay asked for");
+    clock.advance(1);
+    offered().expect("the delay is over, whatever the interval");
+
+    engine.restore(engine.position().unwrap().1).unwrap();
+    let a = offered().expect("restored");
+    release(&engine, &a, None);
+    assert!(offered().is_none(), "nothing more to do: the interval");
+    clock.advance(IDLE_MS);
+    assert!(offered().is_some());
 }
 
 #[test]
@@ -472,11 +528,16 @@ fn opening_a_store_works_the_times_out_again() {
         compare(&reopen(fair), fair, clock.now_ms(), None);
         compare(&reopen(fair), fair, clock.now_ms(), Some(&["a", "c"]));
     }
-    // as the rule alone keeps them: the retry delay is `not_before`, and nothing else is there
+    // as an Engine before this rule kept them: the retry delay is `not_before`, and nothing else is
+    // there, so nobody is known to be idle
     let written = store.write(|tx| {
         for row in tx.all_executors()? {
             let (kept, _) = unpack(&row.sched_state);
-            tx.put_offer(&row.cre, &OfferMeta { key: kept.0, not_before: kept.1, state: pack(kept, &[]) })?;
+            let kept = Kept { idle: false, ..kept };
+            tx.put_offer(
+                &row.cre,
+                &OfferMeta { key: kept.key, not_before: kept.retry, state: pack(kept, &[]) },
+            )?;
         }
         Ok::<_, StoreFault>(())
     });

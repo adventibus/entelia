@@ -98,22 +98,26 @@ compiled into the server.
 ## 3. The default policy `fair` (Milestone 1)
 
 `fair` offers in order of arrival into `Executable_DEM`, each executor from the time `not_before`
-on. That time is the later of two, each there or not:
+on. How its last right ended decides that time:
 
-| Part | When it is there |
+| The last `Offerable` was | The executor is offered |
 |---|---|
-| retry: `now + min(h, max_retry_delay_ms)` of the last release | the last `Offerable` was `Released { retry_after_ms: h }`. Nothing but the next `Offerable` ends it: not an input, not a touch |
-| idle: `last_acquired + idle_offer_interval_ms` | the executor is exposed, has no pending input, is not touched since its last acquire, and has been acquired |
+| `Released { None }`: its Worker had nothing more to do | if exposed, with no pending input and not touched since its last acquire: from `last_acquired + idle_offer_interval_ms` on; else at once |
+| `Released { Some(h) }`: its Worker asked for a time, `0` to go on at once | from `now + min(h, max_retry_delay_ms)` on. Nothing but the next `Offerable` ends this: not an input, not a touch |
+| `LeaseExpired`, `Revoked`, `Restored`: the right ended, the Worker said nothing | at once: committed work may be unfinished, and the Engine cannot know |
+| `Created`, `BecameExecutable` | at once |
 
 | Event | Effect on `OfferMeta` |
 |---|---|
-| `Offerable { … }` | `key := seq`; both parts worked out again |
-| `Touched`, `InputPending`, `Exposure` | the retry part stays; the idle part is worked out again |
+| `Offerable { … }` | `key := seq`; the time, by the table above |
+| `Touched`, `InputPending`, `Exposure` | after `Released { None }` the time is worked out again; otherwise it stays |
 | `Acquired` | none: the executor is held, and the next `Offerable` decides everything |
 
-A part that has passed is dropped. While the idle part is there, `state` holds the retry part
-(8 bytes, `0` for none), because an input ends one and not the other; otherwise `state` is empty and
-`not_before` is the retry part.
+A time that has passed is dropped. `state` is `[1]` after `Released { None }` and empty otherwise. A
+store of an earlier Engine has no such mark: there its idle exposed executors are offered once at once.
+
+(Changed 2026-12-18. Before, the interval held for every exposed executor with nothing new, however
+its right had ended, so work interrupted between two commits could wait for a whole interval.)
 
 `select`: the first candidate. `page_size = 1`: the Store lists only executors whose time has
 come, so an offered acquire reads a fixed number of rows whatever the number of exposed executors.
@@ -125,8 +129,11 @@ is never later than the rule. An Engine that opens a store works the times of th
 out again, for its own `idle_offer_interval_ms`. Engines that run over one store at the same time
 should have the same scheduler settings: a time is the one of the Engine that ran the event.
 
-Exposed executors never declare `[]` (K4) and so are always executable; the idle part keeps
-Workers from spinning on them while keeping them offered at least every `idle_offer_interval_ms`.
+Exposed executors never declare `[]` (K4) and so are always executable; the interval keeps
+Workers from spinning on them while keeping them offered at least every `idle_offer_interval_ms`. It
+is for a release without a hint, so a Worker gives none only when there is nothing more to do now.
+An executor whose Workers keep failing is paced by what ends the right: the hints of their releases,
+or its lease.
 
 **Configuration** (`[scheduler]` in the server configuration, `architecture.md` §6):
 
@@ -151,8 +158,10 @@ hint can delay an executor but never exclude it indefinitely.
 
 - **Selection** (any policy): only members of `Executable_DEM` are acquired.
 - **Eligible:** an executor of `Executable_DEM` whose `not_before` is absent or passed.
-- **No busy loop on idle exposed executors:** without inputs or touches, an exposed executor is
-  acquired by offer at most once per `idle_offer_interval_ms`.
+- **No busy loop on idle exposed executors:** without inputs or touches, an exposed executor that is
+  released without a hint is acquired by offer at most once per `idle_offer_interval_ms`.
+- **No wait for unfinished work:** an executor whose right ended by expiry, revoke or restore, or by
+  a release with hint `0`, is eligible at once, exposed or not.
 - **No starvation, under assumptions.** An eligible executor is acquired after finitely many
   acquires, **provided that** Workers whose classes include its own (or that name no classes) keep
   acquiring, their acquires succeed, the clock advances, and it stays eligible. Nothing is claimed
@@ -186,7 +195,7 @@ Scheduler may trade fairness for something else, and safety is unaffected.
 | `fair` order | FIFO by entry into `Executable_DEM`; returns go to the back |
 | `fair` starvation, small | with continuous acquires, an executor that stays offerable is acquired within the bound of §5 |
 | `fair` starvation, at scale (`fair_starves_no_executor_at_scale`) | 10 000 executors, 100 of them exposed, new executors and new messages arriving continuously, 16 concurrent acquirers: the largest number of acquires any offerable executor waits stays below the number of offerable executors ahead of it at entry, plus `E`, plus the delays of hints and idle intervals; no executor waits unboundedly |
-| `fair` by its rule (`entelia-store-sqlite/tests/eligibility.rs`) | the rule asked of every executor at every acquire (no retry delay running; and not exposed, or with an input, or touched, or never acquired, or idle for the interval) and `not_before` give the same eligible executors at every time and the same choice, in random histories with classes, inputs, exposure changes, restores and several Engines on one store; also 10,000 due at once, work that never stops, an input during a retry delay, and a store written with another interval |
+| `fair` by its rule (`entelia-store-sqlite/tests/eligibility.rs`) | the rule asked of every executor at every acquire (no retry delay running; and not exposed, or with an input, or touched, or its right not ended by a release without a hint, or idle for the interval) and `not_before` give the same eligible executors at every time and the same choice, in random histories with classes, inputs, exposure changes, restores and several Engines on one store; also 10,000 due at once, work that never stops, an input during a retry delay, unfinished work after an expiry, a revoke, a restore and a release with a hint, and a store written with another interval |
 | `fair` retry | a hint delays the next offer by `min(h, max_retry_delay_ms)` and never longer |
 | `fair` idle | an idle exposed executor is offered at most once per interval and at least once per interval while Workers ask |
 | Lost notifications | with a Notifier that drops every notice, Workers still acquire within the long-poll recheck interval |
