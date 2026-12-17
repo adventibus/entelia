@@ -204,7 +204,8 @@ class HandlerContext(_Context[S]):
 
     def __init__(self, run: _Run, via: Endpoint | None, input_id: int | None) -> None:
         super().__init__(run)
-        self.via, self.input_id = via, input_id
+        self.via: Endpoint = via  # type: ignore[assignment]  # a message always has one; an input has None
+        self.input_id = input_id
 
     def defer(self) -> None:
         """Not now: the message stays unread and the handler's changes are dropped."""

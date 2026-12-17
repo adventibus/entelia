@@ -380,9 +380,12 @@ def _wrap_mutable_defaults(cls: type) -> None:
             setattr(cls, name, dataclasses.field(default_factory=functools.partial(copy.deepcopy, default)))
 
 
+@typing.dataclass_transform()  # so type checkers know the constructor of every subclass
 class _Record_Base:
     """Common base of ``State`` and ``Message``."""
 
+    if typing.TYPE_CHECKING:
+        __dataclass_fields__: ClassVar[dict[str, Any]]
     _lenient: ClassVar[bool] = False
 
     def __init_subclass__(cls, **kw: Any) -> None:

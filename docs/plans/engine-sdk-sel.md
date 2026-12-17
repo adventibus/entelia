@@ -432,10 +432,11 @@ Not in this plan: the app, installers, Kubernetes, releases, the 72-hour run.
 
 | | State |
 |---|---|
-| Engine | nothing changed |
-| SDK | `raw` and `standard` written, uncommitted; T-07 to T-09 missing; old interface still there |
-| SEL drafts | uncommitted, outside the packages. Registry, Tool and Agent were being rewritten to §4 when work stopped |
-| Their tests | in process only: the Registry scenario passes SEL's contract checkers with a crash after every commit. The Agent scenarios do **not** pass yet: the projection lacks a field, so the Agent contract is **unjudged**. Not run: real Engine, real model, Worker kills, most of N01–N12 |
+| Engine | E-A to E-F done on `feature/engine-kernel`. Formal, schema 9 and the Worker API are unchanged. Measurements: that branch's `docs/measurements/engine-kernel.md` |
+| SDK | S1 to S6 done on `feature/sdk-interface`: `raw` and `standard`, the old effect API removed. S7 (the old program API, the public names of `entelia`) waits for the review |
+| SEL | the Registry, Tool, Agent and Model prototypes on `feature/sdk-look`; no package moved. Evidence and limits: [`sdk-sel-executors.md`](sdk-sel-executors.md) |
+| Proposed, not built | [`sel-effects-next.md`](sel-effects-next.md) |
+| Not run | the full gate of step 6, in particular the replay of 100,000 commands |
 
 ## 7. Decisions
 

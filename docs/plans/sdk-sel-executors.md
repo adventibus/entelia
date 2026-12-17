@@ -14,6 +14,8 @@ For the review of step 4 of [`engine-sdk-sel.md`](engine-sdk-sel.md). The interf
 | `model.py` | the Model, a Tool of class `read` |
 | `projection.py` | which new field is which of Formal's records, for SEL's contract checkers; the checkers are unchanged |
 | `test_look.py`, `test_rules.py` | in process: the scenarios and N01 to N10 |
+| `test_projection.py` | faults put into the new states, which the checkers must find through the projection |
+| `bench_turns.py` | the same conversations with today's packages and with the prototypes |
 | `test_real.py`, `test_model.py` | real Engine, Workers as processes, real ledger; one run with a real model |
 
 ## 2. What each criterion was checked with
@@ -31,6 +33,9 @@ For the review of step 4 of [`engine-sdk-sel.md`](engine-sdk-sel.md). The interf
 | N10 | 60 turns: no executor, channel or record is left over; only the transcript grows | pass |
 | N11 | two Workers for everything, 12 SIGKILLs per run, six runs; every fourth commit answer lost | no effect made twice; each one cut off was made or told as unknown |
 | N12 | every journal above | SEL's contract checkers and the oracle accept it |
+| each effect | by its `call_id` (real Engine, real ledger): intent committed, that call reserved, made at most once by the process that reserved it, and recorded as what happened | pass |
+| what the user is told | every effect asked for is made or named as unknown, no other is made, every unknown one is told; only what is in a message that was sent counts as told | pass |
+| projection | 24 faults, such as a lost duty, a changed answer, a removed intent; and no field of a state is left out silently | all found |
 | real model | gpt-oss-20b: reads a file, remembers it, files a report once, uses a subagent | pass; the key is in no state, journal or log |
 
 ## 3. A call whose right has ended
@@ -66,7 +71,12 @@ same call is refused, and nobody can record `not_happened` while it may still ha
 | Tool draft | after a restore the ledger was not told `uncertain`, so the effect could not be resolved | fixed |
 | **SEL today** (`effects.py`) | the late end of an old Worker's call hid a later right's `uncertain`: the effect could never be resolved | fixed on this branch only; `feature/external-effects` still has it |
 | SDK | a state function named `run` silently replaced the SDK's own method | refused when the class is made |
-| SEL today (`runtime.py`) | asked the Worker's client for a commit's outcome, which a program's process does not have | uses `current().outcome` |
+| SEL today (`runtime.py`) | asked the Worker's client for a commit's outcome, which a program's process does not have | uses `current().outcome`, which answers only about the activation's own right |
+| Agent draft | an answer too large to send lost its list of unknown effects, and they counted as told | fixed |
+| SEL's checkers | did not find a Registry change that no accepted request asked for, nor another package's Tool with an empty record | fixed on this branch, with mutations |
+| SDK | after a lost answer about inputs it went on without knowing which were taken | the activation ends |
+| SDK | `ctx.enter` of the present control state, with nothing done, was offered again without end | a plain return |
+| SDK | type checkers did not know the constructors of `State` and `Message` | fixed; the prototypes pass `mypy` |
 
 ## 5. Cost and size
 
@@ -77,6 +87,25 @@ One turn after the start, in process. *Activations / commits*; the new SDK makes
 | plain answer | 4 / 4 | 6 / 6 |
 | two tools | 8 / 9 | 14 / 20 |
 | one subagent that writes a file | 11 / 11 | 52 / 60 |
+
+**Against today's packages.** The same conversations (`bench_turns.py`), scripted Model, real Engine (new, release build), one Worker with 8 slots, store in
+memory, 16 CPUs, median of 3 rounds, old and new in turn. 8 conversations of 10 turns at once. *Today → prototype.* The prototypes do less (§6), so part of the
+gain is not the SDK's.
+
+| | turn p50 ms | turn p95 ms | commits/s | commit p50 ms | Worker CPU ms/turn | KiB sent/turn | KiB received/turn |
+|---|---|---|---|---|---|---|---|
+| plain answer, threads | 347 → 97 | 433 → 132 | 193 → 465 | 15.6 → 4.5 | 47 → 15 | 48 → 36 | 37 → 29 |
+| two tools, threads | 1667 → 405 | 2360 → 499 | 118 → 450 | 11.2 → 3.4 | 216 → 57 | 193 → 163 | 140 → 141 |
+| subagent, threads | 3136 → 953 | 3736 → 1061 | 175 → 534 | 15.0 → 4.3 | 408 → 130 | 337 → 299 | 245 → 263 |
+| plain answer, processes | 90 → 78 | 103 → 112 | 762 → 579 | 1.7 → 3.0 | 59 → 19 | 48 → 36 | 37 → 29 |
+| two tools, processes | 309 → 240 | 424 → 278 | 582 → 718 | 1.2 → 2.7 | 251 → 66 | 190 → 162 | 130 → 140 |
+| subagent, processes | 679 → 683 | 800 → 762 | 802 → 763 | 1.5 → 2.7 | 500 → 158 | 335 → 297 | 244 → 266 |
+
+- **With processes a commit takes longer.** Most of it is waiting: with one conversation it is 0.5 → 0.7 ms, and the turn 52 → 18 ms (plain) and 242 → 60 ms
+  (two tools). Where the waiting is, in the Worker's one parent process or in the Engine, was not measured.
+- **The Engine's CPU** for a turn is up to 12 % higher with 8 conversations and 27 to 47 % higher with one or two. Not explained yet.
+- With the old Engine the picture is the same.
+- These runs were made before the last Engine change (the Scheduler's count of inputs), which makes a commit cheaper for both.
 
 Lines of code without comments and text. **Not the same features** (§6), so the final numbers will be higher.
 
@@ -91,11 +120,12 @@ Lines of code without comments and text. **Not the same features** (§6), so the
 
 - **Agent**: MCP and skill discovery, archive and compaction, credentials and consent, plans, `on_stop`. `harness.py` is a stand-in for the prompt.
 - **Subagents**: an unknown effect of a subagent is told to the user and not repeated, but cannot be resolved through the parent: the ledger accepts only the
-  channel the call was made through. An operator can still resolve it.
-- **Model**: streaming. **All**: declared changes as `check(before, after)`.
+  channel the call was made through. An operator can still resolve it. Proposal: [`sel-effects-next.md`](sel-effects-next.md) §1.
+- **Model**: streaming; always of class `read`, which is not true of every backend (proposal: the same, §2). **All**: declared changes as `check(before, after)`.
 - The services beside the prototypes (files, person, provider) are small stand-ins.
 - Not run here: more than one Engine, Postgres, hours of load.
-- The cost of the same turns with today's packages was not measured.
+- **An exposed executor that has work left** after a crash, or after a lost answer about inputs, and gets no new input, is offered only after the Scheduler's
+  idle interval (60 s by default). Nothing is lost; it is late. A crash had this effect before too.
 
 ## 7. Choices made here
 
