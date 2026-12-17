@@ -1,7 +1,7 @@
 //! SQLite-specific behaviour (`store-sqlite.md` §2, §3, §6). Process kills and fault injection
 //! (SQ-1, SQ-2) and backup (SQ-5) come with the durable runtime and the server.
 
-use entelia_engine::store::{Meta, ReadTx, Store, StoreFault, TxError, WriteTx};
+use entelia_engine::store::{LogicalWrite, Meta, ReadTx, Store, StoreFault, TxError};
 use entelia_store_sqlite::SqliteStore;
 
 fn meta(generation: u64) -> Meta {

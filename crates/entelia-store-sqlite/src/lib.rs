@@ -1008,7 +1008,7 @@ fn pre_upgrade_copy(path: &Path, old: i64) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use entelia_engine::store::{Meta, ReadTx, WriteTx};
+    use entelia_engine::store::{LogicalWrite, Meta, ReadTx};
 
     fn decisions(store: &SqliteStore) -> i64 {
         let raw = Connection::open(store.path().unwrap()).unwrap();

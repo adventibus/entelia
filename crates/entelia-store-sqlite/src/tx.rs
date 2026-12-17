@@ -4,9 +4,11 @@
 
 use std::cell::{Cell, RefCell};
 
+use entelia_engine::scheduler::OfferMeta;
 use entelia_engine::store::{
-    ChannelRow, CheckpointRow, CredentialRow, ExecutorRow, Exposure, InputRow, Meta, NewInput, NewOutput,
-    OutputRow, ReadTx, Receipt, RecordRow, RightRow, StoreFault, WriteTx,
+    ChannelRow, CheckpointRow, CheckpointWrite, CredentialRow, ExecutorRow, Exposure, ExternalWrite,
+    InputRow, LogicalWrite, Meta, NewInput, NewOutput, OfferWrite, OutputRow, ReadTx, Receipt, RecordRow,
+    RightRow, StoreFault, WorkerWrite,
 };
 use entelia_engine::{ChannelName, Cre};
 use rusqlite::{Connection, ErrorCode, OptionalExtension, Row, params};
@@ -1257,7 +1259,7 @@ fn misuse(message: impl Into<String>) -> StoreFault {
     StoreFault::corrupt(format!("contract violation: {}", message.into()))
 }
 
-impl WriteTx for SqliteTx<'_> {
+impl LogicalWrite for SqliteTx<'_> {
     fn put_meta(&mut self, m: &Meta) -> Result<(), StoreFault> {
         self.op(|c| {
             // the `access` row moves with the meta row (§4.9)
@@ -1302,20 +1304,41 @@ impl WriteTx for SqliteTx<'_> {
         self.op(|c| execute(c, "DELETE FROM executor WHERE cre = ?1", [keys::cre(cre)]).map(drop))
     }
 
-    fn clear_due_delays(&mut self, now: u64) -> Result<(), StoreFault> {
-        self.op(|c| {
-            let query = "UPDATE executor INDEXED BY executor_delay SET not_before = NULL
-                         WHERE not_before IS NOT NULL AND not_before <= ?1";
-            execute(c, query, [bound(now)]).map(drop)
-        })
-    }
-
     fn put_channel(&mut self, ch: &ChannelRow) -> Result<(), StoreFault> {
         self.op(|c| insert_channel(c, ch, true))
     }
 
     fn delete_channel(&mut self, name: &ChannelName) -> Result<(), StoreFault> {
         self.op(|c| execute(c, "DELETE FROM channel WHERE name = ?1", [keys::channel(name)]).map(drop))
+    }
+
+    fn replace_resources(
+        &mut self,
+        executors: &[ExecutorRow],
+        channels: &[ChannelRow],
+    ) -> Result<(), StoreFault> {
+        self.op(|c| {
+            execute(c, "DELETE FROM channel", [])?;
+            execute(c, "DELETE FROM executor", [])?;
+            for e in executors {
+                // Plain insert: a duplicate executor is a contract violation, like a duplicate channel.
+                let exists: bool = c
+                    .query_row(
+                        "SELECT EXISTS (SELECT 1 FROM executor WHERE cre = ?1)",
+                        [keys::cre(&e.cre)],
+                        |r| r.get(0),
+                    )
+                    .map_err(sql)?;
+                if exists {
+                    return Err(misuse(format!("replace_resources: executor {:?} given twice", e.cre)));
+                }
+                put_executor(c, e)?;
+            }
+            for ch in channels {
+                insert_channel(c, ch, false)?;
+            }
+            Ok(())
+        })
     }
 
     fn put_right(&mut self, r: &RightRow) -> Result<(), StoreFault> {
@@ -1355,31 +1378,6 @@ impl WriteTx for SqliteTx<'_> {
             let query = "UPDATE executor SET has_right = 0, right_digest = zeroblob(32) WHERE cre = ?1";
             execute(c, query, [&cre])?;
             self.changed(c, Set::Rights, Some(&old), None)
-        })
-    }
-
-    fn put_credential(&mut self, r: &CredentialRow) -> Result<(), StoreFault> {
-        self.op(|c| {
-            let query = "INSERT INTO worker_credential (name, token_sha256, scoped, added, disabled, digest)
-                         VALUES (?1, ?2, ?3, ?4, ?5, ?6)
-                         ON CONFLICT (name) DO UPDATE SET token_sha256 = excluded.token_sha256,
-                           scoped = excluded.scoped, added = excluded.added, disabled = excluded.disabled,
-                           digest = excluded.digest";
-            let scoped = i64::from(r.classes.is_some());
-            let (added, disabled) = (int(r.added)?, opt_int(r.disabled)?);
-            let mut classes = r.classes.clone().unwrap_or_default();
-            classes.sort();
-            classes.dedup();
-            let digest = credential_digest(&r.name, &r.token_sha256, scoped, added, disabled, &classes);
-            let stored = "SELECT digest FROM worker_credential WHERE name = ?1";
-            let old = one(c, stored, [&r.name], |row| row.get::<_, Digest>(0), Ok)?;
-            execute(c, query, params![r.name, r.token_sha256, scoped, added, disabled, digest])?;
-            execute(c, "DELETE FROM worker_credential_class WHERE name = ?1", [&r.name])?;
-            for class in &classes {
-                let query = "INSERT INTO worker_credential_class (name, class) VALUES (?1, ?2)";
-                execute(c, query, params![r.name, class])?;
-            }
-            self.changed(c, Set::Credentials, old.as_ref(), Some(&digest))
         })
     }
 
@@ -1437,31 +1435,6 @@ impl WriteTx for SqliteTx<'_> {
         })
     }
 
-    fn put_receipt(&mut self, r: &Receipt) -> Result<(), StoreFault> {
-        self.op(|c| {
-            let query = "INSERT INTO receipt (x, n, idx, generation, digest) VALUES (?1, ?2, ?3, ?4, ?5)";
-            let (x, n, idx, generation) = (int(r.x)?, int(r.n)?, int(r.index)?, int(r.generation)?);
-            let digest = receipt_digest(x, n, idx, generation);
-            execute(c, query, params![x, n, idx, generation, digest]).map(drop)
-        })
-    }
-
-    fn put_checkpoint(&mut self, cp: &CheckpointRow) -> Result<(), StoreFault> {
-        self.op(|c| {
-            let query = "INSERT INTO checkpoint (idx, state) VALUES (?1, ?2)
-                         ON CONFLICT (idx) DO UPDATE SET state = excluded.state";
-            execute(c, query, params![int(cp.index)?, cp.state]).map(drop)
-        })
-    }
-
-    fn delete_checkpoints_after(&mut self, i: u64) -> Result<(), StoreFault> {
-        self.op(|c| execute(c, "DELETE FROM checkpoint WHERE idx > ?1", [bound(i)]).map(drop))
-    }
-
-    fn delete_checkpoints_before(&mut self, i: u64) -> Result<(), StoreFault> {
-        self.op(|c| execute(c, "DELETE FROM checkpoint WHERE idx < ?1", [bound(i)]).map(drop))
-    }
-
     fn forget_records(&mut self, h: u64) -> Result<(), StoreFault> {
         self.op(|c| {
             let h = bound(h);
@@ -1480,56 +1453,90 @@ impl WriteTx for SqliteTx<'_> {
         })
     }
 
+    fn put_receipt(&mut self, r: &Receipt) -> Result<(), StoreFault> {
+        self.op(|c| {
+            let query = "INSERT INTO receipt (x, n, idx, generation, digest) VALUES (?1, ?2, ?3, ?4, ?5)";
+            let (x, n, idx, generation) = (int(r.x)?, int(r.n)?, int(r.index)?, int(r.generation)?);
+            let digest = receipt_digest(x, n, idx, generation);
+            execute(c, query, params![x, n, idx, generation, digest]).map(drop)
+        })
+    }
+
     fn delete_receipts_below(&mut self, x: u64) -> Result<(), StoreFault> {
         self.op(|c| execute(c, "DELETE FROM receipt WHERE x < ?1", [bound(x)]).map(drop))
     }
+}
 
-    fn delete_inputs_taken_through(&mut self, h: u64) -> Result<(), StoreFault> {
-        self.op(|c| execute(c, "DELETE FROM input WHERE taken_idx <= ?1", [bound(h)]).map(drop))
-    }
-
-    fn ack_outputs_through(&mut self, cre: &Cre, through: u64) -> Result<u64, StoreFault> {
+impl OfferWrite for SqliteTx<'_> {
+    fn put_offer(&mut self, executor: &Cre, offer: &OfferMeta) -> Result<(), StoreFault> {
         self.op(|c| {
-            // each row is read and checked, then written acknowledged with its new digest
-            let query = format!("SELECT {OUTPUT} FROM output WHERE cre = ?1 AND seq <= ?2 AND acked = 0");
-            let rows = all(c, &query, params![keys::cre(cre), bound(through)], raw_output, checked_output)?;
-            for (seq, cre, key, _, posted, _) in &rows {
-                let query = "UPDATE output SET acked = 1, body = x'', digest = ?2 WHERE seq = ?1";
-                execute(c, query, params![seq, output_digest(*seq, cre, key, &[], *posted, 1)])?;
+            let query =
+                "UPDATE executor SET offer_key = ?2, not_before = ?3, sched_state = ?4 WHERE cre = ?1";
+            let values =
+                params![keys::cre(executor), int(offer.key)?, opt_int(offer.not_before)?, offer.state];
+            match execute(c, query, values)? {
+                1 => Ok(()),
+                _ => Err(misuse(format!("put_offer of {executor:?}, which is not live"))),
             }
-            Ok(rows.len() as u64)
         })
     }
 
-    fn replace_resources(
-        &mut self,
-        executors: &[ExecutorRow],
-        channels: &[ChannelRow],
-    ) -> Result<(), StoreFault> {
+    fn clear_due_delays(&mut self, now: u64) -> Result<(), StoreFault> {
         self.op(|c| {
-            execute(c, "DELETE FROM channel", [])?;
-            execute(c, "DELETE FROM executor", [])?;
-            for e in executors {
-                // Plain insert: a duplicate executor is a contract violation, like a duplicate channel.
-                let exists: bool = c
-                    .query_row(
-                        "SELECT EXISTS (SELECT 1 FROM executor WHERE cre = ?1)",
-                        [keys::cre(&e.cre)],
-                        |r| r.get(0),
-                    )
-                    .map_err(sql)?;
-                if exists {
-                    return Err(misuse(format!("replace_resources: executor {:?} given twice", e.cre)));
-                }
-                put_executor(c, e)?;
+            let query = "UPDATE executor INDEXED BY executor_delay SET not_before = NULL
+                         WHERE not_before IS NOT NULL AND not_before <= ?1";
+            execute(c, query, [bound(now)]).map(drop)
+        })
+    }
+}
+
+impl WorkerWrite for SqliteTx<'_> {
+    fn put_credential(&mut self, r: &CredentialRow) -> Result<(), StoreFault> {
+        self.op(|c| {
+            let query = "INSERT INTO worker_credential (name, token_sha256, scoped, added, disabled, digest)
+                         VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+                         ON CONFLICT (name) DO UPDATE SET token_sha256 = excluded.token_sha256,
+                           scoped = excluded.scoped, added = excluded.added, disabled = excluded.disabled,
+                           digest = excluded.digest";
+            let scoped = i64::from(r.classes.is_some());
+            let (added, disabled) = (int(r.added)?, opt_int(r.disabled)?);
+            let mut classes = r.classes.clone().unwrap_or_default();
+            classes.sort();
+            classes.dedup();
+            let digest = credential_digest(&r.name, &r.token_sha256, scoped, added, disabled, &classes);
+            let stored = "SELECT digest FROM worker_credential WHERE name = ?1";
+            let old = one(c, stored, [&r.name], |row| row.get::<_, Digest>(0), Ok)?;
+            execute(c, query, params![r.name, r.token_sha256, scoped, added, disabled, digest])?;
+            execute(c, "DELETE FROM worker_credential_class WHERE name = ?1", [&r.name])?;
+            for class in &classes {
+                let query = "INSERT INTO worker_credential_class (name, class) VALUES (?1, ?2)";
+                execute(c, query, params![r.name, class])?;
             }
-            for ch in channels {
-                insert_channel(c, ch, false)?;
-            }
-            Ok(())
+            self.changed(c, Set::Credentials, old.as_ref(), Some(&digest))
         })
     }
 
+    fn renew_lease(&mut self, executor: &Cre, x: u64, expires: u64) -> Result<(), StoreFault> {
+        self.op(|c| {
+            let cre = keys::cre(executor);
+            // the row is read and checked, then written with its new end and digest (§4.9)
+            let found = one(c, &format!("{RIGHTS} WHERE r.cre = ?1"), [&cre], raw_right, Ok)?;
+            let Some(raw) = found.filter(|(fields, ..)| u64::try_from(fields.2) == Ok(x)) else {
+                return Err(misuse(format!("renew_lease of the right {x} of {cre}, which is not held")));
+            };
+            let mut fields = raw.0.clone();
+            let (_, old) = right_member(raw)?;
+            fields.6 = Some(int(expires)?);
+            let digest = right_digest(&fields);
+            let query = r#"UPDATE "right" SET lease_expires = ?2, digest = ?3 WHERE cre = ?1"#;
+            execute(c, query, params![cre, fields.6, digest])?;
+            execute(c, "UPDATE executor SET right_digest = ?2 WHERE cre = ?1", params![cre, digest])?;
+            self.changed(c, Set::Rights, Some(&old), Some(&digest))
+        })
+    }
+}
+
+impl ExternalWrite for SqliteTx<'_> {
     fn put_exposure(&mut self, x: &Exposure) -> Result<(), StoreFault> {
         self.op(|c| {
             let query = "INSERT INTO exposure (alias, cre, digest) VALUES (?1, ?2, ?3)
@@ -1583,6 +1590,10 @@ impl WriteTx for SqliteTx<'_> {
         })
     }
 
+    fn delete_inputs_taken_through(&mut self, h: u64) -> Result<(), StoreFault> {
+        self.op(|c| execute(c, "DELETE FROM input WHERE taken_idx <= ?1", [bound(h)]).map(drop))
+    }
+
     fn insert_output_if_absent(&mut self, o: &NewOutput) -> Result<bool, StoreFault> {
         self.op(|c| {
             let query = "INSERT INTO output (cre, key, body, posted) VALUES (?1, ?2, ?3, ?4)
@@ -1597,5 +1608,36 @@ impl WriteTx for SqliteTx<'_> {
             execute(c, "UPDATE output SET digest = ?2 WHERE seq = ?1", params![seq, digest])?;
             Ok(true)
         })
+    }
+
+    fn ack_outputs_through(&mut self, cre: &Cre, through: u64) -> Result<u64, StoreFault> {
+        self.op(|c| {
+            // each row is read and checked, then written acknowledged with its new digest
+            let query = format!("SELECT {OUTPUT} FROM output WHERE cre = ?1 AND seq <= ?2 AND acked = 0");
+            let rows = all(c, &query, params![keys::cre(cre), bound(through)], raw_output, checked_output)?;
+            for (seq, cre, key, _, posted, _) in &rows {
+                let query = "UPDATE output SET acked = 1, body = x'', digest = ?2 WHERE seq = ?1";
+                execute(c, query, params![seq, output_digest(*seq, cre, key, &[], *posted, 1)])?;
+            }
+            Ok(rows.len() as u64)
+        })
+    }
+}
+
+impl CheckpointWrite for SqliteTx<'_> {
+    fn put_checkpoint(&mut self, cp: &CheckpointRow) -> Result<(), StoreFault> {
+        self.op(|c| {
+            let query = "INSERT INTO checkpoint (idx, state) VALUES (?1, ?2)
+                         ON CONFLICT (idx) DO UPDATE SET state = excluded.state";
+            execute(c, query, params![int(cp.index)?, cp.state]).map(drop)
+        })
+    }
+
+    fn delete_checkpoints_after(&mut self, i: u64) -> Result<(), StoreFault> {
+        self.op(|c| execute(c, "DELETE FROM checkpoint WHERE idx > ?1", [bound(i)]).map(drop))
+    }
+
+    fn delete_checkpoints_before(&mut self, i: u64) -> Result<(), StoreFault> {
+        self.op(|c| execute(c, "DELETE FROM checkpoint WHERE idx < ?1", [bound(i)]).map(drop))
     }
 }

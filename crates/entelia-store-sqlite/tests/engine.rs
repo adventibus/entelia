@@ -948,7 +948,7 @@ fn delays_hold_offers_back_and_are_cleared() {
 /// `next_right` at its bound refuses acquires and issues nothing (§2); one below still issues.
 #[test]
 fn rights_are_bounded() {
-    use entelia_engine::store::{ReadTx, Store, StoreFault, WriteTx};
+    use entelia_engine::store::{LogicalWrite, ReadTx, Store, StoreFault};
     let (clock, notifier) = (ManualClock::new(0), RecordingNotifier::default());
     let engine = start(&bootstrap(), &clock, &notifier);
     let set = |next: u64| {

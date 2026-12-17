@@ -9,7 +9,7 @@ use crate::encoding::{EngineValue, array, fixed};
 use crate::execution::resources::MemoryResources;
 use crate::execution::stored::{channel, decode, state_from_item, state_item};
 use crate::kernel::meta;
-use crate::store::{CheckpointRow, ReadTx, WriteTx};
+use crate::store::{CheckpointRow, CheckpointWrite, ReadTx};
 use crate::types::EngineError;
 use crate::value::{Context, Cre, Identity};
 
@@ -70,7 +70,7 @@ impl AtEnd {
 
 /// Writes the checkpoint, if the history it was read from is still the store's: not restored,
 /// truncated or forgotten since, and no checkpoint there from another. Otherwise nothing.
-pub(crate) fn install<W: WriteTx + ?Sized>(tx: &mut W, c: &Checkpoint) -> Result<(), EngineError> {
+pub(crate) fn install<W: CheckpointWrite + ?Sized>(tx: &mut W, c: &Checkpoint) -> Result<(), EngineError> {
     let (now, index) = (meta(tx)?, c.row.index);
     let same = now.generation == c.generation && now.horizon <= index && index <= now.journal_length;
     if same && !exists(tx, index)? {

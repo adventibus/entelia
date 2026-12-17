@@ -2,7 +2,7 @@
 //! a lease is never a premise of a commit; it only decides that the right has ended before.
 
 use crate::kernel::COUNTER_BOUND;
-use crate::store::{RightRow, WriteTx};
+use crate::store::{RightRow, WorkerWrite};
 use crate::types::EngineError;
 
 /// `now + lease_ms`, below `2^63` like every stored integer.
@@ -16,16 +16,16 @@ pub(crate) fn expired(right: &RightRow, now: u64) -> bool {
 
 /// Renews the lease of a right whose lease is not over; an unleased right stays unleased. Returns
 /// the new expiry.
-pub(crate) fn renew<W: WriteTx + ?Sized>(
+pub(crate) fn renew<W: WorkerWrite + ?Sized>(
     tx: &mut W,
-    right: RightRow,
+    right: &RightRow,
     now: u64,
     lease_ms: u64,
 ) -> Result<Option<u64>, EngineError> {
     if right.lease_expires.is_none() {
         return Ok(None);
     }
-    let lease_expires = Some(end(now, lease_ms));
-    tx.put_right(&RightRow { lease_expires, ..right })?;
-    Ok(lease_expires)
+    let expires = end(now, lease_ms);
+    tx.renew_lease(&right.cre, right.x, expires)?;
+    Ok(Some(expires))
 }

@@ -25,7 +25,9 @@ use crate::maintenance::checkpoints;
 use crate::notify::{Notice, Notifier};
 use crate::scheduler::offers::tell;
 use crate::scheduler::{Classifier, OfferCause, OfferEvent, Scheduler};
-use crate::store::{CredentialRow, ExecutorRow, Exposure, FORMAT, Meta, ReadTx, Store, WriteTx};
+use crate::store::{
+    CredentialRow, ExecutorRow, Exposure, ExternalWrite, FORMAT, LogicalWrite, Meta, ReadTx, Store, WriteTx,
+};
 use crate::types::{
     CommitResult, CredentialAdded, CredentialDisabled, CredentialsDisabled, EngineConfig, EngineError,
     HeartbeatRequest, HeartbeatResult, InitialConfig, Input, OutputRequest,
@@ -252,7 +254,7 @@ impl<S: Store, C: Clock, N: Notifier, P: Scheduler> Engine<S, C, N, P> {
                     expired_any = true;
                     result.ended.push((*cre, *x));
                 } else {
-                    let lease_expires = leases::renew(tx, right, now, r.lease_ms)?;
+                    let lease_expires = leases::renew(tx, &right, now, r.lease_ms)?;
                     result.held.push((*cre, *x, lease_expires));
                 }
             }

@@ -5,7 +5,7 @@ use crate::clock::Clock;
 use crate::notify::{Notice, Notifier};
 use crate::scheduler::offers::tell;
 use crate::scheduler::{OfferCause, OfferEvent, Scheduler};
-use crate::store::{Meta, ReadTx, RightRow, Store, WriteTx};
+use crate::store::{LogicalWrite, Meta, OfferWrite, ReadTx, RightRow, Store};
 use crate::types::{EngineError, ReleaseRequest};
 use crate::value::Cre;
 use crate::workers::{credentials, leases};
@@ -26,7 +26,7 @@ pub(crate) fn held<T: ReadTx + ?Sized>(
 }
 
 /// Ends the executor's right and, if it can run, offers the executor again.
-pub(super) fn end<P: Scheduler + ?Sized, W: WriteTx + ?Sized>(
+pub(super) fn end<P: Scheduler + ?Sized, W: LogicalWrite + OfferWrite + ?Sized>(
     scheduler: &P,
     tx: &mut W,
     meta: &mut Meta,
@@ -44,7 +44,7 @@ pub(super) fn end<P: Scheduler + ?Sized, W: WriteTx + ?Sized>(
 /// `expire(cre, x)`'s effect (§3.5), inside the caller's transaction: the right's lease has passed.
 /// Refusing a request and ending its right are therefore one transaction: never the refusal with
 /// the right still held.
-pub(super) fn end_expired<P: Scheduler + ?Sized, W: WriteTx + ?Sized>(
+pub(super) fn end_expired<P: Scheduler + ?Sized, W: LogicalWrite + OfferWrite + ?Sized>(
     scheduler: &P,
     tx: &mut W,
     executor: &Cre,

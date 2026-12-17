@@ -5,7 +5,7 @@
 use crate::EngineValue;
 use crate::execution::resources::{MemoryResources, context, infallible};
 use crate::execution::stored::observe;
-use crate::store::{ExecutorRow, ReadTx, WriteTx};
+use crate::store::{ExecutorRow, LogicalWrite, ReadTx};
 use crate::types::EngineError;
 use crate::value::{Context, Cre};
 
@@ -20,7 +20,7 @@ pub(crate) fn by_definition(state: &MemoryResources, cre: &Cre, decl: Option<&Co
 }
 
 /// The actor of a commit with steps declares nothing: it can run again.
-pub(super) fn executed<W: WriteTx + ?Sized>(tx: &mut W, actor: &Cre) -> Result<(), EngineError> {
+pub(super) fn executed<W: LogicalWrite + ?Sized>(tx: &mut W, actor: &Cre) -> Result<(), EngineError> {
     let row = live(tx, actor)?;
     tx.put_executor(&ExecutorRow { decl: None, executable: true, ..row })?;
     Ok(())
@@ -28,7 +28,7 @@ pub(super) fn executed<W: WriteTx + ?Sized>(tx: &mut W, actor: &Cre) -> Result<(
 
 /// The actor of an empty commit declares `decl`, its view (encoded): it can run only if its
 /// context is another one by now.
-pub(super) fn declared<W: WriteTx + ?Sized>(
+pub(super) fn declared<W: LogicalWrite + ?Sized>(
     tx: &mut W,
     actor: &Cre,
     decl: Vec<u8>,
@@ -41,13 +41,25 @@ pub(super) fn declared<W: WriteTx + ?Sized>(
 
 /// Another executor's commit may have changed the context of `cre`. Returns whether that made it
 /// offerable: it could not run before, it can now, and no right is held. `None`: it has ended.
-pub(super) fn touched<W: WriteTx + ?Sized>(tx: &mut W, cre: &Cre) -> Result<Option<bool>, EngineError> {
+pub(super) fn touched<W: LogicalWrite + ?Sized>(tx: &mut W, cre: &Cre) -> Result<Option<bool>, EngineError> {
     let Some(row) = tx.executor(cre)? else { return Ok(None) };
-    let Some(decl) = &row.decl else { return Ok(Some(false)) };
-    let executable = encoded_context(tx, cre)? != *decl;
+    let executable = match &row.decl {
+        Some(decl) => encoded_context(tx, cre)? != *decl,
+        None => true,
+    };
     let became = executable && !row.executable;
-    tx.put_executor(&ExecutorRow { executable, ..row })?;
+    tx.put_executor(&ExecutorRow { executable, touched: true, ..row })?;
     Ok(Some(became && tx.right(cre)?.is_none()))
+}
+
+/// A Worker acquired `row`'s executor: it is as if nothing had touched it since.
+pub(super) fn acquired<W: LogicalWrite + ?Sized>(
+    tx: &mut W,
+    row: ExecutorRow,
+    now: u64,
+) -> Result<(), EngineError> {
+    tx.put_executor(&ExecutorRow { last_acquired: Some(now), touched: false, ..row })?;
+    Ok(())
 }
 
 /// Whether `cre` can be offered: it is live, executable and not held.

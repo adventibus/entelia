@@ -6,11 +6,11 @@ use crate::execution::stored::observe;
 use crate::notify::Notifier;
 use crate::scheduler::offers::{choose, tell};
 use crate::scheduler::{OfferEvent, Scheduler};
-use crate::store::{ReadTx, RightRow, Store, WriteTx};
+use crate::store::{LogicalWrite, ReadTx, RightRow, Store};
 use crate::types::{AcquireRequest, Activation, EngineError};
 use crate::workers::{credentials, leases};
 
-use super::{Engine, meta, next};
+use super::{Engine, execution_state, meta, next};
 
 impl<S: Store, C: Clock, N: Notifier, P: Scheduler> Engine<S, C, N, P> {
     /// D6 acquire (§3.1): named, or offered through the Scheduler (`Ok(None)`: no candidate).
@@ -65,6 +65,7 @@ impl<S: Store, C: Clock, N: Notifier, P: Scheduler> Engine<S, C, N, P> {
                 lease_expires,
                 credential: credential.map(str::to_string),
             })?;
+            execution_state::acquired(tx, row, now)?;
             tell(&self.scheduler, tx, &mut meta.next_seq, &cre, &OfferEvent::Acquired, now)?;
             tx.put_meta(&meta)?;
             Ok(Some(Activation { executor: cre, x, n: 0, view, observed_at, lease_expires }))

@@ -8,7 +8,9 @@ use entelia_engine::engine::{
 };
 use entelia_engine::notify::RecordingNotifier;
 use entelia_engine::scheduler::Fifo;
-use entelia_engine::store::{CheckpointRow, ReadTx, Store, StoreFault, TxError, WriteTx};
+use entelia_engine::store::{
+    CheckpointRow, CheckpointWrite, LogicalWrite, ReadTx, Store, StoreFault, TxError,
+};
 use entelia_engine::{ChannelName, Endpoint, Identity, LocalStep, Payload, Sign};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};

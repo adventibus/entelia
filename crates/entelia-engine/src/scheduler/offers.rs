@@ -2,7 +2,7 @@
 //! The policy's metadata is written in the transaction of the event (engine.md §7).
 
 use crate::kernel::{COUNTER_BOUND, corrupt, next};
-use crate::store::{ExecutorRow, WriteTx};
+use crate::store::{ExecutorRow, OfferWrite};
 use crate::types::EngineError;
 use crate::value::Cre;
 
@@ -10,7 +10,7 @@ use super::{Candidate, OfferEvent, OfferMeta, Scheduler};
 
 /// Reports an event of a live executor to the Scheduler and writes the metadata it decides. Each
 /// event takes the next `seq`.
-pub(crate) fn tell<P: Scheduler + ?Sized, W: WriteTx + ?Sized>(
+pub(crate) fn tell<P: Scheduler + ?Sized, W: OfferWrite + ?Sized>(
     scheduler: &P,
     tx: &mut W,
     next_seq: &mut u64,
@@ -18,30 +18,27 @@ pub(crate) fn tell<P: Scheduler + ?Sized, W: WriteTx + ?Sized>(
     event: &OfferEvent,
     now: u64,
 ) -> Result<(), EngineError> {
-    let Some(mut row) = tx.executor(cre)? else { return Ok(()) };
-    let mut offer =
-        OfferMeta { key: row.offer_key.unwrap_or(0), not_before: row.not_before, state: row.sched_state };
+    let Some(row) = tx.executor(cre)? else { return Ok(()) };
+    let mut offer = OfferMeta {
+        key: row.offer_key.unwrap_or(0),
+        not_before: row.not_before,
+        state: row.sched_state.clone(),
+    };
     let seq = next(next_seq)?;
     scheduler.on_event(event, &mut offer, now, seq);
     // Stored integers are below 2^63 (store.md §2.1); a policy's larger values are clamped, so no
     // policy can stop the Engine (scheduler.md §2, rule 2).
-    row.offer_key = Some(offer.key.min(COUNTER_BOUND));
-    row.not_before = offer.not_before.map(|t| t.min(COUNTER_BOUND));
-    row.sched_state = offer.state;
-    match event {
-        OfferEvent::Acquired => {
-            row.last_acquired = Some(now);
-            row.touched = false;
-        }
-        OfferEvent::Touched => row.touched = true,
-        _ => {}
+    offer.key = offer.key.min(COUNTER_BOUND);
+    offer.not_before = offer.not_before.map(|t| t.min(COUNTER_BOUND));
+    if (row.offer_key, row.not_before, &row.sched_state) != (Some(offer.key), offer.not_before, &offer.state)
+    {
+        tx.put_offer(cre, &offer)?;
     }
-    tx.put_executor(&row)?;
     Ok(())
 }
 
 /// The Scheduler's choice among the first `page_size` candidates.
-pub(crate) fn choose<P: Scheduler + ?Sized, W: WriteTx + ?Sized>(
+pub(crate) fn choose<P: Scheduler + ?Sized, W: OfferWrite + ?Sized>(
     scheduler: &P,
     tx: &mut W,
     generation: u64,

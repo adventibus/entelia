@@ -5,7 +5,7 @@ use crate::execution::stored::decode;
 use crate::kernel::{Engine, meta};
 use crate::notify::Notifier;
 use crate::scheduler::Scheduler;
-use crate::store::{Exposure, ReadTx, Store, WriteTx};
+use crate::store::{Exposure, ExternalWrite, ReadTx, Store};
 use crate::types::{EngineError, ExposedData, ExposureListing};
 use crate::value::Cre;
 
@@ -15,7 +15,7 @@ pub(crate) fn named<T: ReadTx + ?Sized>(tx: &T, alias: &str) -> Result<Cre, Engi
 }
 
 /// Binds `alias` to a live executor, whatever it named before. One alias per executor.
-pub(crate) fn bind<W: WriteTx + ?Sized>(tx: &mut W, alias: &str, cre: &Cre) -> Result<(), EngineError> {
+pub(crate) fn bind<W: ExternalWrite + ?Sized>(tx: &mut W, alias: &str, cre: &Cre) -> Result<(), EngineError> {
     if tx.executor(cre)?.is_none() {
         return Err(EngineError::NotLive);
     }

@@ -4,13 +4,13 @@ use crate::clock::Clock;
 use crate::kernel::Engine;
 use crate::notify::Notifier;
 use crate::scheduler::Scheduler;
-use crate::store::{NewOutput, ReadTx, Store, WriteTx};
+use crate::store::{ExternalWrite, NewOutput, ReadTx, Store};
 use crate::types::{EngineError, Output, OutputRequest};
 
 use super::exposures;
 
 /// Records an output, the first of its key. Returns whether it was.
-pub(crate) fn post<W: WriteTx + ?Sized>(
+pub(crate) fn post<W: ExternalWrite + ?Sized>(
     tx: &mut W,
     r: &OutputRequest,
     now: u64,
@@ -20,7 +20,7 @@ pub(crate) fn post<W: WriteTx + ?Sized>(
 }
 
 /// Acknowledges the outputs of the executor exposed as `alias` with `seq ≤ through`.
-pub(crate) fn acknowledge<W: WriteTx + ?Sized>(
+pub(crate) fn acknowledge<W: ExternalWrite + ?Sized>(
     tx: &mut W,
     alias: &str,
     through: u64,

@@ -9,7 +9,7 @@ use crate::cbor::{self, DecodeError, Item};
 use crate::encoding::{EngineValue, array, fixed};
 use crate::execution::resources::{Channel, End, MemoryResources, Resources};
 use crate::scheduler::Classifier;
-use crate::store::{ChannelRow, ExecutorRow, ReadTx, StoreFault, WriteTx};
+use crate::store::{ChannelRow, ExecutorRow, LogicalWrite, ReadTx, StoreFault};
 use crate::value::{ChannelName, Context, Cre, Endpoint, Identity, Payload, RealizedStep, Sign};
 
 pub fn decode<T: EngineValue>(bytes: &[u8], what: &str) -> Result<T, StoreFault> {
@@ -73,7 +73,7 @@ pub fn observe<T: ReadTx + ?Sized>(tx: &T, cre: &Cre) -> Result<Option<Context>,
 /// row and classifies it again; a new executor gets [`new_executor`].
 pub struct StoreResources<'a, W: ?Sized>(pub &'a mut W, pub Classifier);
 
-impl<W: WriteTx + ?Sized> Resources for StoreResources<'_, W> {
+impl<W: LogicalWrite + ?Sized> Resources for StoreResources<'_, W> {
     type Error = StoreFault;
 
     fn executor(&self, cre: &Cre) -> Result<Option<Payload>, StoreFault> {

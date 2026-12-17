@@ -11,7 +11,7 @@ use entelia_engine::engine::{
 };
 use entelia_engine::notify::RecordingNotifier;
 use entelia_engine::scheduler::Fifo;
-use entelia_engine::store::{NewInput, ReadTx, Store, WriteTx};
+use entelia_engine::store::{ExternalWrite, NewInput, ReadTx, Store};
 use entelia_engine::{ChannelName, Endpoint, Identity, LocalStep, Payload, Sign};
 use entelia_store_sqlite::SqliteStore;
 

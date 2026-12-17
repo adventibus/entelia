@@ -6,7 +6,7 @@ use crate::clock::Clock;
 use crate::kernel::{Engine, meta};
 use crate::notify::Notifier;
 use crate::scheduler::Scheduler;
-use crate::store::{Meta, NewInput, ReadTx, Store, WriteTx};
+use crate::store::{ExternalWrite, Meta, NewInput, ReadTx, Store};
 use crate::types::{EngineError, Input, InputStatus};
 use crate::value::Cre;
 
@@ -14,7 +14,7 @@ use super::exposures;
 
 /// Stores an input for the executor exposed as `alias`; with `fence`, only at that generation.
 /// Returns its id and the executor.
-pub(crate) fn submit<W: WriteTx + ?Sized>(
+pub(crate) fn submit<W: ExternalWrite + ?Sized>(
     tx: &mut W,
     meta: &Meta,
     alias: &str,
@@ -43,7 +43,7 @@ pub(crate) fn pending<T: ReadTx + ?Sized>(
 /// Marks the listed inputs as taken by the commit at `record` (its index and generation), each
 /// once. Returns those it may not take, which stay as they are: taken before, another executor's,
 /// fenced to another generation, or unknown.
-pub(crate) fn take<W: WriteTx + ?Sized>(
+pub(crate) fn take<W: ExternalWrite + ?Sized>(
     tx: &mut W,
     actor: &Cre,
     listed: &[u64],

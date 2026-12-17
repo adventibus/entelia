@@ -9,7 +9,7 @@ use crate::kernel::Engine;
 use crate::notify::Notifier;
 use crate::scheduler::Classifier;
 use crate::scheduler::Scheduler;
-use crate::store::{CredentialRow, ExecutorRow, Meta, ReadTx, RightRow, Store, WriteTx};
+use crate::store::{CredentialRow, ExecutorRow, Meta, ReadTx, RightRow, Store, WorkerWrite};
 use crate::types::{Credential, CredentialAdded, EngineError};
 
 /// The Worker credential of a request (§18), checked inside the caller's transaction: `None` (the
@@ -30,7 +30,7 @@ pub(crate) fn acquired_under(credential: Option<&str>, right: &RightRow) -> Resu
 }
 
 /// Adds an enabled credential, or finds the same one there (`Engine::add_credential`).
-pub(crate) fn add<W: WriteTx + ?Sized>(
+pub(crate) fn add<W: WorkerWrite + ?Sized>(
     tx: &mut W,
     name: &str,
     token_sha256: &[u8],
@@ -60,7 +60,7 @@ pub(crate) fn add<W: WriteTx + ?Sized>(
 
 /// Marks an enabled credential disabled, for good. Returns the rights held under it, which the
 /// caller ends in the same transaction.
-pub(crate) fn disable<W: WriteTx + ?Sized>(
+pub(crate) fn disable<W: WorkerWrite + ?Sized>(
     tx: &mut W,
     row: &mut CredentialRow,
     now: u64,

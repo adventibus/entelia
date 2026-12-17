@@ -12,7 +12,10 @@ use crate::maintenance::checkpoints::{decode_checkpoint, encode_checkpoint};
 use crate::notify::{Notice, Notifier};
 use crate::scheduler::offers::tell;
 use crate::scheduler::{OfferCause, OfferEvent, Scheduler};
-use crate::store::{CheckpointRow, ExecutorRow, Meta, ReadTx, RecordRow, Store, StoreFault, WriteTx};
+use crate::store::{
+    CheckpointRow, CheckpointWrite, ExecutorRow, ExternalWrite, LogicalWrite, Meta, ReadTx, RecordRow, Store,
+    StoreFault,
+};
 use crate::types::{EngineError, ForgetResult, Outcome, RestoreResult};
 use crate::value::{Context, Cre, Record};
 use crate::workers::credentials;
