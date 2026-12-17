@@ -133,3 +133,28 @@ The view is nearly the whole answer from 1 KiB on, and base64 adds a third. Up t
 about 0.01 ms against a sync of 1 ms or more. At 1 MiB the encoding is 1.3 ms and 1.4 MiB go over the
 network with each commit, whatever little the commit changed. The API is as it was; these are the
 figures for deciding whether large views deserve another form.
+
+## The limit for 16 Workers and one Engine (2026-12-18)
+
+Builds between the one the limits were first checked with (`e0b593a`) and this branch, 16 Workers, one Engine, median of five
+runs, in activations/s (limit 1 701):
+
+| Build | Rate |
+|---|---|
+| `e0b593a` | 1 890 |
+| `7b69c30` | 1 860 |
+| `d797064` (schema 9: the integrity of the rows that decide access) | **1 149** |
+| `67efaef` (before the kernel) | 1 154 |
+| `8e9be46` (the kernel) | 1 495 |
+| `25938f6` (a kept statement is compiled once) | **2 090 to 2 100** |
+
+**Cause.** SQLite compiled three kept statements again for nearly every new bound value. `d797064` made one of them so: the right is
+read with its executor's row, 1 999 of 2 000 times compiled again. The other two, an executor's channels and the offered page, were so
+before. Samples of the CPU: 32 % in `sqlite3Reprepare`, against 11 % in `7b69c30`. The disk was not the limit.
+
+**Fix.** `SQLITE_DBCONFIG_ENABLE_QPSG` on each connection (`store-sqlite.md` §2). No check, digest or query changed.
+
+**One Worker is at the disk's noise.** An activation waits for three syncs, one after another. Three whole checks of the fixed build gave 313, 292
+and **271** (limit 273: that check failed); the original build gave 253 and 300. In eight longer runs in turn the fixed build gave 314 to
+316 and `7b69c30` 300 or 301. A probe that only writes and syncs, with no Engine, has the same two levels (p95 0.98 ms, or 2.2 ms and
+more). The limit stays; the final check needs a quiet disk.
