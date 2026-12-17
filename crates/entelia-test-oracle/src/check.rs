@@ -128,6 +128,12 @@ pub enum Kind {
     Snapshot {
         snapshot: Value,
     },
+    /// Journal records from `from` on (`api.md` §5): the page, or the horizon of a refusal
+    /// `beyond_retention`.
+    Journal {
+        from: u64,
+        answer: Result<Value, u64>,
+    },
     /// With `right`, the guarded revoke: it ends the right only if it is that one.
     Revoke {
         executor: String,
@@ -621,6 +627,20 @@ impl Checker {
                 }
             })
             .map(|s| vec![s]),
+            Kind::Journal { from, answer } => {
+                let differs = match answer {
+                    Ok(page) => s.oracle.page_difference(*from, page),
+                    Err(h) => (*h != s.oracle.horizon() || *from > *h).then(|| {
+                        format!("refused from {from} at horizon {h}, the oracle's is {}", s.oracle.horizon())
+                    }),
+                };
+                match differs {
+                    None => Ok(vec![s]),
+                    Some(why) => {
+                        Err(format!("the journal differs: {}", why.chars().take(2000).collect::<String>()))
+                    }
+                }
+            }
             Kind::Revoke { executor, right, answer } => {
                 let mut yes = s.clone();
                 if right.is_none_or(|x| yes.oracle.right(executor).is_some_and(|r| r.1 == x)) {
@@ -1466,6 +1486,20 @@ fn classify(
         // The state after a prefix (`?prefix=`) is a read of the past, not checked here.
         ("GET", "/v1/admin/snapshot") if status == Some(200) && request["query"]["prefix"].is_null() => {
             Kind::Snapshot { snapshot: reply.cloned().unwrap_or_default() }
+        }
+        ("GET", "/v1/admin/journal")
+            if status == Some(200) || code.as_deref() == Some("beyond_retention") =>
+        {
+            let from = match &request["query"]["from"] {
+                Value::Null => 1,
+                from => from.as_str().and_then(|f| f.parse().ok()).unwrap_or(u64::MAX),
+            };
+            let reply = reply.cloned().unwrap_or_default();
+            let answer = match status {
+                Some(200) => Ok(reply),
+                _ => Err(reply["horizon"].as_u64().unwrap_or(u64::MAX)),
+            };
+            Kind::Journal { from, answer }
         }
         ("POST", "/v1/admin/revoke") => match (lost, status) {
             (true, _) => Kind::Revoke {

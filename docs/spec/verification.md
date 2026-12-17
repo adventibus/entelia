@@ -349,14 +349,23 @@ exactly as by a stopped server), `down` once the server has stopped, `up` once i
 Before checking, the test takes a final snapshot through the recorder, and asks the server
 directly for the outcome of each commit whose answer was lost.
 
+A journal over the snapshot's limit (api.md §5: 64 MiB) is read in parts, all through the recorder
+and all checked: first every kept record, by pages of `/v1/admin/journal`; then a `forget` of
+exactly the records read, in the generation they were read in; then the snapshot, whole, with
+everything else (executors, channels, rights, `issued`, `executable`, the horizon and any record
+committed meanwhile). What the forget deletes is used before it: the store is verified, and the
+outcomes are asked. If a part cannot be read, if the journal is restored meanwhile, or if the
+`oracle-check` used did not check the pages, the history is *not checked* and the test fails.
+
 **What is checked.** `oracle-check` (a binary of `entelia-test-oracle`, `src/check.rs`) asks
 whether the history is *linearizable* with the oracle as its sequential specification: is there one
 order of the operations, each placed between its request and its answer, in which the oracle
 accepts every operation and gives every recorded answer? The answers compared are the issued right,
 its view and observation point, each commit's record, generation and view, the refusal codes,
-release, revoke and restore effects, a heartbeat's ended rights, rights listings, commit outcomes
-and the final snapshot. Each restart of the server is an operation between its `down` and `up`
-marks (with the configured treatment of unleased rights).
+release, revoke and restore effects, a heartbeat's ended rights, rights listings, journal pages
+(position and every record, or the horizon of a refusal), commit outcomes and the final snapshot.
+Each restart of the server is an operation between its `down` and `up` marks (with the configured
+treatment of unleased rights).
 
 Three kinds of fact are kept apart:
 
@@ -383,8 +392,8 @@ time. A test fails on anything but a pass.
 
 **What is not checked.** Operations the oracle does not model are logged but not checked (and left
 out of the search, which changes no verdict): an acquire answered "none" (offering is the
-Scheduler's liveness, not a safety property), the admin listings of executors, channels and the
-journal, the pending inputs and outputs of the External API, and the External API itself. A
+Scheduler's liveness, not a safety property), the admin listings of executors and
+channels, the pending inputs and outputs of the External API, and the External API itself. A
 lease's exact end and a release's exact moment are known only within their windows. A pass shows
 the recorded history conforms; it does not show that every reachable history does (§4 and §6 cover
 breadth).
@@ -403,7 +412,10 @@ make a required check wrong.
 histories (passes, including overlapping and reordered ones) and non-conforming ones: a second
 right while one is held, an expiry before the lease can end, a commit after its release, a
 `stale_right` with no cause, a release that keeps the right, a wrong observation point; a lost
-commit settled or tried both ways; an exhausted budget (inconclusive). Against the real server and
+commit settled or tried both ways; an exhausted budget (inconclusive); journal pages with a record,
+its place or the position altered. `sdk/python/tests/test_long_history.py` checks a real history
+over the snapshot's limit, and rejects it with one record, right, channel or other part of the final
+state altered. Against the real server and
 SDK, four faulty builds of the server were each detected through the recorder: a release that
 does nothing, a second right issued while one is held, a spurious `stale_right`, and an
 observation point off by one (this one passes every test assertion and is caught by the check

@@ -957,7 +957,8 @@ this repository's suites and for program repositories alike:
   from `m0` (api.md §6); its clients (`engine()`, `admin()`, `external(alias)`) go through the
   **recorder** (`entelia.testing.recorder`), a proxy process that logs every request and answer
   (verification.md §8); `restart()`, `stop(signal)` keep the recorded history whole.
-- At teardown the recorded history is checked on the oracle (`oracle-check`), every store must
+- At teardown the recorded history is checked on the oracle (`oracle-check`; a journal too long for
+  one snapshot is read in parts, the last after a `forget`: verification.md §8b), every store must
   still `verify`, and any failure in `HOOK_FAILURES` (also those Worker threads caught) fails the
   test.
 - `RESPONSE_HOOKS`: functions that see every response of the clients a `Server` makes. This

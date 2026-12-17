@@ -764,3 +764,99 @@ fn a_recorded_disable_is_read_and_checked() {
     let (ops, _) = entelia_test_oracle::check::read_history(&log.join("\n"), &json!({}));
     fails(Checker::new(ops).run(Oracle::new(&m0())));
 }
+
+/// The journal read by pages (a history too long for one snapshot): each record is compared, and
+/// the position, the horizon and a page's place in the journal.
+#[test]
+fn a_journal_page_is_compared_record_by_record() {
+    let history = |from: u64, answer: Result<Value, u64>| {
+        let mut h = History::new();
+        let x = h.acquire("gen:0", "w", None);
+        h.commit("gen:0", "w", x, 0, send_a());
+        h.commit("gen:0", "w", x, 1, json!([{"op": "comp", "data": []}]));
+        h.push(Kind::Journal { from, answer });
+        h
+    };
+    let whole = {
+        let journal = history(1, Err(0)).reference.snapshot()["journal"].clone();
+        let mut records = journal.as_array().expect("records").clone();
+        for r in &mut records {
+            if r["decl"].is_null() {
+                r.as_object_mut().expect("a record").remove("decl"); // as a page shows it
+            }
+        }
+        json!({"generation": 0, "journal_length": 2, "records": records})
+    };
+    let altered = |change: &dyn Fn(&mut Value)| {
+        let mut page = whole.clone();
+        change(&mut page);
+        page
+    };
+    let shorter = |from: usize, to: usize| {
+        altered(&|p| p["records"] = whole["records"].as_array().expect("records")[from..to].into())
+    };
+    passes(history(1, Ok(whole.clone())).check());
+    passes(history(1, Ok(shorter(0, 1))).check()); // a page may be short of its limit
+    passes(history(2, Ok(shorter(1, 2))).check());
+    passes(history(3, Ok(shorter(0, 0))).check());
+
+    for (from, page) in [
+        (1, shorter(0, 0)), // none where there is one
+        (1, shorter(1, 2)), // a record missing at the start
+        (2, whole.clone()),
+        (1, altered(&|p| p["records"][1]["steps"] = json!([]))),
+        (1, altered(&|p| p["records"][0]["actor"] = json!("gen:1"))),
+        (1, altered(&|p| p["records"][1]["generation"] = json!(1))),
+        (1, altered(&|p| p["records"][1]["index"] = json!(3))),
+        (1, altered(&|p| p["records"].as_array_mut().expect("records").push(whole["records"][1].clone()))),
+        (1, altered(&|p| p["generation"] = json!(1))),
+        (1, altered(&|p| p["journal_length"] = json!(3))),
+        (1, altered(&|p| p["records"] = Value::Null)),
+    ] {
+        assert!(fails(history(from, Ok(page)).check()).contains("the journal differs"));
+    }
+    assert!(fails(history(1, Err(1)).check()).contains("the journal differs")); // nothing was forgotten
+
+    let forgotten = |from: u64, answer: Result<Value, u64>| {
+        let mut h = history(1, Ok(whole.clone()));
+        h.push(Kind::Forget {
+            before: 1,
+            expected: Some(0),
+            answer: Answer::Known(Some((1, 0, 2))),
+            changed: None,
+        });
+        h.push(Kind::Journal { from, answer });
+        h.check()
+    };
+    passes(forgotten(1, Err(1)));
+    passes(forgotten(2, Ok(shorter(1, 2))));
+    fails(forgotten(1, Err(2))); // another horizon
+    fails(forgotten(2, Err(1))); // a kept record refused
+    fails(forgotten(1, Ok(whole.clone()))); // a forgotten record shown
+}
+
+/// The recorder's log of journal reads: a page, its default start, and a refusal with its horizon.
+#[test]
+fn recorded_journal_reads_are_read_and_checked() {
+    let page = json!({"generation": 0, "journal_length": 0, "records": []});
+    let read = |query: Value, status: u64, answer: Value| {
+        let send = json!({"method": "GET", "path": "/v1/admin/journal", "query": query, "body": null});
+        let log = format!(
+            "{}\n{}",
+            json!({"id": 0, "t": 10.0, "send": send}),
+            json!({"id": 0, "t": 11.0, "status": status, "answer": answer})
+        );
+        let (ops, problems) = entelia_test_oracle::check::read_history(&log, &json!({}));
+        assert!(problems.is_empty(), "{problems:?}");
+        ops
+    };
+    let ops = read(json!({}), 200, page.clone());
+    assert!(matches!(&ops[0].kind, Kind::Journal { from: 1, answer: Ok(p) } if *p == page));
+    passes(Checker::new(ops).run(Oracle::new(&m0())));
+    let ops = read(json!({"from": "7", "limit": "9"}), 200, page);
+    assert!(matches!(&ops[0].kind, Kind::Journal { from: 7, answer: Ok(_) }));
+    let refused = json!({"error": "beyond_retention", "message": "", "horizon": 4});
+    let ops = read(json!({"from": "2"}), 422, refused);
+    assert!(matches!(&ops[0].kind, Kind::Journal { from: 2, answer: Err(4) }));
+    fails(Checker::new(ops).run(Oracle::new(&m0())));
+}
