@@ -660,6 +660,10 @@ class Worker:
         if threading.current_thread() is threading.main_thread():
             for sig in (signal.SIGINT, signal.SIGTERM):
                 signal.signal(sig, lambda *_: self.stop())
+        if self.isolation == "process":
+            from .isolation import Template  # noqa: PLC0415
+
+            self._template = Template(self)  # before any thread of this Worker
         beat = threading.Thread(target=self._heartbeats, name="heartbeat", daemon=True)
         with self._lock:
             for i in range(self.max_activations):
@@ -676,6 +680,8 @@ class Worker:
         beat.join()
         for t in self._giving_up:  # each within its request's time limit; else its executor waits for the lease
             t.join()
+        if self.isolation == "process":
+            self._template.close()
         self._write_health()
         if self.fatal is not None:
             if self.supervised:
@@ -776,7 +782,7 @@ class Worker:
         if self.isolation == "process":
             from .isolation import ProcessSlot  # noqa: PLC0415
 
-            slot = ProcessSlot(self, index)
+            slot = ProcessSlot(self, index, self._template)
         delays = self.backoff.delays()
         try:
             while not self._stopping.is_set():

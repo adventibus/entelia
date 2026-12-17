@@ -9,6 +9,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import signal
 import subprocess
 import sys
 import threading
@@ -91,6 +92,56 @@ def test_a_process_slot_is_killed_with_its_process_group(start_server, tmp_path)
     until(lambda: not _alive(pid), timeout=5, what="the group's subprocess is gone")
     w.stop()
     joined(t)
+
+
+LOCK = threading.Lock()  # as the log's or an HTTP client's: held now and then by any thread of the Worker
+
+
+class LockingWorker(Worker):
+    def on_activation(self, program, data) -> None:  # noqa: ANN001
+        with LOCK:
+            pass
+
+
+@pytest.mark.parametrize("child_max", [1_000, 1])
+def test_a_lock_another_thread_holds_is_free_in_a_new_child(start_server, child_max):
+    """A slot's first child and, with ``child_max`` 1, every later one are made while a thread of the Worker
+    holds a lock that the child takes too: the child does not come from that process, so it goes on."""
+    server = start_server(m0([("p0.counter", {"n": 0, "reason": ""})]))
+    admin = server.admin()
+    w = LockingWorker(server.url, [Counter], token=server.token("worker.token"),
+                      **{**FAST, **QUICK, "isolation": "process", "max_activations": 1,
+                         "child_max_activations": child_max, "stall_ms": 5_000})
+    acquire, held = w.client.acquire, threading.Event()
+
+    def first(*a, **k):  # the Worker's threads have started; nothing is activated yet
+        if not held.is_set():
+            LOCK.acquire()
+            held.set()
+        return acquire(*a, **k)
+    w.client.acquire = first
+    t = w.start()
+    try:
+        until(lambda: state(admin, "gen:0")["n"] == 5, timeout=4, what="the counter counts")
+    finally:
+        w.stop()
+        joined(t)
+        LOCK.release()
+    assert w.health()["counters"]["reclaims"] == 0
+
+
+def test_a_worker_whose_children_can_no_longer_be_made_gives_up(start_server):
+    server = start_server(m0([("p0.counter", {"n": 0, "reason": ""})]))
+    w = worker(server, [Counter], isolation="process", max_activations=1, **QUICK)
+    acquire = w.client.acquire
+
+    def first(*a, **k):
+        os.kill(w._template.pid, signal.SIGKILL)
+        return acquire(*a, **k)
+    w.client.acquire = first
+    joined(w.start())
+    assert isinstance(w.fatal, WorkerFatal) and "forked from" in str(w.fatal)
+    assert server.admin().rights() == [], "what it held was released"
 
 
 def _alive(pid: int) -> bool:

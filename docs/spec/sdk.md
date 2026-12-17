@@ -574,7 +574,11 @@ class Worker:
 
 **Isolation [I, decided 2026-12-16].** `isolation="process"` is the default, and the production
 mode: each slot is one long-lived child process (forked once, reused for up to
-`child_max_activations` activations, then replaced). The program runs in the child; the parent is
+`child_max_activations` activations, then replaced). It is forked from a copy of the Worker made
+before the Worker starts a thread, never from the running Worker: a lock that one of its threads held
+at that moment would stay locked in the child for ever. So a child sees what the process was when `run`
+began, not what changed in it since. If that copy is gone, the Worker gives up (`WorkerFatal`). The
+program runs in the child; the parent is
 the only party that talks to the Engine: it holds the right, sends the heartbeats, checks and sends
 each commit the child prepares (`RemoteActivation`, over a pipe), and supervises. The child is a
 process-group leader and dies with its parent (`PR_SET_PDEATHSIG` on Linux). The `entelia-worker`

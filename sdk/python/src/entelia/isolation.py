@@ -10,18 +10,22 @@ the failure decision; every answer carries the parent's view of the activation
 Reclaiming an activation kills the child's process group (``SIGTERM``, then ``SIGKILL`` after
 ``kill_grace_ms``): subprocesses it started go with it. The slot gets a new child at once.
 
-The child is forked from the Worker process. It runs only the SDK's child loop and the program's
-code; it never uses the parent's Engine client, locks or threads. A child that is wedged anyway
-(for example by a lock some other thread of the parent held at the fork) is reclaimed by the stall
-bound like any hung program. Process isolation is not a security sandbox: the child runs with the
-Worker's user, files, network and credentials.
+The child is never forked from the Worker's own process: that has threads, and a lock one of them
+holds at the fork (the log's, an HTTP client's) stays locked in the child for ever. It is forked from
+the ``Template``, a copy of the Worker made before its threads start, which has one thread and does
+nothing but start, stop and reap children. A child runs only the SDK's child loop and the program's
+code; it never uses the parent's Engine client. Process isolation is not a security sandbox: the child
+runs with the Worker's user, files, network and credentials.
 """
 
 from __future__ import annotations
 
 import logging
 import os
+import select
 import signal
+import socket
+import struct
 import threading
 import time
 import warnings
@@ -51,12 +55,155 @@ def _no_parent_death_orphans() -> None:
         pass
 
 
+class TemplateGone(Exception):
+    """The process the children are forked from has ended: this Worker can start no more of them."""
+
+
+class Template:
+    """The single-threaded process every slot's child is forked from (see the module's docstring). Made
+    before the Worker starts a thread; it ends, and every child with it, when the Worker's process does.
+
+    One request at a time over a socket: start a child on the pipe end sent along (its pid, or minus the
+    ``errno``), whether a child lives, end one within a grace."""
+
+    _ASK, _ANSWER = struct.Struct("!cqd"), struct.Struct("!q")
+
+    def __init__(self, worker: Any) -> None:
+        self._lock = threading.Lock()
+        self._sock, theirs = socket.socketpair()
+        with warnings.catch_warnings():
+            # a Worker embedded in a program that has threads already: this one fork is all they can affect
+            warnings.simplefilter("ignore", DeprecationWarning)
+            self.pid = os.fork()
+        if self.pid == 0:
+            try:
+                self._sock.close()
+                os.setpgid(0, 0)
+                for sig in (signal.SIGINT, signal.SIGTERM):  # the Worker's to answer; this ends with it
+                    signal.signal(sig, signal.SIG_IGN)
+                _template_main(worker, theirs)
+            finally:
+                os._exit(0)
+        theirs.close()
+
+    def _ask(self, op: bytes, pid: int = 0, grace_s: float = 0.0, fds: tuple[int, ...] = ()) -> int:
+        with self._lock:
+            try:
+                socket.send_fds(self._sock, [self._ASK.pack(op, pid, grace_s)], fds)
+                answer = self._sock.recv(self._ANSWER.size, socket.MSG_WAITALL)
+            except OSError as e:
+                raise TemplateGone(str(e)) from None
+        if len(answer) < self._ANSWER.size:
+            raise TemplateGone("it has ended")
+        return self._ANSWER.unpack(answer)[0]
+
+    def fork(self) -> tuple[int, Connection]:
+        ours, child = Pipe(duplex=True)
+        try:
+            pid = self._ask(b"f", fds=(child.fileno(),))
+        except BaseException:
+            ours.close()
+            raise
+        finally:
+            child.close()
+        if pid < 0:
+            ours.close()
+            raise OSError(-pid, os.strerror(-pid))
+        return pid, ours
+
+    def alive(self, pid: int) -> bool:
+        return self._ask(b"a", pid) == 1
+
+    def end(self, pid: int, grace_s: float, *, term: bool) -> None:
+        """The child's process group is gone within ``grace_s``; with ``term``, it gets ``SIGTERM`` now."""
+        self._ask(b"t" if term else b"e", pid, grace_s)
+
+    def close(self) -> None:
+        """After the last slot: returns when every child has ended."""
+        self._sock.close()
+        try:
+            os.waitpid(self.pid, 0)
+        except ChildProcessError:
+            pass
+
+
+def _template_main(worker: Any, sock: socket.socket) -> None:
+    children: dict[int, float | None] = {}  # pid → when its group is killed; None: it may go on
+
+    def kill(pid: int, sig: int) -> None:
+        try:
+            os.killpg(pid, sig)
+        except OSError:
+            pass
+
+    def reap() -> None:
+        now = time.monotonic()
+        for pid, until in list(children.items()):
+            if until is not None and now >= until:
+                kill(pid, signal.SIGKILL)
+                os.waitpid(pid, 0)
+            elif not os.waitpid(pid, os.WNOHANG)[0]:
+                continue
+            kill(pid, signal.SIGKILL)  # the group may outlive its leader (a subprocess it started)
+            del children[pid]
+
+    def start(end: int) -> int:
+        try:
+            pid = os.fork()
+        except OSError as e:
+            return -(e.errno or 1)
+        if pid == 0:
+            code = 70
+            try:
+                sock.close()
+                os.setpgid(0, 0)
+                _no_parent_death_orphans()
+                signal.signal(signal.SIGTERM, signal.SIG_DFL)
+                _child_main(worker, Connection(end))
+                code = 0
+            finally:
+                os._exit(code)  # never back into this loop
+        try:
+            os.setpgid(pid, pid)  # also from here, so that a kill never races the child's own call
+        except OSError:
+            pass
+        children[pid] = None
+        return pid
+
+    while True:
+        if not select.select([sock], [], [], 0.02 if any(t is not None for t in children.values()) else None)[0]:
+            reap()
+            continue
+        ask, fds, _, _ = socket.recv_fds(sock, Template._ASK.size, 1, socket.MSG_WAITALL)
+        if len(ask) < Template._ASK.size:
+            break
+        op, pid, grace_s = Template._ASK.unpack(ask)
+        reap()
+        answer = 0
+        if op == b"f":
+            answer = start(fds[0])
+            os.close(fds[0])
+        elif op == b"a":
+            answer = int(pid in children)
+        elif pid in children:
+            children[pid] = time.monotonic() + grace_s
+            if op == b"t":
+                kill(pid, signal.SIGTERM)
+        sock.sendall(Template._ANSWER.pack(answer))
+    # the Worker has ended: those it ended itself have their grace, any other is killed now
+    children = {pid: 0.0 if t is None else t for pid, t in children.items()}
+    while children:
+        reap()
+        time.sleep(0.01)
+
+
 class ProcessSlot:
     """The parent's side of one slot's child."""
 
-    def __init__(self, worker: Any, index: int) -> None:
+    def __init__(self, worker: Any, index: int, template: Template) -> None:
         self.worker = worker
         self.index = index
+        self.template = template
         self.pid: int | None = None
         self.conn: Connection | None = None
         self.served = 0
@@ -67,69 +214,39 @@ class ProcessSlot:
         if self.pid is not None and self.served >= self.worker.child_max_activations:
             self.close()
         if self.pid is None:
-            self._fork()
-
-    def _fork(self) -> None:
-        parent, child = Pipe(duplex=True)
-        with warnings.catch_warnings():
-            # Python warns on fork() in a threaded process; the child only runs the child loop
-            # (see the module's docstring), so the warning does not apply as stated.
-            warnings.simplefilter("ignore", DeprecationWarning)
-            pid = os.fork()
-        if pid == 0:  # the child
-            code = 70
-            try:
-                parent.close()
-                os.setpgid(0, 0)
-                _no_parent_death_orphans()
-                signal.signal(signal.SIGINT, signal.SIG_IGN)  # the parent stops its children
-                signal.signal(signal.SIGTERM, signal.SIG_DFL)
-                _child_main(self.worker, child)
-                code = 0
-            except BaseException:  # noqa: BLE001 — never return into the parent's stack
-                code = 70
-            finally:
-                os._exit(code)
-        child.close()
-        try:
-            os.setpgid(pid, pid)  # also from here, so that a kill never races the child's own call
-        except OSError:
-            pass
-        self.pid, self.conn, self.served = pid, parent, 0
+            self.pid, self.conn = self.template.fork()
+            self.served = 0
 
     def close(self) -> None:
         """Ends the child after its activation (recycling, or the Worker's end)."""
-        pid, conn = self.pid, self.conn
-        self.pid = self.conn = None
-        if pid is None:
-            return
-        try:
-            conn.send(("exit",))
-        except (OSError, ValueError):
-            pass
-        threading.Thread(target=_reap, args=(pid, conn, 2.0), name=f"reap-{pid}", daemon=True).start()
+        self._end(2.0, term=False)
 
     def kill(self, grace_ms: int) -> None:
         """Stops the child's process group: ``SIGTERM``, then ``SIGKILL`` after ``grace_ms``; the
         slot gets a new child at its next activation."""
+        self._end(grace_ms / 1000, term=True)
+
+    def _end(self, grace_s: float, *, term: bool) -> None:
         pid, conn = self.pid, self.conn
         self.pid = self.conn = None
         if pid is None:
             return
         try:
-            os.killpg(pid, signal.SIGTERM)
-        except OSError:
+            if not term:
+                conn.send(("exit",))
+        except (OSError, ValueError):
             pass
-        threading.Thread(target=_reap, args=(pid, conn, grace_ms / 1000), name=f"kill-{pid}", daemon=True).start()
+        try:
+            self.template.end(pid, grace_s, term=term)
+        except TemplateGone:
+            pass  # its children went with it
+        conn.close()
 
     def alive(self) -> bool:
-        if self.pid is None:
-            return False
         try:
-            done, _ = os.waitpid(self.pid, os.WNOHANG)
-        except ChildProcessError:
+            return self.pid is not None and self.template.alive(self.pid)
+        except TemplateGone:
             return False
-        return done == 0
 
     # ---- one activation ------------------------------------------------------------------------
 
@@ -137,9 +254,13 @@ class ProcessSlot:
         """Runs the activation in the child: serves its requests until it is done (its
         ``Outcome``), the child dies (``ChildExited``), or the activation is reclaimed (``None``;
         the child is killed)."""
-        from .worker import Outcome  # noqa: PLC0415
+        from .worker import Outcome, WorkerFatal  # noqa: PLC0415
 
-        self.ensure()
+        try:
+            self.ensure()
+        except TemplateGone as e:
+            self.worker._give_up_worker(WorkerFatal(f"no child for a slot: the process they are forked from: {e}"))
+            return Outcome("failed", failure_exc=ChildExited("no child for the slot"))
         self.served += 1
         conn = self.conn
         try:
@@ -210,37 +331,6 @@ def _portable(e: BaseException) -> BaseException:
         return e
     except Exception:  # noqa: BLE001
         return errors.ActivationOver(f"{type(e).__name__}: {e}")
-
-
-def _reap(pid: int, conn: Connection | None, grace_s: float) -> None:
-    deadline = time.monotonic() + grace_s
-    while time.monotonic() < deadline:
-        try:
-            done, _ = os.waitpid(pid, os.WNOHANG)
-        except ChildProcessError:
-            done = pid
-        if done:
-            break
-        time.sleep(0.02)
-    else:
-        try:
-            os.killpg(pid, signal.SIGKILL)
-        except OSError:
-            pass
-        try:
-            os.waitpid(pid, 0)
-        except ChildProcessError:
-            pass
-    # the group may outlive its leader (a subprocess it started): end it too
-    try:
-        os.killpg(pid, signal.SIGKILL)
-    except OSError:
-        pass
-    if conn is not None:
-        try:
-            conn.close()
-        except OSError:
-            pass
 
 
 # ---- the child's side ------------------------------------------------------------------------------
