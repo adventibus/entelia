@@ -791,6 +791,28 @@ fn execute(conn: &Connection, query: &str, params: impl rusqlite::Params) -> Res
 /// The `meta` row's columns, in query order.
 type RawMeta = ((i64, i64, i64, i64, i64, Vec<u8>, String), (i64, Vec<u8>, i64, i64));
 
+/// The right of one executor.
+pub(crate) fn right_of() -> String {
+    format!("{RIGHTS} WHERE r.cre = ?1")
+}
+
+/// The channels one executor owns an endpoint of.
+pub(crate) fn channels_of() -> String {
+    format!(
+        "SELECT {CHANNEL} FROM channel WHERE plus_owner = ?1
+         UNION SELECT {CHANNEL} FROM channel WHERE minus_owner = ?1 ORDER BY name"
+    )
+}
+
+/// A page of the executors that may be offered and wait for no time.
+pub(crate) fn undelayed() -> String {
+    format!(
+        "SELECT {EXECUTOR} FROM executor INDEXED BY executor_offer
+         WHERE executable = 1 AND has_right = 0 AND not_before IS NULL
+         ORDER BY offer_key, cre LIMIT ?1"
+    )
+}
+
 impl ReadTx for SqliteTx<'_> {
     fn meta(&self) -> Result<Option<Meta>, StoreFault> {
         self.op(checked_meta)
@@ -811,20 +833,13 @@ impl ReadTx for SqliteTx<'_> {
     }
 
     fn channels_of(&self, cre: &Cre) -> Result<Vec<ChannelRow>, StoreFault> {
-        self.op(|c| {
-            let query = format!(
-                "SELECT {CHANNEL} FROM channel WHERE plus_owner = ?1
-                 UNION SELECT {CHANNEL} FROM channel WHERE minus_owner = ?1 ORDER BY name"
-            );
-            all(c, &query, [keys::cre(cre)], raw_channel, channel_row)
-        })
+        self.op(|c| all(c, &channels_of(), [keys::cre(cre)], raw_channel, channel_row))
     }
 
     fn right(&self, cre: &Cre) -> Result<Option<RightRow>, StoreFault> {
         self.op(|c| {
             let cre = keys::cre(cre);
-            let query = format!("{RIGHTS} WHERE r.cre = ?1");
-            if let Some(right) = one(c, &query, [&cre], raw_right, right_row)? {
+            if let Some(right) = one(c, &right_of(), [&cre], raw_right, right_row)? {
                 return Ok(Some(right));
             }
             // none: the executor's row has none either, or the right's row is missing (§4.9)
@@ -1012,12 +1027,7 @@ impl ReadTx for SqliteTx<'_> {
             );
             let mut rows = match classes {
                 None => {
-                    let undelayed = format!(
-                        "SELECT {EXECUTOR} FROM executor INDEXED BY executor_offer
-                         WHERE executable = 1 AND has_right = 0 AND not_before IS NULL
-                         ORDER BY offer_key, cre LIMIT ?1"
-                    );
-                    let mut rows = all(c, &undelayed, [i64::from(limit)], raw_executor, executor_row)?;
+                    let mut rows = all(c, &undelayed(), [i64::from(limit)], raw_executor, executor_row)?;
                     rows.extend(all(c, &due, [bound(now)], raw_executor, executor_row)?);
                     rows
                 }

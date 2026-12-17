@@ -651,10 +651,12 @@ fn a_checkpoint_held_back_delays_no_commit() {
 
 /// Commits, revokes, restores, forgets and checkpoints at once: whatever came between a checkpoint's
 /// read and its install, every checkpoint left is the replay at its index, none is beyond the
-/// journal or below the horizon (`verify`), and nothing failed.
+/// journal or below the horizon (`verify`), and nothing failed. The commits go on until each of the
+/// others has come often enough among them, however fast the store is.
 #[test]
 fn checkpoints_among_restores_forgets_and_revokes() {
     const COMMITS: u64 = 600;
+    const EACH: u64 = 10;
     let (clock, notifier) = (ManualClock::new(0), RecordingNotifier::default());
     let dir = tempfile::tempdir().unwrap();
     let store = SqliteStore::create(&dir.path().join("c.db")).unwrap();
@@ -664,10 +666,16 @@ fn checkpoints_among_restores_forgets_and_revokes() {
     let done = AtomicBool::new(false);
     let (written, applied) = (AtomicU64::new(0), AtomicU64::new(0));
     let running = || !done.load(Ordering::SeqCst);
-    let (mut restored, mut forgot) = (0u64, 0u64);
+    let (restored, forgot) = (AtomicU64::new(0), AtomicU64::new(0));
+    let count = |n: &AtomicU64| n.load(Ordering::SeqCst);
+    let enough = || [&applied, &restored, &forgot, &written].iter().all(|n| count(n) > EACH);
+    let start = std::time::Instant::now();
     std::thread::scope(|scope| {
         scope.spawn(|| {
-            for _ in 0..COMMITS {
+            for turn in 0u64.. {
+                if turn >= COMMITS && (enough() || start.elapsed().as_secs() > 60) {
+                    break;
+                }
                 match round(&engine) {
                     Ok(_) => drop(applied.fetch_add(1, Ordering::SeqCst)),
                     Err(EngineError::StaleRight) => {}
@@ -702,17 +710,17 @@ fn checkpoints_among_restores_forgets_and_revokes() {
             if turn % 3 == 0 && length > horizon + 6 {
                 // a restore of this thread only: the generation holds, the length may have grown
                 engine.forget(length - 5, generation).unwrap();
-                forgot += 1;
+                forgot.fetch_add(1, Ordering::SeqCst);
             } else if length > horizon + 2 {
                 engine.restore(length - 2).unwrap();
-                restored += 1;
+                restored.fetch_add(1, Ordering::SeqCst);
             }
             std::thread::sleep(std::time::Duration::from_millis(4));
         }
     });
     engine.verify().unwrap();
-    let counts = [applied.into_inner(), restored, forgot, written.into_inner()];
+    let counts = [&applied, &restored, &forgot, &written].map(count);
     eprintln!("applied, restored, forgot, checkpoints seen: {counts:?}");
-    assert!(counts.iter().all(|n| *n > 10), "{counts:?}");
+    assert!(counts.iter().all(|n| *n > EACH), "{counts:?}");
     assert_eq!(engine.checkpoint_failures(), 0);
 }

@@ -1031,6 +1031,23 @@ mod tests {
         }
     }
 
+    /// A kept statement is compiled once, whatever is bound to it (`schema::configure`): the three
+    /// of every activation that SQLite would otherwise compile again for each value.
+    #[test]
+    fn a_new_value_compiles_no_statement_again() {
+        let store = SqliteStore::memory().unwrap();
+        let writer = store.writer();
+        for query in [tx::right_of(), tx::channels_of(), tx::undelayed()] {
+            let mut statement = writer.conn.prepare(&query).unwrap();
+            for value in [1, 2, 3] {
+                let mut rows = statement.query([value]).unwrap();
+                while rows.next().unwrap().is_some() {}
+            }
+            let again = statement.get_status(rusqlite::StatementStatus::RePrepare);
+            assert_eq!(again, 0, "{query}");
+        }
+    }
+
     /// After an `Indeterminate` commit (simulated: the flag `write` sets), the next transaction,
     /// a read included, first commits the deciding transaction; nothing logical changes.
     #[test]

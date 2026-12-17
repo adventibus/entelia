@@ -20,6 +20,7 @@ Applied on every connection:
 |---|---|---|
 | `journal_mode` | `WAL` | readers never block the writer and see a committed snapshot |
 | `synchronous` | `FULL` | a commit returns after the WAL is synced: durability of §3.3 across power loss |
+| `SQLITE_DBCONFIG_ENABLE_QPSG` | on | a kept statement is compiled once. Without it SQLite compiles some again for every new bound value, in case another plan suits it better (a right with its executor's row, a `UNION`, a bound `LIMIT`). So a query names the condition of the partial index it is for, never through a parameter |
 | `foreign_keys` | `ON` | the schema's references are checked |
 | `busy_timeout` | `5000` ms | read connections wait for checkpoints of the WAL instead of failing |
 | `wal_autocheckpoint` | default (1000 pages) | bounds the WAL file |
