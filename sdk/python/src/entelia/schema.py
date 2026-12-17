@@ -531,7 +531,7 @@ class Message(_Record_Base):
 
 
 def to_payload(value: Any) -> Payload:
-    """What ``Transaction.send`` writes: a ``Message``, a ``Payload``, raw ``bytes`` (one message),
+    """What ``TransitionContext.send`` writes: a ``Message``, a ``Payload``, raw ``bytes`` (one message),
     or a value of the codec's data model (one message, its encoding)."""
     if isinstance(value, Message):
         return value.payload()

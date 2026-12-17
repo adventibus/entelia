@@ -1,6 +1,6 @@
 # SEL: who may settle a subagent's unknown effect, and what a Model's call is
 
-Status: **both approved (2026-12-17).** §1 is built in the prototypes (`feature/sdk-look`: `tool.py`, `agent.py`); §2 is built when the Model package moves. Both are SEL's. Neither needs the SDK,
+Status: **both approved (2026-12-17).** Both are built in SEL's packages (2026-12-18). Both are SEL's. Neither needs the SDK,
 the Engine or Formal to change, and neither adds an idea of effects to them.
 
 ## 1. A subagent's unknown effect

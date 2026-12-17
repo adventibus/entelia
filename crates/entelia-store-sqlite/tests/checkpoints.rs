@@ -701,19 +701,22 @@ fn checkpoints_among_restores_forgets_and_revokes() {
                 std::thread::sleep(std::time::Duration::from_millis(7));
             }
         });
-        for turn in 0u64.. {
-            if !running() {
-                break;
-            }
+        // a forget, two restores, and again; each waits for the journal to be long enough, however slow the disk
+        let mut turn = 0u64;
+        while running() {
             let (generation, length) = engine.position().unwrap();
             let horizon = engine.store().read(|tx| tx.meta()).unwrap().unwrap().horizon;
-            if turn % 3 == 0 && length > horizon + 6 {
-                // a restore of this thread only: the generation holds, the length may have grown
-                engine.forget(length - 5, generation).unwrap();
-                forgot.fetch_add(1, Ordering::SeqCst);
+            if turn % 3 == 0 {
+                if length > horizon + 6 {
+                    // a restore of this thread only: the generation holds, the length may have grown
+                    engine.forget(length - 5, generation).unwrap();
+                    forgot.fetch_add(1, Ordering::SeqCst);
+                    turn += 1;
+                }
             } else if length > horizon + 2 {
                 engine.restore(length - 2).unwrap();
                 restored.fetch_add(1, Ordering::SeqCst);
+                turn += 1;
             }
             std::thread::sleep(std::time::Duration::from_millis(4));
         }

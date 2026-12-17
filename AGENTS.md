@@ -4,7 +4,7 @@ The workspace rules in `../CLAUDE.md` also apply (branches, versions, releases).
 
 ## Formal baseline
 
-- The semantics are those of `adventibus/entelia-formal` **0.1.2**, tag `v0.1.2` (`1912d7b`). This repository implements them and does
+- The semantics are those of `adventibus/entelia-formal` **0.1.2**, tag `v0.1.2` (`b43a0f2`). This repository implements them and does
   not redesign them. No `formal/` directory, Lean or TLA+ mirrors, or competing specifications here.
 - A semantic question is answered from the formal specification. If the implementation seems to
   need a semantic change, stop and report it; do not decide it in code.
@@ -13,9 +13,10 @@ The workspace rules in `../CLAUDE.md` also apply (branches, versions, releases).
   representation (D-R5, D-R6) and the arrival locality of D-R2 on views; D14 (additivity and
   commutation of commits) and D15 (locality of transitions, distributed executions) are theorems
   about the existing transitions; the CEM Engine API gains `forget` (K4). No other transition,
-  state or label changed. The final release `1912d7b`
-  replaces a preliminary one of the same version (`a2ff65c`): only SEL10, SEL11, SEL-6 and SEL-18 differ, and
-  the Lean of every model the Engine implements is identical. The specification is frozen. Citations of `v0.1.1` (and of `c6e3dbb`, the `v0.1.0` names) stay valid.
+  state or label changed. The final release `b43a0f2`
+  replaces earlier ones of the same version: `a2ff65c` differs from it in SEL10, SEL11, SEL-6 and SEL-18; `1912d7b` only in names and
+  text. It says each contract by its name; the labels cited here (E8, D13, K4, SEL10, …) are those of `1912d7b`, mapped to the names in
+  Formal's `reports/naming/labels.tsv`. The specification is frozen. Citations of `v0.1.1` (and of `c6e3dbb`, the `v0.1.0` names) stay valid.
 
 ## Architecture
 

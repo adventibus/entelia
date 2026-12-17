@@ -3,6 +3,8 @@
 For the review of step 4 of [`engine-sdk-sel.md`](engine-sdk-sel.md). The interface is [`sdk-interface.md`](sdk-interface.md). The code is in
 `look/` of the branch `feature/sdk-look` of `entelia-sel`; SEL's packages are not moved. It speaks SEL's present messages.
 
+> **Done (2026-12-18).** SEL's packages are moved and `look/` is removed; this is the record of the prototypes.
+
 ## 1. The files
 
 | File | Content |

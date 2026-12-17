@@ -12,7 +12,7 @@ executors and their ends exist only by commits of the logical system (worker-pac
 - **Hosted** packages are those a Worker runs (``entelia-worker --packages``): only their code is
   loaded at start, and the Worker names their types in acquire.
 - **Initialization** of another type: from its descriptor, a data file of its package, without
-  its code (``initial_payload``, ``Transaction.spawn(type_name, …)``); a type without one is made
+  its code (``initial_payload``, ``TransitionContext.spawn(type_name, …)``); a type without one is made
   only where its code is installed (``program(type)``).
 - ``compatibility`` (``api``, ``sdk``) is checked; ``provides``/``requires`` (per package or per
   type) are logical: ``unmet(types)`` is a diagnostic, never a refusal.

@@ -162,7 +162,7 @@ the package's own Workers use. `compatibility.api` binds both: the spawn goes to
 
 **InitLinked.** Ends a child's state names must be the ones allocated in the creating commit (SEL6).
 The creator fills endpoint parameters with the child's own ends, whose names that commit allocates.
-The Python `Transaction.spawn(type, f, links=k)` gives `f` those ends.
+The Python `TransitionContext.spawn(type, f)` gives `f` the child's end of the channel to its creator.
 
 **No new operation.** Spawning by type name is an SDK convenience. It is the same two steps as any
 typed spawn: `comp(d + v); spawn(v)`. The Engine sees a spawn of a typed state, as before.
@@ -235,7 +235,7 @@ program's package (`entelia-sel` `sel-target.md` §6.0 for the standard ones).
   `initial_payload(type, params)`, `unknown(types)` and `unmet(types)` (diagnostics).
   `entelia.initialization`: `describe`, `verify`, `programmatic`, the schema checker (`check`,
   `check_schema`, `check_descriptor`, `VOCABULARY`).
-- `Transaction.spawn("type", params | f(ends), links=k)` creates by type name (sdk.md §4.4).
+- `TransitionContext.spawn("type", params | f(end))` creates by type name (sdk.md §4.2).
 
 ## 9. Versions, retention, restore
 

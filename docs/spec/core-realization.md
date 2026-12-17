@@ -3,7 +3,7 @@
 **Status:** complete for Phase 8 (gate review against `v0.1.0`, 2026-12-08: the Core runs'
 scenarios, obligation kinds, hypotheses and X1's endpoint corrected; see `milestone-1-status.md`). Requirement:
 [`milestone-1.md`](../plans/milestone-1.md), acceptance criteria 13–15 and Phase 8. Formal
-baseline: `entelia-formal` `v0.1.2` (`1912d7b`) (Core's statements unchanged from `v0.1.0` `c6e3dbb`), `spec/core.md` C3–C11 and `lean/Entelia/Core/`.
+baseline: `entelia-formal` `v0.1.2` (`b43a0f2`) (Core's statements unchanged from `v0.1.0` `c6e3dbb`), `spec/core.md` C3–C11 and `lean/Entelia/Core/`.
 
 ## 1. Purpose and what is claimed
 
