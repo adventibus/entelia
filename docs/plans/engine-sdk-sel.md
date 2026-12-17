@@ -437,6 +437,7 @@ Not in this plan: the app, installers, Kubernetes, releases, the 72-hour run.
 | SDK | S1 to S6 done on `feature/sdk-interface`: `raw` and `standard`, the old effect API removed. S7 (the old program API, the public names of `entelia`) comes with the SEL move |
 | SEL | the Registry, Tool, Agent and Model prototypes on `feature/sdk-look`; no package moved. Evidence and limits: [`sdk-sel-executors.md`](sdk-sel-executors.md) |
 | Review of 2026-12-17 | Architecture approved; SEL may move once unfinished work no longer waits for the idle interval, and no Agent ends with unknown effects untold: both done. Both proposals of [`sel-effects-next.md`](sel-effects-next.md) approved. **No merge** before the final checks and the performance limits pass |
+| Performance limits | 16 Workers with one Engine pass again since `25938f6`: SQLite compiled kept statements again and again (that branch's `docs/measurements/engine-kernel.md`). One Worker is within the disk's noise of its limit. The final check is still to run |
 | Not run | the full gate of step 6, in particular the replay of 100,000 commands |
 
 ## 7. Decisions
