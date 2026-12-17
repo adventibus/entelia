@@ -50,6 +50,14 @@ pub fn configure(conn: &Connection) -> Result<(), OpenError> {
          PRAGMA trusted_schema = OFF;",
     )?;
     conn.busy_timeout(std::time::Duration::from_millis(5000))?;
+    // More than the statements this crate has: one commit uses about twenty in turn, and a cache
+    // that holds fewer than a commit uses prepares each of them again every time.
+    conn.set_prepared_statement_cache_capacity(128);
+    // Without this, SQLite compiles some kept statements again for every new bound value, in case
+    // another plan suits it better: the right of an executor, its channels, the offered page. That was
+    // a third of the Engine's CPU time, most of it under the write lock. No query here needs a bound
+    // value to choose its index: each names the condition of the partial index it is for.
+    conn.set_db_config(rusqlite::config::DbConfig::SQLITE_DBCONFIG_ENABLE_QPSG, true)?;
     Ok(())
 }
 

@@ -7,9 +7,9 @@ use std::collections::BTreeMap;
 
 use crate::cbor::{self, DecodeError, Item};
 use crate::encoding::{EngineValue, array, fixed};
-use crate::resources::{Channel, End, MemoryResources, Resources};
+use crate::execution::resources::{Channel, End, MemoryResources, Resources};
 use crate::scheduler::Classifier;
-use crate::store::{ChannelRow, ExecutorRow, ReadTx, StoreFault, WriteTx};
+use crate::store::{ChannelRow, ExecutorRow, LogicalWrite, ReadTx, StoreFault};
 use crate::value::{ChannelName, Context, Cre, Endpoint, Identity, Payload, RealizedStep, Sign};
 
 pub fn decode<T: EngineValue>(bytes: &[u8], what: &str) -> Result<T, StoreFault> {
@@ -73,7 +73,7 @@ pub fn observe<T: ReadTx + ?Sized>(tx: &T, cre: &Cre) -> Result<Option<Context>,
 /// row and classifies it again; a new executor gets [`new_executor`].
 pub struct StoreResources<'a, W: ?Sized>(pub &'a mut W, pub Classifier);
 
-impl<W: WriteTx + ?Sized> Resources for StoreResources<'_, W> {
+impl<W: LogicalWrite + ?Sized> Resources for StoreResources<'_, W> {
     type Error = StoreFault;
 
     fn executor(&self, cre: &Cre) -> Result<Option<Payload>, StoreFault> {
@@ -127,7 +127,7 @@ pub fn encode_state(state: &MemoryResources) -> Vec<u8> {
     cbor::encode(&state_item(state))
 }
 
-fn state_item(state: &MemoryResources) -> Item {
+pub fn state_item(state: &MemoryResources) -> Item {
     let executors =
         state.executors.iter().map(|(cre, data)| Item::Array(vec![cre.to_item(), data.to_item()]));
     let channels = state.channels.values().map(|c| {
@@ -143,77 +143,11 @@ fn state_item(state: &MemoryResources) -> Item {
     Item::Array(vec![Item::Array(executors.collect()), Item::Array(channels.collect())])
 }
 
-/// A checkpoint (engine.md §9): `[state, [[cre, decl]…]]`, the state as for `M0` and the declared
-/// context of every live executor that has one, in identity order.
-/// A checkpoint as stored (engine.md §9): `[index, content, sha256(index ‖ content)]`, where
-/// `content` is the encoded `[state, decls]`. Every reader passes the index of the row it read: a
-/// checkpoint whose bytes were damaged, or that is stored at another index than the one it was
-/// written for, does not decode. A checkpoint that is well-formed and wrong (a defect that computed
-/// a wrong state) is found by `verify`, which compares it with the replay.
-pub fn encode_checkpoint(index: u64, state: &MemoryResources, decls: &BTreeMap<Cre, Context>) -> Vec<u8> {
-    let decls = decls.iter().map(|(cre, decl)| Item::Array(vec![cre.to_item(), decl.to_item()]));
-    let content = cbor::encode(&Item::Array(vec![state_item(state), Item::Array(decls.collect())]));
-    seal_checkpoint(index, &content)
-}
-
-/// The stored form of a checkpoint's `content` at `index`. The store's upgrade to schema 7 seals
-/// the base of a store written before checkpoints carried their index (store-sqlite.md §4.6).
-pub fn seal_checkpoint(index: u64, content: &[u8]) -> Vec<u8> {
-    let sum = checkpoint_sum(index, content);
-    cbor::encode(&Item::Array(vec![Item::Uint(index), Item::Bytes(content.to_vec()), Item::Bytes(sum)]))
-}
-
-/// The `content` of a checkpoint stored at `index`, if it was sealed for that index and is intact.
-pub fn checkpoint_content(index: u64, bytes: &[u8]) -> Result<Vec<u8>, DecodeError> {
-    let item = cbor::decode(bytes)?;
-    let [at, content, sum] = fixed(&item, "checkpoint")?;
-    let (Item::Uint(at), Item::Bytes(content), Item::Bytes(sum)) = (at, content, sum) else {
-        return Err(DecodeError::Shape("checkpoint: not [index, content, digest]"));
-    };
-    if *at != index {
-        return Err(DecodeError::Shape("checkpoint: written for another index"));
-    }
-    if *sum != checkpoint_sum(index, content) {
-        return Err(DecodeError::Shape("checkpoint: digest mismatch"));
-    }
-    Ok(content.clone())
-}
-
-fn checkpoint_sum(index: u64, content: &[u8]) -> Vec<u8> {
-    use sha2::{Digest, Sha256};
-    let mut h = Sha256::new();
-    h.update(index.to_be_bytes());
-    h.update(content);
-    h.finalize().to_vec()
-}
-
-pub fn decode_checkpoint(
-    index: u64,
-    bytes: &[u8],
-) -> Result<(MemoryResources, BTreeMap<Cre, Context>), DecodeError> {
-    let content = checkpoint_content(index, bytes)?;
-    let item = cbor::decode(&content)?;
-    let [state, decls] = fixed(&item, "checkpoint content")?;
-    let state = state_from_item(state)?;
-    let mut map = BTreeMap::new();
-    for item in array(decls, "checkpoint decls")? {
-        let [cre, decl] = fixed(item, "checkpoint decl")?;
-        let cre = Identity::from_item(cre)?;
-        if !state.executors.contains_key(&cre) {
-            return Err(DecodeError::Shape("checkpoint: decl of an executor that is not live"));
-        }
-        if map.insert(cre, Context::from_item(decl)?).is_some() {
-            return Err(DecodeError::Shape("checkpoint: duplicate decl"));
-        }
-    }
-    Ok((state, map))
-}
-
 pub fn decode_state(bytes: &[u8]) -> Result<MemoryResources, DecodeError> {
     state_from_item(&cbor::decode(bytes)?)
 }
 
-fn state_from_item(item: &Item) -> Result<MemoryResources, DecodeError> {
+pub fn state_from_item(item: &Item) -> Result<MemoryResources, DecodeError> {
     let [executors, channels] = fixed(item, "state")?;
     let mut state = MemoryResources::default();
     for item in array(executors, "state executors")? {

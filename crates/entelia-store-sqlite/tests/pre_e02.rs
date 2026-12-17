@@ -10,7 +10,7 @@ use entelia_engine::clock::ManualClock;
 use entelia_engine::engine::{Engine, EngineConfig, EngineError, seal_checkpoint};
 use entelia_engine::notify::RecordingNotifier;
 use entelia_engine::scheduler::Fifo;
-use entelia_engine::store::{CheckpointRow, Store, WriteTx};
+use entelia_engine::store::{CheckpointRow, CheckpointWrite, Store};
 use entelia_store_sqlite::SqliteStore;
 
 const FIXTURE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/pre-e02-v6.db");

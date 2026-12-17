@@ -74,6 +74,7 @@ fn worker(engines: &[TestEngine<'_>], k: u64, seen: &Mutex<Seen>, kept: &AtomicB
                 Ok(done) => {
                     seen.lock().unwrap().applied.push((a.x, n, done.generation, done.record));
                     n += 1;
+                    at(1 + c).checkpoint_if_due().unwrap();
                 }
                 Err(EngineError::StaleRight) => break,
                 Err(e) => panic!("commit {k}:{i}: {e:?}"),

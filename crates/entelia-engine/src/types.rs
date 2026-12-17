@@ -1,7 +1,7 @@
 //! Requests, results and errors of the Engine (engine.md §16, §17). Plain data over the logical
 //! values of §1.1.
 
-use crate::legality::{IllegalStep, LimitExceeded};
+use crate::execution::legality::{IllegalStep, LimitExceeded};
 use crate::store::{StoreFault, TxError};
 use crate::value::{ChannelName, Cre, LocalStep, Payload, Record, Ref, View};
 
@@ -248,7 +248,6 @@ pub struct Inspection {
     pub executable: Vec<Cre>,
 }
 
-/// Every alias and the executor it names, ascending by alias, with the generation, read together
 /// The committed data of an exposed executor (`Engine::exposed_data`); `data` is `None` once it
 /// has ended.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -258,6 +257,7 @@ pub struct ExposedData {
     pub data: Option<Payload>,
 }
 
+/// Every alias and the executor it names, ascending by alias, with the generation, read together
 /// (`Engine::exposures`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ExposureListing {

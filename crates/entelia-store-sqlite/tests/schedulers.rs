@@ -470,18 +470,18 @@ fn test_policies_reorder() {
 /// `not_before` can make a transition fail; a selection outside the list offers nothing.
 #[test]
 fn a_policy_cannot_stop_the_engine() {
-    use entelia_engine::scheduler::{Candidate, OfferEvent, OfferMeta};
+    use entelia_engine::scheduler::{Candidate, OfferEvent, OfferFacts, OfferMeta};
     #[derive(Clone)]
     struct Hostile;
     impl Scheduler for Hostile {
-        fn on_event(&self, _: &OfferEvent, meta: &mut OfferMeta, _: u64, _: u64) {
+        fn on_event(&self, _: &OfferEvent, _: &OfferFacts, meta: &mut OfferMeta, _: u64, _: u64) {
             meta.key = u64::MAX;
             meta.not_before = Some(u64::MAX);
         }
         fn select(&self, c: &[Candidate<'_>], _: u64) -> Option<usize> {
             c.len().checked_sub(1)
         }
-        fn page_size(&self, _: u32) -> u32 {
+        fn page_size(&self) -> u32 {
             u32::MAX
         }
     }
@@ -498,18 +498,18 @@ fn a_policy_cannot_stop_the_engine() {
 /// A selection outside the listed candidates offers nothing and changes nothing.
 #[test]
 fn a_selection_outside_the_list_offers_nothing() {
-    use entelia_engine::scheduler::{Candidate, OfferEvent, OfferMeta};
+    use entelia_engine::scheduler::{Candidate, OfferEvent, OfferFacts, OfferMeta};
     #[derive(Clone)]
     struct OutOfRange;
     impl Scheduler for OutOfRange {
-        fn on_event(&self, event: &OfferEvent, meta: &mut OfferMeta, now: u64, seq: u64) {
-            Fifo.on_event(event, meta, now, seq);
+        fn on_event(&self, event: &OfferEvent, facts: &OfferFacts, meta: &mut OfferMeta, now: u64, seq: u64) {
+            Fifo.on_event(event, facts, meta, now, seq);
         }
         fn select(&self, c: &[Candidate<'_>], _: u64) -> Option<usize> {
             Some(c.len())
         }
-        fn page_size(&self, e: u32) -> u32 {
-            Fifo.page_size(e)
+        fn page_size(&self) -> u32 {
+            Fifo.page_size()
         }
     }
     let (clock, notifier) = (ManualClock::new(0), RecordingNotifier::default());

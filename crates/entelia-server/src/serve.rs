@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use entelia_engine::clock::SystemClock;
 use entelia_engine::engine::{Engine, EngineConfig};
-use entelia_engine::scheduler::{Candidate, Fair, OfferEvent, OfferMeta, Random, Scheduler};
+use entelia_engine::scheduler::{Candidate, Fair, OfferEvent, OfferFacts, OfferMeta, Random, Scheduler};
 use entelia_store_sqlite::SqliteStore;
 use tokio::sync::Notify;
 
@@ -25,10 +25,10 @@ pub enum Policy {
 }
 
 impl Scheduler for Policy {
-    fn on_event(&self, event: &OfferEvent, meta: &mut OfferMeta, now: u64, seq: u64) {
+    fn on_event(&self, event: &OfferEvent, facts: &OfferFacts, meta: &mut OfferMeta, now: u64, seq: u64) {
         match self {
-            Policy::Fair(p) => p.on_event(event, meta, now, seq),
-            Policy::Random(p) => p.on_event(event, meta, now, seq),
+            Policy::Fair(p) => p.on_event(event, facts, meta, now, seq),
+            Policy::Random(p) => p.on_event(event, facts, meta, now, seq),
         }
     }
 
@@ -39,10 +39,10 @@ impl Scheduler for Policy {
         }
     }
 
-    fn page_size(&self, exposed_count: u32) -> u32 {
+    fn page_size(&self) -> u32 {
         match self {
-            Policy::Fair(p) => p.page_size(exposed_count),
-            Policy::Random(p) => p.page_size(exposed_count),
+            Policy::Fair(p) => p.page_size(),
+            Policy::Random(p) => p.page_size(),
         }
     }
 }
@@ -257,6 +257,23 @@ pub async fn reaper(app: Arc<App>) {
     }
 }
 
+/// How long after a checkpoint that failed the next one is tried.
+const CHECKPOINT_RETRY: Duration = Duration::from_secs(1);
+
+/// Writes the checkpoints commits report as due (`engine.md` §9), one at a time, so no answer waits
+/// for one; first whatever was due when the server stopped. A failure is logged with the count
+/// and tried again; `Corrupt` stops the server.
+pub async fn checkpointer(app: Arc<App>) {
+    loop {
+        while let Err(e) = app.call(|e| e.checkpoint_if_due()).await {
+            let failures = app.engine.checkpoint_failures();
+            tracing::warn!(code = e.code, message = %e.message, failures, "checkpoint");
+            tokio::time::sleep(CHECKPOINT_RETRY).await;
+        }
+        app.waiters.checkpoints().notified().await;
+    }
+}
+
 /// The archiver (`store-sqlite.md` §4.3): every `archive.interval_ms`, moves the records at or
 /// below the latest checkpoint into segment files, `archive.segment_records` at most each. It
 /// never stops the server: a failure is logged and tried again at the next interval.
@@ -270,10 +287,7 @@ pub async fn archiver(app: Arc<App>) {
         let done = tokio::task::spawn_blocking(move || -> Result<(u64, u64), String> {
             use entelia_engine::store::{ReadTx, Store};
             let store = engine.store();
-            let sealed = store
-                .read(|tx| tx.checkpoint_at_or_before(u64::MAX))
-                .map_err(|e| format!("{e:?}"))?
-                .map_or(0, |c| c.index);
+            let sealed = store.read(|tx| tx.last_checkpoint()).map_err(|e| format!("{e:?}"))?.unwrap_or(0);
             let (mut segments, mut last) = (0, 0);
             while let Some((_, hi)) = store.archive(sealed, each).map_err(|e| e.0)? {
                 (segments, last) = (segments + 1, hi);
@@ -295,6 +309,7 @@ pub async fn archiver(app: Arc<App>) {
 /// exits with a failure status.
 pub async fn serve(app: Arc<App>, listener: tokio::net::TcpListener) -> std::io::Result<()> {
     let reaper = tokio::spawn(reaper(Arc::clone(&app)));
+    let checkpointer = tokio::spawn(checkpointer(Arc::clone(&app)));
     let archiver = (app.config.archive.segment_records > 0).then(|| tokio::spawn(archiver(Arc::clone(&app))));
     let stopping = Arc::clone(&app);
     let shutdown = async move {
@@ -306,6 +321,7 @@ pub async fn serve(app: Arc<App>, listener: tokio::net::TcpListener) -> std::io:
     };
     let result = axum::serve(listener, router(Arc::clone(&app))).with_graceful_shutdown(shutdown).await;
     reaper.abort();
+    checkpointer.abort();
     if let Some(archiver) = archiver {
         archiver.abort();
     }

@@ -1,7 +1,7 @@
 //! Chunked steps (`store-sqlite.md` §4.2): lossless, shared across records, released on
 //! truncation, and readable next to records written before version 3.
 
-use entelia_engine::store::{ReadTx, RecordRow, Store, WriteTx};
+use entelia_engine::store::{LogicalWrite, ReadTx, RecordRow, Store};
 use entelia_engine::{Cre, Identity};
 use entelia_store_sqlite::SqliteStore;
 

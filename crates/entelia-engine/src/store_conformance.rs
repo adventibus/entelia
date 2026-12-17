@@ -9,9 +9,11 @@ use std::collections::BTreeSet;
 use std::sync::Barrier;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
+use crate::scheduler::OfferMeta;
 use crate::store::{
-    ChannelRow, CheckpointRow, CredentialRow, ExecutorRow, Exposure, InputRow, Meta, NewInput, NewOutput,
-    OutputRow, ReadTx, Receipt, RecordRow, RightRow, Store, StoreFault, TxError, WriteTx,
+    ChannelRow, CheckpointRow, CheckpointWrite, CredentialRow, ExecutorRow, Exposure, ExternalWrite,
+    InputRow, LogicalWrite, Meta, NewInput, NewOutput, OfferWrite, OutputRow, ReadTx, Receipt, RecordRow,
+    RightRow, Store, StoreFault, TxError, WorkerWrite, WriteTx,
 };
 use crate::value::{ChannelName, Cre, Identity};
 
@@ -177,6 +179,10 @@ fn new_output(cre: Cre, key: &str) -> NewOutput {
     NewOutput { cre, key: key.into(), body: bytes(9, 4), posted: 10 }
 }
 
+fn offer(key: u64, not_before: Option<u64>, state: &[u8]) -> OfferMeta {
+    OfferMeta { key, not_before, state: state.to_vec() }
+}
+
 /// Everything the suite's writes can touch, read in one transaction.
 #[derive(Debug, PartialEq, Eq)]
 struct Snapshot {
@@ -267,6 +273,8 @@ fn every_write() -> Vec<WriteOp> {
         Box::new(|tx| tx.put_executor(&executor(g(0), None))),
         Box::new(|tx| tx.delete_executor(&g(2))),
         Box::new(|tx| tx.clear_due_delays(100)),
+        Box::new(|tx| tx.put_offer(&g(0), &offer(8, Some(9), &[7]))),
+        Box::new(|tx| tx.renew_lease(&g(1), 1, 77)),
         Box::new(|tx| tx.put_channel(&channel(ChannelName::Init(7), g(0), g(0)))),
         Box::new(|tx| tx.delete_channel(&ChannelName::Init(0))),
         Box::new(|tx| tx.put_right(&right(g(0), 9, "v", None))),
@@ -726,7 +734,8 @@ pub fn sc09_journal<H: Harness>(h: &H) {
     write(&store, |tx| tx.append_record(&record(1)));
 }
 
-/// SC-10: `checkpoint_at_or_before` picks the greatest index `≤ i`; `delete_checkpoints_after`.
+/// SC-10: `checkpoint_at_or_before` picks the greatest index `≤ i`, `last_checkpoint` the greatest;
+/// `delete_checkpoints_after`.
 pub fn sc10_checkpoints<H: Harness>(h: &H) {
     let store = h.fresh();
     write(&store, |tx| {
@@ -736,6 +745,8 @@ pub fn sc10_checkpoints<H: Harness>(h: &H) {
         Ok(())
     });
     let picked = |i| read(&store, |tx| tx.checkpoint_at_or_before(i)).map(|c| c.index);
+    let last = || read(&store, |tx| tx.last_checkpoint());
+    assert_eq!(last(), Some(9));
     assert_eq!(
         [0, 2, 3, 5, 6, 8, 9, 100, u64::MAX].map(picked),
         [None, None, Some(3), Some(3), Some(6), Some(6), Some(9), Some(9), Some(9)]
@@ -743,8 +754,10 @@ pub fn sc10_checkpoints<H: Harness>(h: &H) {
     assert_eq!(read(&store, |tx| tx.checkpoint_at_or_before(7)).map(|c| c.state), Some(bytes(6, 3)));
     write(&store, |tx| tx.delete_checkpoints_after(6));
     assert_eq!([5, 6, 100].map(picked), [Some(3), Some(6), Some(6)]);
+    assert_eq!(last(), Some(6));
     write(&store, |tx| tx.delete_checkpoints_after(0));
     assert_eq!(picked(100), None);
+    assert_eq!(last(), None);
 }
 
 /// SC-11: offer candidates: only executable executors without a right whose `not_before` is
@@ -1182,6 +1195,10 @@ macro_rules! store_conformance_tests {
         fn sc17_credentials() {
             $crate::store_conformance::sc17_credentials(&$harness)
         }
+        #[test]
+        fn sc18_narrow_writes() {
+            $crate::store_conformance::sc18_narrow_writes(&$harness)
+        }
     };
 }
 
@@ -1231,6 +1248,47 @@ pub fn sc17_credentials<H: Harness>(h: &H) {
         assert!(tx.rights_of_credential("c")?.is_empty());
         Ok(())
     });
+}
+
+/// SC-18: `put_offer` replaces the policy's metadata of a live executor and `renew_lease` the end
+/// of one right's lease; each changes nothing else, whatever the row holds, and refuses what does
+/// not exist.
+pub fn sc18_narrow_writes<H: Harness>(h: &H) {
+    let store = h.fresh();
+    populate(&store);
+    write(&store, |tx| tx.put_executor(&ExecutorRow { touched: true, ..full_executor(g(5)) }));
+    write(&store, |tx| tx.put_right(&RightRow { lease_expires: None, ..right(g(5), 4, "v", None) }));
+    let mut expected = snapshot(&store);
+
+    for (cre, meta) in
+        [(g(5), offer(8, Some(9), &[7, 0, 7])), (g(5), offer(0, None, &[])), (g(1), offer(3, None, &[1]))]
+    {
+        write(&store, |tx| tx.put_offer(&cre, &meta));
+        let row = expected.executors.iter_mut().find(|e| e.cre == cre).expect("live");
+        (row.offer_key, row.not_before, row.sched_state) = (Some(meta.key), meta.not_before, meta.state);
+        assert_eq!(snapshot(&store), expected, "put_offer of {cre:?}");
+    }
+    for (cre, x, expires) in [(g(1), 1, 77), (g(1), 1, 3), (g(5), 4, 9)] {
+        write(&store, |tx| {
+            tx.renew_lease(&cre, x, expires)?;
+            assert_eq!(tx.right(&cre)?.and_then(|r| r.lease_expires), Some(expires));
+            Ok(())
+        });
+        let row = expected.rights.iter_mut().find(|r| r.cre == cre).expect("held");
+        row.lease_expires = Some(expires);
+        assert_eq!(snapshot(&store), expected, "renew_lease of {cre:?}");
+    }
+    assert_eq!(read(&store, |tx| tx.expired_rights(9)), vec![(g(1), 1), (g(5), 4)]);
+
+    // not live; not held; held under another number
+    let fails = |f: &dyn Fn(&mut dyn WriteTx) -> Result<(), StoreFault>| {
+        let outcome: Outcome<()> = store.write(|tx| Ok(f(tx)?));
+        assert!(is_corrupt(&outcome), "{outcome:?}");
+        assert_eq!(snapshot(&store), expected);
+    };
+    fails(&|tx| tx.put_offer(&g(40), &offer(1, None, &[])));
+    fails(&|tx| tx.renew_lease(&g(0), 1, 80));
+    fails(&|tx| tx.renew_lease(&g(1), 2, 80));
 }
 
 fn offers_all<S: Store>(store: &S) -> Vec<Cre> {

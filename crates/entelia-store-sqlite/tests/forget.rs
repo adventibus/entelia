@@ -11,7 +11,7 @@ use entelia_engine::engine::{
 };
 use entelia_engine::notify::RecordingNotifier;
 use entelia_engine::scheduler::Fifo;
-use entelia_engine::store::{NewInput, ReadTx, Store, WriteTx};
+use entelia_engine::store::{ExternalWrite, NewInput, ReadTx, Store};
 use entelia_engine::{ChannelName, Endpoint, Identity, LocalStep, Payload, Sign};
 use entelia_store_sqlite::SqliteStore;
 
@@ -72,6 +72,7 @@ fn round(engine: &TestEngine<'_>, i: u64, inputs: Vec<u64>) -> (u64, u64, u64) {
     let r = engine
         .commit(&CommitRequest { executor: cre, worker: "w".into(), x: a.x, n: 0, steps, inputs })
         .unwrap();
+    engine.checkpoint_if_due().unwrap();
     engine
         .release(&ReleaseRequest { executor: cre, worker: "w".into(), x: a.x, retry_after_ms: None })
         .unwrap();
@@ -350,6 +351,7 @@ fn a_held_right_observed_below_the_horizon_commits_after_it() {
             inputs: vec![],
         };
         engine.commit(&request).unwrap();
+        engine.checkpoint_if_due().unwrap();
     }
     assert_eq!(forgot.journal(8, 10).unwrap(), plain.journal(8, 10).unwrap());
     assert_eq!(forgot.snapshot().unwrap().channels, plain.snapshot().unwrap().channels);
