@@ -180,7 +180,11 @@ class ActivationContext:
         self._act.check_live()
 
     def outcome(self, x: int, n: int) -> wire.Outcome:
-        """What the Engine knows of the commit ``(x, n)``; raises the client's errors."""
+        """What the Engine knows of the commit ``(x, n)`` **of this activation's own right**: for a library that
+        records under which commit it did something outside (a restore may have removed it). Not an observation
+        of the system: another right is refused with ``ProgramError``. Raises the client's errors."""
+        if x != self._act.right.x:
+            raise ProgramError(f"outcome of a commit under right {x}, which is not this activation's")
         return self._act.outcome(x, n)
 
     def report(self, part: str, trouble: dict[str, Any] | None) -> None:

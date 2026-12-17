@@ -1,4 +1,4 @@
-"""The SDK's own costs on one workload (sdk.md §6.6): five configurations, each a layer over the
+"""The SDK's own costs on one workload (sdk.md §6.6): configurations, the first five each a layer over the
 one before, against the same ``entelia-server``.
 
 1. ``raw``: Level 0 only. Slot threads acquire, decode the state, build ``[comp]`` by hand,
@@ -7,6 +7,7 @@ one before, against the same ``entelia-server``.
 3. ``declarative``: the same loop, the commit built by ``translate`` from a Program API class.
 4. ``thread``: the SDK ``Worker`` (``isolation="thread"``) running the declarative program.
 5. ``process``: the SDK ``Worker`` (``isolation="process"``) running the declarative program.
+6. ``standard-thread``, ``standard-process``: as 4 and 5, the program a ``StandardExecutor``.
 
 Workload: ``executors`` counters, each counting to ``count`` (one increment per commit), on
 ``slots`` concurrent slots. ``--per-activation 1`` (the default) makes every activation one
@@ -40,7 +41,7 @@ import time
 from pathlib import Path
 from typing import Any
 
-CONFIGS = ["raw", "c9", "declarative", "thread", "process"]
+CONFIGS = ["raw", "c9", "declarative", "thread", "process", "standard-thread", "standard-process"]
 TYPE = "bench.count"
 
 
@@ -72,7 +73,20 @@ def programs(count: int):
         def step(self, tx):
             tx.state.n += 1
 
-    return C9Count(), DeclaredCount()
+    from entelia import standard
+
+    class StandardState(standard.State):
+        n: int = 0
+
+    class StandardCount(standard.StandardExecutor[StandardState]):
+        type = TYPE
+
+        @standard.state
+        def step(self, ctx):
+            if ctx.state.n < count:
+                ctx.state.n += 1
+
+    return C9Count(), DeclaredCount(), StandardCount()
 
 
 # ---- one configuration -----------------------------------------------------------------------------
@@ -126,7 +140,7 @@ def run_one(config: str, url: str, token: str, args: argparse.Namespace) -> dict
     from entelia.wire import Comp
     from entelia.worker import Backoff, Worker
 
-    c9, declared = programs(args.count)
+    c9, declared, standard = programs(args.count)
     target = args.executors * args.count
     latencies: list[float] = []
     done = threading.Event()
@@ -189,7 +203,7 @@ def run_one(config: str, url: str, token: str, args: argparse.Namespace) -> dict
                 counted(1)
 
         client = EngineClient(url, token, timeout=60, hooks=[hook])
-        w = Timed(url, [declared], client=client, isolation=config, max_activations=args.slots, wait_ms=200,
+        w = Timed(url, [standard if config.startswith("standard-") else declared], client=client, isolation=config.removeprefix("standard-"), max_activations=args.slots, wait_ms=200,
                   backoff=Backoff(0.02, 0.2), idle_retry_ms=1_000,
                   budgets={TYPE: Budget(commits=args.per_activation)})
         t = w.start()

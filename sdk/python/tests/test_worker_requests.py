@@ -29,6 +29,8 @@ class Step(StandardProgram[dict]):
         if x["at"] is None:
             return Transition({"at": [ctx.right, ctx.n], "said": None})
         if x["said"] is None:
+            with pytest.raises(ProgramError, match="not this activation's"):     # no way to look at other executors
+                ctx.outcome(ctx.right + 1, 0)
             return Transition({**x, "said": ctx.outcome(*x["at"]).status})
         return None
 

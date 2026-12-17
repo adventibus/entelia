@@ -506,7 +506,7 @@ class ActivationContext:                  # the running activation: nothing here
     n: int                                # the number of the next commit under this right
     ended: bool; stopping: bool           # (the lease and budget properties: §6.3, worker.md §3)
     def check_live(self) -> None          # ActivationOver if it can no longer act
-    def outcome(self, x, n) -> Outcome    # what the Engine knows of the commit (x, n)
+    def outcome(self, x, n) -> Outcome    # what the Engine knows of the commit (x, n) of this own right x
     def report(self, part, trouble) -> None   # in the Worker's health report: trouble, or None
 def current() -> ActivationContext | None # None outside an activation
 
