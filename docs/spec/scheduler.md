@@ -169,8 +169,8 @@ interval at most `idle_offer_interval_ms`.
 
 **Classes do not hide each other.** An acquire with classes lists through an index by class, so
 eligible executors of one class do not stand before those of another. One acquire clears every
-passed delay, of all classes; with 10,000 of them at once that acquire took about
-15 ms ([`measurements/engine-kernel.md`](../measurements/engine-kernel.md)).
+passed delay, of all classes; with 10,000 of them at once that acquire takes about
+13 ms ([`measurements/engine-kernel.md`](../measurements/engine-kernel.md)).
 
 These are E12.5's opportunity fairness for this policy, not guarantees of every policy; another
 Scheduler may trade fairness for something else, and safety is unaffected.
