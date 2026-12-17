@@ -197,6 +197,11 @@ class ProcessSlot:
         if op == "live":
             act.check_live()
             return None
+        if op == "outcome":
+            return act.outcome(*args)
+        if op == "report":
+            act.report(*args)
+            return None
         if op == "decide":
             return self.worker._decide(act, *args)
         raise ValueError(f"unknown request {op!r}")
@@ -346,6 +351,12 @@ class RemoteActivation:
     def check_live(self) -> None:
         self._call("live")
 
+    def outcome(self, x: int, n: int) -> Any:
+        return self._call("outcome", x, n)
+
+    def report(self, part: str, trouble: dict[str, Any] | None) -> None:
+        self._call("report", part, trouble)
+
     def effect(self, fn: Any, *args: Any, key: str | None = None, repeatable: bool = True,
                reserved: int | None = None, timeout_ms: int | None = None, **kwargs: Any) -> Any:
         from . import effects  # noqa: PLC0415
@@ -363,9 +374,26 @@ class RemoteActivation:
         return self._call("decide", failure, digest)
 
 
+class _ParentOnly:
+    """What only the Worker's own process may use, in a slot's copy of the ``Worker``: using it fails,
+    where it would otherwise share a connection with the parent, or change only the copy."""
+
+    def __init__(self, name: str, instead: str) -> None:
+        self.__dict__["_message"] = f"Worker.{name} in a process slot: use {instead} (sdk.md §6.1)"
+
+    def __call__(self, *_: Any, **__: Any) -> Any:
+        raise errors.ProgramError(self._message)
+
+    def __getattr__(self, _: str) -> Any:
+        raise errors.ProgramError(self._message)
+
+
 def _child_main(worker: Any, conn: Connection) -> None:
     from .worker import _execute  # noqa: PLC0415
 
+    worker.client = _ParentOnly("client", "current()")
+    worker.stop = _ParentOnly("stop", "raise StopWorker")
+    worker.report = _ParentOnly("report", "current().report")
     while True:
         try:
             msg = conn.recv()

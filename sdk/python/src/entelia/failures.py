@@ -50,6 +50,7 @@ class Failure:
 # for subclasses: the first entry the exception is an instance of applies.
 SDK_CLASSES: list[tuple[type[BaseException], str, int | None]] = [
     (errors.ActivationOver, OVER, None),  # BudgetSpent, CommitApplied included
+    (errors.StopWorker, OVER, None),  # and the Worker stops (sdk.md §6.1)
     (errors.RetryLater, RETRY_LATER, None),
     (errors.Transient, TRANSIENT, None),
     (errors.EffectUncertain, REFUSAL, None),

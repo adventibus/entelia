@@ -62,6 +62,7 @@ from .errors import (  # noqa: F401 — ActivationOver, CommitApplied and Budget
     EngineDefect,
     ProgramError,
     RepresentationLimit,
+    StopWorker,
 )
 from .execution import Execution, IllegalStep, check
 from .failures import DEFECT, ENGINE, LONGEST, OVER, REFUSAL, RETRY_LATER, TRANSIENT, Failure, classify, default_classify
@@ -104,8 +105,11 @@ class Backoff:
 
 
 class ActivationContext:
-    """The running activation, read-only (sdk.md §6.1): what the Worker already knows about it.
-    Programs and hooks read it through ``current()``; nothing here can change the activation."""
+    """The running activation (sdk.md §6.1): what the Worker knows about it, and what it asks or is
+    told for it. Programs and hooks use it through ``current()``; nothing here can change the
+    activation. It is the same in a thread and in a process slot: code running in an activation
+    reaches the Engine and the Worker only through it, never through the ``Worker`` object, of
+    which a process slot has a copy."""
 
     def __init__(self, act: Any) -> None:
         self._act = act
@@ -176,6 +180,15 @@ class ActivationContext:
         """Raises ``ActivationOver`` if the activation can no longer act (its right is lost, it was
         reclaimed, or the Worker is stopping): a backend calls it before starting an external call."""
         self._act.check_live()
+
+    def outcome(self, x: int, n: int) -> wire.Outcome:
+        """What the Engine knows of the commit ``(x, n)``; raises the client's errors."""
+        return self._act.outcome(x, n)
+
+    def report(self, part: str, trouble: dict[str, Any] | None) -> None:
+        """Says in the Worker's health report that ``part`` has this ``trouble``, or (``None``) none
+        (``Worker.report``)."""
+        self._act.report(part, trouble)
 
 
 _current: contextvars.ContextVar[ActivationContext | None] = contextvars.ContextVar("entelia_activation", default=None)
@@ -321,6 +334,12 @@ class Activation:
         if self.stopping:
             raise ActivationOver("the Worker is stopping")
 
+    def outcome(self, x: int, n: int) -> wire.Outcome:
+        return self._worker.client.outcome(x, n)
+
+    def report(self, part: str, trouble: dict[str, Any] | None) -> None:
+        self._worker.report(part, trouble)
+
     def snapshot(self) -> dict[str, Any]:
         """What a process slot's proxy reads without a round trip (sdk.md §6.2)."""
         stall, hard = self._deadline_at()
@@ -456,13 +475,14 @@ class Activation:
 class Outcome:
     """How an activation's program ended (``_execute``): ``done``, ``idle`` (nothing to do),
     ``yield``, ``over``, ``failed`` (with ``hint``), ``refused`` (the refusal transition was
-    committed) or ``stuck`` (the refusal path found none). ``notes`` are log lines for the parent."""
+    committed), ``stuck`` (the refusal path found none) or ``stopped`` (``StopWorker``). ``notes`` are log lines for the parent."""
 
     kind: str = "done"
     hint: int | None = None
     failure: Failure | None = None
     notes: list[tuple[int, str]] = dataclasses.field(default_factory=list)
     failure_exc: BaseException | None = None  # a failure found by the parent (a child that exited)
+    stop: StopWorker | None = None  # the Worker must host nothing more
 
 
 def view_digest(view: View) -> str:
@@ -489,6 +509,8 @@ def _execute(host: Any, program: Any, act: Any, decide: Callable[[Failure, str],
                 program.run(act)
             if act.yielded or (not act.ended and act.spent):
                 out.kind = "yield"
+        except StopWorker as e:
+            out.kind, out.stop = "stopped", e
         except Exception as e:  # noqa: BLE001 — every failure is classified
             f = classify(e, host.classify)
             if isinstance(e, BudgetSpent):
@@ -658,6 +680,8 @@ class Worker:
         self._slots: list[threading.Thread] = []
         self._zombies: list[threading.Thread] = []
         self.fatal: WorkerFatal | None = None
+        self.stopped_by: StopWorker | None = None  # what an activation stopped this Worker with
+        self.reports: dict[str, dict[str, Any] | None] = {}  # part -> its trouble, or None (``report``)
         self.stuck: dict[str, dict[str, Any]] = {}
         self.degraded: dict[str, dict[str, Any]] = {}
         self.uncertain: list[dict[str, Any]] = []
@@ -716,6 +740,9 @@ class Worker:
     def stop(self) -> None:
         """No new acquires; running activations finish (or release) within ``stop_grace_ms``, then
         ``run`` returns."""
+        self._stop_acquiring()
+
+    def _stop_acquiring(self) -> None:
         if self._stop_time is None:
             self._stop_time = time.monotonic()
         self._stopping.set()
@@ -752,12 +779,24 @@ class Worker:
                 "worker": self.worker_id, "isolation": self.isolation, "supervised": self.supervised,
                 "time": time.time(), "running": self.running, "slots": self.max_activations, "zombies": zombies,
                 "stopping": self._stopping.is_set(), "fatal": str(self.fatal) if self.fatal else None,
+                "stopped_by": str(self.stopped_by) if self.stopped_by else None, "reports": dict(self.reports),
                 "stuck": sorted(self.stuck.values(), key=lambda s: s["executor"]),
                 "degraded": sorted(self.degraded.values(), key=lambda s: s["executor"]),
                 "uncertain": list(self.uncertain[-100:]),
                 "counters": dict(self.counters),
                 "previous": self.previous,
             }
+
+    def report(self, part: str, trouble: dict[str, Any] | None) -> None:
+        """Records in ``health()["reports"]`` that ``part`` (something the Worker's programs depend
+        on: a backend, a file) has this ``trouble``, a JSON map, or (``None``) none. Programs and
+        hooks call ``current().report``; it runs here, in the Worker's own process, whatever the
+        isolation. A subclass may override it to tell someone else as well."""
+        with self._lock:
+            changed = part not in self.reports or self.reports[part] != trouble
+            self.reports[part] = trouble
+        if changed and trouble is not None:
+            log.error("worker %s: %s: %s", self.worker_id, part, trouble)
 
     def _previous_health(self) -> dict[str, Any] | None:
         if self.health_file is None or not self.health_file.exists():
@@ -946,6 +985,13 @@ class Worker:
             log.log(level, "%s", message)
         self._report_effects(act)
         hint = out.hint
+        if out.stop is not None:
+            hint = self.unknown_type_retry_ms  # for a Worker that can host it
+            with self._lock:
+                first, self.stopped_by = self.stopped_by is None, self.stopped_by or out.stop
+            if first:
+                log.error("worker %s stops, asked by an activation of %s: %s", self.worker_id, executor, out.stop)
+            self._stop_acquiring()
         if out.kind == "idle":
             hint = self.idle_retry_ms
         elif out.kind == "yield":
@@ -1326,7 +1372,7 @@ class Worker:
             self.fatal = error
             acts = list(self._active.values())
         log.error("worker %s: %s", self.worker_id, error)
-        self.stop()
+        self._stop_acquiring()
         for a in acts:
             self._reclaim(a, "stopping")
 

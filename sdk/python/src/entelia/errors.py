@@ -270,6 +270,14 @@ class EffectUncertain(_Portable, Exception):
         self.reason = reason
 
 
+class StopWorker(_Portable, Exception):
+    """Raised by a program or ``Worker.on_activation``: this Worker must host nothing more (for
+    example, the system's data are of a format its code does not read). The activation is over, the
+    Worker acquires nothing more, and ``run`` returns with this error in ``Worker.stopped_by``. It is
+    not a failure of the executor, and not the Worker's own (``WorkerFatal``): starting the same
+    Worker again would end the same way."""
+
+
 class ActivationOver(_Portable, Exception):
     """The activation cannot continue: its right ended (revoked, expired, restored, or ended by
     ``term``), it was reclaimed, a commit's outcome made continuing unsafe, or the Worker is

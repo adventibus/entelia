@@ -499,16 +499,35 @@ class Worker:
 ### 6.1 Activation context and lifecycle hooks [I]
 
 ```python
-class ActivationContext:                  # read-only properties of the running activation
+class ActivationContext:                  # the running activation: nothing here can change it
     executor: str; worker: str; right: int
     n: int                                # the number of the next commit under this right
-    ended: bool; stopping: bool
+    ended: bool; stopping: bool           # (the lease and budget properties: §6.3, worker.md §3)
+    def check_live(self) -> None          # ActivationOver if it can no longer act
+    def outcome(self, x, n) -> Outcome    # what the Engine knows of the commit (x, n)
+    def report(self, part, trouble) -> None   # in the Worker's health report: trouble, or None
 def current() -> ActivationContext | None # None outside an activation
 
 class Worker:
     def on_activation(self, program, data: Payload) -> None   # before the first commit
     def on_activation_end(self) -> None                       # always, before release
+    def report(self, part: str, trouble: dict | None) -> None # in the Worker's process; overridable
+    stopped_by: StopWorker | None                             # what an activation stopped it with
 ```
+
+- **An activation reaches its Worker only through `current()`**, in both isolation modes. In a
+  process slot (§6.2) the program and these hooks run in a child, which has a copy of the `Worker`
+  object: a request through the copied Engine client would share the parent's connection, and a
+  change of the copy changes nothing. So `Worker.client`, `Worker.stop` and `Worker.report` raise
+  `ProgramError` there. Likewise, nothing that must not cross a `fork` (an open database, a connection
+  in use) may be opened in the Worker's process before `run()` and used by a program.
+- **`raise StopWorker(reason)`**, from a program or `on_activation`: this Worker must host nothing
+  more, for example because the system's data are of a format its code does not read. The right is
+  released with `unknown_type_retry_ms`, nothing more is acquired, the running activations finish,
+  and `run()` returns with `stopped_by` set. It is no failure of the executor (§6.4), and not
+  `WorkerFatal`: the host decides what to do, and starting the same Worker again would end the same way.
+- **`report(part, trouble)`**: `health()["reports"]` holds, for each part a program or hook named,
+  the trouble it last said, or `None`. The last report counts, whichever slot it came from.
 
 - `on_activation` raising is the activation's failure: nothing is committed, the right is released
   with the failure hint. Use it for per-right setup that must hold before any commit (for example
@@ -664,7 +683,7 @@ the Worker does:
 | `refusal` | `Refusal(reason)`; `ProgramError`, `IllegalStep` (local), `illegal_step`, `too_large`, `BudgetExceeded`, `EffectUncertain` | takes the refusal path (below) at once |
 | `defect` | any other exception of the program; a stall, deadline or computation time in program code | releases with doubling hints (`error_retry_ms` to `max_error_retry_ms`); at `defect_attempts` (3) failures on the **same view** takes the refusal path |
 | `engine` | `realization_failed` (`EngineDefect`) | releases with doubling hints; logs at error |
-| `over` | `stale_right`, `not_live`, `right_held`, `not_executable`, `ActivationOver` | nothing: the activation is over |
+| `over` | `stale_right`, `not_live`, `right_held`, `not_executable`, `ActivationOver`, `StopWorker` | nothing: the activation is over (`StopWorker`: and the Worker stops, §6.1) |
 
 A Worker subclass may classify its own exceptions first: `Worker.classify(exc) -> Failure | None`.
 
