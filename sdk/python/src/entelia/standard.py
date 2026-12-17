@@ -413,6 +413,8 @@ class StandardExecutor(raw.Executor, Generic[S]):
             clean = self.run_control_state(run) if not entered else False
             run.commit()
         except (errors.BudgetExceeded, errors.TooLarge) as e:
+            if e is not activation._refusal:
+                raise  # the program's own: from another client it uses, say. It says nothing about this commit
             return self._refused(activation, e)
         self.finish(run, clean)
 

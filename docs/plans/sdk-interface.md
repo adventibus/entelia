@@ -356,6 +356,9 @@ logs, such as SEL's ledger and request timeouts; it is not part of `ctx`, and a 
   deferred, they keep no other from being offered. What was not reached stays unread, **no empty commit is made**, and a later activation offers it. The order
   starts at another place in each activation (by the right id). This is not a guarantee of fairness: under a flood that never ends, no bound is given for one message.
 - A single message whose handling does not fit in a commit is a refusal (`@on_refusal`), not a silent wait.
+- `@on_refusal` is called for one thing: **this executor's own next commit is too large** for its budget or the Engine, so trying again cannot help. Nothing of it was applied;
+  the function starts from the last committed state. An exception of the program's own code never gets there, whatever its type (a `TooLarge` from another client it uses, say), nor does a commit
+  whose outcome is not known: if an earlier attempt of it may still be applied, the activation ends instead.
 - So **the first commit of a state function is always the first of its activation**, with the handled messages in it.
 
 ### 4.5 Shared handlers

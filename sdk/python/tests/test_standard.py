@@ -12,7 +12,7 @@ import pytest
 
 from entelia import raw
 from entelia.budget import Budget
-from entelia.errors import ProgramError, RetryLater
+from entelia.errors import BudgetExceeded, ProgramError, RetryLater, TooLarge, Transient
 from entelia.standard import (IllegalTermination, Message, StandardExecutor, State, handle, on_input, on_refusal, state)
 from entelia.testing.system import Crash, System, crash_everywhere, same_view_again
 from entelia.wire import Comp, Read, Term, Write
@@ -572,6 +572,41 @@ def test_recovery_from_a_refusal_keeps_what_was_committed_and_drops_the_rest():
     assert s.state("x").got == [1, 105] and s.state("x").left == -1, "the deferred message was still unread"
     rights = [(n, len(steps)) for n, _, steps in s.journal if n == "x"]
     assert len(rights) >= 3
+
+
+@pytest.mark.parametrize("error", [BudgetExceeded("bytes", 2, 1), TooLarge("from another service"), ValueError("no"), Transient("later")])
+@pytest.mark.parametrize("where", ["handler", "state function", "after a refused send"])
+def test_on_refusal_is_for_this_executors_own_commit_only(error, where):
+    """An exception of the program's own code says nothing about a commit, whatever its type."""
+    refusals = []
+
+    class P(StandardExecutor[S]):
+        type = "p"
+        budget = Budget(steps=20)
+
+        @handle(Go)
+        def go(self, ctx, m):
+            if where == "handler":
+                raise error
+
+        @state
+        def work(self, ctx):
+            if where == "after a refused send":
+                with pytest.raises(BudgetExceeded):
+                    for i in range(50):
+                        ctx.send(ctx.state.to, Told(i))
+            raise error
+
+        @on_refusal
+        def refused(self, ctx, e):
+            refusals.append(e)
+            ctx.state.left = -1
+
+    s, o, e = pair(P)
+    o.send(e, Go(1))
+    with pytest.raises(type(error)) as got:
+        s.run()
+    assert got.value is error and not refusals and s.state("x").left == 0
 
 
 def test_recovery_from_a_refusal_of_a_first_commit_leaves_the_messages_unread():

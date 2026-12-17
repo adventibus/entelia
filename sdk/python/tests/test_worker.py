@@ -224,7 +224,7 @@ def test_program_failures_release_with_doubling_hints(start_server):
     counts = lambda: [sum(b["executor"] == e for b in list(bodies)) for e in ("gen:0", "gen:1", "gen:2")]
     until(lambda: (lambda c: c[0] >= 4 and c[1] >= 2 and c[2] >= 1)(counts()), what="repeated failures")
     # Releases before the stop only: a right acquired while stopping is released untouched, with
-    # no hint (sdk.md §6, graceful stop).
+    # hint 0 (sdk.md §6, graceful stop).
     before = list(bodies)
     w.stop()
     joined(t)
@@ -257,11 +257,11 @@ def test_a_representation_limit_is_not_a_program_failure(start_server, caplog):
     caplog.set_level("WARNING", logger="entelia.worker")
     t = w.start()
     until(lambda: len([r for r in list(releases) if r["executor"] == "gen:0"]) >= 3, what="two refused floods")
-    before = list(releases)  # a right acquired while stopping is released with no hint
+    before = list(releases)  # a right acquired while stopping is released with hint 0
     w.stop()
     joined(t)
     hints = [r.get("retry_after_ms") for r in before if r["executor"] == "gen:0"]
-    assert hints[:3] == [None, 200, 200], hints  # the first flood is applied, the next ones refused
+    assert hints[:3] == [0, 200, 200], hints  # the first flood is applied, the next ones refused
     assert w.health()["stuck"] == [] and w.health()["counters"]["defects"] == 0
     messages = [r.getMessage() for r in caplog.records]
     assert any("a limit of the implementation" in m and "step 2: the count limit" in m for m in messages), messages
@@ -414,10 +414,9 @@ def test_concurrent_lost_acquires_are_settled_without_a_deadlock(start_server):
 @pytest.mark.parametrize("cut", ["lost answer", "stopped before the output"])
 def test_an_activation_that_ends_after_taking_inputs_keeps_its_outputs(start_server, monkeypatch, cut):
     """The commit that took the inputs is applied and the activation ends (worker.md §4.2: its answer was
-    lost, or the program stopped): the next activation posts the outputs, from the committed state. With nothing
-    new for it, an exposed executor is offered after the idle interval."""
-    server = start_server(m0([("test.echo", {"seen": []})], exposure={"echo": 0}),
-                          config={"scheduler.idle_offer_interval_ms": 500})
+    lost, or the program stopped): the next activation posts the outputs, from the committed state. It starts at
+    once, not after the idle interval (a minute here): the Worker did not say that there was nothing to do."""
+    server = start_server(m0([("test.echo", {"seen": []})], exposure={"echo": 0}))
     ext = server.external("echo")
     ids = [ext.submit("echo", f"m{k}".encode()) for k in range(3)]
     path = "/v1/engine/commit" if cut == "lost answer" else "/v1/engine/outputs"

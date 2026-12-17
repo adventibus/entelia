@@ -45,6 +45,7 @@ import socket
 import threading
 import time
 import warnings
+from collections import OrderedDict
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from pathlib import Path
@@ -450,9 +451,10 @@ def _execute(host: Any, program: Any, act: Any, decide: Callable[[Failure, str],
         try:
             host.on_activation(program, act.view.data)
             if isinstance(program, StandardProgram):
-                if run_standard(program, act, host.hosted, checks=host.checks):
-                    out.kind = "idle"
-            elif program.run(act) == "idle":  # nothing committed, not done either: not at once again
+                run_standard(program, act, host.hosted, checks=host.checks)
+            else:
+                program.run(act)
+            if act.right.n == 0 and not act.ended:  # nothing committed: nothing to do on this view
                 out.kind = "idle"
             if act.yielded or (not act.ended and act.spent):
                 out.kind = "yield"
@@ -623,6 +625,8 @@ class Worker:
         self._settlers = 0  # uncertain acquires being settled: no new acquires meanwhile
         self._known: set[int] = set()
         self._slot_state = threading.local()  # rights this Worker holds and knows of (worker.md §4.2a)
+        # executors with nothing to do, the longest ago first -> their view, and when they were free again
+        self._idled: OrderedDict[str, tuple[str, float]] = OrderedDict()
         self._records: dict[str, _Record] = {}  # executor -> its failures, in this Worker's memory
         self._slots: list[threading.Thread] = []
         self._zombies: list[threading.Thread] = []
@@ -927,7 +931,7 @@ class Worker:
         out = out or Outcome("failed", hint=self._hint_defect(1))
         for level, message in out.notes:
             log.log(level, "%s", message)
-        hint = out.hint
+        hint = out.hint or 0  # 0: there may be more to do, so at once
         if out.stop is not None:
             hint = self.unknown_type_retry_ms  # for a Worker that can host it
             with self._lock:
@@ -936,9 +940,8 @@ class Worker:
                 log.error("worker %s stops, asked by an activation of %s: %s", self.worker_id, executor, out.stop)
             self._stop_acquiring()
         if out.kind == "idle":
-            hint = self.idle_retry_ms
+            hint = self._idle_hint(act)
         elif out.kind == "yield":
-            hint = 0
             self._count("yields")
         if out.kind in ("done", "idle", "yield", "refused") or (
                 out.kind == "over" and not act.lost.is_set() and act.program_type in self.programs):
@@ -952,6 +955,20 @@ class Worker:
             self._stuck(act, out.failure)
         if not act.ended:
             self._release(act.right, hint)
+
+    def _idle_hint(self, act: Activation) -> int | None:
+        """Nothing to do on this view: no hint, so the Engine's policy decides when to offer it again, an
+        exposed executor with nothing new after its idle interval. Others it offers at once (one that waits
+        for an input and is not exposed, or leaves the input it was offered): back at once on the same view,
+        ``idle_retry_ms`` sets the pace."""
+        executor, digest, pace = act.right.executor, view_digest(act.view), self.idle_retry_ms / 1000
+        now = time.monotonic()
+        with self._lock:
+            while self._idled and now - next(iter(self._idled.values()))[1] >= pace:
+                self._idled.popitem(last=False)
+            back = self._idled.pop(executor, (None, 0))[0] == digest
+            self._idled[executor] = digest, now + pace if back else now
+        return self.idle_retry_ms if back else None
 
     def _count(self, name: str, k: int = 1) -> None:
         with self._lock:
@@ -1039,7 +1056,9 @@ class Worker:
                     self.worker_id, f.message)
         return "release", self._hint_defect(k)
 
-    def _release(self, right: Right, hint: int | None = None) -> None:
+    def _release(self, right: Right, hint: int | None = 0) -> None:
+        """Gives the right back. ``hint``: when to offer the executor again, at once unless the caller knows
+        better; ``None`` says that there is nothing to do (``_idle_hint``)."""
         def release() -> None:
             try:
                 self.client.release(right, retry_after_ms=hint)
@@ -1075,10 +1094,14 @@ class Worker:
                         return
                     act.ended = True
                     raise ActivationOver("stale right") from None
-                except errors.IllegalStepError as e:
+                except (errors.IllegalStepError, errors.TooLarge, errors.LimitExceeded) as e:
+                    if uncertain:  # an earlier attempt may still be applied: no other commit under this (right, n)
+                        raise ActivationOver(f"{e.code} after a lost answer") from None
+                    if isinstance(e, errors.TooLarge):
+                        raise
+                    if isinstance(e, errors.LimitExceeded):
+                        raise RepresentationLimit(e.index, e.limit) from None
                     raise ProgramError(f"the Engine refused step {e.index}: {e.premise}") from None
-                except errors.LimitExceeded as e:
-                    raise RepresentationLimit(e.index, e.limit) from None
                 except (errors.OutcomeUnknown, errors.RealizationFailed) as e:  # unknown: §4.2
                     uncertain = True
                     if isinstance(e, errors.RealizationFailed):  # logged whatever the outcome says

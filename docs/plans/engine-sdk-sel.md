@@ -150,7 +150,8 @@ logical state does not compile. One crate; the SQLite schema stays.
 
 The policy works out *from when* an executor may be chosen at the events that can change it: offerable, touched, input
 submitted, exposure changed, restored. The Store's existing index then lists only those whose time has come, and an acquire reads a
-fixed number. `fair`'s rule is unchanged, retry delay included.
+fixed number. `fair`'s rule is unchanged, retry delay included. (Changed later, by the review of 2026-12-17: the idle interval
+holds only after a release without a hint, so unfinished work never waits for it. `docs/spec/scheduler.md` §3.)
 
 These stay separate conditions; only their result is one time:
 
@@ -433,9 +434,9 @@ Not in this plan: the app, installers, Kubernetes, releases, the 72-hour run.
 | | State |
 |---|---|
 | Engine | E-A to E-F done on `feature/engine-kernel`. Formal, schema 9 and the Worker API are unchanged. Measurements: that branch's `docs/measurements/engine-kernel.md` |
-| SDK | S1 to S6 done on `feature/sdk-interface`: `raw` and `standard`, the old effect API removed. S7 (the old program API, the public names of `entelia`) waits for the review |
+| SDK | S1 to S6 done on `feature/sdk-interface`: `raw` and `standard`, the old effect API removed. S7 (the old program API, the public names of `entelia`) comes with the SEL move |
 | SEL | the Registry, Tool, Agent and Model prototypes on `feature/sdk-look`; no package moved. Evidence and limits: [`sdk-sel-executors.md`](sdk-sel-executors.md) |
-| Proposed, not built | [`sel-effects-next.md`](sel-effects-next.md) |
+| Review of 2026-12-17 | Architecture approved; SEL may move once unfinished work no longer waits for the idle interval, and no Agent ends with unknown effects untold: both done. Both proposals of [`sel-effects-next.md`](sel-effects-next.md) approved. **No merge** before the final checks and the performance limits pass |
 | Not run | the full gate of step 6, in particular the replay of 100,000 commands |
 
 ## 7. Decisions

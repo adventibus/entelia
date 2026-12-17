@@ -42,8 +42,16 @@ class Execution(_Execution):
     is built; new channels get their canonical names. With no step it is the empty execution."""
 
     def __init__(self, activation: Activation) -> None:
-        act = activation._act
+        self._activation, act = activation, activation._act
         super().__init__(act.view, act.right.x, act.right.n, _meter(act))
+
+
+    def add(self, step: Any) -> None:
+        try:
+            super().add(step)
+        except errors.BudgetExceeded as e:
+            self._activation._refusal = e
+            raise
 
 
 def _meter(act: Any) -> Any:
@@ -59,6 +67,7 @@ class Activation:
     def __init__(self, act: Any) -> None:
         self._act = act
         self._inputs: list[ExternalInput] | None = None
+        self._refusal: Exception | None = None  # of an execution here, that it is too large: nothing of it is sent
 
     @property
     def view(self) -> LocalView:
@@ -102,6 +111,9 @@ class Activation:
             act.commit(execution, list(inputs), refusal=True)  # the budget is applied below, not before
         except errors.ActivationOver as e:
             raise ActivationEnded(e) from None
+        except (errors.BudgetExceeded, errors.TooLarge) as e:
+            self._refusal = e
+            raise
         if inputs and self._inputs is not None:
             self._inputs = [i for i in self._inputs if i.id not in set(inputs)]
         if act.ended:
@@ -120,13 +132,11 @@ class Executor(ABC):
     @abstractmethod
     def execute(self, activation: Activation) -> None: ...
 
-    def run(self, act: Any) -> str | None:
-        """What the Worker calls. ``idle``: nothing was committed, so it need not be offered at once again."""
+    def run(self, act: Any) -> None:
+        """What the Worker calls."""
         activation = Activation(act)
         try:
             self.execute(activation)
         except ActivationEnded as e:
             if e.cause is not None:
                 raise e.cause from None
-            return None
-        return "idle" if activation.commit_count == 0 else None

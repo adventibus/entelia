@@ -163,7 +163,9 @@ class System:
         commits = len(self.journal)
         idle = False
         try:
-            idle = program.run(_Act(self, name, program)) == "idle"
+            act = _Act(self, name, program)
+            program.run(act)
+            idle = act.right.n == 0 and not act.ended
         except errors.RetryLater as r:
             e.not_before = self.time + max(1, r.after_ms)
         except errors.ActivationOver:

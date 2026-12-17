@@ -2,17 +2,23 @@
 
 from __future__ import annotations
 
+import enum
 import json
 import os
+import signal
+import subprocess
+import sys
 import time
 from collections import Counter, defaultdict
+from pathlib import Path
 
 import httpx
 import pytest
 
 from entelia import raw
 from entelia.budget import Budget
-from entelia.standard import Message, StandardExecutor, State, handle, on_input, state
+from entelia.errors import Transient
+from entelia.standard import Message, StandardExecutor, State, handle, on_input, on_refusal, state
 from entelia.wire import Init, plus
 
 from .standard_programs import m0
@@ -273,6 +279,155 @@ def test_a_lost_answer_about_inputs_ends_the_activation(start_server, isolation)
     joined(t)
     taken = [c["right"] for c in traffic.sent if c["inputs"]]
     assert len(taken) == len(set(taken)) == 3 and set(taken) <= {r["right"] for r in traffic.releases}, "one right each, given back"
+
+
+class Refusing(StandardExecutor[Steps]):
+    """One commit; what the refusal of it would leave is told apart."""
+    type = "refusing"
+
+    @state
+    def work(self, ctx):
+        if ctx.state.n == 0:
+            ctx.state.n = 1
+
+    @on_refusal
+    def refused(self, ctx, error):
+        ctx.state.n = -1
+
+
+@pytest.mark.parametrize("unknown_before", [False, True])
+def test_a_refusal_after_a_lost_answer_is_not_final(start_server, unknown_before):
+    """The first attempt's answer is lost, and the second is refused (both injected; nothing is applied). The
+    first may still be applied, so nothing else is committed under that right and count: the activation ends. A refusal
+    with no attempt before it is final, and goes to ``@on_refusal``."""
+    server = start_server(m0([("refusing", Steps().to_value())]))
+    left = ["lost", "refused"] if unknown_before else ["refused"]
+    passes = httpx.HTTPTransport()
+
+    class Says(httpx.BaseTransport):
+        def handle_request(self, request):
+            if request.url.path == "/v1/engine/commit" and left:
+                if left.pop(0) == "lost":
+                    raise httpx.ReadTimeout("no answer")
+                return httpx.Response(413, json={"error": "too_large", "message": "injected"}, request=request)
+            return passes.handle_request(request)
+    w = worker(server, [Refusing()], isolation="thread", transport=Says())
+    t = w.start()
+    until(lambda: quiet(server.admin()), what="done")
+    w.stop()
+    joined(t)
+    assert states(server.admin())["gen:0"]["n"] == (1 if unknown_before else -1)
+
+
+class Stage(enum.Enum):
+    WAITING = "waiting"
+    WORKING = "working"
+    CHECKING = "checking"
+
+
+class Stages(State):
+    stage: Stage = Stage.WAITING
+    left: int = 0
+    done: list[int] = []
+
+
+class Staged(StandardExecutor[Stages]):
+    """Takes an input, then works in two more control states: nothing from outside comes for them."""
+    type = "staged"
+    control_field = "stage"
+    hangs: str | None = None  # a file: made after the second unit, and then nothing goes on
+    fails: list[int] = []     # units that fail once, before anything is committed
+
+    @on_input(In)
+    def given(self, ctx, m):
+        ctx.state.left = m.n
+        ctx.enter(Stage.WORKING)
+
+    @state(Stage.WORKING)
+    def work(self, ctx):
+        while ctx.state.left:
+            if ctx.state.left in self.fails:
+                self.fails.remove(ctx.state.left)
+                raise Transient("not now", after_ms=300)
+            ctx.state.done.append(ctx.state.left)
+            ctx.state.left -= 1
+            ctx.commit()
+            if self.hangs and len(ctx.state.done) == 2:
+                Path(self.hangs).touch()
+                time.sleep(60)
+        ctx.enter(Stage.CHECKING)
+
+    @state(Stage.CHECKING)
+    def check_it(self, ctx):
+        ctx.enter(Stage.WAITING)
+
+
+def staged(start_server):
+    """The idle interval is a minute, longer than these tests wait: whatever waits for it fails them."""
+    server = start_server(m0([("staged", Stages().to_value())], exposure={"s": 0}))
+    server.external("s").submit("s", body(4))
+    return server
+
+
+def finished(server) -> bool:
+    s = states(server.admin())["gen:0"]
+    return s["stage"] == "waiting" and s["done"] == [4, 3, 2, 1]
+
+
+def test_an_exposed_executor_goes_on_from_control_state_to_control_state(start_server):
+    server, traffic = staged(start_server), Traffic()
+    w = worker(server, [Staged()], hooks=[traffic])
+    t = w.start()
+    until(lambda: finished(server) and traffic.hints("gen:0")[-1:] == [None], 10, "all its stages")
+    time.sleep(1.5)
+    hints = traffic.hints("gen:0")
+    w.stop()
+    joined(t)
+    assert hints == [0, 0, 0, None], "at once while there is more; then not before the interval"
+
+
+def test_an_exposed_executor_that_failed_is_tried_again_when_its_worker_said(start_server, monkeypatch):
+    server = staged(start_server)
+    monkeypatch.setattr(Staged, "fails", [4, 2])  # the first with nothing committed by that activation
+    w = worker(server, [Staged()])
+    t = w.start()
+    until(lambda: finished(server), 10, "the failures are over")
+    w.stop()
+    joined(t)
+    assert Staged.fails == []
+
+
+def test_unfinished_work_goes_on_when_the_lease_of_a_killed_worker_ends(start_server, tmp_path):
+    """Killed between two commits of one activation: the next one starts from the last commit."""
+    server, mark = staged(start_server), tmp_path / "mark"
+    script = tmp_path / "doomed.py"
+    script.write_text(f"import sys\nsys.path.insert(0, {str(Path(__file__).parent.parent)!r})\n"
+                      "from entelia.worker import Worker\nfrom tests.test_standard_engine import Staged\n"
+                      "Staged.hangs = sys.argv[3]\n"
+                      "Worker(sys.argv[1], [Staged()], token=sys.argv[2], lease_ms=1000, wait_ms=500).run()\n")
+    child = subprocess.Popen([sys.executable, str(script), server.url, server.token("worker.token"), str(mark)])
+    try:
+        until(mark.exists, 30, "two units are committed")
+    finally:
+        child.send_signal(signal.SIGKILL)
+        child.wait()
+    assert states(server.admin())["gen:0"]["done"] == [4, 3]
+    w = worker(server, [Staged()])
+    t = w.start()
+    until(lambda: finished(server), 10, "the rest, soon after the lease ended")
+    w.stop()
+    joined(t)
+
+
+def test_an_executor_that_is_not_exposed_and_waits_for_an_input_does_not_spin(start_server):
+    server, traffic = start_server(m0([("staged", Stages().to_value())])), Traffic()
+    w = worker(server, [Staged()], hooks=[traffic], idle_retry_ms=400)
+    t = w.start()
+    time.sleep(2)
+    hints = traffic.hints("gen:0")
+    w.stop()
+    joined(t)
+    assert hints[:3] == [None, 400, 400] and len(hints) <= 7, hints
 
 
 class SaysIgnored(httpx.BaseTransport):

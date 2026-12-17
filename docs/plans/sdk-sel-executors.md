@@ -77,6 +77,10 @@ same call is refused, and nobody can record `not_happened` while it may still ha
 | SDK | after a lost answer about inputs it went on without knowing which were taken | the activation ends |
 | SDK | `ctx.enter` of the present control state, with nothing done, was offered again without end | a plain return |
 | SDK | type checkers did not know the constructors of `State` and `Message` | fixed; the prototypes pass `mypy` |
+| Engine, SDK | an exposed executor whose work was cut off, or went on in another control state, waited up to the idle interval (60 s) with no new input | offered at once; the interval is only for a release that says there is nothing to do |
+| SDK | `@on_refusal` was called for a `TooLarge` of the program's own code, and for a refusal after an attempt that may still be applied | only for the executor's own commit, and only if nothing of it can be applied |
+| Agent draft | it could end with unknown effects it had not told, and always ended with the right to settle them lost | it ends only once every one is told and the right given |
+| Agent draft | a decision the ledger refused was sent again without end | dropped if the operator has settled it; else it can be decided again |
 
 ## 5. Cost and size
 
@@ -119,13 +123,11 @@ Lines of code without comments and text. **Not the same features** (§6), so the
 ## 6. What is missing or limited
 
 - **Agent**: MCP and skill discovery, archive and compaction, credentials and consent, plans, `on_stop`. `harness.py` is a stand-in for the prompt.
-- **Subagents**: an unknown effect of a subagent is told to the user and not repeated, but cannot be resolved through the parent: the ledger accepts only the
-  channel the call was made through. An operator can still resolve it. Proposal: [`sel-effects-next.md`](sel-effects-next.md) §1.
-- **Model**: streaming; always of class `read`, which is not true of every backend (proposal: the same, §2). **All**: declared changes as `check(before, after)`.
+- **Subagents**: an unknown effect whose Tool refuses a resolver can be settled only by an operator. Otherwise the parent, or whoever closed the Agent, has
+  the right to settle it ([`sel-effects-next.md`](sel-effects-next.md) §1).
+- **Model**: streaming; always of class `read`, which is not true of every backend (approved, built with the Model package: the same, §2). **All**: declared changes as `check(before, after)`.
 - The services beside the prototypes (files, person, provider) are small stand-ins.
 - Not run here: more than one Engine, Postgres, hours of load.
-- **An exposed executor that has work left** after a crash, or after a lost answer about inputs, and gets no new input, is offered only after the Scheduler's
-  idle interval (60 s by default). Nothing is lost; it is late. A crash had this effect before too.
 
 ## 7. Choices made here
 

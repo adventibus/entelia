@@ -99,9 +99,8 @@ it is always correct. A Worker that used canonical names may instead continue at
 locally computed view, if the commit listed no external input: which of them the Engine took is said
 in the lost answer only.
 
-When the next activation starts is the Scheduler's decision. An exposed executor with neither a new input nor
-a touch is offered after `idle_offer_interval_ms` (`scheduler.md` §3; 60 s by default), so what is left to do
-after a lost answer about inputs, or after a crash between two commits, may wait that long.
+The next activation starts at once: the Worker releases with hint 0 (§4.6), and an executor whose right
+ended without a word from its Worker, as after a crash, is offered at once too (`scheduler.md` §3).
 
 ### 4.2a Unknown acquire result
 
@@ -153,8 +152,12 @@ What the SDK Worker does, by failure class ([`sdk.md`](sdk.md) §6.4 has the ful
 | a defect: the program raises anything else, or runs past its stall bound, hard deadline or computation time in its own code | release with `retry_after_ms` (default 5 000, doubling per consecutive failure of the same executor on the same view in this Worker, cap 300 000); at the third failure on the same view, the refusal path |
 | an Engine defect (`realization_failed`) | release with the doubling hint, logged as an Engine defect |
 | the activation commits nothing and makes no progress for `stall_ms` (default 600 000; `None` at the Worker for no limit; formerly `activation_limit_ms`, still accepted with a deprecation warning) | the activation is reclaimed ([`sdk.md`](sdk.md) §6.2): nothing more is sent under the right, the right is released once with the hint of its class, without holding up other renewals (if that fails, the right ends by its lease), and its slot is freed: a process slot's child is killed (SIGTERM, then SIGKILL after `kill_grace_ms`); a thread slot is replaced, and the old thread is a zombie until it returns |
-| a Level 2 activation that commits nothing (no step, no rest: the program waits, for example for an input it does not yet take) | release with `retry_after_ms` (default 1 000): the executor may still be eligible (a pending body the program does not take, an occurrence it declines), and without a hint the Worker would acquire it again at once |
+| the activation committed something and returned | release with `retry_after_ms` 0: there may be more to do, as there would be after a crash at that point |
+| the activation committed nothing (no step, no rest: the program waits, for example for an external input) | release **without** a hint, which says that there is nothing to do now: an exposed executor is then offered at a new input, a touch, or after its idle interval. An executor that comes back at once on the same view (not exposed, or a pending body the program does not take) is released with `idle_retry_ms` (default 1 000), so it does not spin |
 | an activation that yields at its budget (commits, messages or bytes per activation, its quantum) | release with `retry_after_ms` 0: it is ready to continue |
+
+Only an activation that committed nothing releases without a hint. Every other release says when, because a release without
+one lets an exposed executor wait for its idle interval.
 
 `retry_after_ms` is a hint to the Engine's scheduling policy, which may honour, bound or ignore it
 ([`scheduler.md`](scheduler.md) §4); it never removes the executor from `Executable` (E-X2). The
@@ -184,7 +187,8 @@ effects performed for it are not undone (K4).
 For an executor exposed under an alias ([`api.md`](api.md) §4, §5):
 
 1. acquire as usual (the Engine offers an exposed executor when it has pending inputs, was
-   touched by another commit, or its idle interval passed);
+   touched by another commit, its last right ended without saying that there was nothing to do, or its
+   idle interval passed);
 2. `GET /v1/engine/inputs?executor=&worker=&right=` → pending inputs, oldest first;
 3. the program takes inputs in by `comp` (SEM S6) inside its local execution, and the commit lists
    their ids in `inputs`, under the rules below;

@@ -545,9 +545,10 @@ class Worker:
 - **Dispatch** by the type decoded from the data (K3 step 3). Unknown type or undecodable data →
   release with a `retry_after_ms` hint ([`worker.md`](worker.md) §4.6).
 - **Level 2** programs run one translated commit per call and repeat while they make progress; the
-  runtime releases when a commit would be neither a step nor a rest, with the `retry_after_ms`
-  hint `idle_retry_ms` (default 1 000) when the activation committed nothing at all
-  ([`worker.md`](worker.md) §4.6), and with hint 0 when it yielded at its budget (§6.3).
+  runtime releases when a commit would be neither a step nor a rest, with
+  hint 0 when the activation committed something or yielded at its budget (§6.3), and without a hint
+  when it committed nothing at all: there is nothing to do now. One that comes back at once on the same
+  view gets the hint `idle_retry_ms` (default 1 000) ([`worker.md`](worker.md) §4.6).
 - **Right lifecycle** ([`worker.md`](worker.md) §3, §4.6):
   - `lease_ms` must be a positive number, and `heartbeat_ms` shorter: the Worker never
     acquires unleased.
