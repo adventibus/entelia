@@ -305,6 +305,7 @@ fn prepare(op: Operation, dir: &Path) -> PathBuf {
         let commit =
             CommitRequest { executor: a.executor, worker: "h".into(), x: a.x, n: a.n, steps, inputs: vec![] };
         engine.commit(&commit).unwrap();
+        engine.checkpoint_if_due().unwrap();
         let release =
             ReleaseRequest { executor: a.executor, worker: "h".into(), x: a.x, retry_after_ms: None };
         engine.release(&release).unwrap();

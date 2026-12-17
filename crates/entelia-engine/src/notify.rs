@@ -11,6 +11,9 @@ pub enum Notice {
     Offerable,
     /// An external input was submitted for this executor.
     InputPending { executor: Cre },
+    /// The journal has grown by the checkpoint interval (§9): `Engine::checkpoint_if_due` writes
+    /// one. Sent by every commit until it is written.
+    CheckpointDue,
 }
 
 pub trait Notifier: Send + Sync {

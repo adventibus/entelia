@@ -73,6 +73,7 @@ fn prepare(dir: &Path) -> PathBuf {
         let commit =
             CommitRequest { executor: a.executor, worker: "h".into(), x: a.x, n: a.n, steps, inputs };
         engine.commit(&commit).unwrap();
+        engine.checkpoint_if_due().unwrap();
         engine
             .release(&ReleaseRequest {
                 executor: a.executor,

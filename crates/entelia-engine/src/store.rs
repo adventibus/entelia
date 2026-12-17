@@ -241,6 +241,8 @@ pub trait ReadTx {
     fn records_within(&self, from: u64, to: u64, budget: u64) -> Result<Vec<RecordRow>, StoreFault>;
     fn receipt(&self, x: u64, n: u64) -> Result<Option<Receipt>, StoreFault>;
     fn checkpoint_at_or_before(&self, index: u64) -> Result<Option<CheckpointRow>, StoreFault>;
+    /// The index of the last checkpoint. Reads no state.
+    fn last_checkpoint(&self) -> Result<Option<u64>, StoreFault>;
     /// Up to `limit` executors that are executable, hold no right, and have `not_before` absent
     /// or `≤ now`, ascending by `(offer_key, cre)`. With `classes`, only executors whose `class`
     /// is one of them (an executor without a class is then never listed).

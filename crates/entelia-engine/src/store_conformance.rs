@@ -734,7 +734,8 @@ pub fn sc09_journal<H: Harness>(h: &H) {
     write(&store, |tx| tx.append_record(&record(1)));
 }
 
-/// SC-10: `checkpoint_at_or_before` picks the greatest index `≤ i`; `delete_checkpoints_after`.
+/// SC-10: `checkpoint_at_or_before` picks the greatest index `≤ i`, `last_checkpoint` the greatest;
+/// `delete_checkpoints_after`.
 pub fn sc10_checkpoints<H: Harness>(h: &H) {
     let store = h.fresh();
     write(&store, |tx| {
@@ -744,6 +745,8 @@ pub fn sc10_checkpoints<H: Harness>(h: &H) {
         Ok(())
     });
     let picked = |i| read(&store, |tx| tx.checkpoint_at_or_before(i)).map(|c| c.index);
+    let last = || read(&store, |tx| tx.last_checkpoint());
+    assert_eq!(last(), Some(9));
     assert_eq!(
         [0, 2, 3, 5, 6, 8, 9, 100, u64::MAX].map(picked),
         [None, None, Some(3), Some(3), Some(6), Some(6), Some(9), Some(9), Some(9)]
@@ -751,8 +754,10 @@ pub fn sc10_checkpoints<H: Harness>(h: &H) {
     assert_eq!(read(&store, |tx| tx.checkpoint_at_or_before(7)).map(|c| c.state), Some(bytes(6, 3)));
     write(&store, |tx| tx.delete_checkpoints_after(6));
     assert_eq!([5, 6, 100].map(picked), [Some(3), Some(6), Some(6)]);
+    assert_eq!(last(), Some(6));
     write(&store, |tx| tx.delete_checkpoints_after(0));
     assert_eq!(picked(100), None);
+    assert_eq!(last(), None);
 }
 
 /// SC-11: offer candidates: only executable executors without a right whose `not_before` is

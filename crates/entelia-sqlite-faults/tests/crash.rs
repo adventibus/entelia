@@ -257,6 +257,7 @@ fn workload(engine: &ChildEngine<'_>, clock: &ManualClock, acks: &Path, rounds: 
                 inputs: vec![],
             };
             let result = engine.commit(&request).unwrap();
+            engine.checkpoint_if_due().unwrap();
             acks.done(json!({"record": result.record, "generation": result.generation}));
             result.record
         };
@@ -495,6 +496,7 @@ fn crash(dir: &Path, kill: &str, sigkill: Option<(usize, Duration)>) -> Run {
             inputs: vec![],
         })
         .unwrap();
+    engine.checkpoint_if_due().unwrap();
     engine.verify().unwrap();
     let acks = transitions.iter().filter(|t| t.done.is_some()).count();
     Run { status, acks, counts, resolved, horizon }

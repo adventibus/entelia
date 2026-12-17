@@ -99,6 +99,7 @@ fn cycle(engine: &Bench, worker: &str, round: u64) -> Option<[Duration; 3]> {
         })
         .unwrap();
     let t3 = Instant::now();
+    engine.checkpoint_if_due().unwrap();
     Some([t1 - t0, t2 - t1, t3 - t2])
 }
 

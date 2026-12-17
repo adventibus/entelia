@@ -19,8 +19,8 @@ pub(crate) fn due<T: ReadTx + ?Sized>(tx: &T, interval: u64, index: u64) -> Resu
     if interval == 0 {
         return Ok(false);
     }
-    let last = tx.checkpoint_at_or_before(index)?.map_or(0, |c| c.index);
-    Ok(index - last >= interval)
+    let last = tx.last_checkpoint()?.unwrap_or(0);
+    Ok(index.saturating_sub(last) >= interval)
 }
 
 /// The state at the end of the journal, as read for a checkpoint, and where that was.

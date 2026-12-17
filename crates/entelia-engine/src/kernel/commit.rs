@@ -62,7 +62,7 @@ impl<S: Store, C: Clock, N: Notifier, P: Scheduler> Engine<S, C, N, P> {
             Committed::Expired => Err(EngineError::StaleRight),
             Committed::Applied { result, checkpoint_due } => {
                 if checkpoint_due {
-                    self.checkpoint_after(&result)?;
+                    self.notifier.notify(Notice::CheckpointDue);
                 }
                 Ok(result)
             }

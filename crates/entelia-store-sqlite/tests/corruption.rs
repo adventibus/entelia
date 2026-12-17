@@ -61,6 +61,7 @@ fn commit(engine: &TestEngine<'_>, executor: u64, data: Vec<u8>) -> u64 {
     let commit =
         CommitRequest { executor: a.executor, worker: "h".into(), x: a.x, n: a.n, steps, inputs: vec![] };
     let record = engine.commit(&commit).unwrap().record;
+    engine.checkpoint_if_due().unwrap();
     let release = ReleaseRequest { executor: a.executor, worker: "h".into(), x: a.x, retry_after_ms: None };
     engine.release(&release).unwrap();
     record

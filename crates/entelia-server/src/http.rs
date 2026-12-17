@@ -211,7 +211,7 @@ impl From<EngineError> for ApiError {
             EngineError::UnknownCredential => S::NOT_FOUND,
             EngineError::InvalidCredential(message) => return ApiError::malformed(message.clone()),
             // The Engine stops (store.md §3): whether the request took effect is unknown to the
-            // caller (a commit may be applied with its checkpoint failed, engine.md §9).
+            // caller.
             EngineError::Corrupt(_) | EngineError::VerifyFailed(_) => {
                 // The details are in the server's log, not for clients.
                 let message = "the server stopped on an internal failure; the outcome is unknown";

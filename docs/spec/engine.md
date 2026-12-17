@@ -140,6 +140,23 @@ the Notifier (§15).
 Premises are checked in the order given; the first that fails decides the error, and nothing is
 written.
 
+**Where each part is** (`crates/entelia-engine/src`). The kernel runs the cycle; only it opens
+a write transaction. It calls the other modules, which are functions over that transaction, each
+given the write trait of its duty ([`store.md`](store.md) §2.2).
+
+| Module | What it decides | Writes |
+|---|---|---|
+| `kernel/dispatch`, `kernel/commit` | acquire (§3.1), commit (§3.2, §3.3) | all, through the others |
+| `kernel/rights` | when a right ends, and that its executor is then offered: one function for release, revoke, expiry and a disabled credential (§3.4, §3.5) | logical, offers |
+| `kernel/execution_state` | `Executable` (§6) | logical |
+| `kernel/history` | restore, forget, outcome, replay (§3.6, §3.7, §5.4, §8) | all but credentials |
+| `execution/` | legality, realization (§4, §5): what a commit means | logical |
+| `scheduler/` | the order and the time of offers (§7) | offers |
+| `workers/` | credentials (§18), leases (§3.5) | credentials, the lease's end |
+| `external/` | exposures, inputs, outputs (§13) | its own |
+| `maintenance/` | checkpoints (§9), `verify` (§11) | checkpoints |
+| `inspection` | reads (§14) | nothing |
+
 ### 3.1 Acquire — `acquire(worker, executor?, lease_ms?)`
 
 **D6 acquire [F]:** `Right(cre) = ⊥`; `Live(cre)`; `cre ∈ Executable_EM` (D12); `x ∉ Issued`. Effect:
@@ -176,13 +193,14 @@ Result: `(cre, x, n = 0, Λ, observed_at = j)`.
 `LExec_n(Λ, ŵ, Λ')`; 4 `Realize(k, a, cre, j, ŵ, w, ρ)`. Effect: the EM commit, then the right
 advances to `(w, x, n + 1, Λ'', j)` with `Upd^ρ(Λ', Λ'')`, or ends if `Λ' = ⊥`.
 
-1. **Expired lease [I].** If the executor's right is `(worker, x, n)` and its lease has
-   `lease_expires ≤ now`, the commit's transaction applies `expire(cre, x)`'s effect (§3.5) and
-   nothing else, and returns `stale_right`. The lease is never a premise of commit; it
-   only decides that the right ends before the commit is considered.
-2. **Right.** The executor has a right equal to `(worker, x, n)` — else `stale_right`. Premise 2
-   follows: a right exists only for a live executor (a `term` ends it). [F]
-3. **Empty commit.** If `steps = []`, continue with §3.3.
+1. **Right.** The request's credential is enabled (§18). The executor has a right
+   `(worker, x, n)` — else `stale_right`. Premise 2 follows: a right exists only for a live
+   executor (a `term` ends it). [F]
+2. **Expired lease [I].** If that right's lease has `lease_expires ≤ now`, the commit's
+   transaction applies `expire(cre, x)`'s effect (§3.5) and nothing else, and the result is
+   `stale_right`. The lease is never a premise of commit; it only decides that the right ends
+   before the commit is considered.
+3. **Empty commit.** If `steps = []`, §3.3 takes the place of 4–8.
 4. **Legality.** `LExec_n` on the right's view, by the algorithm of §4. It reads nothing from the
    Store. Failure → `illegal_step` with the step index and the failed premise. A legal execution
    that reaches a view with a count above `2^64 − 1` → `limit_exceeded` (§4). [F, D3]
@@ -194,9 +212,13 @@ advances to `(w, x, n + 1, Λ'', j)` with `Upd^ρ(Λ', Λ'')`, or ends if `Λ' =
 7. **Right.** If the execution ends with `term`: delete the right. Else write
    `(worker, x, n + 1, Λ'', j)` with `Λ'' = Upd^ρ(Λ')` (§5.3). The lease is unchanged. [F]
 8. **Executable** for the actor and the touched executors (§6.2). [F, E12.3]
-9. **Receipt** `(x, n) → (|J| + 1, η)`. [I, `architecture.md` §3.8]
-10. **Inputs.** Mark each listed input that is pending for this executor as taken by
+9. **Inputs.** Mark each listed input that is pending for this executor as taken by
     `(|J| + 1, η)`; return the others in `inputs_ignored` (§13). [I]
+10. **Offers.** The Scheduler is told of the children and the touched executors, in order (§7). [I]
+11. **Receipt** `(x, n) → (|J| + 1, η)`. [I, `architecture.md` §3.8]
+
+After the transaction: the answer, the notice (§15), and, if the journal has grown by the
+checkpoint interval, the notice that a checkpoint is due (§9). No answer waits for a checkpoint.
 
 Result: `(record index, generation, n + 1, Λ'')`, or `(record index, generation, ended)`, with
 `inputs_ignored`.
@@ -606,6 +628,10 @@ Events the Engine reports to the Scheduler, inside the transition's transaction:
 | release, revoke, lease expiry (§3.4, §3.5) | `Offerable { Released { hint } \| Revoked \| LeaseExpired }` if executable |
 | restore (§3.6) | `Offerable { Restored }` for every executable executor |
 | `submit_input` (§13) | `InputPending` |
+| `set_exposure`, `claim_exposure` (§13); opening a store (§11) | `Exposure` for each executor that is or is no longer exposed; on opening, for each exposed executor acquired before |
+
+With each event the Scheduler is given the facts about the executor after it: exposed, pending
+inputs, touched, last acquired. An event whose metadata come out unchanged writes none.
 
 An offered acquire lists at most `page_size` candidates with `Store::offer_candidates(now,
 page_size)` (executable, no right, `not_before` passed, ascending key) and acquires the one the
@@ -691,17 +717,22 @@ are retained. Since a restore keeps the prefix it restores to, a checkpoint at `
 0, where `M0` serves, and none where one exists). It reads the state in a read transaction, encodes
 it outside any transaction, and installs it in a short write transaction only if the generation is
 the one it read and the journal still reaches that index; otherwise (a restore came between) it
-writes nothing, which is not a failure. Commits never wait for the encoding. The
-Engine calls it after a commit when `|J|` has grown by `checkpoint_interval_records`
-(`EngineConfig`, §16; default 10 000, from the Phase 5 measurements) records since the last
-checkpoint at or before it; `0` means never, and
-restore and `verify` replay from `M0`. The commit is applied whatever happens to the checkpoint.
-A checkpoint that fails for want of the store (`store_unavailable`, `outcome_unknown`) is due
-again after the next commit; `checkpoint_failures()` counts the failures since the last checkpoint
-written, so operations can see a store that keeps refusing them. Any other failure (`Corrupt`)
-stops the Engine ([`store.md`](store.md) §3): the commit returns `Corrupt` naming the record it
-applied. The Engine keeps no stop flag of its own; stopping on `Corrupt` is its caller's duty
-(the server stops serving, §17). [Implemented in Phase 5, increment 8.]
+writes nothing, which is not a failure.
+
+One is due when `|J|` has grown by `checkpoint_interval_records` (`EngineConfig`, §16; default
+10 000, from the Phase 5 measurements) records since the last checkpoint; `0` means never, and
+restore and `verify` replay from `M0`. **A commit only reports it:** it reads the last
+checkpoint's index in its transaction and, if one is due, sends the notice `CheckpointDue` after
+its answer is decided. `checkpoint_if_due()` writes it, for any number of notices once. In the
+server one task calls it, at start and at each notice, so no request waits for a checkpoint and
+none runs twice at a time; several Engines may each try, and the second finds it written.
+
+A checkpoint that fails for want of the store (`store_unavailable`, `outcome_unknown`) stays due:
+`checkpoint_failures()` counts the failures since the last checkpoint written, the server logs each
+with that count and tries again after a second. `Corrupt` stops the Engine
+([`store.md`](store.md) §3): the server stops serving. The commits that made the checkpoint due
+are applied and answered whatever happens to it. The Engine keeps no stop flag of its own; stopping on `Corrupt` is its caller's duty
+(the server stops serving, §17).
 
 **Integrity (E-02).** A checkpoint is stored as `[c, content, sha256(c ‖ content)]`, `content` the
 encoded state and `decl`s. Every reader (restore, `state_at`, `verify`, forget) passes the index of
@@ -827,7 +858,7 @@ transition premise reads it, and no definition of the model refers to it.
 | `set_exposure(alias, cre?)` | bind or unbind an alias; one alias per executor |
 | `submit_input(alias, bytes, γ?)` | new input id, `pending` for the exposed executor; notify (§15). With `γ` the input is *fenced* to generation `γ`: if `γ ≠ η` in the same write transaction, `generation_changed {η}` and nothing is stored |
 | `pending_inputs(cre, worker, x)` | the pending inputs, oldest first, except those fenced to a generation other than `η`; requires the right `(worker, x)` held (read transaction) |
-| commit with `inputs` | marks pending ids as taken by the new record `(r, η)`; others — taken already, another executor's, or fenced to a generation other than `η` — in `inputs_ignored` (§3.2 step 10) |
+| commit with `inputs` | marks pending ids as taken by the new record `(r, η)`; others — taken already, another executor's, or fenced to a generation other than `η` — in `inputs_ignored` (§3.2 step 9) |
 | `input_status(alias, id)` | `pending`; `fenced (γ)` if pending and fenced to `γ ≠ η`; `committed (r, g)` if the journal holds `(r, g)`; `rolled_back (r, g)` otherwise — the receipt rule of §8; `beyond_retention` if `r ≤ H`, or if the input was reclaimed by a forget (`id < input_floor`, no row) |
 | `post_output(cre, worker, x, key, bytes)` | one write transaction: checks the right `(worker, x)` held and records the output, keeping the first per `(cre, key)` |
 | `outputs(alias, after, limit)` | outputs of the exposed executor in posting order |
@@ -902,7 +933,7 @@ pub trait Clock: Send + Sync {
     fn now_ms(&self) -> u64;
 }
 
-pub enum Notice { Offerable, InputPending { executor: Cre } }
+pub enum Notice { Offerable, InputPending { executor: Cre }, CheckpointDue }
 
 pub trait Notifier: Send + Sync {
     /// Called after a transaction committed, never inside one (a transaction function may run
@@ -915,7 +946,8 @@ pub trait Notifier: Send + Sync {
 revoke, commit, restore, input submission for an exposed executor). **A lost notice never loses an
 execution opportunity:** opportunities are durable state (`executable`, rights, offer metadata),
 not notices; a waiting acquire re-runs the offer query every `acquire.recheck_ms` whether or not a
-notice arrived, so a lost notice costs at most that delay. The system clock and the
+notice arrived, so a lost notice costs at most that delay. `CheckpointDue` (§9) is sent by every commit until the
+checkpoint is written, so a lost one is followed by another. The system clock and the
 server's waiters implement them in production; tests use a manual clock and a recording notifier.
 Time affects only physical decisions (leases, `not_before`, idle offers); no semantic result
 depends on it.
@@ -949,6 +981,8 @@ impl<S: Store, C: Clock, N: Notifier, P: Scheduler> Engine<S, C, N, P> {
     pub fn expire_leases(&self) -> Result<Vec<Cre>, EngineError>;
     pub fn outcome(&self, x: u64, n: u64) -> Result<Outcome, EngineError>;
     pub fn checkpoint(&self) -> Result<(), EngineError>;
+    pub fn checkpoint_if_due(&self) -> Result<(), EngineError>;   // what CheckpointDue asks for
+    pub fn checkpoint_failures(&self) -> u64;
     pub fn set_exposure(&self, alias: &str, executor: Option<&Cre>) -> Result<(), EngineError>;
     pub fn submit_input(&self, alias: &str, input: &[u8]) -> Result<InputId, EngineError>;
     pub fn pending_inputs(&self, r: RightRef) -> Result<Vec<Input>, EngineError>;

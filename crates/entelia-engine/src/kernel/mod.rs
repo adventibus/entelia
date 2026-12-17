@@ -30,8 +30,8 @@ use crate::store::{
     Store, WriteTx,
 };
 use crate::types::{
-    CommitResult, CredentialAdded, CredentialDisabled, CredentialsDisabled, EngineConfig, EngineError,
-    HeartbeatRequest, HeartbeatResult, InitialConfig, Input, OutputRequest,
+    CredentialAdded, CredentialDisabled, CredentialsDisabled, EngineConfig, EngineError, HeartbeatRequest,
+    HeartbeatResult, InitialConfig, Input, OutputRequest,
 };
 use crate::value::{ChannelName, Cre, Identity};
 use crate::workers::{credentials, leases};
@@ -410,22 +410,18 @@ impl<S: Store, C: Clock, N: Notifier, P: Scheduler> Engine<S, C, N, P> {
         written
     }
 
-    /// The checkpoint a commit made due. Derived data in its own transaction (§9): the commit is
-    /// applied whatever happens here. A checkpoint that fails for want of the store is due again
-    /// after the next commit and is counted; `Corrupt` stops the Engine (store.md §3), so it is
-    /// reported, with the commit's record.
-    fn checkpoint_after(&self, applied: &CommitResult) -> Result<(), EngineError> {
-        match self.checkpoint() {
-            Ok(()) | Err(EngineError::StoreUnavailable(_) | EngineError::OutcomeUnknown(_)) => Ok(()),
-            Err(e) => Err(EngineError::Corrupt(format!(
-                "record {} applied; its checkpoint failed: {e:?}",
-                applied.record
-            ))),
+    /// Writes a checkpoint if the journal has grown by the interval since the last one (§9). A
+    /// commit that makes one due sends [`Notice::CheckpointDue`] and does not write it: whoever
+    /// receives the notice calls this, once for any number of them, and again after a failure.
+    pub fn checkpoint_if_due(&self) -> Result<(), EngineError> {
+        let interval = self.config.checkpoint_interval_records;
+        match self.read(|tx| checkpoints::due(tx, interval, meta(tx)?.journal_length))? {
+            true => self.checkpoint(),
+            false => Ok(()),
         }
     }
 
-    /// Checkpoints that failed since the last one written; nonzero means each commit that makes
-    /// one due pays for another attempt (§9).
+    /// Checkpoints that failed since the last one written (§9).
     pub fn checkpoint_failures(&self) -> u64 {
         self.checkpoint_failures.load(Ordering::Relaxed)
     }

@@ -990,6 +990,12 @@ impl ReadTx for SqliteTx<'_> {
         })
     }
 
+    fn last_checkpoint(&self) -> Result<Option<u64>, StoreFault> {
+        self.op(|c| {
+            one(c, "SELECT idx FROM checkpoint ORDER BY idx DESC LIMIT 1", [], |row| row.get(0), uint)
+        })
+    }
+
     fn offer_candidates(
         &self,
         now: u64,

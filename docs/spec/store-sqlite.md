@@ -280,10 +280,12 @@ classes: a scan of `executor_offer_class` per class, each up to `limit`) and
 the due delayed executors found through `executor_delay` (`not_before ≤ now`, filtered by
 `executable = 1 AND has_right = 0`); `clear_due_delays` is an `UPDATE` through `executor_delay`.
 `has_right` is written only by `put_right`, `delete_right`, `delete_all_rights` and
-`replace_resources` (from the `right` table), so the index holds exactly the executors without a
+`replace_resources` (from the `right` table), `put_offer` writes its three columns only, so the index holds exactly the executors without a
 right; `put_executor` is `INSERT … ON CONFLICT (cre) DO UPDATE` of every column except
 `has_right`, never `REPLACE`. `outputs` uses `output_by_executor`; `expired_rights` uses `right_lease`;
-`checkpoint_at_or_before(i)` is `ORDER BY idx DESC LIMIT 1` on the primary key.
+`checkpoint_at_or_before(i)` is `ORDER BY idx DESC LIMIT 1` on the primary key; `last_checkpoint()`
+the same without reading the state. `renew_lease` reads the right and checks its digests, then writes
+`lease_expires` and the digests of the right, of its executor's row and of the set (§4.9).
 
 
 ### 4.2 Chunked steps (version 3)

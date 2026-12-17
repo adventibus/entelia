@@ -75,6 +75,7 @@ Read operations (available in read and write transactions):
 | `records(from, to)` | Records with `from ≤ index ≤ to`, ascending |
 | `receipt(x, n)` | Receipt or none |
 | `checkpoint_at_or_before(i)` | the Checkpoint with the greatest `index ≤ i`, or none |
+| `last_checkpoint()` | the greatest `index` of a Checkpoint, or none, without reading any state |
 | `offer_candidates(now, limit, classes?)` | up to `limit` executors with `executable`, no Right, and `not_before` absent or `≤ now`, ascending by `(offer_key, cre)`; with `classes`, only those whose `class` is one of them |
 | `executable_executors()` | every `cre` with `executable` |
 | `all_executors()`, `all_channels()`, `all_rights()` | everything, in key order |
@@ -85,28 +86,37 @@ Read operations (available in read and write transactions):
 | `min_receipt_x_after(h)` | the least `x` of a Receipt with `index > h`, or none |
 | `outputs(cre, after_seq, limit)` | Outputs ascending by `seq` |
 
-Write operations (write transactions only):
+Write operations (write transactions only), in one trait for each duty; `WriteTx` is all five. A part
+of the Engine is given the trait of its duty, so one that tries to change the logical state does
+not compile:
 
 | Operation | Effect |
 |---|---|
+| **`LogicalWrite`** | *the logical state and its history: the kernel and execution* |
 | `put_meta(m)` | replace Meta |
 | `put_executor(e)`, `delete_executor(cre)` | upsert, delete |
-| `clear_due_delays(now)` | `not_before := none` for every Executor with `not_before ≤ now` |
 | `put_channel(c)`, `delete_channel(name)` | upsert, delete |
+| `replace_resources(executors, channels)` | delete every Executor and Channel, insert the given ones |
 | `put_right(r)`, `delete_right(cre)`, `delete_all_rights()` | upsert, delete |
-| `put_credential(c)` | upsert by `name`; fails if another Credential has the same `token_sha256` |
 | `append_record(r)` | insert at `index = journal_length + 1`, which is the last stored record plus one, or `horizon + 1` (Meta) when none is stored above the horizon; fails otherwise |
 | `truncate_records(i)` | delete Records with `index > i` |
-| `put_receipt(x, n, r)` | insert; fails if `(x, n)` exists |
-| `put_checkpoint(c)`, `delete_checkpoints_after(i)`, `delete_checkpoints_before(i)` | insert; delete those with `index > i`, `index < i` |
 | `forget_records(h)` | delete Records with `index ≤ h`; `records(from, to)` then returns none of them. The Engine writes `horizon = h` in Meta in the same transaction |
+| `put_receipt(x, n, r)` | insert; fails if `(x, n)` exists |
 | `delete_receipts_below(x)` | delete Receipts with `x' < x` |
-| `delete_inputs_taken_through(h)` | delete Inputs taken by a record `≤ h` |
-| `ack_outputs_through(cre, seq)` | acknowledge Outputs of `cre` with `seq' ≤ seq`: bodies deleted, no longer listed by `outputs`; the keys stay, so `insert_output_if_absent` still keeps the first per key; returns how many were newly acknowledged |
-| `replace_resources(executors, channels)` | delete every Executor and Channel, insert the given ones |
+| **`OfferWrite`** | *the scheduling policy's metadata: what calls the Scheduler* |
+| `put_offer(cre, offer)` | replace `offer_key`, `not_before` and `sched_state` of a live Executor and nothing else of it; fails if it is not live |
+| `clear_due_delays(now)` | `not_before := none` for every Executor with `not_before ≤ now` |
+| **`WorkerWrite`** | *Workers: credentials, and the end of a lease* |
+| `put_credential(c)` | upsert by `name`; fails if another Credential has the same `token_sha256` |
+| `renew_lease(cre, x, expires)` | set `lease_expires` of the Right `x` of `cre` and nothing else of it; fails if that is not its Right |
+| **`ExternalWrite`** | *the external boundary: exposures, inputs, outputs* |
 | `put_exposure(alias, cre)`, `delete_exposure(alias)` | upsert by `alias`; fails if another alias already names `cre`; delete |
 | `insert_input(i)`, `put_input(i)` | insert with a new increasing `id`; update |
+| `delete_inputs_taken_through(h)` | delete Inputs taken by a record `≤ h` |
 | `insert_output_if_absent(o)` | insert unless `(cre, key)` exists; reports which |
+| `ack_outputs_through(cre, seq)` | acknowledge Outputs of `cre` with `seq' ≤ seq`: bodies deleted, no longer listed by `outputs`; the keys stay, so `insert_output_if_absent` still keeps the first per key; returns how many were newly acknowledged |
+| **`CheckpointWrite`** | *checkpoints* |
+| `put_checkpoint(c)`, `delete_checkpoints_after(i)`, `delete_checkpoints_before(i)` | insert; delete those with `index > i`, `index < i` |
 
 Reads inside a write transaction see that transaction's earlier writes. Integer arguments that no
 stored value can have (`2^63` or more, §2.1 and [`engine.md`](engine.md) §2) are never a failure:
@@ -118,7 +128,7 @@ The contract states the queries, not the indexes. A conforming backend serves ea
 proportional to its result (plus a logarithmic factor) on any size of store, except the `all_*`
 operations and `exposures()`, which are linear: `executor`, `channel`, `right`, `right_by_x`,
 `receipt`, `input`, `exposure`, `channels_of`, `expired_rights`, `offer_candidates`, `records(from, to)`,
-`checkpoint_at_or_before`, `pending_inputs`, `pending_input_count`, `outputs`, `clear_due_delays`,
+`checkpoint_at_or_before`, `last_checkpoint`, `put_offer`, `renew_lease`, `pending_inputs`, `pending_input_count`, `outputs`, `clear_due_delays`,
 `credential`, `credential_by_token`, `rights_of_credential`.
 Inputs fenced to another generation are not part of a `pending_inputs` or `pending_input_count`
 result, so they are not read either. For
@@ -216,7 +226,7 @@ per backend.
 | SC-7a | Real-time order: a read or write transaction started after a write returned `Ok` sees that write, from every thread |
 | SC-8 | Re-execution: a backend that retries `f` leaves only the last run's writes (checked with a wrapper that forces one retry) |
 | SC-9 | Journal: `append_record` only at `journal_length + 1` (otherwise `Corrupt`); `records(from, to)` ranges; `truncate_records(i)` then appends from `i + 1` |
-| SC-10 | Checkpoints: `checkpoint_at_or_before` picks the greatest `≤ i`; `delete_checkpoints_after` |
+| SC-10 | Checkpoints: `checkpoint_at_or_before` picks the greatest `≤ i`, `last_checkpoint` the greatest; `delete_checkpoints_after` |
 | SC-11 | Offer candidates: only `executable`, without right (also after the row of an executor holding a right is rewritten, or deleted and written again in one transaction), `not_before` absent or `≤ now`, with or without a preceding `clear_due_delays`; ascending `(offer_key, cre)`; `limit` respected; cost independent of the number of executable and of delayed executors beyond the page and the due-but-uncleared ones |
 | SC-12 | `channels_of` returns channels owned at either end, both ends at once included; `right_by_x`; `expired_rights`; arguments of `2^63` or more find nothing or bound everything, never fail |
 | SC-13 | Uniqueness: duplicate receipt `(x, n)`, duplicate right `x` and a second alias for one executor fail with `Corrupt`; `insert_output_if_absent` keeps the first |
@@ -224,6 +234,7 @@ per backend.
 | SC-15 | Input ids and output `seq` increase across transactions and across reopen, deletions included; `last_input_id` |
 | SC-16 | Forgetting: `forget_records(h)` removes exactly `≤ h`, appends continue at `journal_length + 1`, `truncate_records(i ≥ h)` works after it; `delete_checkpoints_before`, `delete_receipts_below`, `delete_inputs_taken_through` (pending inputs stay) delete exactly their ranges; `ack_outputs_through` hides exactly its range and a repeated key is still refused; `min_receipt_x_after` |
 | SC-17 | Credentials: `put_credential` upserts by name, a second name with the same `token_sha256` fails with `Corrupt`; `credential`, `credential_by_token`, `credentials` (by name); `rights_of_credential` finds exactly the rights written with that credential; `replace_resources` and `delete_all_rights` leave credentials untouched |
+| SC-18 | Narrow writes: `put_offer` changes the three fields of the policy and nothing else, `renew_lease` the lease's end and nothing else, whatever the rows hold; `put_offer` of an executor not live, and `renew_lease` of a right not held or of another `x`, fail with `Corrupt` and change nothing |
 
 Process-kill and power-loss tests are backend-specific (they need the backend's files); each
 backend document states its own ([`store-sqlite.md`](store-sqlite.md) §6).
