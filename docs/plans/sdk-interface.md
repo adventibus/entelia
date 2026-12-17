@@ -433,6 +433,9 @@ covered: that needs the service's idempotency key or a record outside the Engine
 **What the runtime owes such code**, without knowing what it calls:
 
 - `ctx.commit()` returns only when the commit is applied.
+- With no handled message, no step and no change of the state since the last one, `ctx.commit()` makes **no commit** and goes on. Only the SDK makes the
+  empty commit (*nothing to do until something changes*), at the end of an activation.
+- An entry point must not have the name of one of the SDK's own methods, such as `run`: the class is refused.
 - A used-up activation budget may end the activation at a commit, but not merely after its first. This is scheduling, so that a call is not left `STARTED` for a trivial reason. **It promises nothing
   about the call**: the hard deadline, a lost right, the size limit of a commit and a Worker's failure end the activation at any point.
 - Time limits hold for all code alike. Today code outside `effect()` counts as the program's own computation and may be stopped as a defect of the program; that distinction goes. A
