@@ -561,8 +561,8 @@ class Worker:
   value (capacity, lease length, heartbeat period, backoff, hints) is a `Worker` parameter with the
   defaults of [`worker.md`](worker.md).
 - **A lost answer of an applied commit** (worker.md §4.2): when the execution used canonical names
-  the activation continues at `n + 1` with the locally computed view (the program does not
-  notice); otherwise the runtime releases and raises `CommitApplied` (an `ActivationOver`) in the
+  and took no external input, the activation continues at `n + 1` with the locally computed view (the
+  program does not notice); otherwise the runtime releases and raises `CommitApplied` (an `ActivationOver`) in the
   program, which then derives what it still had to do (outputs) from its state in a later
   activation.
 - **Local checks** before sending: legality (`check`), canonical names when the builder chose

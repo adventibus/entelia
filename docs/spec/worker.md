@@ -94,8 +94,14 @@ If the outcome query itself fails, the Worker retries it with backoff; the answe
 possible: false` is final, the others are facts about one consistent snapshot.
 
 After `applied`, releasing and re-acquiring (rather than continuing) is the default because it
-needs no knowledge of the renaming `ρ`. A Worker that used canonical names may instead continue at
-`n + 1` with its locally computed view.
+needs no knowledge of the renaming `ρ`. Every committed state is a valid start of a new activation, so
+it is always correct. A Worker that used canonical names may instead continue at `n + 1` with its
+locally computed view, if the commit listed no external input: which of them the Engine took is said
+in the lost answer only.
+
+When the next activation starts is the Scheduler's decision. An exposed executor with neither a new input nor
+a touch is offered after `idle_offer_interval_ms` (`scheduler.md` §3; 60 s by default), so what is left to do
+after a lost answer about inputs, or after a crash between two commits, may wait that long.
 
 ### 4.2a Unknown acquire result
 

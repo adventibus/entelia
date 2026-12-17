@@ -292,6 +292,60 @@ def test_ctx_is_closed_by_an_ending_and_a_return_value_is_an_error():
         pair(program(value))[0].run()
 
 
+def test_entering_the_present_control_state_with_nothing_done_rests():
+    """As returning does: no change is no reason to run again at once, for ever."""
+    runs = []
+
+    def same(self, ctx):
+        runs.append(1)
+        ctx.enter(Phase.IDLE)
+
+    s, *_ = pair(program(same))
+    s.run()
+    assert len(runs) == 1 and len(s.journal) == 1
+
+
+@pytest.mark.parametrize("ending", ["enter", "terminate"])
+def test_the_state_is_final_once_the_function_ended_it(ending):
+    """The object is still in the program's hands; a change after the ending is refused, not committed."""
+    def late(self, ctx):
+        s = ctx.state
+        ctx.enter(Phase.RUN) if ending == "enter" else ctx.terminate()
+        s.left = 9
+
+    s = System([P := program(late)])
+    s.add("x", P, S(), [])
+    with pytest.raises(ProgramError, match=rf"the state was changed after ctx.{ending}\(\)"):
+        s.run()
+    assert s.state("x").left == 0
+
+
+def test_ctx_and_state_do_not_outlive_their_function():
+    """A context kept from a handler or an earlier activation is over; a state kept from one is nobody's."""
+    kept = []
+
+    class P(StandardExecutor[S]):
+        type = "p"
+
+        @handle(Go)
+        def go(self, ctx, m):
+            kept.append((ctx, ctx.state))
+
+        @state
+        def work(self, ctx):
+            for old, _ in kept:
+                with pytest.raises(ProgramError, match="used after its function returned"):
+                    old.state  # noqa: B018
+            if kept and ctx.state.left < 2:
+                kept[0][1].left = 50 if ctx.state.left == 1 else 0     # in the second activation it is an old object
+                ctx.state.left += 1
+
+    s, u, e, *_ = pair(P)
+    u.send(e, Go())
+    s.run()
+    assert s.state("x").left == 2
+
+
 def test_t01_read_close_terminate_is_one_first_commit():
     class P(StandardExecutor[S]):
         type = "p"

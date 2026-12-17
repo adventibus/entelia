@@ -252,6 +252,29 @@ def test_no_input_is_ignored_when_answers_are_lost(start_server, isolation):
     assert sorted(states(admin)["gen:0"]["got"]) == list(range(12)) and w.health()["counters"]["inputs_ignored"] == 0
 
 
+@pytest.mark.parametrize("isolation", ["thread", "process"])
+def test_a_lost_answer_about_inputs_ends_the_activation(start_server, isolation):
+    """Only the answer says which inputs the Engine took. Without it nothing is assumed: the activation ends, and the
+    next one starts from what is committed."""
+    server = start_server(m0([("taker", Taken().to_value())], exposure={"t": 0}))
+    admin, ext, traffic = server.admin(), server.external("t"), Traffic()
+    traffic.sent, lose = [], every(1, "/v1/engine/commit", "after")
+
+    def rule(request: httpx.Request):
+        if request.url.path == "/v1/engine/commit":
+            traffic.sent.append(json.loads(request.content))
+        return lose(request)
+    w = worker(server, [Taker()], isolation=isolation, hooks=[traffic], transport=Lossy(rule))
+    t = w.start()
+    for k in range(3):
+        ext.submit("t", body(k))
+        until(lambda k=k: states(admin)["gen:0"]["got"] == list(range(k + 1)), what="taken once")
+    w.stop()
+    joined(t)
+    taken = [c["right"] for c in traffic.sent if c["inputs"]]
+    assert len(taken) == len(set(taken)) == 3 and set(taken) <= {r["right"] for r in traffic.releases}, "one right each, given back"
+
+
 class SaysIgnored(httpx.BaseTransport):
     """An Engine that says, once, that it did not take the inputs of an applied commit."""
 

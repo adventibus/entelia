@@ -277,8 +277,11 @@ class StandardExecutor(Executor):
 | `ctx.terminate()` | – | the executor ends (§7) |
 | `ctx.commit()` | – | commits and **goes on** |
 
-- `enter(S)` means the same whether or not `S` is the present control state: the computation ends, is committed, and the activation ends.
+- `enter(S)` ends the computation whatever `S` is: what was done is committed, and the activation ends. Entering the present control state is the same as
+  returning: with nothing done there is nothing to commit, and the executor rests until something changes (§4.2).
 - `complete()` and `wait()` do not exist. Returning says the first; the second is not something an executor does.
+- **The state is final** when the function returns, or at `enter` or `terminate`: a change of the object after one of these two is an error. At `commit()` it is what it is then.
+- A `ctx` is over once its function has returned. A state object kept from an earlier activation is nobody's: the next one gets a new object from what is committed.
 - After `enter`, `defer` or `terminate`, any further use of `ctx` raises. So forgetting to return after `defer()` fails
   loudly, rather than accepting the message. `return ctx.defer()` is fine; returning any other value is an error.
 - `enter` in a handler ends the handling: the runtime commits, and the activation ends.
@@ -373,14 +376,31 @@ Ordinary inheritance and mixins. The table is built once, when the class is crea
 
 > **The state after every successful commit must be a valid starting point of a new activation.**
 
+What is recovered is the committed state, never the run of a Python function. A `StandardExecutor` is a **resumable state machine**: a control state is a
+computation that can be entered again, from committed state alone.
+
+| | What it answers for |
+|---|---|
+| **Engine** | keeps the state and the channels as of the last commit; applies a commit whole or not at all; decides what is executable; grants, takes back and revokes rights. It never reads how far a computation is: that is data |
+| **Worker, raw SDK** | runs an activation under its right and renews the lease; stops computing once the right is lost or it can no longer tell; gives the right back when it still can. It neither grants nor revokes one |
+| **StandardExecutor** | runs one control state in one activation, with as many commits as the program makes; a later activation calls the same function from its first line |
+| **Executor program** | from any state it committed, finds out what is left and does that. Effects outside follow a contract of their own (§6) |
+
+**Ending an activation and ending a right are two things.** The Worker stops computing: the function returned, its budget is used up, an error, the right is lost.
+The right ends in the Engine: given back by the Worker, or, if the Worker cannot (a crash, no network), by the lease's expiry, or by a revoke or restore.
+Only after that is the executor offered again, with the state of its last commit and whatever arrived since.
+
+One control state may take several activations (a crash, the budget, new messages), and nothing a program means may depend on how its commits fall into activations.
+
 A state function starts at its first line. What it needs to go on must be in the state: a value chosen before a commit and used after it is
 written first. Formal cannot demand this: a program is a relation, so a different choice after a crash conforms too. It guarantees that the state is kept, not that the work is resumed correctly.
 
 **The test.** `entelia.testing` runs a system of executors undisturbed, then once per commit, stopping the Worker there and resuming with a
 new instance. The program states what must hold of the final state, the messages sent and the calls made to outside services. Finishing is not enough.
 
-**If the Engine's answer to a commit is lost**, its outcome is asked for by right id and commit count. Applied: the function goes on. Not applied: the same commit is sent again. Not to be
-known: the activation ends. It is never guessed and no other commit takes its place.
+**If the Engine's answer to a commit is lost**, ending the activation is always correct: the next one starts from what the Engine has, applied or not. To save that, the Worker asks for the
+outcome by right id and commit count, and goes on when **everything** the answer said is known: not applied, and the same commit is sent again; or applied, without external inputs, and the view is the
+one it computed (a test compares the two after every commit). Anything else ends the activation. Nothing is guessed, and no other commit takes its place.
 
 `ctx.commit()` may not return: when the activation is over it ends the function, by an error derived from `BaseException`, so that `except
 Exception` does not swallow it. `ctx.state` stays the same object across a commit.
@@ -530,12 +550,12 @@ The rules of this document, each with a small test:
 | T-01 | read, close and terminate in one first commit |
 | T-02 | transferring the last endpoint of an open view and terminating is refused |
 | T-03 | terminating in a second commit is refused |
-| T-04 | `enter` of the present control state commits and ends the activation |
+| T-04 | `enter` of the present control state commits what was done and ends the activation; with nothing done it rests |
 | T-05 | many deferred messages, and more accepted ones than fit, starve nobody and cause no empty commit |
 | T-06 | `defer` and an exception leave neither a read nor a change |
 | T-07 | a used-up budget does not end the activation merely after its first commit |
 | T-08 | the hard deadline always does |
-| T-09 | a lost answer to a commit: applied once, and the function goes on correctly |
+| T-09 | a lost answer to a commit: applied once; the function goes on, or a new activation does, correctly |
 | T-10 | an external call recovers with state and commit alone |
 | T-11 | a message that arrives between the observation and the empty commit is handled |
 | T-12 | the SDK imports neither SEL nor the Engine's implementation |

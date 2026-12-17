@@ -272,10 +272,9 @@ class ActivationOver(_Portable, Exception):
 
 
 class CommitApplied(ActivationOver):
-    """A commit whose answer was lost was applied (worker.md §4.2), but the Worker cannot continue
-    the activation: the execution used names other than the canonical ones, so its view after the
-    commit is not known. The runtime has released the right. A program that must act after its
-    commits (outputs, K4) derives those actions from its state in a later activation."""
+    """A commit whose answer was lost was applied (worker.md §4.2), but not all that the answer said is
+    known: which external inputs the Engine took, or the view after names other than the canonical
+    ones. The runtime has released the right, and a new activation starts from what is committed."""
 
 
 class InputsIgnored(ActivationOver):

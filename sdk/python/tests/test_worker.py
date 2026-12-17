@@ -18,7 +18,8 @@ import httpx
 import pytest
 
 from entelia import codec
-from entelia.worker import Backoff, Worker
+from entelia.testing import compares_views
+from entelia.worker import Activation, Backoff, Worker
 
 from .programs import TEST_ISOLATION, Counter, Echo, Faulty, Flood, PingPong, Sleeper, m0
 
@@ -58,7 +59,7 @@ def commits_per_actor(admin) -> Tally:
 def worker(server, programs, **kw) -> Worker:
     transport = kw.pop("transport", None)
     hooks = kw.pop("hooks", [])
-    client = server.engine(transport=transport)
+    client = compares_views(server.engine(transport=transport))
     client.http._client.event_hooks["response"].extend(hooks)
     return Worker(server.url, programs, client=client, **{**FAST, **kw})
 
@@ -410,19 +411,32 @@ def test_concurrent_lost_acquires_are_settled_without_a_deadlock(start_server):
     assert admin.rights() == []
 
 
-def test_a_lost_commit_answer_of_an_exposed_executor_keeps_its_outputs(start_server):
-    """An applied commit whose answer was lost: with canonical names the activation continues
-    (worker.md §4.2), so the outputs after it are still posted."""
-    server = start_server(m0([("test.echo", {"seen": []})], exposure={"echo": 0}))
+@pytest.mark.parametrize("cut", ["lost answer", "stopped before the output"])
+def test_an_activation_that_ends_after_taking_inputs_keeps_its_outputs(start_server, monkeypatch, cut):
+    """The commit that took the inputs is applied and the activation ends (worker.md §4.2: its answer was
+    lost, or the program stopped): the next activation posts the outputs, from the committed state. With nothing
+    new for it, an exposed executor is offered after the idle interval."""
+    server = start_server(m0([("test.echo", {"seen": []})], exposure={"echo": 0}),
+                          config={"scheduler.idle_offer_interval_ms": 500})
     ext = server.external("echo")
     ids = [ext.submit("echo", f"m{k}".encode()) for k in range(3)]
-    lossy = Lossy(first(1, "/v1/engine/commit", "after"))
+    path = "/v1/engine/commit" if cut == "lost answer" else "/v1/engine/outputs"
+    lossy = Lossy(first(1, path, "after")) if cut == "lost answer" else None
+    if not lossy:
+        post, stops = Activation.output, [1]
+
+        def output(self, *args):
+            if stops:
+                stops.pop()
+                raise RuntimeError("stopped")
+            return post(self, *args)
+        monkeypatch.setattr(Activation, "output", output)
     w = worker(server, [Echo()], transport=lossy)
     t = w.start()
     until(lambda: len(ext.outputs("echo")) == 3, what="three outputs")
     w.stop()
     joined(t)
-    assert lossy.lost["after /v1/engine/commit"] == 1
+    assert lossy.lost[f"after {path}"] == 1 if lossy else not stops
     assert {o["key"] for o in ext.outputs("echo")} == {f"echo-{i}" for i in ids}
 
 

@@ -157,11 +157,23 @@ class _Context(Generic[S]):
     def __init__(self, run: _Run) -> None:
         self._run = run
         self._end: tuple | None = None  # how the function ended: ("enter", S) | ("defer",) | ("terminate",)
+        self._returned = False
+        self._final: Any = None  # the state, encoded, when the function ended it by ``enter`` or ``terminate``
 
     def _open(self) -> _Run:
-        if self._end is not None:
-            raise ProgramError(f"ctx is used after ctx.{self._end[0]}()")
+        if self._end is not None or self._returned:
+            raise ProgramError(f"ctx is used after {f'ctx.{self._end[0]}()' if self._end else 'its function returned'}")
         return self._run
+
+    def _finish(self, *end: Any) -> None:
+        self._final, self._end = self._run.state.to_value(), end
+
+    def _close(self) -> None:
+        """The function has returned: its context is over, and after ``enter`` or ``terminate`` the state
+        had to stay as it was (a change there would be committed, or lost, unnoticed)."""
+        self._returned = True
+        if self._final is not None and self._run.state.to_value() != self._final:
+            raise ProgramError(f"the state was changed after ctx.{self._end[0]}()")
 
     @property
     def state(self) -> S:
@@ -181,9 +193,10 @@ class _Context(Generic[S]):
 
     def enter(self, control: Any) -> None:
         """Ends the computation here: what it did is committed with ``control`` as the control state,
-        and the activation ends. The same whether or not ``control`` is the present one."""
+        and the activation ends. Entering the present one is the same as returning: with nothing done
+        there is nothing to commit, and the executor rests until something changes."""
         self._open().set_control(control)
-        self._end = ("enter", control)
+        self._finish("enter", control)
 
 
 class HandlerContext(_Context[S]):
@@ -246,7 +259,7 @@ class TransitionContext(_Context[S]):
             run.ex.term()
         except raw.IllegalStep as e:
             raise IllegalTermination(f"terminate: {e.premise}") from None
-        self._end = ("terminate",)
+        self._finish("terminate")
 
 
 # ---- one activation --------------------------------------------------------------------------------
@@ -304,6 +317,7 @@ class _Run:
         ctx: HandlerContext = HandlerContext(self, via, input_id)
         if fn(ctx, message) is not None:
             raise ProgramError(f"{fn.__qualname__} returned a value; a handler returns nothing, or ctx.defer(), ctx.enter(...)")
+        ctx._close()
         end = ctx._end
         if end == ("defer",):
             self.deferred_at.append(self.version)
@@ -466,7 +480,8 @@ class StandardExecutor(raw.Executor, Generic[S]):
         version, ctx = run.version, TransitionContext(run)
         if fn(ctx) is not None:
             raise ProgramError(f"{fn.__qualname__} returned a value; a state function returns nothing, or ctx.enter(...), ctx.terminate()")
-        return ctx._end is None and run.version == version and not run.changed()
+        ctx._close()
+        return run.version == version and not run.changed()
 
     def finish(self, run: _Run, clean: bool) -> None:
         """The empty commit if there is nothing to do on this local view (§4.2); else only the release."""

@@ -1071,7 +1071,7 @@ class Worker:
                     continue
                 except errors.StaleRight:
                     if uncertain:  # worker.md §4.1: perhaps our own earlier attempt; settle it
-                        self._settled(act, steps, self._settle_commit(right), messages, len(body))
+                        self._settled(act, steps, inputs, self._settle_commit(right), messages, len(body))
                         return
                     act.ended = True
                     raise ActivationOver("stale right") from None
@@ -1091,7 +1091,7 @@ class Worker:
                         if self._sleep(next(delays)):
                             raise ActivationOver("stopping") from None  # not applied: still held, released
                         continue
-                    self._settled(act, steps, outcome, messages, len(body))
+                    self._settled(act, steps, inputs, outcome, messages, len(body))
                     return
                 if result.ended:
                     act.ended = True
@@ -1108,10 +1108,12 @@ class Worker:
         finally:
             act.waiting_engine = False
 
-    def _settled(self, act: Activation, steps: list[Step], outcome: str, messages: int, nbytes: int) -> None:
-        """The outcome of a commit whose answer was lost (worker.md §4.2). Applied: with canonical
-        names the view is the locally computed one, and the activation continues at ``n + 1``;
-        otherwise the right is released and ``CommitApplied`` raised. Anything else ends it."""
+    def _settled(self, act: Activation, steps: list[Step], inputs: list[int], outcome: str, messages: int, nbytes: int) -> None:
+        """The outcome of a commit whose answer was lost (worker.md §4.2). Every applied commit is a
+        valid start of a new activation, so ending this one is always right, and is what happens
+        unless all that the answer said is known: the commit is applied, its names are canonical (the
+        view is then the locally computed one), and it took no external input (which ones the Engine
+        took is in its answer only). Then, and only to save a new activation, this one goes on."""
         right = act.right
         if outcome == "resend":  # a 409 after a lost answer, yet not applied: give the right back
             raise ActivationOver("commit refused after a lost answer, not applied")
@@ -1122,7 +1124,7 @@ class Worker:
             raise ActivationOver(f"commit outcome: {outcome}")
         canonical = all(s.chan == Alloc(right.x, right.n, i)
                         for i, s in enumerate(steps, start=1) if isinstance(s, (Spawn, Dup)))
-        if canonical:
+        if canonical and not inputs:
             after = check(right.view, right.n, steps) if steps else right.view
             if after is None:
                 act.ended = True  # the commit ended the executor
@@ -1132,8 +1134,9 @@ class Worker:
             self._count("commits")
             return
         act.ended = True
+        self._count("commits")
         self._release(right)
-        raise CommitApplied("the commit was applied; its view is not known")
+        raise CommitApplied("the commit was applied; not all of its answer is known")
 
     def _settle_commit(self, right: Right) -> str:
         """Asks the outcome of ``(x, n)`` until it is known: ``applied``, ``rolled_back``, ``over``

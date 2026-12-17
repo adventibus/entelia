@@ -29,6 +29,8 @@ import httpx
 import pytest
 
 from entelia.client import AdminClient, EngineClient, ExternalClient
+from entelia.execution import check
+from entelia.wire import Alloc, Dup, Spawn, step_from_json
 from entelia.errors import BeyondRetention, EnteliaError, TooLarge
 
 ORACLE_TIMEOUT_S = 300  # the history check at teardown (a release build): seconds at most for the longest tests
@@ -129,6 +131,25 @@ def oracle_bin() -> Path:
 @pytest.fixture(scope="session")
 def server_bin() -> Path:
     return _binary("ENTELIA_SERVER_BIN", "entelia-server", "entelia-server", release=False)
+
+
+def compares_views(client: EngineClient) -> EngineClient:
+    """After each commit of ``client``: the view in the Engine's answer has to be the one a Worker computes itself,
+    which it goes on with when that answer is lost (worker.md §4.2)."""
+    send = client.commit_body
+
+    def commit_body(right: Any, body: bytes) -> Any:
+        result = send(right, body)
+        steps = [step_from_json(s) for s in json.loads(body)["steps"]]
+        if all(s.chan == Alloc(right.x, right.n, i) for i, s in enumerate(steps, start=1) if isinstance(s, (Spawn, Dup))):
+            mine, theirs = check(right.view, right.n, steps) if steps else right.view, result.right and result.right.view
+            if mine != theirs:
+                os.write(2, f"VIEWS DIFFER {right.executor} ({right.x}, {right.n}): {mine} / {theirs}\n".encode())
+                raise AssertionError("the Engine's view after a commit is not the one the Worker computed")
+            client.views_compared = getattr(client, "views_compared", 0) + 1
+        return result
+    client.commit_body = commit_body  # type: ignore[method-assign]
+    return client
 
 
 def free_port() -> int:

@@ -131,18 +131,25 @@ class Flood:
 
 class Echo:
     """An exposed executor: takes in every pending input (``comp``), commits listing them, then
-    posts one output per input, keyed by the input's id (K4: after the commit)."""
+    posts one output per input, keyed by the input's id (K4: after the commit). What it owes is in its
+    state until it is posted, so whatever ends an activation, the next one posts it."""
 
     type = "test.echo"
 
     def run(self, act: Activation) -> None:
         inputs = act.inputs()
-        if not inputs:
-            return  # nothing to do: release, never rest (K4)
         _, state = act.state
-        seen = state["seen"] + [i.body.decode() for i in inputs]
+        seen, owed = state["seen"], state.get("owed", [])
+        if inputs:
+            seen = seen + [i.body.decode() for i in inputs]
+            owed = owed + [[i.id, i.body.decode()] for i in inputs]
+            ex = act.execution()
+            ex.comp(codec.typed(self.type, {"seen": seen, "owed": owed}))
+            act.commit(ex, inputs=[i.id for i in inputs])
+        if not owed:
+            return  # nothing to do: release, never rest (K4)
+        for id_, text in owed:
+            act.output(f"echo-{id_}", b"echo:" + text.encode())
         ex = act.execution()
         ex.comp(codec.typed(self.type, {"seen": seen}))
-        act.commit(ex, inputs=[i.id for i in inputs])
-        for i in inputs:
-            act.output(f"echo-{i.id}", b"echo:" + i.body)
+        act.commit(ex)
