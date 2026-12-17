@@ -49,11 +49,10 @@ class Failure:
 # Every exception the SDK raises, or maps from an API error code, and its class. Order matters only
 # for subclasses: the first entry the exception is an instance of applies.
 SDK_CLASSES: list[tuple[type[BaseException], str, int | None]] = [
-    (errors.ActivationOver, OVER, None),  # BudgetSpent, CommitApplied included
+    (errors.ActivationOver, OVER, None),  # BudgetSpent, CommitApplied, InputsIgnored included
     (errors.StopWorker, OVER, None),  # and the Worker stops (sdk.md §6.1)
     (errors.RetryLater, RETRY_LATER, None),
     (errors.Transient, TRANSIENT, None),
-    (errors.EffectUncertain, REFUSAL, None),
     (errors.Refusal, REFUSAL, None),  # BudgetExceeded included
     (errors.ProgramError, REFUSAL, None),  # a local check: depends only on the view and the state
     (IllegalStep, REFUSAL, None),
@@ -123,8 +122,8 @@ def default_classify(exc: BaseException) -> Failure | None:
     httpx transport errors, and HTTP 408, 425, 429 and 5xx (``httpx.HTTPStatusError``,
     ``urllib.error.HTTPError``), with their ``Retry-After``. Anything else: ``None``.
 
-    A timeout or a lost answer of a call that may already have had its effect is not transient:
-    under the effect protocol a non-repeatable call raises ``EffectUncertain`` instead."""
+    A timeout or a lost answer of a call that may already have had its effect must not reach this
+    function: the program records it as unknown and does not repeat it."""
     status, headers = None, None
     try:
         import httpx  # noqa: PLC0415

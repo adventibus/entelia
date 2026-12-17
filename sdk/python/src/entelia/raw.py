@@ -85,12 +85,18 @@ class Activation:
     def commit(self, execution: _Execution, inputs: Sequence[int] = ()) -> None:
         """Returns once the commit is applied. If the Engine's answer is lost, the outcome of
         (right id, commit count) is asked for: applied, the activation goes on; not applied, the same
-        commit is sent again; not to be known, the activation ends. It is never guessed, and never
+        request is sent again; not to be known, the activation ends. It is never guessed, and never
         replaced by another execution.
+
+        ``inputs``: the ids of the external inputs this execution takes in, each from ``self.inputs``,
+        once, and with at least one step.
 
         A used-up activation budget ends the activation only here, directly after a commit, and
         not after its first: the next commit of work already begun is always sent."""
         act = self._act
+        given = {i.id for i in self._inputs or ()}
+        if inputs and (not execution.steps or len(set(inputs)) != len(inputs) or not given.issuperset(inputs)):
+            raise errors.ProgramError(f"inputs {list(inputs)}: an empty execution, or not (any more) given to this activation")
         first = act.right.n == 0
         try:
             act.commit(execution, list(inputs), refusal=True)  # the budget is applied below, not before

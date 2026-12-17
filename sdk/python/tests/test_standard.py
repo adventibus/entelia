@@ -203,6 +203,12 @@ def test_shared_handlers_are_inherited_overridden_and_never_ambiguous():
 # ---- the state -------------------------------------------------------------------------------------------
 
 
+@pytest.mark.parametrize("name", ["run", "execute", "initial"])
+def test_an_entry_point_cannot_replace_a_method_of_the_sdk(name):
+    with pytest.raises(TypeError, match="uses this name itself"):
+        make((StandardExecutor[S],), {"type": "p", name: state(lambda self, ctx: None)})
+
+
 def test_a_field_that_is_not_declared_is_an_error_and_so_is_assigning_the_control_state():
     with pytest.raises(AttributeError, match="no field 'stoping'"):
         S().stoping = True
@@ -463,6 +469,81 @@ def test_a_commit_that_is_too_large_goes_to_on_refusal():
     s, o, _ = pair(program(big, budget=Budget(steps=20), refused=on_refusal(refused)))
     s.run()
     assert s.state("x").left == -1 and not o.read(Told)
+
+
+def test_recovery_from_a_refusal_keeps_what_was_committed_and_drops_the_rest():
+    """Everything committed earlier in the activation is there; of what came since nothing is: not the
+    state, the sends, the new channel, the close, the spawn, nor what was read."""
+    seen = []
+
+    class P(StandardExecutor[S]):
+        type = "p"
+        budget = Budget(steps=20)
+
+        @handle(Go)
+        def go(self, ctx, m):
+            ctx.state.got.append(m.n)
+
+        @handle(Later)
+        def later(self, ctx, m):
+            if ctx.state.left == 0:
+                return ctx.defer()
+            ctx.state.got.append(100 + m.n)
+
+        @state
+        def work(self, ctx):
+            if ctx.state.left:
+                return
+            ctx.state.left = 1
+            ctx.send(ctx.state.to, Told(1))
+            ctx.commit()                        # handled Go(1), and this: kept
+            ctx.state.left = 2
+            ctx.send(ctx.state.to, Told(2))
+            ctx.duplicate(ctx.state.to)
+            ctx.spawn(P, S())
+            for i in range(50):
+                ctx.send(ctx.state.to, Told(i))
+
+        @on_refusal
+        def refused(self, ctx, error):
+            seen.append((ctx.state.left, list(ctx.state.got), len(ctx.view.endpoints), ctx.view.unread(ctx.state.to)))
+            ctx.state.left = -1
+
+    s, o, e = pair(P)
+    o.send(e, Go(1))
+    o.send(e, Later(5))
+    s.run()
+    assert seen == [(1, [1], 1, 1)]
+    assert [m.n for m in o.read(Told)] == [1] and len(s.executors) == 2 and len(s.context("x").endpoints) == 1
+    assert s.state("x").got == [1, 105] and s.state("x").left == -1, "the deferred message was still unread"
+    rights = [(n, len(steps)) for n, _, steps in s.journal if n == "x"]
+    assert len(rights) >= 3
+
+
+def test_recovery_from_a_refusal_of_a_first_commit_leaves_the_messages_unread():
+    class P(StandardExecutor[S]):
+        type = "p"
+        budget = Budget(steps=20)
+
+        @handle(Go)
+        def go(self, ctx, m):
+            ctx.state.got.append(m.n)
+
+        @state
+        def work(self, ctx):
+            if ctx.state.left == 0 and ctx.state.got:
+                for i in range(50):
+                    ctx.send(ctx.state.to, Told(i))
+
+        @on_refusal
+        def refused(self, ctx, error):
+            assert ctx.state.got == [] and ctx.view.has_message(Go)
+            ctx.state.left = 1
+
+    s, o, e = pair(P)
+    o.send(e, Go(7))
+    s.run()
+    assert s.state("x").got == [7] and s.state("x").left == 1 and not o.read(Told)
 
 
 # ---- boundaries ------------------------------------------------------------------------------------------------

@@ -21,8 +21,6 @@ stop grace reclaim it.
 refusal (or a defect repeated on the same view) takes the program's declared refusal transition,
 or reports the executor ``stuck``. The SDK never changes a state on its own.
 
-**Effects** (sdk.md §6.5, ``entelia.effects``): external calls run only under the effect protocol.
-
 Failures of the Engine are handled as worker.md §4 says: a lost or uncertain commit response is
 settled by the outcome query before anything is resent; unavailability is retried with backoff;
 an uncertain acquire is settled by releasing every right the Worker does not know of; a right it
@@ -52,7 +50,7 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, Protocol
 
-from . import codec, effects, errors
+from . import codec, errors
 from .budget import UNSET, Budget, Meter, effective
 from .client import EngineClient
 from .errors import (  # noqa: F401 — ActivationOver, CommitApplied and BudgetSpent are part of this module's API
@@ -173,7 +171,7 @@ class ActivationContext:
     @property
     def deadline_left_ms(self) -> float | None:
         """The time left before the activation is reclaimed for its stall or hard deadline
-        (``None``: no such bound). ``entelia.deadline_timeout`` turns it into a request timeout."""
+        (``None``: no such bound): a bound for the timeout of an external request."""
         return self._act.deadline_left_ms
 
     def check_live(self) -> None:
@@ -253,10 +251,6 @@ class Activation:
         now = time.monotonic()
         self.started = now  # the right was granted
         self.progress = now  # the activation's start or its last commit (stall_ms)
-        self.compute_since = now  # the computation of the current commit, outside effects (compute_ms)
-        self.effect_now: tuple[Any, bool, float, float] | None = None  # (key, repeatable, since, timeout s)
-        self.effects_run: list[list[Any]] = []  # [key, repeatable, status] since the last applied commit
-        self.started_keys: set[Any] = set()  # non-repeatable effects started under this right
         self.commits = self.messages = self.bytes = 0
         self.spent = False  # an activation bound was used up at the last commit: yield
         self.yielded = False
@@ -393,13 +387,6 @@ class Activation:
         post is safe: the first output per key is kept."""
         self._held(lambda: self._worker.client.post_output(self.right, key, body))
 
-    def effect(self, fn: Callable[..., Any], *args: Any, key: str | None = None, repeatable: bool = True,
-               reserved: int | None = None, timeout_ms: int | None = None, **kwargs: Any) -> Any:
-        """``fn(*args, **kwargs)`` under the effect protocol (sdk.md §6.5). A non-repeatable effect
-        needs ``key`` and ``reserved``, the right its committed reservation names."""
-        return effects.run(self, fn, args, kwargs, key=key, repeatable=repeatable, reserved=reserved,
-                           timeout_ms=timeout_ms)
-
     def _held(self, f: Callable[[], Any]) -> Any:
         """``f`` under the right, which must still be held: nothing is sent under an ended right."""
         def under_the_right() -> Any:  # checked before each attempt: nothing sent once lost
@@ -416,60 +403,16 @@ class Activation:
     # ---- the runtime's side ------------------------------------------------------------------------
 
     def _applied(self, messages: int, nbytes: int) -> None:
-        """A commit of this activation was applied: progress, budgets, effects settled."""
+        """A commit of this activation was applied: progress and budgets."""
         now = time.monotonic()
-        self.progress = self.compute_since = now
+        self.progress = now
         self.commits += 1
         self.messages += messages
         self.bytes += nbytes
-        self.effects_run.clear()
         b = self.budget
         self.spent = (self.commits >= b.commits or b.activation_messages - self.messages < b.messages
                       or b.activation_bytes - self.bytes < b.bytes
                       or (b.quantum_ms is not None and (now - self.started) * 1000 >= b.quantum_ms))
-
-    def _effect_begin(self, key: Any, repeatable: bool, reserved: Any, timeout_ms: Any) -> float:
-        """The effect gate (sdk.md §6.5): checks, then records the call as started; returns its
-        timeout in seconds."""
-        self.check_live()
-        if self.spent:
-            raise BudgetSpent("the activation's budget is spent: no new external call")
-        if not repeatable:
-            if key is None:
-                raise ProgramError("a non-repeatable effect needs a key")
-            if reserved is None:
-                raise ProgramError(f"a non-repeatable effect {key!r} without a committed reservation")
-            if reserved != self.right.x:
-                raise errors.EffectUncertain(key, f"reserved under an earlier right ({reserved}): it may have run")
-            if key in self.started_keys:
-                raise errors.EffectUncertain(key, "already started under this right")
-        left = self.deadline_left_ms
-        if left is not None and left <= 0:
-            raise ActivationOver("no time left before the activation is reclaimed")
-        t = timeout_ms if timeout_ms is not None else self.budget.effect_timeout_ms
-        if t is None:
-            t = left if left is not None else 3_600_000
-        if left is not None:
-            t = min(t, left)
-        now = time.monotonic()
-        self.effect_now = (key, repeatable, now, t / 1000)
-        if not repeatable:
-            self.started_keys.add(key)
-        self.effects_run.append([key, repeatable, "running"])
-        return t / 1000
-
-    def _effect_end(self, key: Any, repeatable: bool, status: str) -> None:
-        self.effect_now = None
-        self.compute_since = time.monotonic()
-        for e in reversed(self.effects_run):
-            if e[0] == key and e[2] == "running":
-                if status == effects.NOT_STARTED:
-                    self.effects_run.remove(e)
-                    self.started_keys.discard(key)
-                else:
-                    e[2] = status
-                break
-
 
 @dataclass
 class Outcome:
@@ -684,10 +627,9 @@ class Worker:
         self.reports: dict[str, dict[str, Any] | None] = {}  # part -> its trouble, or None (``report``)
         self.stuck: dict[str, dict[str, Any]] = {}
         self.degraded: dict[str, dict[str, Any]] = {}
-        self.uncertain: list[dict[str, Any]] = []
         self.counters = {k: 0 for k in ("activations", "commits", "yields", "reclaims", "refusals", "stuck",
-                                        "defects", "transient", "retry_later", "engine", "effects_uncertain",
-                                        "effects_discarded", "zombies")}
+                                        "defects", "transient", "retry_later", "engine", "inputs_ignored",
+                                        "zombies")}
         self.previous = self._previous_health()
         self.running = 0  # activations running now (for observation)
         self.peak = 0
@@ -770,8 +712,7 @@ class Worker:
 
     def health(self) -> dict[str, Any]:
         """The Worker's report: its slots, zombies, the executors it found ``stuck`` (refusal path
-        without a refusal transition), ``degraded`` (transient failures in a row) and the effects
-        it reported ``uncertain``; counters; and ``previous``, the report a former run of this
+        without a refusal transition), ``degraded`` (transient failures in a row); counters; and ``previous``, the report a former run of this
         Worker left in ``health_file`` (failure counts reset on restart; this keeps them traceable)."""
         with self._lock:
             zombies = sum(t.is_alive() for t in self._zombies)
@@ -782,7 +723,6 @@ class Worker:
                 "stopped_by": str(self.stopped_by) if self.stopped_by else None, "reports": dict(self.reports),
                 "stuck": sorted(self.stuck.values(), key=lambda s: s["executor"]),
                 "degraded": sorted(self.degraded.values(), key=lambda s: s["executor"]),
-                "uncertain": list(self.uncertain[-100:]),
                 "counters": dict(self.counters),
                 "previous": self.previous,
             }
@@ -805,7 +745,7 @@ class Worker:
             old = json.loads(self.health_file.read_text())
         except (OSError, ValueError):
             return None
-        return {k: old.get(k) for k in ("worker", "time", "stuck", "degraded", "uncertain", "counters")}
+        return {k: old.get(k) for k in ("worker", "time", "stuck", "degraded", "counters")}
 
     def _write_health(self) -> None:
         if self.health_file is None:
@@ -983,7 +923,6 @@ class Worker:
         out = out or Outcome("failed", hint=self._hint_defect(1))
         for level, message in out.notes:
             log.log(level, "%s", message)
-        self._report_effects(act)
         hint = out.hint
         if out.stop is not None:
             hint = self.unknown_type_retry_ms  # for a Worker that can host it
@@ -1009,24 +948,6 @@ class Worker:
             self._stuck(act, out.failure)
         if not act.ended:
             self._release(act.right, hint)
-
-    def _report_effects(self, act: Activation) -> None:
-        """Effects that ran since the activation's last applied commit: their result is not
-        committed. Never silent: a non-repeatable one is uncertain, a repeatable one discarded."""
-        for key, repeatable, status in act.effects_run:
-            if repeatable:
-                self._count("effects_discarded")
-                log.warning("effect %r of %s (%s): its commit was not applied; result discarded (repeatable)",
-                            key, act.right.executor, status)
-            else:
-                self._count("effects_uncertain")
-                entry = {"executor": act.right.executor, "type": act.program_type, "key": key, "right": act.right.x,
-                         "status": status, "since": time.time()}
-                with self._lock:
-                    self.uncertain.append(entry)
-                log.error("effect %r of %s under right %s is uncertain (%s): its commit was not applied; "
-                          "the SDK never starts it again", key, act.right.executor, act.right.x, status)
-        act.effects_run.clear()
 
     def _count(self, name: str, k: int = 1) -> None:
         with self._lock:
@@ -1174,6 +1095,11 @@ class Worker:
                     act.right = result.right
                 act._applied(messages, len(body))
                 self._count("commits")
+                if result.inputs_ignored:  # applied all the same (worker.md §6)
+                    self._count("inputs_ignored")
+                    log.error("%s: record %s is applied, but its external inputs %s were not taken: a broken protocol",
+                              right.executor, result.record, list(result.inputs_ignored))
+                    raise errors.InputsIgnored(result.record, result.inputs_ignored)
                 return
         finally:
             act.waiting_engine = False
@@ -1202,7 +1128,6 @@ class Worker:
             self._count("commits")
             return
         act.ended = True
-        act.effects_run.clear()  # applied: the effects' results are committed
         self._release(right)
         raise CommitApplied("the commit was applied; its view is not known")
 
@@ -1272,8 +1197,7 @@ class Worker:
     def _supervise(self) -> None:
         """Reclaims the activations that must stop (sdk.md §6.2): a right that may have expired (a
         renewal including it failed, none succeeded for a whole lease); no commit for ``stall_ms``;
-        an age past ``deadline_ms``; a computation outside effects past ``compute_ms``; an effect
-        past its timeout by more than ``kill_grace_ms``; the Worker stopping for ``stop_grace_ms``."""
+        an age past ``deadline_ms``; the Worker stopping for ``stop_grace_ms``."""
         now = time.monotonic()
         with self._lock:
             acts = [a for a in self._active.values() if a.reclaimed is None]
@@ -1294,9 +1218,6 @@ class Worker:
             elif b.stall_ms is not None and now - a.progress >= b.stall_ms / 1000:
                 if a.waiting_engine:
                     f = Failure(TRANSIENT, "engine_unavailable", f"the Engine unavailable for {b.stall_ms} ms")
-                elif a.effect_now is not None:
-                    f = Failure(TRANSIENT, "effect_stalled", f"an external call ({a.effect_now[0]!r}) running "
-                                                             f"with no commit for {b.stall_ms} ms")
                 else:
                     f = Failure(DEFECT, "stall", f"committed nothing for {b.stall_ms} ms")
                 log.warning("activation of %s committed nothing for %d ms: reclaimed", a.right.executor, b.stall_ms)
@@ -1304,17 +1225,6 @@ class Worker:
             elif b.deadline_ms is not None and now - a.started >= b.deadline_ms / 1000:
                 log.warning("activation of %s past its deadline of %d ms: reclaimed", a.right.executor, b.deadline_ms)
                 self._reclaim(a, "deadline", Failure(DEFECT, "deadline", f"running past {b.deadline_ms} ms"))
-            elif a.effect_now is not None and now - a.effect_now[2] >= a.effect_now[3] + b.kill_grace_ms / 1000:
-                key = a.effect_now[0]
-                log.warning("external call %r of %s past its timeout: reclaimed", key, a.right.executor)
-                self._reclaim(a, "effect_timeout", Failure(TRANSIENT, "effect_timeout",
-                                                           f"an external call ({key!r}) ignored its timeout"))
-            elif (b.compute_ms is not None and a.effect_now is None and not a.waiting_engine
-                  and now - a.compute_since >= b.compute_ms / 1000):
-                log.warning("activation of %s computed for %d ms outside external calls: reclaimed",
-                            a.right.executor, b.compute_ms)
-                self._reclaim(a, "compute", Failure(DEFECT, "compute", f"computing for {b.compute_ms} ms"))
-
     def _reclaim(self, act: Activation, reason: str, failure: Failure | None = None) -> None:
         """sdk.md §6.2: (1) nothing more is sent under the right; (2) it is released with the hint
         of its class, from a side thread (if that fails, its lease ends it); (3) the slot is freed;
@@ -1334,9 +1244,6 @@ class Worker:
             action, hint = self._decide(act, failure, view_digest(act.view))
             if action == "refuse":
                 self._stuck(act, failure)
-        if act.effect_now is not None:
-            log.warning("external call %r of %s in progress at reclaim", act.effect_now[0], act.right.executor)
-        self._report_effects(act)
         if reason != "lost" and not act._ended:  # (2)
             threading.Thread(target=self._give_up, args=(act.right, hint), daemon=True).start()
         if self.isolation == "thread":  # (3), (4); in process mode the slot thread kills its child

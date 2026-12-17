@@ -1,4 +1,4 @@
-"""Programs for the budget, reclaim, failure and effect tests (sdk.md §6.2–§6.5). Module-level so
+"""Programs for the budget, reclaim, failure tests (sdk.md §6.2–§6.4). Module-level so
 that a Worker in a subprocess can import them. Where a test observes a program in memory (a call
 counter), it runs the Worker in thread mode; in process mode the counters are files."""
 
@@ -12,10 +12,10 @@ import time
 from pathlib import Path
 from typing import Any
 
-from entelia import EffectUncertain, Endpoint, Message, Program, State, codec, field, handle, transition
+from entelia import Endpoint, Message, Program, State, codec, current, handle, transition
 from entelia.wire import Payload
 
-# ---- a backend for effects: counts its calls in memory and, if given, in a file ------------------
+# ---- an external system: counts its calls in memory and, if given, in a file ------------------
 
 
 class Backend:
@@ -202,12 +202,11 @@ class Fat(Program[FanState]):
         tx.state.n = 1
 
 
-# ---- the effect protocol (sdk.md §6.5) --------------------------------------------------------------
+# ---- external calls -------------------------------------------------------------------------------
 
 
 class Call(State):
     phase: str = "idle"
-    pending: dict[str, int] = field(default_factory=dict)
     result: str = ""
     outcome: str = ""
     pad: int = 0
@@ -216,32 +215,8 @@ class Call(State):
 BACKENDS: dict[str, Backend] = {}
 
 
-class Remote(Program[Call]):
-    """Reserves its call (one commit), runs it under the right that reserved it (the next commit),
-    records the answer; an uncertain call is recorded as such, never retried."""
-
-    type = "p0.remote"
-    control = "phase"
-    reservations = "pending"
-    failure_contract = "an uncertain call is recorded as 'uncertain'; other failures are retried"
-
-    @transition(source="idle", target="reserved")
-    def reserve(self, tx):
-        tx.reserve("call")
-
-    @transition(source="reserved", target="done")
-    def call(self, tx):
-        try:
-            tx.state.result = tx.effect(BACKENDS["remote"], key="call", repeatable=False)
-            if tx.state.pad:
-                tx.state.result = tx.state.result * tx.state.pad
-        except EffectUncertain as e:
-            tx.state.outcome = "uncertain: " + e.reason
-        tx.settle("call")
-
-
 class Looker(Program[Call]):
-    """A repeatable call in each commit, then a computation that may hang before a second call."""
+    """A computation that may outlive its activation, then a call, only if the activation is live."""
 
     type = "p0.looker"
     failure_contract = "a failing call is retried"
@@ -250,7 +225,8 @@ class Looker(Program[Call]):
     def look(self, tx):
         if tx.state.pad:
             time.sleep(tx.state.pad / 1000)  # a computation that outlives the stall bound
-        tx.state.result = tx.effect(BACKENDS["looker"], timeout_ms=200)
+        current().check_live()
+        tx.state.result = BACKENDS["looker"]()
         tx.state.phase = "done"
 
 

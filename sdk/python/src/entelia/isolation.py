@@ -2,9 +2,9 @@
 process, so that a hung or runaway activation can be stopped and its slot reused.
 
 One child per slot, reused across activations and recycled after ``child_max_activations``. The
-child runs the program, its hooks and its effects; **only the parent talks to the Engine**. The
-child's ``RemoteActivation`` is a proxy over a pipe for ``commit``, ``inputs``, ``output``, the
-effect gate and the failure decision; every answer carries the parent's view of the activation
+child runs the program, its hooks and its external calls; **only the parent talks to the Engine**. The
+child's ``RemoteActivation`` is a proxy over a pipe for ``commit``, ``inputs``, ``output`` and
+the failure decision; every answer carries the parent's view of the activation
 (ended, stopping, budget spent, deadlines), so the program reads them without a round trip.
 
 Reclaiming an activation kills the child's process group (``SIGTERM``, then ``SIGKILL`` after
@@ -189,11 +189,6 @@ class ProcessSlot:
         if op == "output":
             act.output(*args)
             return None
-        if op == "effect_begin":
-            return act._effect_begin(*args)
-        if op == "effect_end":
-            act._effect_end(*args)
-            return None
         if op == "live":
             act.check_live()
             return None
@@ -356,19 +351,6 @@ class RemoteActivation:
 
     def report(self, part: str, trouble: dict[str, Any] | None) -> None:
         self._call("report", part, trouble)
-
-    def effect(self, fn: Any, *args: Any, key: str | None = None, repeatable: bool = True,
-               reserved: int | None = None, timeout_ms: int | None = None, **kwargs: Any) -> Any:
-        from . import effects  # noqa: PLC0415
-
-        return effects.run(self, fn, args, kwargs, key=key, repeatable=repeatable, reserved=reserved,
-                           timeout_ms=timeout_ms)
-
-    def _effect_begin(self, key: Any, repeatable: bool, reserved: Any, timeout_ms: Any) -> float:
-        return self._call("effect_begin", key, repeatable, reserved, timeout_ms)
-
-    def _effect_end(self, key: Any, repeatable: bool, status: str) -> None:
-        self._call("effect_end", key, repeatable, status)
 
     def decide(self, failure: Any, digest: str) -> tuple[str, int | None]:
         return self._call("decide", failure, digest)

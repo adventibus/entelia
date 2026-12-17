@@ -215,12 +215,6 @@ class StandardProgram(Generic[X]):
         """The program declares a refusal transition (it overrides ``refused``)."""
         return type(self).refused is not StandardProgram.refused
 
-    def reservations(self, x: X) -> Mapping[str, int]:
-        """The effect reservations of the committed state ``x``: key -> the right that reserved
-        it (sdk.md §6.5). A non-repeatable effect runs only under the right its committed
-        reservation names. Default: none, so no non-repeatable effect."""
-        return {}
-
     def handle_traced(self, view: View, x: X, event: Event) -> tuple[X, str | None]:
         """``handle``, with the name of the rule that took the event (for traces; ``None`` if
         unnamed): the one selection the commit uses, never a second one."""

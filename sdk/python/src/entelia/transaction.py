@@ -7,7 +7,6 @@ from __future__ import annotations
 import dataclasses
 from typing import Any
 
-from . import effects
 from .errors import ProgramError
 from .execution import Execution
 from .schema import to_payload
@@ -52,51 +51,6 @@ class Transaction:
 
     def __init__(self, ex: Execution, state: Any, program: Any = None) -> None:
         self._ex, self.state, self._program = ex, state, program
-
-    # ---- external effects (sdk.md §6.5) ----------------------------------------------------------
-
-    def _reservations(self) -> Any:
-        field = getattr(self._program, "reservations_field", None)
-        if field is None:
-            raise ProgramError("effect reservations need 'reservations = \"<field>\"' on the program")
-        return getattr(self.state, field)
-
-    def reserve(self, key: str) -> None:
-        """Records the intent of a non-repeatable effect ``key`` in the state, under the current
-        right. Once this commit is applied the reservation is durable; a later commit of the same
-        activation may then run the effect (``effect(…, key=key, repeatable=False)``), at most once.
-        Under any later right the reservation is ``uncertain``."""
-        from .worker import current  # noqa: PLC0415
-
-        ctx = current()
-        if ctx is None:
-            raise ProgramError("a reservation needs an activation (its right)")
-        self._reservations()[key] = ctx.right
-
-    def settle(self, key: str) -> None:
-        """Removes the reservation ``key`` (its effect's result, or its uncertainty, is recorded)."""
-        self._reservations().pop(key, None)
-
-    def effect(self, fn: Any, *args: Any, key: str | None = None, repeatable: bool = True,
-               timeout_ms: int | None = None, **kwargs: Any) -> Any:
-        """``fn(*args, **kwargs)``, an external call, under the effect protocol (sdk.md §6.5):
-        checked before it starts (activation live, budget not spent, the steps built so far within
-        the commit's budget, time left), with a timeout (``entelia.deadline_timeout``). A
-        non-repeatable effect (``repeatable=False``) needs ``key`` reserved in the committed state
-        under the current right; its lost answer raises ``EffectUncertain``. The result is part of
-        this commit: if the commit is not applied, the runtime reports the effect (uncertain, or
-        discarded if repeatable)."""
-        from .program import NOT_DECODED  # noqa: PLC0415
-        from .worker import _running  # noqa: PLC0415
-
-        act = _running()
-        reserved = None
-        if not repeatable and act is not None and self._program is not None:
-            x0 = self._program.state_of(act.view.data)
-            if x0 is not NOT_DECODED:
-                reserved = self._program.reservations(x0).get(key)
-        return effects.run(act, fn, args, kwargs, key=key, repeatable=repeatable, reserved=reserved,
-                           timeout_ms=timeout_ms, meter=self._ex.meter)
 
     @property
     def view(self) -> View:

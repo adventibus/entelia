@@ -364,6 +364,9 @@ class StandardExecutor(raw.Executor, Generic[S]):
                 if isinstance(a, type) and issubclass(a, State):
                     cls.State = a
         cls._table = _entries(cls)
+        for name in cls._table.values():
+            if hasattr(StandardExecutor, name):
+                raise TypeError(f"{cls.__name__}.{name}: the SDK uses this name itself; give the entry point another")
         cls._tags = {}
         for kind, key in cls._table:
             if kind == "handle" and key is not DEFAULT:

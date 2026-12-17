@@ -30,10 +30,12 @@ program that needs a part the Program API does not derive (a custom codec, a pro
 | `entelia.codec` | 0 | deterministic encoding of program data (CBOR) |
 | `entelia.client` | 0 | `EngineClient`, `ExternalClient`, `AdminClient` |
 | `entelia.execution` | 1 | `Execution`: a local-execution builder with local legality and canonical names |
+| `entelia.raw` | 1 | `Executor`, `Activation`, `Execution`: the execution contract with Formal's names (docs/plans/sdk-interface.md §3) |
+| `entelia.standard` | 2 | `StandardExecutor`: the Standard Program Model as ordinary Python (docs/plans/sdk-interface.md §4) |
 | `entelia.program` | 2 | `StandardProgram`: the Standard Program Model (Core C9), the translation |
 | `entelia.declarative` | Program API | `Program`, `State`, `Message`, the decorators, `Transaction` (exported by `entelia`) |
 | `entelia.schema`, `entelia.rules`, `entelia.transaction` | Program API, internal | the parts `entelia.declarative` compiles: `State`/`Message` and their encoding; the decorators and `Idle`; the guard and handler contexts and `Transaction` |
-| `entelia.errors`, `entelia.budget`, `entelia.effects` | 1, 2 | the exceptions; the budget of one commit (§6.3); deadlines of external effects (§6.5) |
+| `entelia.errors`, `entelia.budget` | 1, 2 | the exceptions; the budgets of a commit and an activation (§6.3) |
 | `entelia.failures`, `entelia.isolation` | runtime, internal | the classes of failure (§6.4); the process slots (§6.2) |
 | `entelia.lint` | tests | the programs that declare no failure contract (§6.4) |
 | `entelia.worker` | runtime | `Worker`: the K3 loop, leases, capacity, outcome handling |
@@ -588,16 +590,13 @@ it is killed), nothing else. Programs that are not trusted need an operating-sys
 the SDK does not provide.
 
 **Reclaim.** An activation is reclaimed when its right is lost, past its stall bound, past its
-hard deadline, past its computation time, past the timeout of an external call it is waiting on
-(plus `kill_grace_ms`), and when it outlives the stop grace. A reclaim:
+hard deadline, and when it outlives the stop grace. A reclaim:
 
-1. fences the activation: nothing more is sent under its right, and no new external call starts in
-   it (`EffectUncertain` / `ActivationOver` is raised at the next SDK call);
-2. classifies why (§6.4: a stall in program code is a defect; a stall waiting on the Engine or an
-   external call, and a call past its timeout, are transient) and releases the right with that
-   hint, unless the right was lost;
-3. reports every external call that was in progress as `uncertain` (§6.5);
-4. frees the slot. Process mode: SIGTERM to the child's process group, SIGKILL after
+1. fences the activation: nothing more is sent under its right (`ActivationOver` is raised at the
+   next SDK call). Code of a thread slot that calls no SDK function goes on (§6.5);
+2. classifies why (§6.4: a stall in program code is a defect, one waiting on the Engine is
+   transient) and releases the right with that hint, unless the right was lost;
+3. frees the slot. Process mode: SIGTERM to the child's process group, SIGKILL after
    `kill_grace_ms`, and a fresh child for the slot's next activation. Thread mode: an asynchronous
    `ActivationOver` is raised in the thread (best effort: a thread blocked in a C call or holding
    the GIL in C code is not interrupted), and a replacement slot thread takes the slot; the old
@@ -618,13 +617,11 @@ Process mode has no zombies: a killed child is gone.
 class Budget:                    # every field optional: unset fields take the layer below
     # per commit, checked before the commit is sent
     steps: int = 10_000; messages: int = 1_000; bytes: int = 8 * 2**20
-    compute_ms: int | None = None          # CPU-bound time of the activation, no limit by default
     # per activation
     commits: int = 64; activation_messages: int = 10_000; activation_bytes: int = 64 * 2**20
     quantum_ms: int = 60_000               # yield at the next commit boundary past this
     stall_ms: int | None = 600_000         # without a commit or progress: reclaimed
     deadline_ms: int | None = None         # hard deadline of the activation: reclaimed
-    effect_timeout_ms: int | None = None   # default timeout of an external call (§6.5)
     stop_grace_ms: int = 30_000; kill_grace_ms: int = 5_000
 DEFAULT_BUDGET: Budget                     # the values above
 
@@ -643,17 +640,13 @@ operator's `budgets[type]` over all of it (the operator's override wins, both wa
 checked when given: positive integers, a commit's bounds within its activation's, and `bytes`
 under the server's request body limit (16 MiB).
 
-Five different times are kept apart:
+Three different times are kept apart:
 
 | Time | Field | What happens past it |
 |---|---|---|
-| Computation time | `compute_ms` | measured outside external calls and Engine requests; reclaimed (defect) |
 | The quantum between commits | `quantum_ms` | the activation **yields** at its next commit boundary: it releases with hint 0 and is offered again. Never kills anything: an LLM call longer than 60 s is not cut by the quantum. |
-| External request timeouts | `effect_timeout_ms`, per call `timeout_ms` (§6.5) | the call's own timeout; a call still running `kill_grace_ms` past it is reclaimed as transient and reported uncertain |
 | Hard deadline | `deadline_ms` | reclaimed whatever it does (defect if in program code) |
-| Stall | `stall_ms` | no commit, no progress for that long: reclaimed (defect in program code; transient while waiting on the Engine or an external call) |
-
-Recovery of a call in progress at a reclaim is §6.5: uncertain, never retried by the SDK.
+| Stall | `stall_ms` | no commit for that long: reclaimed (a defect, external calls included: a program gives its requests a timeout well below it; transient while waiting on the Engine) |
 
 **Bounded before the commit is built.** The translation measures as it goes (`Meter`): intake
 stops taking events when half of the per-commit bound is used (the rest are taken by the next
@@ -679,11 +672,11 @@ the Worker does:
 | Class | Raised by | The Worker |
 |---|---|---|
 | `retry_later` | `RetryLater(after_ms)`; `limit_exceeded` (`RepresentationLimit`, a limit of the implementation), `rights_exhausted`, `unauthorized` | releases with exactly `after_ms`, bounded by `max_error_retry_ms` (the longest hint for a limit of the implementation, with a warning naming it) |
-| `transient` | `Transient`; `unavailable`, `outcome_unknown`; backend failures (`httpx` transport errors, HTTP 408/425/429/5xx with `Retry-After`, `TimeoutError`, `ConnectionError`); a stall waiting on the Engine or an external call | releases with exponential backoff and jitter (`transient_retry_ms` doubling to `max_transient_retry_ms`, each hint uniformly in [½, 1] of its step); reports the executor **degraded**; logs at warning, rate-limited. **Never** becomes a refusal, however many times it repeats. |
-| `refusal` | `Refusal(reason)`; `ProgramError`, `IllegalStep` (local), `illegal_step`, `too_large`, `BudgetExceeded`, `EffectUncertain` | takes the refusal path (below) at once |
-| `defect` | any other exception of the program; a stall, deadline or computation time in program code | releases with doubling hints (`error_retry_ms` to `max_error_retry_ms`); at `defect_attempts` (3) failures on the **same view** takes the refusal path |
+| `transient` | `Transient`; `unavailable`, `outcome_unknown`; backend failures (`httpx` transport errors, HTTP 408/425/429/5xx with `Retry-After`, `TimeoutError`, `ConnectionError`); a stall waiting on the Engine | releases with exponential backoff and jitter (`transient_retry_ms` doubling to `max_transient_retry_ms`, each hint uniformly in [½, 1] of its step); reports the executor **degraded**; logs at warning, rate-limited. **Never** becomes a refusal, however many times it repeats. |
+| `refusal` | `Refusal(reason)`; `ProgramError`, `IllegalStep` (local), `illegal_step`, `too_large`, `BudgetExceeded` | takes the refusal path (below) at once |
+| `defect` | any other exception of the program; a stall or deadline in program code | releases with doubling hints (`error_retry_ms` to `max_error_retry_ms`); at `defect_attempts` (3) failures on the **same view** takes the refusal path |
 | `engine` | `realization_failed` (`EngineDefect`) | releases with doubling hints; logs at error |
-| `over` | `stale_right`, `not_live`, `right_held`, `not_executable`, `ActivationOver`, `StopWorker` | nothing: the activation is over (`StopWorker`: and the Worker stops, §6.1) |
+| `over` | `stale_right`, `not_live`, `right_held`, `not_executable`, `ActivationOver` (with `InputsIgnored`, worker.md §6: the commit is applied, the Worker reports it), `StopWorker` | nothing: the activation is over (`StopWorker`: and the Worker stops, §6.1) |
 
 A Worker subclass may classify its own exceptions first: `Worker.classify(exc) -> Failure | None`.
 
@@ -725,56 +718,20 @@ into a refusal on its own clock. A program that must give up states its own dead
 and declares the transition (a guard on the time it recorded, an input that cancels); a user
 cancels through an input the program declares.
 
-### 6.5 External effects (SDK-01) [I, decided 2026-12-16]
+### 6.5 External calls [I, decided 2026-12-17]
 
-Rules:
+The SDK has no API for them. A program calls other systems like any Python program, and what the state
+must hold so that a repeated or unknown call is handled correctly is the program's (C3.7):
 
-1. Handlers, guards, invariants and codecs are side-effect-free: they compute from the view and
-   the event only. The translation may run them any number of times.
-2. Recomputing a pure transition is therefore safe: a lost answer, a retry, a reclaim, a second
-   Worker recompute and nothing happens twice.
-3. An external effect (a request to another system, a file written outside the model, an LLM
-   call) runs only under the explicit contract below, never as a side effect of a handler.
-4. A non-repeatable effect runs only after a durable intent and reservation: a committed state
-   that records the key and the right `x` that reserved it.
-5. An uncertain effect (it may have had its effect, the answer is unknown) is never retried by the
-   SDK: it is reported to the program, which decides (with an idempotency key, by asking the
-   other system, or by giving up through its refusal transition).
-6. No new call starts after a reclaim: a fenced activation raises at the call.
-7. A lost external answer (`EffectUncertain`, the other system's) is distinct from a lost commit
-   answer (`outcome_unknown`, the Engine's, settled by `outcome`, worker.md §4.2).
-
-```python
-class Transaction:
-    def reserve(self, key: str) -> None       # record the intent: pending[key] = this right's x
-    def settle(self, key: str) -> None        # the effect's result is recorded: drop the intent
-    def effect(self, fn, *args, key: str, repeatable: bool = False,
-               timeout_ms: int | None = None, **kw) -> Any
-```
-
-`effect` runs `fn` in the activation, under its fence and its `effect_timeout_ms`:
-- **repeatable** effects (reads, idempotent requests) run whenever the transition is computed;
-- **non-repeatable** effects need a reservation for `key` committed by an earlier commit of **this
-  right** (`reservations = "field"` names the state field). If the reservation was made by an
-  earlier right, the call may have happened: `EffectUncertain`, without calling. If the call
-  surely did not leave (connection refused, `Unavailable` before sending), the failure is
-  transient; if its answer was lost (a timeout, a reset after sending), `EffectUncertain`.
-- `deadline_timeout(default)` gives the time left to the activation's hard deadline, to pass on as
-  a request timeout.
-
-The program reserves in one commit, calls and records the result (and `settle`s) in the next. An
-`EffectUncertain` raised in a transition takes the refusal path, so a program handles it with a
-refusal transition on that key (or catches it and records the outcome itself).
-
-**A call succeeds, then its commit is refused.** Budgets are checked before the effect where they
-can be (the per-commit bounds are measured as the transition builds, the activation bounds before
-it starts). When the commit that records the result is still refused (over a bound, refused by the
-Engine, or the right is lost), the effect is reported uncertain: logged at error, in
-`health()["uncertain"]` with its key and executor, and the next activation finds the reservation
-of an earlier right and gets `EffectUncertain`. It is never dropped silently.
-
-This is the whole effect protocol: the SDK is not a workflow runtime. Sagas, compensation and
-exactly-once delivery across systems are built by programs from these parts.
+- A commit is not a transaction over anything outside the Engine. A call is not undone when its commit is not applied.
+- A handler may run again for the same message, so it makes no external call; a state function that starts
+  again after a failure makes its calls again.
+- A call that must not be repeated needs its intent **committed before it** (`ctx.commit()`), and a
+  later activation that finds the intent must take the call as possibly made.
+- **Nothing here fences a call.** An activation may lose its right (lease expiry, revoke, restore) at any
+  moment, between any check and the call included. `current().check_live()` raises if the Worker already knows that the
+  activation is over, and `lease_left_ms` and `deadline_left_ms` say how long it may last. They make a late call unlikely, not
+  impossible. Only the other system can refuse it.
 
 ### 6.6 Benchmarks [I]
 

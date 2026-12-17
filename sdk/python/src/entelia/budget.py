@@ -5,24 +5,15 @@ only decides **when the Worker stops computing and releases**, never what a comm
 over a per-commit bound is never sent (a refusal, nothing was applied), and an activation that has
 used up an activation bound **yields** between commits (it releases, hint 0, and is offered again).
 
-Five kinds of time are kept apart, because they answer different questions:
+Three kinds of time are kept apart, because they answer different questions:
 
-- ``compute_ms``: the computation of one commit outside external calls (handlers, guards, codecs,
-  fragment construction). Past it the activation is reclaimed as a defect (an endless
-  computation). ``None``: bounded by ``stall_ms`` only.
 - ``quantum_ms``: the scheduling budget of an activation, checked **only between commits**. It
   never interrupts a computation or an external call in progress: a model call longer than the
   quantum finishes, its commit is sent, and the activation yields after it.
-- ``effect_timeout_ms``: the default timeout of an external call made under the effect protocol
-  (``entelia.effects``). ``None``: the time left before the stall bound. A call that ignores its
-  timeout by more than ``kill_grace_ms`` is reclaimed, and its effect is reported uncertain.
 - ``deadline_ms``: a hard deadline on an activation's whole age. ``None``: none.
 - ``stall_ms``: the time an activation may go without a commit (formerly ``activation_limit_ms``).
   Past it the activation is reclaimed. ``None``: no stall bound.
 
-What happens to an external call in progress when its activation is reclaimed is the effect
-protocol's recovery policy, not a time: a repeatable call is simply discarded, a non-repeatable
-one is ``uncertain`` and is never started again by the SDK.
 """
 
 from __future__ import annotations
@@ -48,7 +39,7 @@ class _Unset:
 UNSET: Any = _Unset()
 """A field a budget does not set: the next layer's value applies (defaults, program, operator)."""
 
-_OPTIONAL = ("compute_ms", "effect_timeout_ms", "deadline_ms", "stall_ms")  # None: no bound
+_OPTIONAL = ("deadline_ms", "stall_ms")  # None: no bound
 
 
 @dataclasses.dataclass(frozen=True)
@@ -61,7 +52,6 @@ class Budget:
     steps: Any = UNSET  # local steps of one commit
     messages: Any = UNSET  # messages read or written by one commit (read and write steps)
     bytes: Any = UNSET  # the commit request body, as sent
-    compute_ms: Any = UNSET  # computation of one commit outside external calls -> reclaim
     # one activation: used up -> yield between commits
     commits: Any = UNSET
     activation_messages: Any = UNSET
@@ -70,7 +60,6 @@ class Budget:
     # reclaim (SDK-03)
     stall_ms: Any = UNSET  # time without a commit
     deadline_ms: Any = UNSET  # hard bound on the activation's age
-    effect_timeout_ms: Any = UNSET  # default timeout of an external call under the effect protocol
     stop_grace_ms: Any = UNSET  # how long a stopping Worker lets activations finish
     kill_grace_ms: Any = UNSET  # SIGTERM to SIGKILL for a reclaimed process slot
 
@@ -120,14 +109,12 @@ DEFAULT_BUDGET = Budget(
     steps=10_000,
     messages=1_000,
     bytes=8 * 1024 * 1024,
-    compute_ms=None,
     commits=64,
     activation_messages=10_000,
     activation_bytes=64 * 1024 * 1024,
     quantum_ms=60_000,
     stall_ms=600_000,
     deadline_ms=None,
-    effect_timeout_ms=None,
     stop_grace_ms=30_000,
     kill_grace_ms=5_000,
 ).check("DEFAULT_BUDGET")

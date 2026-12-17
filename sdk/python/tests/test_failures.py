@@ -1,9 +1,7 @@
-"""SDK-05, failure classes (sdk.md §6.4), and SDK-01, the effect protocol (sdk.md §6.5), against a
-real server: ``RetryLater`` gets its exact hint; transient failures follow the transient backoff
+"""SDK-05, failure classes (sdk.md §6.4), against a real server: ``RetryLater`` gets its exact hint; transient failures follow the transient backoff
 and never become refusals; defects take the refusal path after three attempts on the same view,
 and the count starts again on a new view; ``TooLarge`` takes the refusal path; the classification
-table is complete; a non-repeatable effect runs once under its reservation, an uncertain one is
-never retried, and an effect whose commit is refused is reported, never dropped silently."""
+table is complete."""
 
 from __future__ import annotations
 
@@ -12,7 +10,7 @@ import logging
 import httpx
 import pytest
 
-from entelia import BudgetExceeded, EffectUncertain, Refusal, RetryLater, Transient, errors, transition
+from entelia import BudgetExceeded, Refusal, RetryLater, Transient, errors, transition
 from entelia.execution import IllegalStep
 from entelia.failures import (
     DEFECT,
@@ -31,7 +29,7 @@ from entelia.failures import (
 )
 from entelia.worker import Worker
 
-from .p0_programs import BACKENDS, Backend, Brittle, BrittleNoRefusal, Raiser, Remote
+from .p0_programs import Brittle, BrittleNoRefusal, Raiser
 from .standard_programs import m0
 from .test_budgets import Traffic, state
 from .test_worker import Answers, joined, until, worker
@@ -62,7 +60,6 @@ def test_every_sdk_exception_and_api_code_has_exactly_one_class():
     expect = {
         errors.ProgramError("x"): REFUSAL, IllegalStep(1, "p"): REFUSAL, BudgetExceeded("steps", 2, 1): REFUSAL,
         errors.TooLarge("x"): REFUSAL, errors.IllegalStepError("x"): REFUSAL, Refusal("x"): REFUSAL,
-        EffectUncertain("k", "r"): REFUSAL,
         errors.RepresentationLimit(2, "count"): RETRY_LATER, errors.LimitExceeded("x"): RETRY_LATER,
         errors.RightsExhausted("x"): RETRY_LATER, RetryLater(5): RETRY_LATER,
         errors.EngineDefect("x"): ENGINE, errors.RealizationFailed("x"): ENGINE,
@@ -214,81 +211,3 @@ def test_a_too_large_answer_takes_the_refusal_path(start_server):
     w.stop()
     joined(t)
     assert state(admin, "gen:0")["reason"] == "too_large" and state(admin, "gen:0")["n"] == 0
-
-
-# ---- the effect protocol ------------------------------------------------------------------------------
-
-
-def remote(**kw):
-    return {"phase": "idle", "pending": {}, "result": "", "outcome": "", "pad": 0, **kw}
-
-
-def test_a_non_repeatable_effect_runs_once_under_its_reservation(start_server):
-    BACKENDS["remote"] = backend = Backend()
-    server = start_server(m0([("p0.remote", remote())]))
-    admin = server.admin()
-    w = worker(server, [Remote], isolation="thread", **QUICK)
-    t = w.start()
-    until(lambda: state(admin, "gen:0")["phase"] == "done", what="called")
-    w.stop()
-    joined(t)
-    assert backend.calls == 1
-    assert state(admin, "gen:0") == remote(phase="done", result="answer")
-
-
-@pytest.mark.parametrize("isolation", ["thread", "process"])
-def test_an_effect_cut_by_a_reclaim_is_uncertain_and_never_retried(start_server, isolation, tmp_path):
-    """The call blocks; the activation is reclaimed; the next activation finds the reservation of
-    an earlier right: ``EffectUncertain``, recorded by the program; the backend is never called
-    again. The reclaim reports the call uncertain in the health report."""
-    calls = tmp_path / "calls"
-    BACKENDS["remote"] = Backend(str(calls), behaviour="block")
-    server = start_server(m0([("p0.remote", remote())]))
-    admin = server.admin()
-    w = worker(server, [Remote], isolation=isolation, stall_ms=500, error_retry_ms=50, max_zombies=4, **QUICK)
-    t = w.start()
-    until(lambda: state(admin, "gen:0")["phase"] == "done", what="the uncertain call recorded")
-    w.stop()
-    joined(t)
-    s = state(admin, "gen:0")
-    assert s["outcome"].startswith("uncertain: reserved under an earlier right") and s["pending"] == {}
-    assert len(calls.read_text().splitlines()) == 1
-    [u] = w.health()["uncertain"]
-    assert (u["executor"], u["key"]) == ("gen:0", "call")
-
-
-def test_a_lost_external_answer_is_uncertain(start_server):
-    BACKENDS["remote"] = backend = Backend(behaviour="timeout")
-    server = start_server(m0([("p0.remote", remote())]))
-    admin = server.admin()
-    w = worker(server, [Remote], isolation="thread", **QUICK)
-    t = w.start()
-    until(lambda: state(admin, "gen:0")["phase"] == "done", what="recorded")
-    w.stop()
-    joined(t)
-    assert backend.calls == 1 and state(admin, "gen:0")["outcome"].startswith("uncertain: no answer (TimeoutError")
-
-
-def test_an_effect_whose_commit_is_refused_is_reported_not_dropped(start_server, caplog):
-    """The call succeeds, then its commit is over the byte budget (the answer is too big to
-    record): the commit is never sent, and the call is reported uncertain (log and health), never
-    dropped silently. The next activation finds the reservation of an earlier right, so the call
-    is never made again: the program records it as uncertain."""
-    from entelia import Budget
-
-    BACKENDS["remote"] = backend = Backend(behaviour="big")
-    server = start_server(m0([("p0.remote", remote(pad=2))]))
-    admin = server.admin()
-    caplog.set_level(logging.ERROR, logger="entelia.worker")
-    w = worker(server, [Remote], isolation="thread", max_error_retry_ms=100, budgets={"p0.remote": Budget(bytes=4_000)},
-               **QUICK)
-    t = w.start()
-    until(lambda: state(admin, "gen:0")["phase"] == "done", what="recorded as uncertain")
-    w.stop()
-    joined(t)
-    [u] = w.health()["uncertain"]
-    assert (u["executor"], u["key"], u["status"]) == ("gen:0", "call", "done")
-    assert backend.calls == 1
-    s = state(admin, "gen:0")
-    assert s["outcome"].startswith("uncertain: reserved under an earlier right") and s["result"] == ""
-    assert any("is uncertain" in r.getMessage() for r in caplog.records)

@@ -2,8 +2,7 @@
 never-returning transition or handler, and a program blocked in ``recv``, lose their right and free
 their slot, so another executor runs on the same Worker; a reclaimed activation sends nothing
 more; process slots are killed with their process group; the zombie cap ends a supervised Worker
-with status 75 and never exits an embedded host; the time bounds (deadline, compute, an external
-call past its timeout, the stop grace) reclaim too."""
+with status 75 and never exits an embedded host; the time bounds (deadline, the stop grace) reclaim too."""
 
 from __future__ import annotations
 
@@ -108,11 +107,11 @@ def _alive(pid: int) -> bool:
 @pytest.mark.parametrize("isolation", MODES)
 def test_no_external_call_starts_after_a_reclaim(start_server, isolation, tmp_path):
     """A transition computes past the stall bound, then would call a backend: the activation was
-    reclaimed meanwhile, so the call never starts (thread mode: the gate refuses it; process mode:
+    reclaimed meanwhile, so the call never starts (thread mode: ``check_live`` ends it; process mode:
     the child is gone)."""
     calls = tmp_path / "calls"
     BACKENDS["looker"] = Backend(str(calls))
-    server = start_server(m0([("p0.looker", {"phase": "idle", "pending": {}, "result": "", "outcome": "", "pad": 1500})]))
+    server = start_server(m0([("p0.looker", {"phase": "idle", "result": "", "outcome": "", "pad": 1500})]))
     w = worker(server, [Looker], isolation=isolation, stall_ms=400, error_retry_ms=60_000, max_zombies=8, **QUICK)
     t = w.start()
     until(lambda: w.health()["counters"]["reclaims"] >= 1, what="reclaimed")
@@ -135,25 +134,6 @@ def test_the_hard_deadline_reclaims_a_program_that_ignores_its_budget(start_serv
     joined(t)
     assert any("past its deadline" in r.getMessage() for r in caplog.records)
     assert max(traffic.per_right("gen:0").values()) <= 12
-
-
-@pytest.mark.parametrize("isolation", MODES)
-def test_compute_time_and_a_call_past_its_timeout_are_reclaimed(start_server, isolation, caplog):
-    BACKENDS["looker"] = Backend(behaviour="sleep")
-    server = start_server(m0([("p0.hang", {"mode": "spin", "n": 0}),
-                              ("p0.looker", {"phase": "idle", "pending": {}, "result": "", "outcome": "", "pad": 0})]))
-    caplog.set_level(logging.WARNING, logger="entelia.worker")
-    w = worker(server, [Hang, Looker], isolation=isolation, error_retry_ms=60_000, max_zombies=8,
-               budgets={"p0.hang": Budget(compute_ms=300), "p0.looker": Budget(kill_grace_ms=200)}, **QUICK)
-    t = w.start()
-    until(lambda: w.health()["counters"]["reclaims"] >= 2, what="both reclaimed")
-    w.stop()
-    joined(t)
-    messages = [r.getMessage() for r in caplog.records]
-    assert any("computed for 300 ms" in m for m in messages), messages
-    assert any("past its timeout" in m for m in messages), messages
-    h = w.health()
-    assert [d["code"] for d in h["degraded"]] == ["effect_timeout"], "an external call: transient, not a defect"
 
 
 @pytest.mark.parametrize("isolation", MODES)

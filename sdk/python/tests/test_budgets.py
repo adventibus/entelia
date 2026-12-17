@@ -140,8 +140,7 @@ def test_the_time_quantum_yields_between_commits_only(start_server):
 
 def test_a_built_commit_is_never_dropped_for_an_activation_budget(start_server):
     """Each commit makes one external call: with a tight quantum and commit count, every call has
-    its commit in the journal (the effect gate refuses a call once the budget is spent, so no call
-    is made for a commit that would not be sent)."""
+    its commit in the journal: the activation yields between commits, before the next call."""
     BACKENDS["looker"] = backend = Backend()
 
     class Again(Looker):
@@ -149,10 +148,10 @@ def test_a_built_commit_is_never_dropped_for_an_activation_budget(start_server):
 
         @transition(when=lambda g: g.state.pad < 8)
         def look(self, tx):
-            tx.state.result = tx.effect(BACKENDS["looker"])
+            tx.state.result = BACKENDS["looker"]()
             tx.state.pad += 1
 
-    server = start_server(m0([("p0.again", {"phase": "idle", "pending": {}, "result": "", "outcome": "", "pad": 0})]))
+    server = start_server(m0([("p0.again", {"phase": "idle", "result": "", "outcome": "", "pad": 0})]))
     admin = server.admin()
     traffic = Traffic()
     w = worker(server, [Again], hooks=[traffic], isolation="thread",
@@ -162,7 +161,6 @@ def test_a_built_commit_is_never_dropped_for_an_activation_budget(start_server):
     w.stop()
     joined(t)
     assert backend.calls == 8 == len(traffic.applied("gen:0"))
-    assert w.health()["counters"]["effects_discarded"] == 0
 
 
 # ---- per-commit bounds -----------------------------------------------------------------------------

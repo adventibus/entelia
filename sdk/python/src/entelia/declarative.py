@@ -63,8 +63,6 @@ class Program(StandardProgram[S], Generic[S]):
     fragments: ClassVar[tuple[type, ...]] = ()  # Fragment classes, in rule order after the program's own
     keyed: ClassVar[tuple[Keyed, ...]] = ()  # the keyed machines (sdk.md §7.5)
     idle: Any = None  # Idle, a method ``idle(self, state) -> Idle``, or None (the default)
-    reservations_field: ClassVar[str | None] = None  # reservations = "<field>": effect reservations (sdk.md §6.5)
-
     _rules: ClassVar[list[_Rule]]
     _invariants: ClassVar[list[str]]
     _initials: ClassVar[list[str]]
@@ -82,9 +80,6 @@ class Program(StandardProgram[S], Generic[S]):
         elif "control" in cls.__dict__ and isinstance(cls.__dict__["control"], _Derived):
             cls.control_field, cls.control_function = None, staticmethod(cls.__dict__["control"].function)
             del cls.control
-        if "reservations" in cls.__dict__ and isinstance(cls.__dict__["reservations"], str):
-            cls.reservations_field = cls.__dict__["reservations"]
-            del cls.reservations  # the method Program.reservations applies
         inherited = [k.__name__ for k in cls.__mro__ if k is not Fragment and issubclass(k, Fragment)]
         if inherited:
             raise TypeError(f"{cls.__name__}: fragments are listed in 'fragments', not inherited: {inherited}")
@@ -317,13 +312,6 @@ class Program(StandardProgram[S], Generic[S]):
     @property
     def declares_refusal(self) -> bool:
         return any(r.kind == "refusal" for r in self._rules)
-
-    def reservations(self, x: Any) -> Any:
-        """The effect reservations of ``x``: the field ``reservations`` names (key -> right)."""
-        if self.reservations_field is None:
-            return {}
-        return getattr(x, self.reservations_field)
-
 
     def _body(self, r: _Rule) -> Callable:
         """The rule's function, bound to the program: a fragment's rule runs with the program as

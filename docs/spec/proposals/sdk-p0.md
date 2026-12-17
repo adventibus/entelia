@@ -1,5 +1,8 @@
 # Proposal: SDK P0 — budgets, reclaimed slots, failure classes (SDK-02, SDK-03, SDK-05)
 
+> **Superseded in part (2026-12-17):** the SDK's effect protocol (`effect`, `reserve`, `settle`, `EffectUncertain`,
+> `deadline_timeout`, `compute_ms`, `effect_timeout_ms`) was removed; what holds is `docs/spec/sdk.md` §6.5.
+
 Status: decided 2026-12-16 (§8) and implemented on `feature/sdk-p0` (Python SDK); the
 refusal-transition question is pending Formal review (§8, item 3). Items from `entelia-app`
 `docs/plans/production.md` §8.2. Scope: the Python SDK Worker (`sdk/python/src/entelia`); the

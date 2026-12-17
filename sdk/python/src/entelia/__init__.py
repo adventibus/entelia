@@ -30,13 +30,12 @@ from .declarative import (  # noqa: E402
     transition,
 )
 from .budget import DEFAULT_BUDGET, Budget  # noqa: E402
-from .effects import deadline_timeout  # noqa: E402
-from .errors import BudgetExceeded, EffectUncertain, Refusal, RetryLater, StopWorker, Transient  # noqa: E402
+from .errors import BudgetExceeded, Refusal, RetryLater, StopWorker, Transient  # noqa: E402
 from .wire import Endpoint  # noqa: E402
 from .worker import Worker, WorkerFatal, current  # noqa: E402
 
 __all__ = [
-    "ABSENT", "OWN", "DEFAULT_BUDGET", "Budget", "BudgetExceeded", "EffectUncertain", "Refusal", "RetryLater",
-    "StopWorker", "Transient", "WorkerFatal", "current", "deadline_timeout", "Endpoint", "Fragment", "Idle", "Keyed", "derived", "Message", "Predicate", "Program", "State", "Transaction", "Worker", "field", "handle",
+    "ABSENT", "OWN", "DEFAULT_BUDGET", "Budget", "BudgetExceeded", "Refusal", "RetryLater",
+    "StopWorker", "Transient", "WorkerFatal", "current", "Endpoint", "Fragment", "Idle", "Keyed", "derived", "Message", "Predicate", "Program", "State", "Transaction", "Worker", "field", "handle",
     "initial", "invariant", "on_input", "transition",
 ]

@@ -255,21 +255,6 @@ class BudgetExceeded(Refusal):
         self.bound, self.used, self.limit = bound, used, limit
 
 
-class EffectUncertain(_Portable, Exception):
-    """An external effect whose outcome is not known: a non-repeatable call that timed out or lost
-    its answer, or one reserved under an earlier right that may have run (sdk.md §6.5). The SDK
-    never starts it again; the program decides, in a committed state, what an uncertain effect
-    means (for example, answering ``uncertain``). Escaping the program, it is a refusal on that
-    view (``effect_uncertain``): only a state change ends it."""
-
-    code = "effect_uncertain"
-
-    def __init__(self, key: str | None, reason: str) -> None:
-        super().__init__(f"effect {key!r}: {reason}" if key is not None else reason)
-        self.key = key
-        self.reason = reason
-
-
 class StopWorker(_Portable, Exception):
     """Raised by a program or ``Worker.on_activation``: this Worker must host nothing more (for
     example, the system's data are of a format its code does not read). The activation is over, the
@@ -293,8 +278,20 @@ class CommitApplied(ActivationOver):
     commits (outputs, K4) derives those actions from its state in a later activation."""
 
 
+class InputsIgnored(ActivationOver):
+    """The commit **was applied**, but the Engine did not take the external inputs ``ids`` it listed
+    (worker.md §6), though the program's state says that it did. A Worker that lists only what it
+    was given under this right never sees this: it is a broken protocol, reported and not repeated."""
+
+    code = "inputs_ignored"
+
+    def __init__(self, record: int, ids: tuple[int, ...]) -> None:
+        super().__init__(f"record {record} was applied, but its external inputs {list(ids)} were not taken")
+        self.record, self.ids = record, ids
+
+
 class BudgetSpent(ActivationOver):
     """The activation has used up an activation budget (``commits``, ``activation_messages``,
-    ``activation_bytes``, ``quantum_ms``): it yields. Raised by ``commit`` and by the effect gate
+    ``activation_bytes``, ``quantum_ms``): it yields. Raised by ``commit``
     once the budget was spent at the previous commit; a program should check
     ``Activation.should_yield`` before building a commit, and return."""
