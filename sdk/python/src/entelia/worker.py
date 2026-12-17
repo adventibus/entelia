@@ -505,8 +505,8 @@ def _execute(host: Any, program: Any, act: Any, decide: Callable[[Failure, str],
             if isinstance(program, StandardProgram):
                 if run_standard(program, act, host.hosted, checks=host.checks):
                     out.kind = "idle"
-            else:
-                program.run(act)
+            elif program.run(act) == "idle":  # nothing committed, not done either: not at once again
+                out.kind = "idle"
             if act.yielded or (not act.ended and act.spent):
                 out.kind = "yield"
         except StopWorker as e:

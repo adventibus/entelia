@@ -4,6 +4,7 @@ annotations (sdk.md §7.2). Exported by ``entelia``; see ``entelia.declarative``
 from __future__ import annotations
 
 import copy
+import json
 import dataclasses
 import enum
 import functools
@@ -110,6 +111,82 @@ class _Dict(_Codec):
         if not isinstance(v, dict):
             raise _Bad("not a map")
         return {k: self.value.decode(i) for k, i in v.items()}
+
+
+class _IntKeys(_Codec):
+    """``dict[int, V]``: a map whose keys are the integers in decimal, in their one usual form."""
+
+    def __init__(self, value: _Codec) -> None:
+        self.value = value
+
+    def encode(self, v: Any) -> codec.Value:
+        if not isinstance(v, dict) or not all(type(k) is int for k in v):
+            raise _Bad(f"{v!r} is not a dict with int keys")
+        return {str(k): self.value.encode(i) for k, i in v.items()}
+
+    def decode(self, v: codec.Value) -> Any:
+        if not isinstance(v, dict):
+            raise _Bad("not a map")
+        out = {}
+        for k, i in v.items():
+            try:
+                n = int(k)
+            except ValueError:
+                raise _Bad(f"{k!r} is not an integer") from None
+            if str(n) != k:
+                raise _Bad(f"{k!r} is not the usual form of an integer")
+            out[n] = self.value.decode(i)
+        return dict(sorted(out.items()))
+
+
+class _EndpointKeys(_Codec):
+    """``dict[Endpoint, V]``: each key is the endpoint's JSON, keys sorted and without spaces."""
+
+    @staticmethod
+    def text(e: Endpoint) -> str:
+        return json.dumps(e.to_json(), sort_keys=True, separators=(",", ":"))
+
+    def __init__(self, value: _Codec) -> None:
+        self.value = value
+
+    def encode(self, v: Any) -> codec.Value:
+        if not isinstance(v, dict) or not all(isinstance(k, Endpoint) for k in v):
+            raise _Bad(f"{v!r} is not a dict with Endpoint keys")
+        return {self.text(k): self.value.encode(i) for k, i in v.items()}
+
+    def decode(self, v: codec.Value) -> Any:
+        if not isinstance(v, dict):
+            raise _Bad("not a map")
+        out = {}
+        for k, i in v.items():
+            try:
+                e = _Endpoint().decode(json.loads(k))
+            except ValueError:
+                raise _Bad(f"{k!r} is not an endpoint") from None
+            if self.text(e) != k:
+                raise _Bad(f"{k!r} is not the one encoding of an endpoint")
+            out[e] = self.value.decode(i)
+        return dict(sorted(out.items(), key=lambda kv: kv[0].sort_key()))
+
+
+class _Set(_Codec):
+    """``set[T]``: the list of its items, in the order of their encodings."""
+
+    def __init__(self, item: _Codec) -> None:
+        self.item = item
+
+    def encode(self, v: Any) -> codec.Value:
+        if not isinstance(v, set):
+            raise _Bad(f"{v!r} is not a set")
+        return sorted((self.item.encode(i) for i in v), key=codec.encode)
+
+    def decode(self, v: codec.Value) -> Any:
+        if not isinstance(v, list):
+            raise _Bad("not a list")
+        out = {self.item.decode(i) for i in v}
+        if self.encode(out) != v:
+            raise _Bad("not the one encoding of a set")
+        return out
 
 
 class _Union(_Codec):
@@ -236,9 +313,15 @@ def _codec_for(tp: Any) -> _Codec:
     origin, args = typing.get_origin(tp), typing.get_args(tp)
     if origin is list:
         return _List(_codec_for(args[0]))
+    if origin is set:
+        return _Set(_codec_for(args[0]))
     if origin is dict:
+        if args[0] is int:
+            return _IntKeys(_codec_for(args[1]))
+        if args[0] is Endpoint:
+            return _EndpointKeys(_codec_for(args[1]))
         if args[0] is not str:
-            raise TypeError(f"a dict state field needs text keys, not {args[0]!r}")
+            raise TypeError(f"a dict state field needs text, int or Endpoint keys, not {args[0]!r}")
         return _Dict(_codec_for(args[1]))
     if origin is tuple:
         if len(args) == 2 and args[1] is Ellipsis:
@@ -276,6 +359,8 @@ def value_schema(tp: Any) -> dict:
             required = [*required, tag[0]]
         return {"type": "object", "properties": props, "required": required, "additionalProperties": False}
     origin, args = typing.get_origin(tp), typing.get_args(tp)
+    if origin is set:
+        return {"type": "array", "items": value_schema(args[0]), "uniqueItems": True}
     if origin is list or (origin is tuple and len(args) == 2 and args[1] is Ellipsis):
         return {"type": "array", "items": value_schema(args[0])}
     if origin is tuple:
@@ -368,6 +453,15 @@ class State(_Record_Base):
     ``complete`` fills them in for an observer."""
 
     omit_defaults: ClassVar[tuple[str, ...]] = ()
+    _control: ClassVar[str | None] = None  # the control field: only ``ctx.enter`` changes it
+
+    def __setattr__(self, name: str, value: Any) -> None:
+        """A field that is not declared is not encoded, so it would be lost: an error."""
+        if name not in self.__dataclass_fields__ and name != "_control_open" and not hasattr(type(self), name):
+            raise AttributeError(f"{type(self).__name__} has no field {name!r}")
+        if name == self._control and name in self.__dict__ and "_control_open" not in self.__dict__:
+            raise AttributeError(f"{name!r} is the control state: ctx.enter(...) changes it")
+        super().__setattr__(name, value)
 
     @classmethod
     def complete(cls, value: dict[str, codec.Value]) -> dict[str, codec.Value]:

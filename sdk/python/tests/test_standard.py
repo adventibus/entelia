@@ -1,0 +1,530 @@
+"""``StandardExecutor`` and the raw level (docs/plans/sdk-interface.md): dispatch, endings, the empty commit,
+termination and recovery, in one process. The numbers T-01 … are those of the review of revision 7."""
+
+from __future__ import annotations
+
+import enum
+import subprocess
+import sys
+import types
+
+import pytest
+
+from entelia import raw
+from entelia.budget import Budget
+from entelia.errors import ProgramError, RetryLater
+from entelia.standard import (IllegalTermination, Message, StandardExecutor, State, handle, on_input, on_refusal, state)
+from entelia.testing.system import Crash, System, crash_everywhere, same_view_again
+from entelia.wire import Comp, Read, Term, Write
+
+
+class Phase(enum.Enum):
+    IDLE = "idle"
+    RUN = "run"
+    END = "end"
+
+
+class Go(Message, tag="go"):
+    n: int = 1
+
+
+class Later(Message, tag="later"):
+    n: int = 1
+
+
+class Told(Message, tag="told"):
+    n: int
+
+
+class S(State):
+    phase: Phase = Phase.IDLE
+    left: int = 0
+    got: list[int] = []
+    to: raw.Endpoint | None = None
+
+
+def make(bases, body):
+    return types.new_class("C", bases, exec_body=lambda ns: ns.update(body))
+
+
+def pair(program, st=None):
+    s = System([program])
+    mine, theirs = s.channel()
+    s.add("x", program, st or S(to=mine), [mine])
+    return s, s.outside("o", [theirs]), theirs
+
+
+def kinds(steps):
+    return [type(x).__name__ for x in steps]
+
+
+# ---- dispatch -----------------------------------------------------------------------------------------
+
+
+class Job(StandardExecutor[S]):
+    type = "job"
+    control_field = "phase"
+
+    @handle(Go)
+    def go(self, ctx, m):
+        if ctx.control is not Phase.IDLE:
+            return ctx.defer()
+        ctx.state.left = m.n
+        ctx.enter(Phase.RUN)
+
+    @state(Phase.RUN)
+    def work(self, ctx):
+        while ctx.state.left:
+            ctx.state.left -= 1
+            ctx.send(ctx.state.to, Told(ctx.state.left))
+            ctx.commit()
+        ctx.enter(Phase.IDLE)
+
+
+def test_a_request_is_served_and_the_next_one_waits_for_it():
+    s, o, e = pair(Job)
+    o.send(e, Go(2))
+    o.send(e, Go(3))
+    s.run()
+    assert sorted(m.n for m in o.read(Told)) == [0, 0, 1, 1, 2]
+    assert s.state("x").phase is Phase.IDLE and not same_view_again(s)
+
+
+def test_each_commit_is_handlers_then_one_transition_then_the_state():
+    s, o, e = pair(Job)
+    o.send(e, Go(1))
+    s.run()
+    got = [kinds(steps) for _, _, steps in s.journal]
+    assert got == [["Read", "Comp"], ["Comp", "Write", "Comp"], ["Comp"], []]
+
+
+def test_it_recovers_at_every_commit():
+    def build():
+        s, o, e = pair(Job)
+        o.send(e, Go(3))
+        s.o = o
+        return s
+
+    def holds(s):
+        assert sorted(m.n for m in s.sent(Told)) == [0, 1, 2]  # each once
+        assert s.state("x") == S(Phase.IDLE, 0, [], s.state("x").to)
+
+    assert crash_everywhere(build, System.run, holds) == 6
+
+
+def test_messages_without_a_handler_are_kept_and_the_default_handler_can_see_them():
+    seen = []
+
+    class Keeps(StandardExecutor[S]):
+        type = "keeps"
+
+    class Sees(Keeps):
+        type = "sees"
+
+        @handle()
+        def other(self, ctx, m):
+            seen.append((m.tag(), m.decode(Told)))
+
+    for program, left in ((Keeps, 3), (Sees, 0)):
+        s, o, e = pair(program)
+        for m in (Told(4), b"\xff", {"type": "told", "n": "no number"}):
+            o.send(e, m)
+        s.run()
+        assert len(s.context("x").endpoints[e.dual]) == left
+    assert sorted(seen, key=str) == sorted([("told", Told(4)), (None, None), ("told", None)], key=str)
+
+
+def test_a_typed_handler_that_defers_is_final():
+    class P(StandardExecutor[S]):
+        type = "p"
+
+        @handle(Go)
+        def go(self, ctx, m):
+            ctx.defer()
+
+        @handle()
+        def other(self, ctx, m):
+            raise AssertionError("not asked")
+
+    s, o, e = pair(P)
+    o.send(e, Go())
+    s.run()
+    assert len(s.context("x").endpoints[e.dual]) == 1
+
+
+# ---- shared handlers -------------------------------------------------------------------------------------
+
+
+class A:
+    @handle(Go)
+    def go(self, ctx, m):
+        ctx.state.got.append(m.n)
+
+
+class B:
+    @handle(Go)
+    def other_go(self, ctx, m):
+        pass
+
+
+def test_shared_handlers_are_inherited_overridden_and_never_ambiguous():
+    class Both(StandardExecutor[S], A, B):
+        type = "both"
+
+        @handle(Go)
+        def mine(self, ctx, m):
+            self.go(ctx, m)
+            ctx.state.left = 7
+
+    s, o, e = pair(Both)
+    o.send(e, Go(5))
+    s.run()
+    assert (s.state("x").got, s.state("x").left) == ([5], 7)
+    with pytest.raises(TypeError, match="more than one handle entry point for Go"):
+        make((StandardExecutor[S], A, B), {"type": "c"})
+    with pytest.raises(TypeError, match="hides the entry point"):
+        make((StandardExecutor[S], A), {"type": "c", "go": lambda self, ctx, m: None})
+
+    class A2:
+        @handle(Later)
+        def go(self, ctx, m):
+            pass
+
+    with pytest.raises(TypeError, match="both have an entry point named 'go'"):
+        make((StandardExecutor[S], A, A2), {"type": "c"})
+
+    class Go2(Message, tag="go"):
+        n: int = 1
+
+    with pytest.raises(TypeError, match="same tag"):
+        make((StandardExecutor[S], A), {"type": "c", "g2": handle(Go2)(lambda self, ctx, m: None)})
+
+
+# ---- the state -------------------------------------------------------------------------------------------
+
+
+def test_a_field_that_is_not_declared_is_an_error_and_so_is_assigning_the_control_state():
+    with pytest.raises(AttributeError, match="no field 'stoping'"):
+        S().stoping = True
+
+    class P(Job):
+        type = "p2"
+
+        @state(Phase.IDLE)
+        def idle(self, ctx):
+            ctx.state.phase = Phase.RUN
+
+    s, *_ = pair(P)
+    with pytest.raises(AttributeError, match="ctx.enter"):
+        s.run()
+
+
+def test_endpoints_as_keys():
+    class T(State):
+        d: dict[raw.Endpoint, int] = {}
+
+    a, b = raw.Endpoint(raw.Init(3), "-"), raw.Endpoint(raw.Alloc(1, 0, 2), "+")
+    t = T({b: 1, a: 2})
+    assert t.to_value() == {"d": {'{"chan":{"init":3},"sign":"-"}': 2, '{"chan":{"alloc":[1,0,2]},"sign":"+"}': 1}}
+    assert T.from_value(t.to_value()) == t and list(T.from_value(t.to_value()).d) == [a, b]
+    assert not isinstance(T.from_value({"d": {'{"sign":"-","chan":{"init":3}}': 2}}), T)
+
+
+def test_a_commit_with_nothing_to_commit_is_no_commit():
+    """``ctx.commit()`` makes neither a no-op commit nor the empty one, and asks the Engine nothing."""
+    def nothing(self, ctx):
+        for _ in range(5):
+            ctx.commit()
+
+    s, *_ = pair(program(nothing))
+    s.run()
+    assert [steps for _, _, steps in s.journal] == [[]]  # only the empty commit of the plain return
+
+
+def test_int_keys_and_sets_have_one_encoding():
+    class T(State):
+        d: dict[int, Told] = {}
+        s: set[str] = set()
+
+    t = T({10: Told(1), 2: Told(2)}, {"b", "a"})
+    assert t.to_value() == {"d": {"10": {"n": 1, "type": "told"}, "2": {"n": 2, "type": "told"}}, "s": ["a", "b"]}
+    assert T.from_value(t.to_value()) == t
+    for bad in ({"d": {"02": {"n": 1, "type": "told"}}, "s": []}, {"d": {}, "s": ["b", "a"]}, {"d": {}, "s": ["a", "a"]}):
+        assert not isinstance(T.from_value(bad), T)
+
+
+# ---- endings ----------------------------------------------------------------------------------------------
+
+
+def program(fn, **more):
+    return make((StandardExecutor[S],), {"type": "p", "control_field": "phase", "work": state(Phase.IDLE)(fn), **more})
+
+
+def test_t04_enter_is_the_same_whatever_the_present_control_state():
+    def again(self, ctx):
+        if ctx.state.left < 3:
+            ctx.state.left += 1
+            ctx.enter(Phase.IDLE)
+
+    s, *_ = pair(program(again))
+    s.run()
+    rights = [r for _, r, _ in s.journal]
+    assert s.state("x").left == 3 and len(set(rights)) == 4  # each enter ended an activation
+
+
+def test_ctx_is_closed_by_an_ending_and_a_return_value_is_an_error():
+    def after(self, ctx):
+        ctx.enter(Phase.RUN)
+        ctx.state.left = 1
+
+    def value(self, ctx):
+        return 1
+
+    with pytest.raises(ProgramError, match=r"used after ctx.enter\(\)"):
+        pair(program(after))[0].run()
+    with pytest.raises(ProgramError, match="returned a value"):
+        pair(program(value))[0].run()
+
+
+def test_t01_read_close_terminate_is_one_first_commit():
+    class P(StandardExecutor[S]):
+        type = "p"
+
+        @handle(Go)
+        def go(self, ctx, m):
+            ctx.state.left = 1
+
+        @state
+        def work(self, ctx):
+            if ctx.state.left:
+                ctx.close(ctx.state.to)
+                ctx.terminate()
+
+    s = System([P])
+    a, b = s.channel()
+    s.incoming[b] = Go().payload()
+    s.add("x", P, S(to=a), [a, b])
+    s.run()
+    assert "x" not in s.executors and [kinds(x) for _, _, x in s.journal] == [["Read", "Comp", "Close", "Term"]]
+
+
+def test_t02_t03_an_illegal_termination_is_refused_and_not_put_off():
+    def open_view(self, ctx):
+        ctx.transfer(ctx.state.to, via=ctx.state.to)
+        ctx.terminate()
+
+    def second(self, ctx):
+        ctx.state.left = 1
+        ctx.commit()
+        ctx.terminate()
+
+    s, *_ = pair(program(open_view))
+    with pytest.raises(IllegalTermination, match="term_view_not_closed"):
+        s.run()
+    assert s.journal == [] and "x" in s.executors
+    s = System([P := program(second)])
+    s.add("x", P, S())
+    with pytest.raises(IllegalTermination, match="term_not_first_commit"):
+        s.run()
+    assert len(s.journal) == 1
+
+
+# ---- the empty commit ---------------------------------------------------------------------------------------
+
+
+def test_a_deferred_message_the_function_made_acceptable_is_offered_again():
+    class P(StandardExecutor[S]):
+        type = "p"
+
+        @handle(Later)
+        def later(self, ctx, m):
+            if not ctx.state.left:
+                return ctx.defer()
+            ctx.state.got.append(m.n)
+
+        @state
+        def work(self, ctx):
+            ctx.state.left = 1
+
+    s, o, e = pair(P)
+    o.send(e, Later(9))
+    s.run()
+    assert s.state("x").got == [9]
+
+
+def test_t11_a_message_that_arrives_before_the_empty_commit_is_not_lost():
+    s, o, e = pair(Job)
+    s.before_commit = lambda name, steps: o.send(e, Go(1))  # during the activation that finds nothing to do
+    s.run()
+    assert s.journal[0][2] == [] and [m.n for m in o.read(Told)] == [0]
+
+
+def test_a_broken_return_is_found():
+    outside = [False]
+
+    def polls(self, ctx):
+        if outside[0] and not ctx.state.left:
+            ctx.state.left = 1
+
+    s, *_ = pair(program(polls))
+    s.run()
+    outside[0] = True
+    assert same_view_again(s) == ["x"]
+
+
+def test_retry_later_never_makes_the_empty_commit():
+    tries = []
+
+    def polls(self, ctx):
+        if ctx.state.left:
+            return
+        tries.append(1)
+        if len(tries) < 4:
+            raise RetryLater(50)
+        ctx.state.left = 1
+
+    s, *_ = pair(program(polls))
+    s.run()
+    assert s.state("x").left == 1 and len(tries) == 4
+
+
+def test_external_input_is_taken_and_the_executor_stays_executable():
+    class P(StandardExecutor[S]):
+        type = "p"
+
+        @on_input(Go)
+        def given(self, ctx, m):
+            ctx.state.got.append(m.n)
+
+    s, *_ = pair(P)
+    s.run()
+    s.input("x", next(iter(dict(Go(3).payload().items()))))
+    s.run()
+    assert s.state("x").got == [3] and not s.inputs["x"] and all(steps for _, _, steps in s.journal)
+
+
+# ---- budgets and refusals --------------------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("deferred", [0, 40])
+def test_t05_messages_left_unread_keep_nothing_else_from_being_read(deferred):
+    class P(StandardExecutor[S]):
+        type = "p"
+        budget = Budget(steps=20)
+
+        @handle(Later)
+        def later(self, ctx, m):
+            ctx.defer()
+
+        @handle(Go)
+        def go(self, ctx, m):
+            ctx.state.got.append(m.n)
+
+    s, o, e = pair(P)
+    for i in range(deferred):
+        o.send(e, Later(i))
+    for i in range(30):
+        o.send(e, Go(i))
+    s.run()
+    assert sorted(s.state("x").got) == list(range(30)) and max(len(x) for _, _, x in s.journal) <= 20
+    assert len(s.context("x").endpoints[e.dual]) == deferred and s.journal[-1][2] == []
+
+
+def test_t06_defer_and_an_exception_leave_nothing():
+    class P(StandardExecutor[S]):
+        type = "p"
+
+        @handle(Go)
+        def go(self, ctx, m):
+            ctx.state.got.append(m.n)
+            if m.n == 1:
+                return ctx.defer()
+            raise ValueError("no")
+
+    s, o, e = pair(P)
+    o.send(e, Go(1))
+    s.run()
+    assert s.state("x").got == [] and len(s.context("x").endpoints[e.dual]) == 1
+    o.send(e, Go(2))
+    with pytest.raises(ValueError):
+        s.run()
+    assert s.state("x").got == [] and len(s.context("x").endpoints[e.dual]) == 2
+
+
+def test_a_commit_that_is_too_large_goes_to_on_refusal():
+    def big(self, ctx):
+        if ctx.state.left == 0:
+            for i in range(50):
+                ctx.send(ctx.state.to, Told(i))
+
+    def refused(self, ctx, error):
+        ctx.state.left = -1
+
+    s, o, _ = pair(program(big, budget=Budget(steps=20), refused=on_refusal(refused)))
+    s.run()
+    assert s.state("x").left == -1 and not o.read(Told)
+
+
+# ---- boundaries ------------------------------------------------------------------------------------------------
+
+
+def test_t10_an_external_call_needs_nothing_from_the_sdk():
+    """The pattern of §6: an intent in the state, then a plain call. It is made at most once, and
+    the program knows when it cannot tell."""
+    calls = []
+
+    class P(StandardExecutor[S]):
+        type = "p"
+
+        @state
+        def work(self, ctx):
+            if ctx.state.left == 0:
+                ctx.state.left = 1  # started
+                ctx.commit()
+                calls.append("charge")
+                ctx.state.left = 2  # done
+            elif ctx.state.left == 1:
+                ctx.state.left = 3  # uncertain
+
+    def build():
+        calls.clear()
+        return pair(P)[0]
+
+    def holds(s):
+        assert len(calls) <= 1 and s.state("x").left in (2, 3)
+        assert s.state("x").left == 3 or calls == ["charge"]
+
+    assert crash_everywhere(build, System.run, holds) == 3
+
+
+def test_t12_the_sdk_imports_neither_sel_nor_the_old_interface():
+    code = ("import sys; before=set(sys.modules); import entelia.raw; raw={m for m in sys.modules if m.startswith('entelia')};"
+            "assert 'entelia.standard' not in raw; import entelia.standard;"
+            "assert not [m for m in sys.modules if m.startswith('entelia_')]")
+    subprocess.run([sys.executable, "-c", code], check=True)
+
+
+def test_the_raw_level_alone():
+    class Echo(raw.Executor):
+        type = "echo"
+
+        def execute(self, activation):
+            ex = raw.Execution(activation)
+            for p, h in activation.view.endpoints.items():
+                if h:
+                    ex.read(p, h)
+                    ex.write(p, h)
+            activation.commit(ex)
+
+        @classmethod
+        def initial(cls, state=None):
+            from entelia import codec
+            return codec.typed("echo", {})
+
+    s = System([Echo])
+    a, b = s.channel()
+    s.add("x", Echo, None, [a])
+    o = s.outside("o", [b])
+    o.send(b, Told(1))
+    s.run()
+    assert o.read(Told) == [Told(1)] and [kinds(x) for _, _, x in s.journal] == [["Read", "Write"], []]

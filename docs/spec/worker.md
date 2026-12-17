@@ -70,6 +70,10 @@ activations concurrently, up to its own capacity (§5).
 | `503 store_unavailable` | not applied | retry the same commit (after backoff) |
 | `503 outcome_unknown`, other `5xx`, timeout, connection lost | unknown | §4.2 — never resubmit before settling |
 
+**Sending a commit again** means sending the same request: the same right, count, steps and input ids. A Worker
+keeps the request until its outcome is settled. It never runs the program again to make a commit
+whose outcome is unknown: the program could choose differently.
+
 A Worker never changes a rejected execution to make it fit actual state: there is nothing to fit.
 A legal `LExec_n` under a held right is applied (D-T at the DEM) unless a limit of the
 implementation refuses it ([`engine.md`](engine.md) §17). So the only rejections are a lost right,
@@ -177,13 +181,22 @@ For an executor exposed under an alias ([`api.md`](api.md) §4, §5):
    touched by another commit, or its idle interval passed);
 2. `GET /v1/engine/inputs?executor=&worker=&right=` → pending inputs, oldest first;
 3. the program takes inputs in by `comp` (SEM S6) inside its local execution, and the commit lists
-   their ids in `inputs`; ids that are no longer pending come back in `inputs_ignored`;
+   their ids in `inputs`, under the rules below;
 4. outputs and acknowledgements are external effects: `POST /v1/engine/outputs`
    `{executor, worker, right, key, output}` with a key the program derives from its state, so a
    repeated post after a failure is kept once per `(executor, key)`. Post only after the commit
    that produced the output was applied (K4 acknowledgement rule);
 5. never commit `[]`: a program that waits for external input does not rest (K4, E12.3). With
    nothing to do, release.
+
+**Accepting an input.** An id comes back in `inputs_ignored` if it was already taken, belongs to another
+executor, is fenced to another generation, or is listed with an empty commit, which takes none. A
+restore ends every right. So a Worker that lists only ids it received under this right, each once,
+with a commit that has steps, gets none back. A Worker lists no others.
+
+If one comes back all the same, the commit **is applied**: the program's state already says that it took the input. The
+Worker reports it (executor, record, ids) as a broken protocol and ends the activation. It does not count the commit as
+refused and does not repeat its work. The next activation starts from the committed state.
 
 Logical duplicates (the same input taken in again by a new activation after a failure before its
 commit) are possible and are the program's concern (K4, C3.7); the inbox marking only records which
