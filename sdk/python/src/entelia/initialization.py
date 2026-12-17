@@ -58,8 +58,8 @@ from typing import Any
 
 from . import codec
 from .errors import ProgramError
-from .program import NOT_DECODED
 from .rules import Predicate
+from .standard import StandardExecutor
 from .wire import Endpoint, Payload
 
 
@@ -238,12 +238,11 @@ def payload(descriptor: dict, params: dict[str, Any]) -> Payload:
 
 
 def describe(program: Any, params: dict[str, dict] | None = None) -> dict:
-    """A descriptor for ``program`` (a Standard Program, class or instance) whose initial state is
-    ``program.initial()`` and whose parameters are ``params`` (field → schema; by default every
+    """A descriptor for ``program`` (class or instance) whose initial state is the default one and whose parameters are ``params`` (field → schema; by default every
     field of its ``State``, with the schema its codec gives). For the package's build: written to
     the file its manifest names, checked by ``verify`` in its tests."""
     prog = program() if isinstance(program, type) else program
-    decoded = codec.decode_typed(prog.initial_state(prog.initial())[1])
+    decoded = codec.decode_typed(_initial(prog, {}))
     assert decoded is not None
     if params is None:
         params = prog.State.field_schemas()
@@ -261,16 +260,24 @@ def unsettled(program: Any, params: Iterable[str]) -> list[Predicate]:
     return [p for p in prog.predicates() if given and (p.reads is None or given & set(p.reads))]
 
 
+def _initial(prog: Any, params: dict[str, Any]) -> Payload:
+    """The initial data the implementation gives for ``params`` (encoded field values). Of a
+    ``StandardExecutor``: its state with these fields and the defaults of the others, if ``check``
+    takes it as initial. Of a declared ``Program``: its ``construct(params)``."""
+    if not isinstance(prog, StandardExecutor):
+        return prog.initial_state(prog.construct(params))[1]
+    return prog.initial(prog.State(**prog.State.decode_fields(params)))
+
+
 def programmatic(program: Any, params: dict[str, Any]) -> Payload:
-    """The construction with the implementation: the program's own constructor,
-    ``construct(params)`` (by default ``initial(**params)``), computed twice (the bytes must agree: deterministic), and checked initial
+    """The construction with the implementation (``_initial``), computed twice (the bytes must agree: deterministic), and checked initial
     (``is_initial``, the invariant, encoding back to the same bytes). ``InitError`` if refused."""
     prog = program() if isinstance(program, type) else program
     if not isinstance(params, dict):
         raise InitError("parameters are a map")
     try:
-        first = prog.initial_state(prog.construct(copy.deepcopy(params)))[1]
-        again = prog.initial_state(prog.construct(copy.deepcopy(params)))[1]
+        first = _initial(prog, copy.deepcopy(params))
+        again = _initial(prog, copy.deepcopy(params))
     except InitError:
         raise
     except NotImplementedError:

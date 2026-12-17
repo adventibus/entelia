@@ -37,6 +37,7 @@ class _Entity:
     endpoints: set[Endpoint]
     declared: View | None = None  # the context it declared itself done on
     not_before: int = 0  # ``RetryLater``: the step of the run it may be offered at again
+    rested: View | None = None  # an exposed executor that did nothing: the context it did it on
 
 
 class _Act:
@@ -171,12 +172,15 @@ class System:
         except errors.ActivationOver:
             pass
         if idle and len(self.journal) == commits:
-            e.not_before = self.time + 1_000
+            e.not_before, e.rested = self.time + 1_000, act.view
 
     def run(self, limit: int = 10_000) -> None:
         """Activates until no executor is executable, or each waits for an input nobody gives."""
         turn = 0
         for _ in range(limit):
+            for n, e in self.executors.items():
+                if e.rested is not None and (e.rested != self.context(n) or self.inputs.get(n)):
+                    e.not_before, e.rested = 0, None  # something came: offered at once
             names = [n for n in self.executable() if not self._waits_for_input(n)]
             if not names:
                 return

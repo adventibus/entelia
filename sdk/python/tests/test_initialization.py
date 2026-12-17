@@ -229,6 +229,28 @@ def test_typed_parameters_are_decoded_for_the_constructor():
     assert Child().state_of(payload).parent == SERVICE
 
 
+def test_a_standard_executor_is_described_and_made_from_its_fields():
+    from entelia.standard import State, StandardExecutor
+
+    class SeatState(State):
+        held_by: Endpoint | None = None
+        label: str = ""
+        taken: int = 0
+
+    class Seat(StandardExecutor[SeatState]):
+        type = "init.seat"
+
+        def check(self, before, after):
+            return before is not None or after.taken == 0
+
+    d = initialization.describe(Seat, {k: v for k, v in SeatState.field_schemas().items() if k != "taken"})
+    initialization.verify(Seat, d, [{"label": "a"}, {"held_by": SERVICE.to_json()}])
+    assert initialization.programmatic(Seat, {"held_by": SERVICE.to_json()}) == Seat.initial(held_by=SERVICE)
+    for bad in ({"taken": 1}, {"label": 3}, {"colour": "red"}):
+        with pytest.raises(InitError):
+            initialization.programmatic(Seat, bad)
+
+
 # ---- metadata compatibility is not execution compatibility --------------------------------------
 
 

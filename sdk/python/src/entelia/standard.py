@@ -29,6 +29,7 @@ __all__ = ["HandlerContext", "IllegalTermination", "Message", "RetryLater", "Sta
 
 S = TypeVar("S", bound=State)
 DEFAULT = "default"  # the key of ``@handle()``
+INTAKE = 1 / 3  # of a commit, for what the handlers accept; one message alone may take more
 
 
 class IllegalTermination(ProgramError):
@@ -330,9 +331,12 @@ class _Run:
             if payload is not None:
                 self.ex.read(via, Payload([payload]))
             self.ex.comp(codec.typed(self.program.type, new))
+            fits = steps == 0 or self.ex.meter.room(INTAKE)
         except errors.BudgetExceeded:
             if steps == 0:
                 raise  # this one message alone does not fit
+            fits = False
+        if not fits:
             self.ex.undo(steps, before)
             self.state = self.program.State.from_value(value)
             return "full"
@@ -421,14 +425,15 @@ class StandardExecutor(raw.Executor, Generic[S]):
     def handle_messages(self, run: _Run) -> bool:
         """Each observed message once. ``True``: a handler entered a control state, which ends the
         activation. Deferred messages take no room, so they keep nothing else from being offered; the
-        accepted ones may fill half a commit. What is left then comes first at a later activation."""
+        accepted ones may fill a third of a commit, so that the state function can answer them in it. What
+        is left then comes first at a later activation."""
         waiting = [(p, m, count) for p, h in run.activation.view.endpoints.items() for m, count in h.items()]
         if waiting:
             at = run.activation.right_id % len(waiting)
             waiting = waiting[at:] + waiting[:at]
         for via, m, count in waiting:
             for _ in range(count):
-                if not run.ex.meter.room(0.5):
+                if not run.ex.meter.room(INTAKE):
                     run.all_offered = False
                     return False
                 did = self._offer(run, via, m)
@@ -443,7 +448,7 @@ class StandardExecutor(raw.Executor, Generic[S]):
         if self.accepts_input(run.state):
             for i in run.activation.inputs:
                 fn, x = self._input(i.body)
-                if fn is not None and run.ex.meter.room(0.5) and run.offer(fn, x, input_id=i.id) == "entered":
+                if fn is not None and run.ex.meter.room(INTAKE) and run.offer(fn, x, input_id=i.id) == "entered":
                     return True
         return False
 

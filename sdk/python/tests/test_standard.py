@@ -463,6 +463,25 @@ def test_external_input_is_taken_and_the_executor_stays_executable():
     assert s.state("x").got == [3] and not s.inputs["x"] and all(steps for _, _, steps in s.journal)
 
 
+def test_an_exposed_executor_that_rests_is_offered_a_message_at_once():
+    class P(StandardExecutor[S]):
+        type = "p"
+
+        @handle(Go)
+        def go(self, ctx, m):
+            ctx.state.left = m.n
+
+        @on_input(Go)
+        def given(self, ctx, m):
+            pass
+
+    s, o, e = pair(P)
+    s.run()
+    o.send(e, Go(3))
+    s.run()
+    assert s.state("x").left == 3
+
+
 # ---- budgets and refusals --------------------------------------------------------------------------------------
 
 

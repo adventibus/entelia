@@ -352,7 +352,7 @@ logs, such as SEL's ledger and request timeouts; it is not part of `ctx`, and a 
 - Handlers run on the view before the read, each seeing what the ones before changed, and all before the state function. The state never
   changes under running code.
 - Messages are a multiset; the order of offering says nothing about arrival. Of two equal ones, one is taken.
-- **Which messages are offered.** Every observed message is offered, until the accepted ones fill half a commit. A deferred message takes no room, so however many are
+- **Which messages are offered.** Every observed message is offered, until the accepted ones fill a third of a commit (the state function can then answer them in it). A deferred message takes no room, so however many are
   deferred, they keep no other from being offered. What was not reached stays unread, **no empty commit is made**, and a later activation offers it. The order
   starts at another place in each activation (by the right id). This is not a guarantee of fairness: under a flood that never ends, no bound is given for one message.
 - A single message whose handling does not fit in a commit is a refusal (`@on_refusal`), not a silent wait.

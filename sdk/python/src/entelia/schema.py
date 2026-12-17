@@ -351,8 +351,9 @@ def value_schema(tp: Any) -> dict:
         return {"type": "endpoint"}
     if isinstance(tp, type) and issubclass(tp, _Record_Base):
         props = tp.field_schemas()
-        required = [f.name for f in dataclasses.fields(tp)
-                    if f.default is dataclasses.MISSING and f.default_factory is dataclasses.MISSING]
+        required = [f.name for f in dataclasses.fields(tp) if f.name not in tp._omitted()] if not tp._lenient else \
+            [f.name for f in dataclasses.fields(tp)
+             if f.default is dataclasses.MISSING and f.default_factory is dataclasses.MISSING]
         tag = tp._tag_entry()
         if tag is not None:
             props = {**props, tag[0]: {"enum": [tag[1]]}}
@@ -428,6 +429,17 @@ class _Record_Base:
         """Each field's ``value_schema``: what its encoded value may be."""
         hints = typing.get_type_hints(cls)
         return {f.name: value_schema(hints[f.name]) for f in dataclasses.fields(cls)}
+
+    @classmethod
+    def decode_fields(cls, values: dict[str, codec.Value]) -> dict[str, Any]:
+        """Some of the fields, each decoded from its encoded value."""
+        codecs = cls._field_codecs()
+        if unknown := sorted(set(values) - set(codecs)):
+            raise ProgramError(f"{cls.__name__}: not fields of it: {unknown}")
+        try:
+            return {k: codecs[k].decode(v) for k, v in values.items()}
+        except _Bad as e:
+            raise ProgramError(f"{cls.__name__}: {e}") from None
 
     def to_value(self) -> codec.Value:
         """The value of the codec's data model this record encodes to."""
