@@ -106,7 +106,8 @@ impl<S: Store, C: Clock, N: Notifier, P: Scheduler> Engine<S, C, N, P> {
         Self::open_with(store, clock, notifier, scheduler, EngineConfig::default())
     }
 
-    /// Opens an initialized store of this format (engine.md §11). Nothing is rebuilt.
+    /// Opens an initialized store of this format (engine.md §11). The logical state is used as it is; the offer
+    /// classes and times are worked out again where the configuration decides them.
     pub fn open_with(
         store: S,
         clock: C,

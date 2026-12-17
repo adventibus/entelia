@@ -50,6 +50,9 @@ pub fn configure(conn: &Connection) -> Result<(), OpenError> {
          PRAGMA trusted_schema = OFF;",
     )?;
     conn.busy_timeout(std::time::Duration::from_millis(5000))?;
+    // More than the statements this crate has: one commit uses about twenty in turn, and a cache
+    // that holds fewer than a commit uses prepares each of them again every time.
+    conn.set_prepared_statement_cache_capacity(128);
     Ok(())
 }
 

@@ -809,7 +809,9 @@ declared context of each live executor that has one, in identity order (§1.3).
 ## 11. Restart, recovery and verification [F, D7; I]
 
 - **Open.** `Engine::open` checks the format and that `M0` is present. Nothing else is rebuilt:
-  the materialized state, `decl`/`executable`, rights and offer fields are durable.
+  the materialized state, `decl`/`executable`, rights and offer fields are durable. The offer
+  classes are computed again under another classifier (§7.1), and the Scheduler is told of the
+  exposed executors that were acquired before, for another policy or interval (§7).
 - **Rights survive a restart** (D7: a Worker that fails keeps its right until released or
   revoked). [I] *Leased* rights keep their absolute expiry; those that expired while the Engine
   was down are revoked by the first reaper pass; there is no grace period. *Unleased* rights are,

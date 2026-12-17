@@ -245,7 +245,11 @@ Checked after every transition of the generated histories, on the Engine alone:
   suites run with `fair` and with the test schedulers `random` and `adversarial`; legality, results
   and every safety property hold with each; logical snapshots are equal for the same named
   transitions whatever the policy; `fair` is tested separately for order, starvation, retry bound
-  and idle offering.
+  and idle offering, and compared with its rule in random histories (`tests/eligibility.rs`).
+- **Recorded behaviour** (`entelia-store-sqlite/tests/baseline.rs`): deterministic command
+  sequences with a fixed clock, compared step by step with a record of their answers, refusals,
+  notices and rows; the policy's own metadata are recorded apart, so a change of the scheduling
+  representation shows there and nowhere else.
 - **Other policies are parameters** (leases, checkpoint interval, limits): the property suite runs
   with extreme values (lease 1 s and 10 min; checkpoints every record and never) and nothing but
   timing changes.
