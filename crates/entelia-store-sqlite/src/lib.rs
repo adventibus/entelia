@@ -144,6 +144,7 @@ impl SqliteStore {
     /// Opens an existing store file; refuses another schema version, and a store whose rows that
     /// decide access are damaged, missing or not the last written (§4.9).
     pub fn open(path: &Path) -> Result<Self, OpenError> {
+        schema::check_known(path)?;
         let conn = schema::connect(path, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
         // One name for the files beside the store, whatever link each instance opened it by.
         let path = &real(path)?;
@@ -180,6 +181,7 @@ impl SqliteStore {
         if dest.exists() {
             return Err(OpenError(format!("{} exists", dest.display())));
         }
+        schema::check_known(source)?;
         let conn = schema::connect(source, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
         let source = &real(source)?;
         schema::check_version(&conn)?;

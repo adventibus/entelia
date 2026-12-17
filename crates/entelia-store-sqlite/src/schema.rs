@@ -23,6 +23,25 @@ pub fn connect(path: &Path, flags: OpenFlags) -> Result<Connection, OpenError> {
     Ok(conn)
 }
 
+/// Refuses a file whose schema version this build does not know, newer or none at all, before
+/// anything is written to it (SQ-3): not the journal mode, and not the pending frames of its WAL,
+/// which closing the last connection would otherwise move into the file.
+pub fn check_known(path: &Path) -> Result<(), OpenError> {
+    let mut wal = path.as_os_str().to_owned();
+    wal.push("-wal");
+    let pending = std::fs::metadata(wal).is_ok_and(|m| m.len() > 0);
+    let flags = OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+    let conn = Connection::open_with_flags(path, flags)?;
+    conn.busy_timeout(std::time::Duration::from_millis(5000))?;
+    conn.set_db_config(rusqlite::config::DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, pending)?;
+    match version(&conn)? {
+        1..=VERSION => Ok(()),
+        other => Err(OpenError(format!(
+            "schema version {other}: this build reads versions 1 to {VERSION}; the store is left unchanged"
+        ))),
+    }
+}
+
 /// The per-connection settings of §2 other than the journal mode.
 pub fn configure(conn: &Connection) -> Result<(), OpenError> {
     conn.execute_batch(
