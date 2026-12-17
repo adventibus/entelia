@@ -268,7 +268,9 @@ fn no_credential_uses_another_credentials_right() {
 
 /// E10-02: commits, acquires and renewals racing a disable. Each either is serialized before the
 /// disable (applied, and its right revoked by the disable) or after it (refused); never applied
-/// after.
+/// after. Of three rounds, one is free: which comes first is up to the scheduler and to SQLite's
+/// write lock. The other two are arranged, so that every run checks both orders: the disable
+/// begins once a commit was applied, or the others begin once it has returned.
 #[test]
 fn commits_acquires_and_renewals_racing_a_disable() {
     let dir = tempfile::tempdir().unwrap();
@@ -283,6 +285,15 @@ fn commits_acquires_and_renewals_racing_a_disable() {
         let committing = acquire(&e, Some(&name), base).unwrap();
         let renewing = acquire(&e, Some(&name), base + 1).unwrap();
         let (go, stop) = (AtomicBool::new(false), AtomicBool::new(false));
+        let applied = AtomicBool::new(false); // a commit was answered
+        let (commit_first, disable_first) = (round % 3 == 1, round % 3 == 2);
+        // Where the commit is first, each racer has one success and then lets the disable come:
+        // without a pause they could hold it back for long (§3.2, the write lock is not fair).
+        let rest = || {
+            while commit_first && !stop.load(Ordering::SeqCst) {
+                std::thread::yield_now();
+            }
+        };
         // Each racer stops at its first refusal, or after one attempt begun once the disable has
         // returned: that attempt must be refused.
         let (commits, acquires, renewals, done) = std::thread::scope(|scope| {
@@ -294,7 +305,11 @@ fn commits_acquires_and_renewals_racing_a_disable() {
                 loop {
                     let late = stop.load(Ordering::SeqCst);
                     match commit(&other, Some(&name), &committing, n) {
-                        Ok(_) => assert!(!late, "a commit applied after the disable returned"),
+                        Ok(_) => {
+                            assert!(!late, "a commit applied after the disable returned");
+                            applied.store(true, Ordering::SeqCst);
+                            rest();
+                        }
                         Err(error) => return (n, error),
                     }
                     n += 1;
@@ -311,6 +326,7 @@ fn commits_acquires_and_renewals_racing_a_disable() {
                         Ok(a) => {
                             assert!(!late, "an acquire granted after the disable returned");
                             got.push((a.executor, a.x));
+                            rest();
                         }
                         Err(error) => return (got, Some(error)),
                     }
@@ -325,34 +341,46 @@ fn commits_acquires_and_renewals_racing_a_disable() {
                 loop {
                     let late = stop.load(Ordering::SeqCst);
                     match renew(&other, Some(&name), &renewing) {
-                        Ok(true) => assert!(!late, "a renewal after the disable returned"),
+                        Ok(true) => {
+                            assert!(!late, "a renewal after the disable returned");
+                            rest();
+                        }
                         Ok(false) => return (renewed, None),
                         Err(error) => return (renewed, Some(error)),
                     }
                     renewed += 1;
                 }
             });
-            struct Stop<'a>(&'a AtomicBool);
+            // also if the disable panics, so that no racer waits for ever
+            struct Stop<'a>(&'a AtomicBool, &'a AtomicBool);
             impl Drop for Stop<'_> {
                 fn drop(&mut self) {
                     self.0.store(true, Ordering::SeqCst);
+                    self.1.store(true, Ordering::SeqCst);
                 }
             }
-            let guard = Stop(&stop);
-            go.store(true, Ordering::SeqCst);
-            std::thread::yield_now();
+            let guard = Stop(&stop, &go);
+            if !disable_first {
+                go.store(true, Ordering::SeqCst);
+                std::thread::yield_now();
+            }
+            while commit_first && !applied.load(Ordering::SeqCst) && !commits.is_finished() {
+                std::thread::yield_now();
+            }
             let done = loop {
                 match e.disable_credential(&name) {
                     Err(EngineError::StoreUnavailable(_)) => continue, // the racers hold the writer
                     other => break other.unwrap(),
                 }
             };
-            drop(guard);
+            drop(guard); // what begins from here on must be refused
             (commits.join().unwrap(), acquires.join().unwrap(), renewals.join().unwrap(), done)
         });
         // commits: those applied form a prefix 0..n, all before the disable, which revoked the
         // right; the next was refused, and nothing was applied at n
         let (n, error) = commits;
+        assert!(!commit_first || n > 0, "round {round}: a commit was applied before the disable");
+        assert!(!disable_first || n == 0, "round {round}: none after it");
         assert_eq!(error, disabled(&name), "round {round}");
         assert!(done.revoked.contains(&(committing.executor, committing.x)));
         assert!(matches!(
@@ -367,6 +395,7 @@ fn commits_acquires_and_renewals_racing_a_disable() {
         }
         // acquires: every right granted was held at the disable, so it revoked it
         let (got, error) = acquires;
+        assert!(!disable_first || got.is_empty(), "round {round}: {got:?} acquired after the disable");
         for right in &got {
             assert!(done.revoked.contains(right), "round {round}: {right:?} acquired after the disable");
         }
@@ -384,8 +413,9 @@ fn commits_acquires_and_renewals_racing_a_disable() {
             after += 1;
         }
     }
-    // both orders happened, so both were checked (the threads start before the disable)
-    assert!(before > 0, "no commit was applied before a disable ({after} rounds)");
+    // both orders happened, so both were checked
+    assert!(before >= ROUNDS / 3, "no commit was applied before a disable ({after} rounds)");
+    assert!(after >= ROUNDS / 3, "no commit was refused after a disable ({before} rounds)");
 }
 
 /// E10-03, E10-04: three Engines on one store see one table, and it survives their restart.

@@ -529,3 +529,34 @@ CREATE TABLE output (
 ) STRICT;
 CREATE INDEX output_by_executor ON output (cre, seq);
 "#;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Two processes read an old version, and both upgrade: the second, which gets the write lock
+    /// once the first has committed, finds the version changed and changes nothing (§3.2).
+    /// The order is arranged here; `tests/upgrade_9.rs` leaves it to several processes.
+    #[test]
+    fn an_upgrade_that_comes_second_changes_nothing() {
+        type Step = fn(&Connection) -> Result<(), OpenError>;
+        for (fixture, step) in [("develop-v7.db", upgrade_7 as Step), ("develop-v8.db", upgrade_8 as Step)] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("state.db");
+            std::fs::copy(format!("{}/tests/fixtures/{fixture}", env!("CARGO_MANIFEST_DIR")), &path).unwrap();
+            let open = || connect(&path, OpenFlags::SQLITE_OPEN_READ_WRITE).unwrap();
+            let (first, second) = (open(), open());
+            let old = version(&second).unwrap();
+            step(&first).unwrap();
+            let changes = || -> (i64, i64) {
+                let pragma = |p: &str| second.query_row(p, [], |r| r.get(0)).unwrap();
+                (pragma("PRAGMA user_version"), pragma("PRAGMA schema_version"))
+            };
+            let upgraded = changes();
+            assert_eq!(upgraded.0, old + 1);
+            step(&second).unwrap();
+            assert_eq!(changes(), upgraded, "{fixture}: the second upgrade changed the store");
+            assert_eq!(second.total_changes(), 0, "{fixture}: the second upgrade wrote rows");
+        }
+    }
+}

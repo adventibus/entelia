@@ -136,6 +136,14 @@ impl Serving {
     }
 }
 
+/// A test that fails leaves no server running.
+impl Drop for Serving {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
 /// A working directory with `m0.json` and `server.toml` (relative paths, a free port, no token
 /// files: `serve` creates them).
 fn workdir() -> tempfile::TempDir {
