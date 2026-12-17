@@ -17,6 +17,7 @@ from .declarative import (  # noqa: E402
     Idle,
     Keyed,
     Message,
+    Predicate,
     Program,
     State,
     Transaction,
@@ -36,6 +37,6 @@ from .worker import Worker, WorkerFatal, current  # noqa: E402
 
 __all__ = [
     "ABSENT", "OWN", "DEFAULT_BUDGET", "Budget", "BudgetExceeded", "EffectUncertain", "Refusal", "RetryLater",
-    "Transient", "WorkerFatal", "current", "deadline_timeout", "Endpoint", "Fragment", "Idle", "Keyed", "derived", "Message", "Program", "State", "Transaction", "Worker", "field", "handle",
+    "Transient", "WorkerFatal", "current", "deadline_timeout", "Endpoint", "Fragment", "Idle", "Keyed", "derived", "Message", "Predicate", "Program", "State", "Transaction", "Worker", "field", "handle",
     "initial", "invariant", "on_input", "transition",
 ]

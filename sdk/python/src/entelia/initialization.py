@@ -53,11 +53,13 @@ from __future__ import annotations
 import copy
 import json
 import re
+from collections.abc import Iterable
 from typing import Any
 
 from . import codec
 from .errors import ProgramError
 from .program import NOT_DECODED
+from .rules import Predicate
 from .wire import Endpoint, Payload
 
 
@@ -246,6 +248,17 @@ def describe(program: Any, params: dict[str, dict] | None = None) -> dict:
     if params is None:
         params = prog.State.field_schemas()
     return {"type": prog.type, "params": params, "state": decoded[1]}
+
+
+def unsettled(program: Any, params: Iterable[str]) -> list[Predicate]:
+    """The predicates of ``program`` (a declared ``Program``, class or instance) that a descriptor
+    with the parameters ``params`` does not settle: those that may read one of them. Every other
+    predicate has the same value in all the states the descriptor builds, so ``is_initial`` and the
+    invariant of the default state decide it. Of those returned, the author shows that the
+    parameters' schemas make them hold, or the type has no descriptor."""
+    prog = program() if isinstance(program, type) else program
+    given = set(params)
+    return [p for p in prog.predicates() if given and (p.reads is None or given & set(p.reads))]
 
 
 def programmatic(program: Any, params: dict[str, Any]) -> Payload:

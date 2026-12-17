@@ -6,12 +6,12 @@ from __future__ import annotations
 import dataclasses
 import enum
 from collections.abc import Callable, Hashable
-from typing import Any
+from typing import Any, Literal
 
 from .errors import ProgramError
 
-__all__ = ["ABSENT", "OWN", "Fragment", "Idle", "Keyed", "derived", "handle", "initial", "invariant", "on_input",
-           "transition"]
+__all__ = ["ABSENT", "OWN", "Fragment", "Idle", "Keyed", "Predicate", "derived", "handle", "initial", "invariant",
+           "on_input", "transition"]
 
 # ---- handlers and transitions (sdk.md §7.1, §7.3) -------------------------------------------------
 
@@ -182,22 +182,42 @@ class Fragment:
     needs: tuple[str, ...] = ()
 
 
+@dataclasses.dataclass(frozen=True)
+class Predicate:
+    """A declared predicate of a program instance (``Program.predicates()``): its name, its kind, and
+    the only state fields it reads (``None``: it declares none, so it may read any)."""
+
+    name: str
+    kind: Literal["invariant", "initial"]
+    reads: tuple[str, ...] | None
+    function: Callable[[Any], bool] = dataclasses.field(repr=False, compare=False)
+
+    def holds(self, x: Any) -> bool:
+        """The predicate on the state ``x``; one that declares its reads sees only those fields."""
+        return self.function(ReadView(x, self.reads, self.name) if self.reads is not None else x)
+
+
+def _predicate(kind: str, f: Callable | None, reads: tuple[str, ...] | None) -> Any:
+    def mark(g: Callable) -> Callable:
+        g._entelia_rule = kind  # type: ignore[attr-defined]
+        g._entelia_reads = tuple(reads) if reads is not None else None  # type: ignore[attr-defined]
+        return g
+    return mark(f) if f is not None else mark
+
+
 def invariant(f: Callable | None = None, *, reads: tuple[str, ...] | None = None) -> Any:
     """``Inv``: a predicate on the state, checked on every state the SDK writes (C9 P-6).
 
     ``reads`` (optional) names the only state fields the predicate reads. The SDK enforces it:
     the predicate is evaluated on a view of the state that refuses every other field
     (``ProgramError``). A creator may rely on it, for example to know that an invariant reading
-    only fields every initial state sets alike holds for every initial state."""
-    def mark(g: Callable) -> Callable:
-        g._entelia_rule = "invariant"  # type: ignore[attr-defined]
-        g._entelia_reads = tuple(reads) if reads is not None else None  # type: ignore[attr-defined]
-        return g
-    return mark(f) if f is not None else mark
+    only fields every initial state sets alike holds for every initial state
+    (``initialization.unsettled``)."""
+    return _predicate("invariant", f, reads)
 
 
 class ReadView:
-    """A state restricted to the fields an invariant declares it reads."""
+    """A state restricted to the fields a predicate declares it reads."""
 
     __slots__ = ("_x", "_reads", "_name")
 
@@ -216,10 +236,10 @@ class ReadView:
         raise AttributeError("an invariant does not change the state")
 
 
-def initial(f: Callable) -> Callable:
-    """``Init``: a predicate an initial state must satisfy, beyond being a state."""
-    f._entelia_rule = "initial"  # type: ignore[attr-defined]
-    return f
+def initial(f: Callable | None = None, *, reads: tuple[str, ...] | None = None) -> Any:
+    """``Init``: a predicate an initial state must satisfy, beyond being a state. ``reads`` as for
+    ``invariant``."""
+    return _predicate("initial", f, reads)
 
 
 class Idle(enum.Enum):

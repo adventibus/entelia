@@ -31,13 +31,13 @@ from . import codec
 from .errors import ProgramError
 from .execution import Execution
 from .program import NOT_DECODED, ChannelEvent, ExternalEvent, StandardProgram, StateAfter, Transition
-from .rules import ABSENT, OWN, Ctl, ReadView, Fragment, Idle, Keyed, _Derived, _Rule, derived, handle, initial, invariant, on_input, transition
+from .rules import ABSENT, OWN, Ctl, Fragment, Idle, Keyed, Predicate, _Derived, _Rule, derived, handle, initial, invariant, on_input, transition
 from .schema import Message, State, _Bad, field
 from .transaction import ChildEnds, Guard, HandlerContext, Transaction
 from .wire import View
 
 __all__ = [
-    "ABSENT", "OWN", "ChildEnds", "Fragment", "Idle", "Keyed", "Message", "Program", "State", "Transaction", "derived",
+    "ABSENT", "OWN", "ChildEnds", "Fragment", "Idle", "Keyed", "Message", "Predicate", "Program", "State", "Transaction", "derived",
     "field", "handle", "initial", "invariant", "on_input", "transition",
 ]
 
@@ -167,6 +167,14 @@ class Program(StandardProgram[S], Generic[S]):
                     out["transition" if r.kind in ("transition", "refusal") else "handler"].append((s, t, r.name))
         return out
 
+    @classmethod
+    def moves(cls, field: str) -> frozenset[tuple[Any, Any]]:
+        """The edges ``(status, status)`` the rules declare for the keyed machine ``field``; ``ABSENT``
+        is the status of an entry the field lacks (sdk.md §7.6)."""
+        if field not in [k.field for k in cls.keyed]:
+            raise ProgramError(f"{getattr(cls, 'type', cls.__name__)}: {field!r} is not a keyed machine")
+        return frozenset(e for r in cls._rules for e in r.edges(field))
+
     # ---- the C9 parts, derived -----------------------------------------------------------------
 
     def encode(self, x: Any) -> codec.Value:
@@ -198,21 +206,16 @@ class Program(StandardProgram[S], Generic[S]):
         return self.initial(**typed)
 
     def is_initial(self, x: Any) -> bool:
-        return all(getattr(self, name)(x) for name in self._initials)
+        return all(p.holds(x) for p in self.predicates() if p.kind == "initial")
 
     def invariant(self, x: Any) -> bool:
-        return all(self.invariant_holds(name, x) for name in self._invariants)
+        return all(p.holds(x) for p in self.predicates() if p.kind == "invariant")
 
-    def invariant_holds(self, name: str, x: Any) -> bool:
-        """One invariant on ``x``; one that declares its reads sees only those fields."""
-        f = getattr(self, name)
-        reads = getattr(f, "_entelia_reads", None)
-        return f(ReadView(x, reads, name) if reads is not None else x)
-
-    @classmethod
-    def invariant_reads(cls, name: str) -> tuple[str, ...] | None:
-        """The fields invariant ``name`` declares it reads, or ``None`` (any)."""
-        return getattr(getattr(cls, name), "_entelia_reads", None)
+    def predicates(self) -> tuple[Predicate, ...]:
+        """Every declared ``@initial`` and ``@invariant`` predicate (sdk.md §7.6)."""
+        return tuple(Predicate(name, kind, getattr(self, name)._entelia_reads, getattr(self, name))
+                     for kind, names in (("initial", self._initials), ("invariant", self._invariants))
+                     for name in names)
 
     @property
     def takes_input(self) -> bool:
@@ -343,8 +346,7 @@ class Program(StandardProgram[S], Generic[S]):
             return sorted(map(repr, v)) if v is not None else None
         control = ({"field": cls.control_field} if cls.control_field else
                    {"derived": cls.control_function.__name__} if cls.control_function else None)
-        keyed = {k.field: {"status": k.status, "edges": sorted({(repr(a), repr(b)) for r in cls._rules
-                                                                 for a, b in r.edges(k.field)})} for k in cls.keyed}
+        keyed = {k.field: {"status": k.status, "edges": sorted((repr(a), repr(b)) for a, b in cls.moves(k.field))} for k in cls.keyed}
         rules = [{"kind": r.kind, "rule": cls._name(r),
                   "message": getattr(r.message, "__name__", None) if r.message is not None else None,
                   "source": show(r.source), "target": show(r.target),

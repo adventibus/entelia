@@ -33,9 +33,16 @@ program that needs a part the Program API does not derive (a custom codec, a pro
 | `entelia.program` | 2 | `StandardProgram`: the Standard Program Model (Core C9), the translation |
 | `entelia.declarative` | Program API | `Program`, `State`, `Message`, the decorators, `Transaction` (exported by `entelia`) |
 | `entelia.schema`, `entelia.rules`, `entelia.transaction` | Program API, internal | the parts `entelia.declarative` compiles: `State`/`Message` and their encoding; the decorators and `Idle`; the guard and handler contexts and `Transaction` |
+| `entelia.errors`, `entelia.budget`, `entelia.effects` | 1, 2 | the exceptions; the budget of one commit (§6.3); deadlines of external effects (§6.5) |
+| `entelia.failures`, `entelia.isolation` | runtime, internal | the classes of failure (§6.4); the process slots (§6.2) |
+| `entelia.lint` | tests | the programs that declare no failure contract (§6.4) |
 | `entelia.worker` | runtime | `Worker`: the K3 loop, leases, capacity, outcome handling |
 | `entelia.packages`, `entelia.initialization`, `entelia.worker_cli` | runtime | worker packages: found by entry point, initialized from descriptors, hosted by `entelia-worker` (§9) |
 | `entelia.testing` | tests | the test harness, a pytest plugin: a real server per test, the recorder, the oracle check (§8) |
+
+**What is public.** The modules above that are not marked internal, and in them every name without a
+leading underscore. A program, a library of programs or a tool uses nothing else. What a library
+needs beyond writing programs is in §7.6; if something is missing there, it is added there.
 
 [P] Runtime dependencies: `httpx` (HTTP client), `cbor2` (encoding), `pyyaml` (package manifests).
 Nothing else. No async
@@ -936,13 +943,36 @@ default; present with its default, the encoding is not canonical and is refused,
 stays a bijection (`enc(dec(b)) = b`). A library's bookkeeping fields (the SEL's `ctr`, `calls`,
 `work`, …) so stay out of every initial state and of every package's initialization descriptor:
 the library can change them without changing a package's descriptor. An observer that reads raw
-states fills them in from the type's `State` (or treats an absent one as its default).
+states fills them in with `State.complete` (§7.6).
 
-**Invariant reads.** `@invariant(reads=(field, …))` declares the only fields an invariant reads.
-The SDK enforces it: the predicate sees a view of the state that refuses every other field
-(`ProgramError`). A creator may then rely on it: an invariant that reads no field a creator may
-set holds for every initial state built from parameters exactly when it holds for the default
-one, so the type can still ship an initialization descriptor (worker-package.md §5).
+**Predicate reads.** `@invariant(reads=(field, …))` and `@initial(reads=(field, …))` declare the only
+fields a predicate reads. The SDK enforces it: the predicate sees a view of the state that refuses
+every other field (`ProgramError`). A creator may then rely on it (§7.6, `unsettled`).
+
+### 7.6 For libraries and tools [I]
+
+A library of programs (as the standard Agent System) and a tool that observes executors or checks
+a history need to ask a program what it declares. These are the public names for that; none of
+them can change a program or an execution.
+
+| Name | Gives |
+|---|---|
+| `State.field_schemas()` | each field with the schema of its encoded value |
+| `State.complete(value)` | a stored state with the fields `omit_defaults` left out of it, at their encoded defaults; for reading, it is not the state's encoding |
+| `Program.predicates()` | the declared predicates, each a `Predicate`: `name`, `kind` (`"initial"`, `"invariant"`), `reads` (`None`: none declared, so any field), `holds(x)` |
+| `Program.moves(field)` | the edges `(status, status)` the rules declare for a keyed machine, with `ABSENT` |
+| `Program.graph()`, `Program.describe()` | the control graph; the whole construction, for display |
+| `initialization.unsettled(program, params)` | the predicates a descriptor with these parameters does not settle |
+
+**Which predicates a descriptor settles.** The states a descriptor builds differ only in its
+parameters. So a declared predicate that reads none of them has one value in all of those states,
+and the default state decides it. `unsettled` returns the others: those that read a parameter, and
+those that declare no reads, unless there are no parameters. For each of these the author shows that the
+parameters' schemas make it hold; otherwise the type has no descriptor (worker-package.md §5). It
+knows declared predicates only: a program that overrides `is_initial` or `invariant` itself is
+checked by its author.
+
+`tests/test_library_interface.py`.
 
 ## 8. Testing programs — `entelia.testing`
 

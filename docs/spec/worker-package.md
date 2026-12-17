@@ -140,7 +140,8 @@ backend access (the Worker, at execution).
 (C9.3 clause 4, `TypedInitialData`). A descriptor is the package author's claim that every state it
 builds from schema-valid parameters is initial. The claim covers four things: the program decodes
 it, `is_initial` and the invariant hold, and it encodes back to the same bytes. The author's tests
-discharge it against the implementation (Python: `initialization.verify`). A Worker that hosts the
+discharge it against the implementation (Python: `initialization.verify`; `initialization.unsettled`
+lists the declared predicates that depend on the parameters). A Worker that hosts the
 type checks a spawn of it in its own fragments.
 
 A type whose initial states are not exactly what its parameters build has no descriptor. An example

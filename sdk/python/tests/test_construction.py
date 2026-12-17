@@ -311,7 +311,6 @@ def test_an_invariant_sees_only_the_fields_it_declares():
             return s.b == 0
 
     assert Good().invariant(S(a=1, b=5)) and not Good().invariant(S(a=11))
-    assert Good.invariant_reads("small") == ("a",)
     with pytest.raises(ProgramError, match="reads 'b'"):
         Bad().invariant(S())
 

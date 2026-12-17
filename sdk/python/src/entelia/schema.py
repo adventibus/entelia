@@ -364,9 +364,18 @@ class State(_Record_Base):
     ``omit_defaults`` names fields encoded only when they differ from their default (each needs
     one): absent, a field decodes to its default; present with its default, the encoding is not
     canonical and is refused. A library's bookkeeping fields so stay out of the encoding of every
-    initial state, and so out of a package's initialization descriptor (worker-package.md §5)."""
+    initial state, and so out of a package's initialization descriptor (worker-package.md §5).
+    ``complete`` fills them in for an observer."""
 
     omit_defaults: ClassVar[tuple[str, ...]] = ()
+
+    @classmethod
+    def complete(cls, value: dict[str, codec.Value]) -> dict[str, codec.Value]:
+        """``value``, an encoded state as it is stored, with every field ``omit_defaults`` left out of
+        it at its encoded default. For reading only: the result is not the state's encoding. The other
+        fields are taken as they are, not checked."""
+        codecs = cls._field_codecs()
+        return {**{n: codecs[n].encode(copy.deepcopy(d)) for n, d in cls._omitted().items()}, **value}
 
 
 class Message(_Record_Base):
