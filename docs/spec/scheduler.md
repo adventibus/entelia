@@ -52,7 +52,8 @@ pub enum OfferCause { Created, BecameExecutable, Released { retry_after_ms: Opti
 /// What a policy may know of the executor, as it is after the event.
 pub struct OfferFacts {
     pub exposed: bool,
-    pub pending_inputs: u32,      // the inputs offered at the current generation (engine.md §13)
+    pub pending_inputs: u32,      // the inputs offered at the current generation (engine.md §13);
+                                  // counted only while exposed, else 0
     pub touched: bool,            // since its last acquire
     pub last_acquired: Option<u64>,
 }

@@ -54,7 +54,7 @@ pub enum OfferCause {
 pub struct OfferFacts {
     /// An alias names it.
     pub exposed: bool,
-    /// Inputs it would be given now.
+    /// Inputs it would be given now; counted only while an alias names it, else 0.
     pub pending_inputs: u32,
     /// Touched since its last acquire.
     pub touched: bool,

@@ -90,9 +90,23 @@ and writes one message. "Between" is the Engine before with only the statement c
   cache now holds 128, more than the store has. The "between" column shows that gain alone.
 - **Against "before"**: with one commit in each activation, up to a third more commits/s and a
   quarter less CPU; otherwise the same within the spread.
-- **Against "between"**: about 10 to 20 µs more CPU a commit in most rows. Each executor a commit
-  touches now has its exposure and pending inputs read when the Scheduler is told, which an acquire
-  did before for every exposed executor.
+- **Against "between"**: the new Engine was 7 to 10 % slower, 10 to 30 µs more CPU a commit. For each
+  executor a commit touches, the Scheduler's facts were read: its exposure, and the number of its
+  pending inputs. The number matters only for an exposed executor and is now read only for one. With
+  that alone the difference is gone (store in memory, 400 ms a cell, six rounds of all builds in turn;
+  commits/s against "between", geometric mean over 1, 4, 16 and 64 Workers):
+
+  | Engines | commits per activation | as in the table above | now | now against "before" |
+  |---|---|---|---|---|
+  | 1 | 1 | 0.92 | 1.03 | 1.50 |
+  | 1 | 4 | 0.94 | 1.01 | 1.23 |
+  | 1 | 16 | 0.93 | 1.01 | 1.07 |
+  | 1 | 64 | 0.91 | 1.00 | 1.03 |
+  | 3 | 1 | 0.91 | 0.98 | 1.54 |
+  | 3 | 4 | 0.93 | 1.02 | 1.32 |
+  | 3 | 16 | 0.91 | 0.96 | 1.02 |
+  | 3 | 64 | 0.93 | 1.00 | 1.00 |
+
 - **Bytes written** are the same.
 - Rows with 4 Workers on 3 Engines, and some others on 3 Engines, vary by a factor of two in every
   build; probably because writers of different Engines wait for SQLite's lock by sleeping.

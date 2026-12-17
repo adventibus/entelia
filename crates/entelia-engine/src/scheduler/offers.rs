@@ -19,9 +19,10 @@ pub(crate) fn tell<P: Scheduler + ?Sized, W: OfferWrite + ?Sized>(
     now: u64,
 ) -> Result<bool, EngineError> {
     let Some(row) = tx.executor(cre)? else { return Ok(false) };
+    let exposed = tx.exposure_of(cre)?.is_some();
     let facts = OfferFacts {
-        exposed: tx.exposure_of(cre)?.is_some(),
-        pending_inputs: tx.pending_input_count(cre, meta.generation)?,
+        exposed,
+        pending_inputs: if exposed { tx.pending_input_count(cre, meta.generation)? } else { 0 },
         touched: row.touched,
         last_acquired: row.last_acquired,
     };
