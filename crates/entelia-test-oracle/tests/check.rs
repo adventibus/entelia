@@ -700,6 +700,40 @@ fn a_refusal_as_disabled_before_the_disable_fails() {
     assert!(why.contains("before the credential"), "{why}");
 }
 
+/// Many requests refused as disabled at once, around a fault: the refusals change no state, so their orders are not tried one
+/// by one. The fault is found, and the same history without it passes, both well within the search budget.
+#[test]
+fn many_overlapping_refusals_as_disabled_are_decided() {
+    for faulty in [false, true] {
+        let mut h = History::new();
+        let x = h.acquire_under("gen:0", "a/1", "a");
+        if !faulty {
+            h.reference.revoke("gen:0");
+        }
+        h.disable("a");
+        let first = h.ops.len();
+        for _ in 0..40 {
+            h.push(Kind::RefusedDisabled { credential: "a".into() });
+        }
+        if faulty {
+            h.commit("gen:0", "a/1", x, 0, send_a()); // applied after the disable
+        } else {
+            h.commit_answered("gen:0", "a/1", x, 0, json!([]), stale_right());
+        }
+        h.snapshot();
+        let last = h.ops.len() - 1;
+        let (from, to) = (h.ops[first].send, h.ops[last - 1].recv);
+        for op in &mut h.ops[first..last] {
+            (op.send, op.recv) = (from, to); // every refusal and the commit overlap one another
+        }
+        if faulty {
+            assert!(fails(h.check()).contains("disabled credential"));
+        } else {
+            assert_eq!(passes(h.check()), vec![]);
+        }
+    }
+}
+
 /// The recovery step disables every credential, except those added after it.
 #[test]
 fn the_recovery_step_disables_every_credential_but_later_ones() {

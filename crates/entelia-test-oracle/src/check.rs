@@ -371,6 +371,15 @@ impl Checker {
         let mut candidates: Vec<usize> =
             (0..self.ops.len()).filter(|&i| !placed[i] && self.ops[i].send <= first_answer).collect();
         candidates.sort_by(|&a, &b| self.ops[a].recv.total_cmp(&self.ops[b].recv));
+        // A refusal as disabled changes no state. Where its credential is disabled already, it is placed here and nowhere
+        // else: an order that places it later is one with it here, every other operation then in the same state, at a
+        // time no later than any unplaced answer (it is a candidate). Without this, each order of overlapping refusals
+        // counted as another search.
+        if let Some(&i) = candidates.iter().find(|&&i| {
+            matches!(&self.ops[i].kind, Kind::RefusedDisabled { credential } if state.credentials.is_disabled(credential))
+        }) {
+            candidates = vec![i];
+        }
         // The state is cloned only where there is a choice; the last candidate takes it.
         let mut state = Some(state);
         let last = candidates.len().saturating_sub(1);
