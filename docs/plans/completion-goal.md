@@ -31,9 +31,12 @@ Kubernetes, releases and tags, the 72-hour run.
 | SEL services | Model, Tool, Workspace, Sandbox, MCP, Auth, Interaction, Session: each runs and recovers alone, and reads no other's state |
 | Agent | Reasoning, discovery of tools and skills, parallel tools, approval and questions, subagents with less capability, context, archive and compaction, credentials and consent, plans, streaming, stop, cancel, close, late answers, unknown effects recorded, told, settled, and the right to settle them passed on; runs on when its Worker dies. No workflow runtime of its own |
 | External effects | Each backend declares `read`, `idempotent`, `deduplicated` or `nonrepeatable`. Nonrepeatable: the intent is durable before the call, and it is never repeated on an unclear outcome. The ledger outlives a restore. Not promised: that no call starts after a right was taken away |
-| Tests | Replay of 100 000 commands with its coverage; all mutants of Engine and of SEL's contracts found; Engine, SDK (Python, Rust, TypeScript), examples, SEL, system; recovery at every main commit; the failures of §6.2 of the goal made for real; the ten Agent scenarios with a real model |
+| Tests | Replay of 100 000 commands with its coverage; all mutants of Engine and of SEL's contracts found; Engine, SDK (Python), examples, SEL, system; recovery at every main commit; the failures of §6.2 of the goal made for real; the ten Agent scenarios with a real model |
 | Quality | Clear responsibilities, public and internal apart, one word for one thing (Formal's), no hidden errors, recovery visible in the code, documents that say what the code does |
 | Review | The owner accepts the final commits and their evidence, before any merge |
+
+**Changed by the owner on 2026-12-18:** the Python SDK is the reference SDK of this goal. Rust and TypeScript SDKs are not part of it
+(none existed; the goal had assumed they did): they are later, separate work on the same Worker API.
 
 The ten Agent scenarios: plain conversation; several Tools at once; approval (no Worker held); files in Workspace and Sandbox; a subagent with
 less capability; a Worker killed in the middle; a user silent for long; an unknown effect told and settled; the Agent's end; a long
