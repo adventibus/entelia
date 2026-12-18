@@ -41,3 +41,10 @@ Kubernetes, releases and tags, the 72-hour run.
 The ten Agent scenarios: plain conversation; several Tools at once; approval (no Worker held); files in Workspace and Sandbox; a subagent with
 less capability; a Worker killed in the middle; a user silent for long; an unknown effect told and settled; the Agent's end; a long
 conversation without growth.
+
+## Where it stands (2026-12-18)
+
+Every row but Review is checked on the final commits: [`completion-evidence.md`](completion-evidence.md) gives the commits, the
+results and the limits stated. Two corrections in it: parallel tool calls are verified with scripted models only, the real model
+having made one call at a time; and the time to run again after a Worker is gone is measured (about the reaper's 1 s interval
+here), not a bound. Review is open: nothing is merged until the owner accepts.
