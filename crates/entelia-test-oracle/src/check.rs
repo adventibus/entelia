@@ -282,6 +282,8 @@ pub struct Checker {
 }
 
 const DEFAULT_BUDGET: u64 = 2_000_000;
+/// Where the search has a choice, the state is kept whole every this many levels (`Checker::search`).
+const KEPT_EVERY: usize = 8;
 
 impl Checker {
     pub fn new(mut ops: Vec<Op>) -> Checker {
@@ -324,7 +326,7 @@ impl Checker {
             inferred: vec![],
         };
         let placed = vec![false; self.ops.len()];
-        match self.search(state, &placed, 0, 0) {
+        match self.search(state, None, &mut vec![], &placed, 0, 0) {
             Ok(Some(inferred)) => Verdict::Pass { inferred },
             Ok(None) => {
                 let (depth, why) = &self.deepest;
@@ -346,9 +348,13 @@ impl Checker {
     }
 
     /// Depth-first: the next operation is one that no unplaced operation precedes in real time.
+    /// `path` is how this state was reached: for each level, the operation placed and which of
+    /// its states was taken. `kept` is the state at a level of that path, kept whole (`KEPT_EVERY`).
     fn search(
         &mut self,
         state: State,
+        kept: Option<(&State, usize)>,
+        path: &mut Vec<(usize, usize)>,
         placed: &[bool],
         count: usize,
         key: u64,
@@ -380,18 +386,32 @@ impl Checker {
         }) {
             candidates = vec![i];
         }
-        // The state is cloned only where there is a choice; the last candidate takes it.
+        // The first candidate takes the state. The others need it again: where there is a choice, it is kept whole
+        // every KEPT_EVERY levels, and in between made again, when a later candidate is tried, from the last one kept by
+        // placing again the operations placed since; once made here, it is kept here. Keeping it at every level made
+        // memory the depth times the state, which grows with the history, while most choices are never taken back.
+        let mut here_kept = (candidates.len() > 1 && kept.is_none_or(|(_, at)| count - at >= KEPT_EVERY))
+            .then(|| state.clone());
         let mut state = Some(state);
-        let last = candidates.len().saturating_sub(1);
-        for (k, i) in candidates.into_iter().enumerate() {
+        for i in candidates {
+            let here = match state.take() {
+                Some(s) => s,
+                None => {
+                    if here_kept.is_none() {
+                        here_kept = Some(self.again(kept.expect("kept where there is a choice"), path));
+                    }
+                    here_kept.clone().expect("kept here")
+                }
+            };
+            let below = here_kept.as_ref().map(|h| (h, count)).or(kept);
             let ops = Arc::clone(&self.ops);
-            let op = &ops[i];
-            let here = if k == last { state.take() } else { state.clone() };
-            let Some(here) = here else { break };
-            for next in self.apply(here, op, count) {
+            for (b, next) in self.apply(here, &ops[i], count).into_iter().enumerate() {
                 let mut placed = placed.to_vec();
                 placed[i] = true;
-                if let Some(found) = self.search(next, &placed, count + 1, key ^ self.keys[i])? {
+                path.push((i, b));
+                let found = self.search(next, below, path, &placed, count + 1, key ^ self.keys[i]);
+                path.pop();
+                if let Some(found) = found? {
                     return Ok(Some(found));
                 }
             }
@@ -404,6 +424,23 @@ impl Checker {
         if depth >= self.deepest.0 {
             self.deepest = (depth, format!("operation {} ({:?}): {why}", op.id, short(&op.kind)));
         }
+    }
+
+    /// The state at the end of `path`, from the one kept at level `at`: each operation placed again leads to the
+    /// same states, in the same order. What it notes was noted the first time.
+    fn again(&mut self, (state, at): (&State, usize), path: &[(usize, usize)]) -> State {
+        let deepest = self.deepest.clone();
+        let ops = Arc::clone(&self.ops);
+        let mut s = state.clone();
+        for (level, &(i, b)) in path.iter().enumerate().skip(at) {
+            s = self
+                .apply(s, &ops[i], level)
+                .into_iter()
+                .nth(b)
+                .expect("an operation placed again leads to the same states");
+        }
+        self.deepest = deepest;
+        s
     }
 
     /// Every state the operation can lead to at this point (none: it cannot be placed here).
