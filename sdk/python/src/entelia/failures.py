@@ -126,16 +126,14 @@ def default_classify(exc: BaseException) -> Failure | None:
     function: the program records it as unknown and does not repeat it."""
     status: int | None = None
     headers: Any = None
-    try:
-        import httpx  # noqa: PLC0415
-    except ImportError:  # pragma: no cover
-        httpx = None  # type: ignore[assignment]
-    if httpx is not None:
-        if isinstance(exc, httpx.HTTPStatusError):
-            status, headers = exc.response.status_code, exc.response.headers
-        elif isinstance(exc, httpx.TransportError):
-            return Failure(TRANSIENT, "network", str(exc) or type(exc).__name__)
     import urllib.error  # noqa: PLC0415
+
+    import httpx  # noqa: PLC0415 — a dependency of the SDK
+
+    if isinstance(exc, httpx.HTTPStatusError):
+        status, headers = exc.response.status_code, exc.response.headers
+    elif isinstance(exc, httpx.TransportError):
+        return Failure(TRANSIENT, "network", str(exc) or type(exc).__name__)
 
     if isinstance(exc, urllib.error.HTTPError):
         status, headers = exc.code, exc.headers

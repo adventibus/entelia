@@ -41,12 +41,15 @@ import os
 from dataclasses import dataclass
 from importlib.metadata import entry_points
 from pathlib import Path
-from typing import Any, Callable
+from typing import TYPE_CHECKING, Any, Callable
 
 import yaml
 
 from . import initialization
 from .initialization import InitError
+
+if TYPE_CHECKING:
+    from .worker import Program
 
 GROUP = "entelia.programs"
 API_VERSION = "entelia.adventibus.com/v1"
@@ -266,10 +269,10 @@ def load(value: str) -> Any:
     return obj
 
 
-_classes: dict[str, type] = {}
+_classes: dict[str, type[Program]] = {}
 
 
-def program(type_: str) -> type:
+def program(type_: str) -> type[Program]:
     """The program class of an installed type (loaded once)."""
     if type_ not in _classes:
         p, sp = spec(type_)
@@ -283,7 +286,7 @@ def program(type_: str) -> type:
     return _classes[type_]
 
 
-def installed_type(type_: Any) -> type | None:
+def installed_type(type_: Any) -> type[Program] | None:
     """The program class of an installed type, or ``None``."""
     try:
         return program(type_) if isinstance(type_, str) else None

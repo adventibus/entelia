@@ -197,8 +197,9 @@ _current: contextvars.ContextVar[ActivationContext | None] = contextvars.Context
 
 
 def current() -> ActivationContext | None:
-    """The activation the calling code runs in (a program's callbacks, ``on_activation``,
-    ``on_activation_end``), else ``None``."""
+    """The activation the calling code runs in, else ``None``. Never ``None`` in a program's code and its
+    callbacks, ``on_activation`` and ``on_activation_end``: ``None`` says that the caller, a library used both
+    in and out of Workers say, runs outside any activation."""
     return _current.get()
 
 
@@ -212,30 +213,35 @@ def _messages(steps: Sequence[Step]) -> int:
     return sum(isinstance(s, (Read, Write)) for s in steps)
 
 
-def prepare_commit(act: Any, steps: Sequence[Step] | Execution, encoded: list[str] | None) -> tuple[list[Step], list[str]]:
-    """The local checks of a commit before it is sent: legality (``check``) and the per-commit
-    ``steps`` and ``messages`` bounds; the steps' encoding, made once and sent as it is."""
+def prepare_commit(act: Any, steps: Sequence[Step] | Execution) -> tuple[tuple[Step, ...], tuple[str, ...]]:
+    """The commit as it is taken, once: its steps and their encoding, after the local checks (legality,
+    ``check``, and the per-commit ``steps`` and ``messages`` bounds). The check, the request, every resend
+    and the view after a lost answer use this one snapshot. An ``Execution`` is committed only as the
+    commit it was built for, ``(x, n)`` of the right now held."""
+    encoded: Sequence[str] | None = None
     if isinstance(steps, Execution):
-        meter = steps.meter
-        steps = steps.steps
-        if encoded is None and meter is not None and len(meter.encoded) == len(steps):
-            encoded = meter.encoded
-    steps = list(steps)
-    if steps:
+        ex, right = steps, act.right
+        if (ex.x, ex.n) != (right.x, right.n):
+            raise ProgramError(f"an execution built for commit ({ex.x}, {ex.n}) is committed as ({right.x}, {right.n})")
+        steps = ex.steps
+        if ex.meter is not None and len(ex.meter.encoded) == len(steps):
+            encoded = ex.meter.encoded  # made from these steps as they were added: they cannot change
+    taken = tuple(steps)
+    if taken:
         try:
-            check(act.view, act.right.n, steps)
+            check(act.view, act.right.n, taken)
         except IllegalStep as e:
             raise ProgramError(f"refused locally: {e}") from None
     b = act.budget
     if b is not None:
-        if isinstance(b.steps, int) and len(steps) > b.steps:
-            raise errors.BudgetExceeded("steps", len(steps), b.steps)
-        m = _messages(steps)
+        if isinstance(b.steps, int) and len(taken) > b.steps:
+            raise errors.BudgetExceeded("steps", len(taken), b.steps)
+        m = _messages(taken)
         if isinstance(b.messages, int) and m > b.messages:
             raise errors.BudgetExceeded("messages", m, b.messages)
-    if encoded is None or len(encoded) != len(steps):
-        encoded = [json.dumps(s.to_json(), separators=(",", ":")) for s in steps]
-    return steps, list(encoded)
+    if encoded is None:
+        encoded = [json.dumps(s.to_json(), separators=(",", ":")) for s in taken]
+    return taken, tuple(encoded)
 
 
 class Activation:
@@ -257,6 +263,9 @@ class Activation:
         self.commits = self.messages = self.bytes = 0
         self.spent = False  # an activation bound was used up at the last commit: yield
         self.yielded = False
+        # Set by the standard model only (``StandardExecutor``): nothing to do on this view. A hint for the
+        # release, never read from a raw program's return, which only gives the right back.
+        self.idle = False
         self.reclaimed: str | None = None  # why, once reclaimed
         self.waiting_engine = False  # a commit waits for the Engine (unavailable): not a program stall
         self.thread: threading.Thread | None = None
@@ -352,25 +361,21 @@ class Activation:
 
     # ---- what a program does -----------------------------------------------------------------------
 
-    def commit(self, steps: Sequence[Step] | Execution, inputs: Sequence[int] = (), *,
-               encoded: list[str] | None = None, checked: bool = False, refusal: bool = False) -> None:
+    def commit(self, steps: Sequence[Step] | Execution, inputs: Sequence[int] = (), *, refusal: bool = False) -> None:
         """Commits a local execution (or ``[]``, the rest). Checked locally first: a refused one
         raises ``ProgramError``; a legal one beyond the representation raises
         ``RepresentationLimit`` (not a ``ProgramError``); one over the commit's budget raises
         ``BudgetExceeded`` and is never sent; a lost right or an unsettled outcome raises
         ``ActivationOver``; a spent activation budget raises ``BudgetSpent``."""
+        self._commit_taken(*prepare_commit(self, steps), list(inputs), refusal)
+
+    def _commit_taken(self, steps: tuple[Step, ...], encoded: tuple[str, ...], inputs: list[int], refusal: bool) -> None:
+        """Sends a commit taken by ``prepare_commit`` (here, or in a process slot's child)."""
         if self.ended:
             raise ActivationOver("the right has ended")
         if self.spent and not refusal:
             raise BudgetSpent("the activation's budget is spent: it yields")
-        if checked:
-            steps = list(steps.steps if isinstance(steps, Execution) else steps)
-            if encoded is None or len(encoded) != len(steps):
-                encoded = [json.dumps(s.to_json(), separators=(",", ":")) for s in steps]
-        else:
-            steps, encoded = prepare_commit(self, steps, encoded)
-        inputs = list(inputs)
-        body = EngineClient.encode_commit(self.right, encoded, inputs)
+        body = EngineClient.encode_commit(self.right, list(encoded), inputs)
         bound = self.budget.bytes
         if isinstance(bound, int) and len(body) > bound:
             raise errors.BudgetExceeded("bytes", len(body), bound)
@@ -448,7 +453,7 @@ def _execute(host: Any, program: Any, act: Any, decide: Callable[[Failure, str],
         try:
             host.on_activation(program, act.view.data)
             program.run(act)
-            if act.right.n == 0 and not act.ended:  # nothing committed: nothing to do on this view
+            if act.idle and not act.ended:  # the standard model said so: nothing to do on this view
                 out.kind = "idle"
             if act.yielded or (not act.ended and act.spent):
                 out.kind = "yield"
@@ -901,6 +906,8 @@ class Worker:
             self._stop_acquiring()
         if out.kind == "idle":
             hint = self._idle_hint(act)
+        elif out.kind == "done" and act.right.n == 0 and not act.ended:  # returned with nothing committed
+            hint = self._idle_hint(act) or 0  # at once, but not again at once on the same view: no spinning
         elif out.kind == "yield":
             self._count("yields")
         if out.kind in ("done", "idle", "yield") or (
@@ -915,10 +922,11 @@ class Worker:
             self._release(act.right, hint)
 
     def _idle_hint(self, act: Activation) -> int | None:
-        """Nothing to do on this view: no hint, so the Engine's policy decides when to offer it again, an
-        exposed executor with nothing new after its idle interval. Others it offers at once (one that waits
-        for an input and is not exposed, or leaves the input it was offered): back at once on the same view,
-        ``idle_retry_ms`` sets the pace."""
+        """The release of an activation that committed nothing. Back at once on the same view: ``idle_retry_ms``,
+        so that it does not spin (a pace, not a contract: the Engine's policy may bound it). Otherwise no hint:
+        for one the standard model said has nothing to do, the Engine's policy decides when to offer it again,
+        an exposed executor with nothing new after its idle interval; a raw program's return is released with
+        0 instead (``_conclude``), since it says nothing about what is left to do."""
         executor, digest, pace = act.right.executor, view_digest(act.view), self.idle_retry_ms / 1000
         now = time.monotonic()
         with self._lock:
@@ -1030,7 +1038,7 @@ class Worker:
 
     # ---- commits and their failures (worker.md §4.1, §4.2) ----------------------------------------
 
-    def _commit(self, act: Activation, steps: list[Step], inputs: list[int], body: bytes) -> None:
+    def _commit(self, act: Activation, steps: tuple[Step, ...], inputs: list[int], body: bytes) -> None:
         right = act.right
         delays = self.backoff.delays()
         uncertain = False  # an earlier attempt of this (right, n) may have been applied
@@ -1089,7 +1097,7 @@ class Worker:
         finally:
             act.waiting_engine = False
 
-    def _settled(self, act: Activation, steps: list[Step], inputs: list[int], outcome: str, messages: int, nbytes: int) -> None:
+    def _settled(self, act: Activation, steps: tuple[Step, ...], inputs: list[int], outcome: str, messages: int, nbytes: int) -> None:
         """The outcome of a commit whose answer was lost (worker.md §4.2). Every applied commit is a
         valid start of a new activation, so ending this one is always right, and is what happens
         unless all that the answer said is known: the commit is applied, its names are canonical (the

@@ -353,17 +353,21 @@ def test_stop_finishes_running_activations(start_server):
 
 def test_a_right_acquired_while_stopping_is_released_untouched(start_server):
     # The Worker stops during a long-poll; an input then makes the exposed executor offerable, and
-    # the acquire returns a right the stopping Worker must not run.
-    server = start_server(m0([("test.echo", {"seen": []})], exposure={"echo": 0}))
+    # the acquire returns a right the stopping Worker must not run. The executor is a standard program,
+    # which says that it has nothing to do until an input comes (a raw program's return says nothing).
+    from .standard_programs import Relay
+    from .standard_programs import m0 as typed_m0
+
+    server = start_server(typed_m0([("sp.relay", {"got": [], "sent": 0, "exposed": True})], exposure={"echo": 0}))
     admin, ext = server.admin(), server.external("echo")
     acquired: list[int] = []
     record = lambda r: r.request.url.path.endswith("acquire") and r.status_code == 200 and acquired.append(1)
-    w = worker(server, [Echo()], wait_ms=5_000, max_activations=1, hooks=[record])
+    w = worker(server, [Relay], wait_ms=5_000, max_activations=1, hooks=[record])
     t = w.start()
     until(lambda: acquired and not admin.rights(), what="the first, idle activation released")
     time.sleep(0.2)
     w.stop()
-    id = ext.submit("echo", b"late")
+    id = ext.submit("echo", b"v:late")
     t.join(15)
     assert len(acquired) == 2, "the long-poll returned a right after stop()"
     assert admin.rights() == [], "released"
@@ -780,3 +784,35 @@ def test_lifecycle_settings_are_checked():
                {"stall_ms": 0}, {"heartbeat_ms": -1}]:
         with pytest.raises(ValueError):
             Worker("http://127.0.0.1:1", [Counter()], **kw)
+
+
+class Returns:
+    """An exposed program that returns once without committing, then commits: returning gives the right back,
+    and says nothing about whether there is more to do."""
+
+    type = "test.returns"
+
+    def __init__(self) -> None:
+        self.activations: list[float] = []
+
+    def run(self, act: Activation) -> None:
+        self.activations.append(time.monotonic())
+        if len(self.activations) == 1:
+            return
+        ex = act.execution()
+        ex.comp(codec.typed(self.type, {"done": True}))
+        act.commit(ex)
+
+
+def test_a_program_that_returns_without_committing_is_offered_again_not_left_idle(start_server):
+    """The Worker does not read a raw program's return as "nothing to do": the executor is not left for the
+    Engine's idle interval (a minute here), it is offered again as the scheduler's policy says."""
+    server = start_server(m0([("test.returns", {"done": False})], exposure={"returns": 0}))
+    admin = server.admin()
+    program = Returns()
+    w = worker(server, [program])
+    t = w.start()
+    until(lambda: states(admin)["gen:0"] == {"done": True}, what="the second activation committed", timeout=20)
+    w.stop()
+    joined(t)
+    assert program.activations[1] - program.activations[0] < 10

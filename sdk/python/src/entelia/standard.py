@@ -16,7 +16,7 @@ from __future__ import annotations
 
 import typing
 from collections.abc import Callable
-from typing import Any, ClassVar, Generic, TypeVar
+from typing import Any, ClassVar, Generic, TypeGuard, TypeVar, overload
 
 from . import codec, errors, raw
 from .errors import ProgramError, RetryLater
@@ -39,25 +39,33 @@ class IllegalTermination(ProgramError):
 # ---- entry points --------------------------------------------------------------------------------
 
 
-def _mark(kind: str, key: Any) -> Callable[[Callable], Callable]:
-    def deco(fn: Callable) -> Callable:
+F = TypeVar("F", bound=Callable[..., Any])
+
+
+def _mark(kind: str, key: Any) -> Callable[[F], F]:
+    """Marks an entry point; the function itself is returned, its signature unchanged."""
+    def deco(fn: F) -> F:
         setattr(fn, "_entry", (kind, key))
         return fn
     return deco
 
 
-def handle(message: type[Message] | None = None) -> Callable[[Callable], Callable]:
+def handle(message: type[Message] | None = None) -> Callable[[F], F]:
     """The handler of one message type; without one, of every message no typed handler is for."""
     if message is not None and not (isinstance(message, type) and issubclass(message, Message)):
         raise TypeError("@handle takes a Message class, or nothing: @handle()")
     return _mark("handle", message or DEFAULT)
 
 
-def on_input(input_: type[Message] | None = None) -> Callable[[Callable], Callable]:
+def on_input(input_: type[Message] | None = None) -> Callable[[F], F]:
     """The handler of an external input: of one ``Message`` type, or of its raw bytes."""
     return _mark("input", input_ or DEFAULT)
 
 
+@overload
+def state(control: F) -> F: ...
+@overload
+def state(control: Any = None) -> Callable[[F], F]: ...
 def state(control: Any = None) -> Any:
     """The computation of the control state ``control``; bare ``@state``: of a program without."""
     if callable(control) and not isinstance(control, type):
@@ -65,7 +73,7 @@ def state(control: Any = None) -> Any:
     return _mark("state", DEFAULT if control is None else control)
 
 
-def on_refusal(fn: Callable) -> Callable:
+def on_refusal(fn: F) -> F:
     """Called once, as a state function on the last committed state, when a commit cannot succeed by
     retrying (too large). It gets the error as its second argument."""
     return _mark("refusal", DEFAULT)(fn)
@@ -188,7 +196,7 @@ class _Context(Generic[S]):
     def view(self) -> _View:
         return _View(self._open().view)
 
-    def owns(self, endpoint: Endpoint | None) -> bool:
+    def owns(self, endpoint: Endpoint | None) -> TypeGuard[Endpoint]:
         return endpoint is not None and endpoint in self._open().view.endpoints
 
     def enter(self, control: Any) -> None:
@@ -204,7 +212,7 @@ class HandlerContext(_Context[S]):
 
     def __init__(self, run: _Run, via: Endpoint | None, input_id: int | None) -> None:
         super().__init__(run)
-        self.via: Endpoint = via  # type: ignore[assignment]  # a message always has one; an input has None
+        self.via = via  # the end a message came through; None for an external input
         self.input_id = input_id
 
     def defer(self) -> None:
@@ -270,14 +278,21 @@ class _Run:
     def __init__(self, program: StandardExecutor, activation: raw.Activation) -> None:
         self.program, self.activation = program, activation
         found = codec.decode_typed(activation.view.data)
-        self.state: Any = program.State.from_value(found[1]) if found is not None else NOT_DECODED
-        if found is None or self.state is NOT_DECODED:
+        state = program.State.from_value(found[1]) if found is not None else NOT_DECODED
+        if found is None or state is NOT_DECODED:
             raise ProgramError(f"{program.type}: the data is not a state of this program")
+        self.state: Any = self._bound(state)
         self.value = found[1]  # the state as encoded at the last step
         self.version = 0  # raised whenever the local view changes
         self.deferred_at: list[int] = []  # for each message left, the version it was deferred on
         self.all_offered = True
         self._begin()
+
+    def _bound(self, state: Any) -> Any:
+        """``state``, bound to this program's control field: only ``ctx.enter`` changes it."""
+        if self.program.control_field is not None:
+            object.__setattr__(state, "_control_field", self.program.control_field)
+        return state
 
     def _begin(self) -> None:
         self.ex = raw.Execution(self.activation)
@@ -326,7 +341,7 @@ class _Run:
         if end == ("defer",):
             self.deferred_at.append(self.version)
             if self.state.to_value() != value:
-                self.state = self.program.State.from_value(value)
+                self.state = self._bound(self.program.State.from_value(value))
             return "deferred"
         new = self.checked()
         try:
@@ -340,7 +355,7 @@ class _Run:
             fits = False
         if not fits:
             self.ex.undo(steps, before)
-            self.state = self.program.State.from_value(value)
+            self.state = self._bound(self.program.State.from_value(value))
             return "full"
         self.value, self.handled, self.base = new, True, len(self.ex.steps)
         self.version += 1
@@ -373,7 +388,7 @@ class _Run:
 
 
 class StandardExecutor(raw.Executor, Generic[S]):
-    State: ClassVar[type[State]]
+    State: type[S]  # the program's state class: from ``StandardExecutor[S]``, or given
     control_field: ClassVar[str | None] = None
     _table: ClassVar[dict[tuple[str, Any], str]] = {}
     _tags: ClassVar[dict[tuple[str, str], type[Message]]] = {}
@@ -383,7 +398,7 @@ class StandardExecutor(raw.Executor, Generic[S]):
         for base in () if "State" in cls.__dict__ else cls.__dict__.get("__orig_bases__", ()):
             for a in typing.get_args(base):
                 if isinstance(a, type) and issubclass(a, State):
-                    cls.State = a
+                    setattr(cls, "State", a)  # the class given as ``S``, read at run time: what ``type[S]`` names
         if cls.budget is not None:
             cls.budget.check()
         cls._table = _entries(cls)
@@ -400,7 +415,6 @@ class StandardExecutor(raw.Executor, Generic[S]):
         if cls.control_field is not None and hasattr(cls, "State"):
             if cls.control_field not in cls.State.__dataclass_fields__:
                 raise TypeError(f"{cls.__name__}: {cls.State.__name__} has no field {cls.control_field!r}")
-            cls.State._control = cls.control_field
 
     # ---- what a program may define ------------------------------------------------------------------------
 
@@ -425,6 +439,8 @@ class StandardExecutor(raw.Executor, Generic[S]):
                 raise  # the program's own: from another client it uses, say. It says nothing about this commit
             return self._refused(activation, e)
         self.finish(run, clean)
+        if activation.commit_count == 0:  # the model knows: nothing to do on this view (a hint for the release)
+            activation._act.idle = True
 
     def handle_messages(self, run: _Run) -> bool:
         """Each observed message once. ``True``: a handler entered a control state, which ends the
@@ -507,10 +523,14 @@ class StandardExecutor(raw.Executor, Generic[S]):
         name = self._table.get(("refusal", DEFAULT))
         if name is None:
             raise e
-        run = _Run(self, activation)
-        getattr(self, name)(TransitionContext(run), e)
-        if not run.changed():
-            raise e
+        run, before = _Run(self, activation), activation.commit_count
+        fn = getattr(self, name)
+        ctx: TransitionContext = TransitionContext(run)
+        if fn(ctx, e) is not None:
+            raise ProgramError(f"{fn.__qualname__} returned a value; a state function returns nothing, or ctx.enter(...), ctx.terminate()")
+        ctx._close()
+        if activation.commit_count == before and not run.changed():
+            raise e  # it did nothing: the refusal stands
         run.commit()
 
     # ---- from outside an activation --------------------------------------------------------------------------

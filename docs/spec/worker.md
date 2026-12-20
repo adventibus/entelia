@@ -153,11 +153,13 @@ What the SDK Worker does, by failure class ([`sdk.md`](sdk.md) §6.4 has the ful
 | an Engine defect (`realization_failed`) | release with the doubling hint, logged as an Engine defect |
 | the activation commits nothing and makes no progress for `stall_ms` (default 600 000; `None` at the Worker for no limit) | the activation is reclaimed ([`sdk.md`](sdk.md) §6.2): nothing more is sent under the right, the right is released once with the hint of its class, without holding up other renewals (if that fails, the right ends by its lease), and its slot is freed: a process slot's child is killed (SIGTERM, then SIGKILL after `kill_grace_ms`); a thread slot is replaced, and the old thread is a zombie until it returns |
 | the activation committed something and returned | release with `retry_after_ms` 0: there may be more to do, as there would be after a crash at that point |
-| the activation committed nothing (no step, no rest: the program waits, for example for an external input) | release **without** a hint, which says that there is nothing to do now: an exposed executor is then offered at a new input, a touch, or after its idle interval. An executor that comes back at once on the same view (not exposed, or a pending body the program does not take) is released with `idle_retry_ms` (default 1 000), so it does not spin |
+| the standard model committed nothing (no step, no rest: it waits, for example for an external input) | release **without** a hint, which says that there is nothing to do now: an exposed executor is then offered at a new input, a touch, or after its idle interval |
+| a raw program returned having committed nothing | release with `retry_after_ms` 0: returning gives the right back and says nothing about what is left to do |
+| either of the last two, back at once on the same view | release with `idle_retry_ms` (default 1 000), so that it does not spin: a pace of this Worker, which the Engine's policy may bound, not a contract |
 | an activation that yields at its budget (commits, messages or bytes per activation, its quantum) | release with `retry_after_ms` 0: it is ready to continue |
 
-Only an activation that committed nothing releases without a hint. Every other release says when, because a release without
-one lets an exposed executor wait for its idle interval.
+Only the standard model, having committed nothing, releases without a hint: it knows that there is nothing to do on this
+view. Every other release says when, because a release without one lets an exposed executor wait for its idle interval.
 
 `retry_after_ms` is a hint to the Engine's scheduling policy, which may honour, bound or ignore it
 ([`scheduler.md`](scheduler.md) §4); it never removes the executor from `Executable` (E-X2). The

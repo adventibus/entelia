@@ -131,7 +131,8 @@ should have the same scheduler settings: a time is the one of the Engine that ra
 
 Exposed executors never declare `[]` (K4) and so are always executable; the interval keeps
 Workers from spinning on them while keeping them offered at least every `idle_offer_interval_ms`. It
-is for a release without a hint, so a Worker gives none only when there is nothing more to do now.
+is for a release without a hint, so a Worker gives none only when the program says that there is nothing more to do
+now (the standard model can; a raw program's return does not say it).
 An executor whose Workers keep failing is paced by what ends the right: the hints of their releases,
 or its lease.
 

@@ -139,6 +139,12 @@ class Activation:
   right back, and a release does not say that the program is done.
 - If the answer to a commit is lost, its outcome is asked for. Applied: the activation goes on. Not applied: the
   same commit is sent again. Not to be known: the activation ends (`ActivationEnded`). It is never guessed.
+- A commit is taken once, when it is committed: its steps and their encoding. The local check, the request, every
+  resend and the view after a lost answer use that one snapshot; asking the outcome of a lost answer confirms that
+  commit, it computes nothing new. An `Execution` is committed only as the commit it was built for, `(x, n)` of the
+  right held, else `ProgramError`.
+- Returning from `execute` gives the right back and says nothing else: not that there is nothing more to do. The
+  Worker does not read a meaning into it; when the executor is offered again is the scheduler's policy.
 
 `raw.Execution(activation)` is the builder below on the activation's view:
 
@@ -147,7 +153,7 @@ class Execution:
     def __init__(self, view: View, x: int, n: int) -> None
     # the view reached so far, and the steps
     view: View | None                    # None after term
-    steps: list[Step]
+    steps: tuple[Step, ...]              # only its methods add or undo steps
     def next_name(self) -> Alloc         # alloc(x, n, i) for the next step's position i
     # one method per local step; each checks the premise (§4 of engine.md) on the current view,
     # appends the step, updates the view; raises IllegalStep(index, premise) otherwise
@@ -285,7 +291,9 @@ makes no empty commit: an input does not change the view, so it would not be run
 - Legality is checked step by step as the commit is built, and again by the Engine, which knows nothing of §4.
 - `@on_refusal` gets a `TransitionContext` on the state committed last when **this executor's own commit** is over a
   budget or too large for the Engine. What was not committed is dropped, the messages taken in it are unread
-  again, and the function commits something smaller. Any other failure goes to the Worker (§6.4).
+  again, and the function commits something smaller. It is a state function like any other: it returns nothing, its
+  context ends with it, and nothing changes after `enter` or `terminate`. If it neither committed nor changed
+  anything, the refusal stands. Any other failure goes to the Worker (§6.4).
 
 ### 4.5 What C9 says and who sees to it
 
@@ -429,10 +437,11 @@ class Worker:
 
 - **Dispatch** by the type decoded from the data (K3 step 3). Unknown type or undecodable data →
   release with a `retry_after_ms` hint ([`worker.md`](worker.md) §4.6).
-- **Release.** A program that returns is released, with
-  hint 0 when the activation committed something or yielded at its budget (§6.3), and without a hint
-  when it committed nothing at all: there is nothing to do now. One that comes back at once on the same
-  view gets the hint `idle_retry_ms` (default 1 000) ([`worker.md`](worker.md) §4.6).
+- **Release.** A program that returns is released with hint 0: there may be more to do. The one exception is the
+  standard model (§4), which knows when there is nothing to do on this view (it committed nothing): it says so, and
+  that release has no hint. Either way, one that comes back at once on the same view having committed nothing gets
+  the hint `idle_retry_ms` (default 1 000), so that it does not spin; a pace, not a contract
+  ([`worker.md`](worker.md) §4.6).
 - **Right lifecycle** ([`worker.md`](worker.md) §3, §4.6):
   - `lease_ms` must be a positive number, and `heartbeat_ms` shorter: the Worker never
     acquires unleased.
@@ -609,7 +618,7 @@ can change a program or an execution.
 
 | Name | Gives |
 |---|---|
-| `Program.State`, `Program.control_field` | its state class; the field of its control state |
+| `Program.State`, `Program.control_field` | its state class; the field of its control state, the program's: two programs on one state class may have different ones |
 | `Program.initial(state)`, `Program.initial(**fields)` | the data of a new executor, if `check(None, state)` allows it |
 | `State.to_value()`, `State.from_value(v)` | a state's encoded value and back |
 | `State.field_schemas()` | each field with the schema of its encoded value |

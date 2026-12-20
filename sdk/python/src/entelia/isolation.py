@@ -304,7 +304,7 @@ class ProcessSlot:
     def _serve(self, act: Any, op: str, args: tuple) -> Any:
         if op == "commit":
             steps, inputs, encoded, refusal = args
-            act.commit(steps, inputs, encoded=encoded, checked=True, refusal=refusal)
+            act._commit_taken(steps, encoded, inputs, refusal)  # taken once, in the child
             return act.right, act.ended
         if op == "inputs":
             return act.inputs()
@@ -348,6 +348,7 @@ class RemoteActivation:
         self._snap = snap
         self._ended = False
         self.yielded = False
+        self.idle = False  # the standard model's hint for the release (``Activation.idle``)
 
     # requests to the parent
     def _call(self, op: str, *args: Any) -> Any:
@@ -413,14 +414,14 @@ class RemoteActivation:
 
         return Execution(self.view, self.right.x, self.right.n, Meter(self.budget))
 
-    def commit(self, steps: Any, inputs: Any = (), *, encoded: list[str] | None = None, refusal: bool = False) -> None:
+    def commit(self, steps: Any, inputs: Any = (), *, refusal: bool = False) -> None:
         from .worker import prepare_commit  # noqa: PLC0415
 
         if self.ended:
             raise errors.ActivationOver("the right has ended")
         if self.spent and not refusal:
             raise errors.BudgetSpent("the activation's budget is spent")
-        steps, encoded = prepare_commit(self, steps, encoded)
+        steps, encoded = prepare_commit(self, steps)
         self.right, ended = self._call("commit", steps, list(inputs), encoded, refusal)
         if ended:
             self._ended = True

@@ -717,3 +717,98 @@ def test_the_raw_level_alone():
     o.send(b, Told(1))
     s.run()
     assert o.read(Told) == [Told(1)] and [kinds(x) for _, _, x in s.journal] == [["Read", "Write"], []]
+
+
+# ---- a refusal is handled by a state function like any other -----------------------------------------------
+
+
+def _too_big(self, ctx):
+    if ctx.state.left == 0:
+        for i in range(50):
+            ctx.send(ctx.state.to, Told(i))
+
+
+def test_a_refusal_handler_that_commits_itself_has_handled_the_refusal():
+    def refused(self, ctx, error):
+        ctx.state.left = -1
+        ctx.commit()
+
+    s, o, _ = pair(program(_too_big, budget=Budget(steps=20), refused=on_refusal(refused)))
+    s.run()
+    assert s.state("x").left == -1 and not o.read(Told)
+
+
+def test_a_refusal_handler_returns_nothing_and_changes_nothing_after_ending():
+    def returns(self, ctx, error):
+        ctx.state.left = -1
+        return 1
+
+    s, *_ = pair(program(_too_big, budget=Budget(steps=20), refused=on_refusal(returns)))
+    with pytest.raises(ProgramError, match="returned a value"):
+        s.run()
+
+    def late(self, ctx, error):
+        state = ctx.state
+        state.left = -1
+        ctx.enter(Phase.END)
+        state.left = -2
+
+    s, *_ = pair(program(_too_big, budget=Budget(steps=20), refused=on_refusal(late)))
+    with pytest.raises(ProgramError, match="changed after ctx.enter"):
+        s.run()
+
+
+# ---- the control field is the program's --------------------------------------------------------------------
+
+
+class Shared(State):
+    phase: Phase = Phase.IDLE
+    left: int = 0
+    got: list[int] = []
+    to: raw.Endpoint | None = None
+
+
+def test_two_programs_on_one_state_class_each_have_their_own_control_field():
+    """Which field is the control state is part of the program, not of the state class it uses."""
+
+    class ByPhase(StandardExecutor[Shared]):
+        type = "by-phase"
+        State = Shared
+        control_field = "phase"
+
+        @state(Phase.IDLE)
+        def work(self, ctx):
+            ctx.state.left = 1  # not this program's control field
+            ctx.enter(Phase.END)
+
+    class ByLeft(StandardExecutor[Shared]):
+        type = "by-left"
+        State = Shared
+        control_field = "left"
+
+        @state(0)
+        def work(self, ctx):
+            ctx.state.phase = Phase.RUN  # not this program's control field
+            ctx.enter(1)
+
+    for program, expected in ((ByPhase, (Phase.END, 1)), (ByLeft, (Phase.RUN, 1))):
+        s = System([program])
+        mine, _ = s.channel()
+        s.add("x", program, Shared(to=mine), [mine])
+        s.run()
+        assert (s.state("x").phase, s.state("x").left) == expected
+
+    class Wrong(StandardExecutor[Shared]):
+        type = "wrong"
+        State = Shared
+        control_field = "left"
+
+        @state(0)
+        def work(self, ctx):
+            ctx.state.left = 1
+
+    s = System([Wrong])
+    mine, _ = s.channel()
+    s.add("x", Wrong, Shared(to=mine), [mine])
+    with pytest.raises(AttributeError, match="ctx.enter"):
+        s.run()

@@ -477,13 +477,13 @@ class State(_Record_Base):
     ``complete`` fills them in for an observer."""
 
     omit_defaults: ClassVar[tuple[str, ...]] = ()
-    _control: ClassVar[str | None] = None  # the control field: only ``ctx.enter`` changes it
-
     def __setattr__(self, name: str, value: Any) -> None:
-        """A field that is not declared is not encoded, so it would be lost: an error."""
+        """A field that is not declared is not encoded, so it would be lost: an error. In an activation the
+        state is bound to its program's control field (``_control_field``, set by the SDK on the instance:
+        which field it is belongs to the program, not to this class), and only ``ctx.enter`` changes that."""
         if name not in self.__dataclass_fields__ and name != "_control_open" and not hasattr(type(self), name):
             raise AttributeError(f"{type(self).__name__} has no field {name!r}")
-        if name == self._control and name in self.__dict__ and "_control_open" not in self.__dict__:
+        if name == self.__dict__.get("_control_field") and "_control_open" not in self.__dict__:
             raise AttributeError(f"{name!r} is the control state: ctx.enter(...) changes it")
         super().__setattr__(name, value)
 

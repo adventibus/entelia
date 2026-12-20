@@ -5,6 +5,7 @@ accepted or refused, the failing step's index and premise, and the view after an
 from __future__ import annotations
 
 import base64
+import json
 import random
 from collections import Counter
 
@@ -184,7 +185,7 @@ def test_check_agrees_with_the_engine(start_server):
             local = None
         built, ex = build(right, steps)
         assert built == expected, f"t={t}: builder {built}, check {expected}: {steps}"
-        assert built is not None or (ex.steps == steps and ex.view == local)
+        assert built is not None or (list(ex.steps) == steps and ex.view == local)
         seen["built"] += 1
         try:
             result = engine.commit(right, steps)
@@ -237,7 +238,7 @@ def test_builder_steps_and_names():
     ex.xfer(plus(Init(1)), plus(E))  # q̄ owned: p stays
     assert plus(Init(1)) in ex.view.endpoints
     ex.send(plus(Init(1)), Payload.of("m"))
-    assert ex.steps[-2:] == [Comp(Payload.of("d", "in", "m")), Write(plus(Init(1)), Payload.of("d", "in"), Payload.of("m"))]
+    assert ex.steps[-2:] == (Comp(Payload.of("d", "in", "m")), Write(plus(Init(1)), Payload.of("d", "in"), Payload.of("m")))
     assert check(VIEW, 2, ex.steps) == ex.view
 
 
@@ -337,7 +338,7 @@ def test_builder_premise_order_and_atomic_helpers():
     with pytest.raises(IllegalStep) as e:
         ex.send(plus(Init(9)), Payload.of("m"))
     assert (e.value.index, e.value.premise) == (2, "endpoint_not_owned")
-    assert ex.steps == [] and ex.view == VIEW and ex.next_name() == Alloc(4, 0, 1)  # neither step kept
+    assert ex.steps == () and ex.view == VIEW and ex.next_name() == Alloc(4, 0, 1)  # neither step kept
     closed = View(Payload.zero, {plus(E): Payload.zero, minus(E): Payload.zero})
     ex = Execution(closed, x=1, n=1)
     ex.close(E)
@@ -350,3 +351,42 @@ def test_builder_premise_order_and_atomic_helpers():
     with pytest.raises(IllegalStep) as e:
         ex.comp(Payload.zero)
     assert (e.value.index, e.value.premise) == (3, "step_after_term")
+
+
+# ---- what is committed is what was built -----------------------------------------------------------------
+
+
+def _act(n: int):
+    from types import SimpleNamespace
+
+    return SimpleNamespace(view=VIEW, right=SimpleNamespace(x=4, n=n), budget=None)
+
+
+def test_the_steps_of_an_execution_are_its_own():
+    """The steps checked, sent, sent again and used for the view after a lost answer are those that were
+    built: no one changes them from outside, so the encoding kept as they were built is theirs."""
+    from entelia.budget import Meter
+    from entelia.worker import prepare_commit
+
+    ex = Execution(VIEW, x=4, n=0, meter=Meter())
+    ex.comp(Payload.of("d", "a"))
+    with pytest.raises(TypeError):
+        ex.steps[0] = Comp(Payload.of("d", "b"))
+    with pytest.raises(AttributeError):
+        ex.steps.append(Comp(Payload.of("d", "b")))
+    steps, encoded = prepare_commit(_act(0), ex)
+    assert steps == (Comp(Payload.of("d", "a")),)
+    assert list(encoded) == [json.dumps(s.to_json(), separators=(",", ":")) for s in steps]
+
+
+def test_an_execution_is_committed_only_under_the_commit_it_was_built_for():
+    from entelia.worker import ProgramError, prepare_commit
+
+    ex = Execution(VIEW, x=4, n=0)
+    ex.comp(Payload.of("d", "a"))
+    with pytest.raises(ProgramError, match=r"built for commit \(4, 0\)"):
+        prepare_commit(_act(1), ex)
+    other = Execution(VIEW, x=5, n=1)
+    other.comp(Payload.of("d", "a"))
+    with pytest.raises(ProgramError, match=r"built for commit \(5, 1\)"):
+        prepare_commit(_act(1), other)
