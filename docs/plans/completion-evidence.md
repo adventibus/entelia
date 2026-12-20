@@ -1,4 +1,4 @@
-# Completion evidence: Engine, SDK, SEL (2026-12-18)
+# Completion evidence: Engine, SDK, SEL (2026-12-18, review fixes 2026-12-20)
 
 What was checked against [`completion-goal.md`](completion-goal.md), on which commits, with what result, and what is open. Nothing is
 merged. The owner decides after reading this.
@@ -7,8 +7,11 @@ merged. The owner decides after reading this.
 
 | Repository | Branch | Head | Base |
 |---|---|---|---|
-| `entelia` | `feature/engine-sdk-sel` | `7a200bd`, then this report | `origin/develop` `6a06b88` (0 behind) |
-| `entelia-sel` | `feature/sel-migration` | `137e26d` | `origin/develop` |
+| `entelia` | `feature/engine-sdk-sel` | `f9b7bf1` (the review fixes), then this report | `origin/develop` `6a06b88` (0 behind) |
+| `entelia-sel` | `feature/sel-migration` | `f11915a` (after the review fixes) | `origin/develop` |
+
+The owner's review of `46ebd62` and `137e26d` approved the Engine and SEL structure and asked for SDK fixes before the merge. They
+are in [Review fixes](#review-fixes-2026-12-20); the results below that name `f9b7bf1` or `f11915a` were run again after them.
 
 Formal: `v0.1.2` final, `b43a0f2` (pinned in `tests/vectors/formal/sets.json`). Not changed. The SDK of this goal is the Python SDK;
 Rust and TypeScript SDKs are later, separate work (the owner's decision, in the goal).
@@ -20,18 +23,50 @@ Rust and TypeScript SDKs are later, separate work (the owner's decision, in the 
 | Engine `cargo test --workspace` | `0a3e08e` | 425 passed, 0 failed |
 | Engine `cargo clippy -D warnings` | `0a3e08e` | clean |
 | Formal replay (`b43a0f2`) | `69353c0` | 1 200 runs, 101 456 commands, 33 situations at 100 or more |
-| Python SDK, examples, system tests, oracle on every history | `7a200bd` | 484, 10, 13 passed; 258 histories conform |
+| Python SDK, examples, system tests, oracle on every history | SDK fixes (`f9b7bf1`) | 490, 10, 13 passed; 259 histories conform |
+| Python SDK mypy | `f9b7bf1` | no errors in 19 files; no `type: ignore` left |
 | Oracle crate tests, with the new checker test | `7a200bd` | 54 passed |
 | Engine mutants | `69353c0` | 17 of 17 caught |
 | SEL full suite, MinIO, OpenBao, Dex and built artifacts present | `137e26d`, oracle `7a200bd` | 1 045 passed, 0 failed; 100 histories conform (129 576 operations) |
+| SEL full suite on the SDK fixes | `137e26d` + the SEL typing changes, SDK `f9b7bf1` | 1 044 passed, 1 failed (a race in the S3 test's wait, fixed in `f11915a`, below); 100 histories conform (131 103 operations) |
+| SEL tests changed by the review (identity check, recovery, effects, S3) | `f11915a` | 19 passed; 12 histories conform |
 | SEL contract mutations (in the suite) | `137e26d` | 122 of 122 caught |
-| SEL 200-turn conversation (opt-in), release server | `137e26d`, oracle `7a200bd` | passed; the history (14 762 operations) conforms within the 4 GB cap; Agent state 10 to 30 KB, session 3 KB, no growth |
+| SEL 200-turn conversation (opt-in), release server | `137e26d`, oracle `7a200bd`; again on SDK `f9b7bf1` | passed both times (again: 14 917 operations); the history (14 762 operations) conforms within the 4 GB cap; Agent state 10 to 30 KB, session 3 KB, no growth |
 | SEL real model (gpt-oss-20b, ten scenarios) | `137e26d` | 7 of 7 passed; one call at a time; recall after compaction right |
-| SEL mypy (`std`, packages, `conformance`, `tools`) | `137e26d` | no errors in 93 files |
+| SEL real model on the review fixes | `f11915a`, SDK `f9b7bf1` | 7 of 7 passed; in the worker-kill scenario 1 run, nothing asked for again; one call at a time |
+| SEL mypy (`std`, packages, `conformance`, `tools`) | `137e26d`; `f11915a` on SDK `f9b7bf1` | no errors in 93 files |
 | `perf-check.sh` | `69353c0` | no regression (below) |
 
 Not run: local inference (no local model here); the S3 variant of a link test (S3 has no links). The engine commits after `69353c0`
 change the oracle's search and documents only; everything the oracle checks was run again on `7a200bd`.
+
+## Review fixes (2026-12-20)
+
+Each existing operation now has one meaning; nothing was added to the SDK. A reproduction test for each failed on `46ebd62` for the
+reason named.
+
+| Finding | Fix | Reproduction |
+|---|---|---|
+| P1: a commit's content in two places (`Execution.steps` a public list; the encoding cached apart; the view after a lost answer recomputed) | A commit is taken once: its steps and their encoding are one snapshot used by the local check, the request, every resend and the view after a lost answer, which confirms that commit and computes nothing. `steps` is read-only; an `Execution` is committed only under the `(x, n)` it was built for | `test_the_steps_of_an_execution_are_its_own`, `test_an_execution_is_committed_only_under_the_commit_it_was_built_for` |
+| P1: a raw program's return read as "nothing to do", so an exposed executor waited for its idle interval | Returning gives the right back and says nothing more: released with hint 0. Only the standard model, having committed nothing, gives the internal idle hint for its release (it never stands for the empty commit). Back at once on the same view: `idle_retry_ms`, the Worker's pace, not a contract | `test_a_program_that_returns_without_committing_is_offered_again_not_left_idle` |
+| P2: `@on_refusal` without the state function's rules; a handler that committed itself raised the refusal again | It returns nothing, its context ends with it, nothing changes after `enter`/`terminate`; a commit of its own handles the refusal | `test_a_refusal_handler_that_commits_itself_has_handled_the_refusal`, `test_a_refusal_handler_returns_nothing_and_changes_nothing_after_ending` |
+| P2: the control field set on the shared `State` class | The field is the program's, bound to the state it runs on | `test_two_programs_on_one_state_class_each_have_their_own_control_field` |
+| P2: typing | Decorators keep their functions' signatures; `State: type[S]`; `via: Endpoint \| None`; `owns() -> TypeGuard[Endpoint]`; packages return program types; `current()` stays Optional (SEL calls it outside activations), its docstring says where it is never None. SEL narrows `via` in the eight message handlers that use it | mypy over the SDK and SEL |
+
+One existing SDK test relied on a raw return counting as idle; it uses a standard program now.
+
+**Non-repeatable calls by identity.** In one real-model run the Sandbox ran `echo survived-9` twice after the Agent's Workers were
+killed. The transcript shows two calls of the model, the second after it had the first's result and with another input (`dir`
+added): two logical calls, each invoked once. The test compared commands. Now every test that checks recovery of effects checks
+∀c. |Invocations(c)| ≤ 1 with c the logical call (its end and key) and the ledger's `call_id`, never the command
+(`tests/invocations.py`): each invocation reserved in the ledger as non-repeatable under the same identity, at most one attempt.
+Its regression tests: the same call invoked twice, under its own or a new `call_id`, a second attempt, an invocation not reserved or
+under another call's identity, fail; two calls for the same command pass. `test_agent_recovery` (Workers killed at each harness
+boundary) checks it and that three calls for one command each ran; the effects tests check that an uncertain call never runs again
+while a new call for it does. With a real model, a command asked for again is printed as the model's measure, not a failure.
+
+**A race in a test.** The S3 conversation test waited for four archived transcript entries; the first turn alone writes four, and
+the archive is written by calls after the answer. It waits for both turns' answers now; the assertion is unchanged.
 
 ## Deterministic checks and the real model, apart
 
@@ -90,7 +125,7 @@ reason. Recorded and wire JSON stays dynamic (`Any`, `dict[str, Any]`), said so 
 - a policy naming a raw program without a descriptor raised: such a type is not known there;
 - two conformance messages crashed instead of reporting the violation.
 
-**In the SDK's own type definitions** (not changed: the SDK interface is approved as it is):
+**In the SDK's own type definitions** (found then; fixed on the owner's review, [Review fixes](#review-fixes-2026-12-20)):
 
 - `StandardExecutor.State: ClassVar[type[State]]` is not tied to the type parameter: `cls.State()` is the base `State` to a checker;
 - `HandlerContext.via` is declared `Endpoint`, but is None for an input (set behind an ignore);
@@ -98,7 +133,7 @@ reason. Recorded and wire JSON stays dynamic (`Any`, `dict[str, Any]`), said so 
 - `packages.program() -> type` and `installed_type() -> type | None` lose the program's members;
 - `worker.current()` is Optional also where the SDK guarantees an activation.
 
-These make callers assert what the SDK knows. Changing them changes the SDK's typed interface: a separate decision.
+These made callers assert what the SDK knows.
 
 ## Performance and recovery
 
