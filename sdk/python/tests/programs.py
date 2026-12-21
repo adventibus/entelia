@@ -7,7 +7,7 @@ import os
 import time
 from typing import Any
 
-from entelia import codec
+from entelia import codec, raw
 from entelia.wire import Comp, Init, Payload, Write, plus
 from entelia.worker import Activation
 
@@ -34,7 +34,16 @@ def m0(executors: list[tuple[str, Any]], channels: list[tuple[int, int]] = (), e
     }
 
 
-class Counter:
+class OnTheWorker(raw.Executor):
+    """A test program written against the Worker's own activation (``entelia.worker.Activation``),
+    which is internal to the Worker: these programs test the Worker, not the program interface,
+    which is ``raw.Executor.execute`` (sdk.md §3). ``run`` gets it from the public activation."""
+
+    def execute(self, activation: raw.Activation) -> None:
+        self.run(activation._act)  # type: ignore[attr-defined]  # defined by each subclass
+
+
+class Counter(OnTheWorker):
     """Counts to ``limit``, one commit per step, then rests."""
 
     type = "test.counter"
@@ -51,11 +60,11 @@ class Counter:
                 return
             time.sleep(self.pause)
             ex = act.execution()
-            ex.comp(codec.typed(self.type, {"count": state["count"] + 1}))
+            ex.compute(codec.typed(self.type, {"count": state["count"] + 1}))
             act.commit(ex)
 
 
-class PingPong:
+class PingPong(OnTheWorker):
     """Two players on one channel: each counts the balls it receives and returns the ball until it
     has received ``rally``; the one whose state says ``serve`` starts."""
 
@@ -71,12 +80,12 @@ class PingPong:
         ex = act.execution()
         if x["serve"] and not x["served"]:
             x = {**x, "served": True}
-            ex.comp(codec.typed(self.type, x))
+            ex.compute(codec.typed(self.type, x))
             ex.send(p, Payload.of("ball"))
         elif incoming:
             ex.read(p, incoming)
             x = {**x, "count": x["count"] + len(incoming)}
-            ex.comp(codec.typed(self.type, x))
+            ex.compute(codec.typed(self.type, x))
             if x["count"] < self.rally:
                 ex.send(p, Payload.of("ball"))
         else:
@@ -85,7 +94,7 @@ class PingPong:
         act.commit(ex)
 
 
-class Sleeper:
+class Sleeper(OnTheWorker):
     """Sleeps ``seconds`` in its activation, then counts once and rests the next time."""
 
     type = "test.sleeper"
@@ -100,11 +109,11 @@ class Sleeper:
             return
         time.sleep(self.seconds)
         ex = act.execution()
-        ex.comp(codec.typed(self.type, {"count": state["count"] + 1}))
+        ex.compute(codec.typed(self.type, {"count": state["count"] + 1}))
         act.commit(ex)
 
 
-class Faulty:
+class Faulty(OnTheWorker):
     """Fails as its state says: ``raise`` (an exception) or ``illegal`` (a step whose premise fails)."""
 
     type = "test.faulty"
@@ -116,7 +125,7 @@ class Faulty:
         act.commit([Write(plus(Init(99)), Payload.zero, Payload.zero)])
 
 
-class Flood:
+class Flood(OnTheWorker):
     """Writes ``2^64 − 1`` copies of a message on ``init(0)+`` at every activation: the first commit
     fills the channel, the next is beyond the count range (its dual is outside the view, so only
     the Engine sees it)."""
@@ -129,7 +138,7 @@ class Flood:
         act.commit([Comp(data + many), Write(plus(Init(0)), data, many)])
 
 
-class Echo:
+class Echo(OnTheWorker):
     """An exposed executor: takes in every pending input (``comp``), commits listing them, then
     posts one output per input, keyed by the input's id (K4: after the commit). What it owes is in its
     state until it is posted, so whatever ends an activation, the next one posts it."""
@@ -144,12 +153,12 @@ class Echo:
             seen = seen + [i.body.decode() for i in inputs]
             owed = owed + [[i.id, i.body.decode()] for i in inputs]
             ex = act.execution()
-            ex.comp(codec.typed(self.type, {"seen": seen, "owed": owed}))
+            ex.compute(codec.typed(self.type, {"seen": seen, "owed": owed}))
             act.commit(ex, inputs=[i.id for i in inputs])
         if not owed:
             return  # nothing to do: release, never rest (K4)
         for id_, text in owed:
             act.output(f"echo-{id_}", b"echo:" + text.encode())
         ex = act.execution()
-        ex.comp(codec.typed(self.type, {"seen": seen}))
+        ex.compute(codec.typed(self.type, {"seen": seen}))
         act.commit(ex)

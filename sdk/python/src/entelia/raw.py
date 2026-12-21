@@ -91,6 +91,13 @@ class Activation:
             self._inputs = list(self._act.inputs())
         return self._inputs
 
+    def output(self, key: str, body: bytes) -> None:
+        """Posts an output of this exposed executor (K4 egress, outside the model; api.md §3.7). Post
+        only what a commit already applied produced, and keep in the state what is still owed, so a
+        Worker that stops in between loses none. The first output per key is kept: posting again is
+        harmless. Not for an executor that is not exposed."""
+        self._act.output(key, body)
+
     def commit(self, execution: _Execution, inputs: Sequence[int] = ()) -> None:
         """Returns once the commit is applied. If the Engine's answer is lost, the outcome of
         (right id, commit count) is asked for: applied, the activation goes on; not applied, the same
@@ -132,8 +139,9 @@ class Executor(ABC):
     @abstractmethod
     def execute(self, activation: Activation) -> None: ...
 
-    def run(self, act: Any) -> None:
-        """What the Worker calls."""
+    def _run(self, act: Any) -> None:
+        """The Worker's adapter: one activation of the Worker, as ``execute`` sees it. Not part of the
+        program's interface."""
         activation = Activation(act)
         try:
             self.execute(activation)

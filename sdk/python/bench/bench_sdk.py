@@ -52,7 +52,7 @@ def programs(count: int) -> dict[str, Any]:
         def execute(self, activation):
             while (n := codec.decode_typed(activation.view.data)[1]["n"]) < count:
                 ex = raw.Execution(activation)
-                ex.comp(codec.typed(TYPE, {"n": n + 1}))
+                ex.compute(codec.typed(TYPE, {"n": n + 1}))
                 activation.commit(ex)
             activation.commit(raw.Execution(activation))
 

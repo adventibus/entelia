@@ -21,7 +21,7 @@ from entelia import codec
 from entelia.testing import compares_views
 from entelia.worker import Activation, Backoff, Worker
 
-from .programs import TEST_ISOLATION, Counter, Echo, Faulty, Flood, PingPong, Sleeper, m0
+from .programs import TEST_ISOLATION, Counter, Echo, Faulty, Flood, OnTheWorker, PingPong, Sleeper, m0
 
 FAST = {"wait_ms": 500, "backoff": Backoff(0.02, 0.2), "isolation": TEST_ISOLATION}
 
@@ -786,7 +786,7 @@ def test_lifecycle_settings_are_checked():
             Worker("http://127.0.0.1:1", [Counter()], **kw)
 
 
-class Returns:
+class Returns(OnTheWorker):
     """An exposed program that returns once without committing, then commits: returning gives the right back,
     and says nothing about whether there is more to do."""
 
@@ -800,7 +800,7 @@ class Returns:
         if len(self.activations) == 1:
             return
         ex = act.execution()
-        ex.comp(codec.typed(self.type, {"done": True}))
+        ex.compute(codec.typed(self.type, {"done": True}))
         act.commit(ex)
 
 

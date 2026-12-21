@@ -1,89 +1,88 @@
-"""An endpoint router (``dup`` and ``xfer``, Level 1).
+"""An endpoint router (``duplicate`` and ``transfer``, Level 1).
 
 The router owns one end of a channel to a service and one to each client. A client asks for a
-connection with ``connect``; in one commit the router reads it, makes a fresh channel with ``dup``
+connection with ``connect``; in one commit the router reads it, makes a fresh channel with ``duplicate``
 across its service channel (the service receives one end) and hands the other end to the client
-with ``xfer``. The client and the service then talk directly, without the router: ``ping`` and
+with ``transfer``. The client and the service then talk directly, without the router: ``ping`` and
 ``pong``. Each connection is a channel of its own (independent of the others).
 """
 
 from __future__ import annotations
 
-from entelia import codec
+from entelia import codec, raw
 from entelia.wire import Endpoint, Init, Payload
-from entelia.worker import Activation
 
 ROUTER, SERVICE, CLIENT = "ex.router", "ex.service", "ex.client"
 
 
-class Router:
+class Router(raw.Executor):
     type = ROUTER
 
-    def run(self, act: Activation) -> None:
-        _, x = act.state
+    def execute(self, activation: raw.Activation) -> None:
+        _, x = codec.decode_typed(activation.view.data)
         to_service = Endpoint(Init(x["service"]), "+")
-        ex = act.execution()
+        ex = raw.Execution(activation)
         connected = x["connected"]
-        for p, incoming in act.view.endpoints.items():
+        for p, incoming in activation.view.endpoints.items():
             asks = incoming.count(b"connect")
             if p == to_service or not asks:
                 continue
             ex.read(p, Payload([b"connect"] * asks))
             for _ in range(asks):
-                end = ex.dup(to_service)  # the service owns the other end
-                ex.xfer(end, p)  # the client receives this one
+                end = ex.duplicate(to_service)  # the service owns the other end
+                ex.transfer(end, p)  # the client receives this one
                 connected += 1
         if not ex.steps:
-            act.rest()
+            activation.commit(raw.Execution(activation))  # a rest
             return
-        ex.comp(codec.typed(ROUTER, {**x, "connected": connected}))
-        act.commit(ex)
+        ex.compute(codec.typed(ROUTER, {**x, "connected": connected}))
+        activation.commit(ex)
 
 
-class Service:
+class Service(raw.Executor):
     type = SERVICE
 
-    def run(self, act: Activation) -> None:
-        _, x = act.state
-        ex = act.execution()
+    def execute(self, activation: raw.Activation) -> None:
+        _, x = codec.decode_typed(activation.view.data)
+        ex = raw.Execution(activation)
         served = x["served"]
-        for p, incoming in act.view.endpoints.items():
+        for p, incoming in activation.view.endpoints.items():
             pings = incoming.count(b"ping")
             if not pings:
                 continue
             ex.read(p, Payload([b"ping"] * pings))
-            ex.comp(codec.typed(SERVICE, {"served": served + pings}) + Payload([b"pong"] * pings))
+            ex.compute(codec.typed(SERVICE, {"served": served + pings}) + Payload([b"pong"] * pings))
             ex.write(p, Payload([b"pong"] * pings))
             served += pings
         if not ex.steps:
-            act.rest()
+            activation.commit(raw.Execution(activation))  # a rest
             return
-        ex.comp(codec.typed(SERVICE, {"served": served}))
-        act.commit(ex)
+        ex.compute(codec.typed(SERVICE, {"served": served}))
+        activation.commit(ex)
 
 
-class Client:
+class Client(raw.Executor):
     type = CLIENT
 
-    def run(self, act: Activation) -> None:
-        _, x = act.state
+    def execute(self, activation: raw.Activation) -> None:
+        _, x = codec.decode_typed(activation.view.data)
         to_router = Endpoint(Init(x["router"]), "-")
-        others = [p for p in act.view.endpoints if p != to_router]
-        ex = act.execution()
+        others = [p for p in activation.view.endpoints if p != to_router]
+        ex = raw.Execution(activation)
         if not x["asked"]:
-            ex.comp(codec.typed(CLIENT, {**x, "asked": True}))
+            ex.compute(codec.typed(CLIENT, {**x, "asked": True}))
             ex.send(to_router, Payload.of("connect"))
         elif others and not x["pinged"]:
-            ex.comp(codec.typed(CLIENT, {**x, "pinged": True}))
+            ex.compute(codec.typed(CLIENT, {**x, "pinged": True}))
             ex.send(others[0], Payload.of("ping"))
-        elif others and act.view.endpoints[others[0]]:
-            incoming = act.view.endpoints[others[0]]
+        elif others and activation.view.endpoints[others[0]]:
+            incoming = activation.view.endpoints[others[0]]
             ex.read(others[0], incoming)
-            ex.comp(codec.typed(CLIENT, {**x, "got": x["got"] + [m.decode() for m in incoming]}))
+            ex.compute(codec.typed(CLIENT, {**x, "got": x["got"] + [m.decode() for m in incoming]}))
         else:
-            act.rest()
+            activation.commit(raw.Execution(activation))  # a rest
             return
-        act.commit(ex)
+        activation.commit(ex)
 
 
 PROGRAMS = [Router, Service, Client]

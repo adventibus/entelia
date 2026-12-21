@@ -97,7 +97,7 @@ def build(program: Functional, view: View, x: int, n: int, inputs: Sequence[tupl
             raise ProgramError(f"{program.type}: a handler may not go {change}")
         if isinstance(e, ChannelEvent):
             ex.read(e.ep, e.value)
-        ex.comp(program.written(new))
+        ex.compute(program.written(new))
         s = new
     t = program.transition(ex.view, s)
     final = program.written(s)  # F: x_k, unless a transition is taken
@@ -122,5 +122,5 @@ def build(program: Functional, view: View, x: int, n: int, inputs: Sequence[tupl
     elif not events:
         return Commit("rest" if program.rest(view, s) else "none")
     if ex.view is not None:  # F ends every commit, unless its fragment ended with term
-        ex.comp(final)
+        ex.compute(final)
     return Commit("step", ex.steps, [i for i, _ in taken], events)

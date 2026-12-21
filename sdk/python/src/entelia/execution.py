@@ -208,7 +208,7 @@ class Execution:
 
     # ---- one method per local step (D3) ----------------------------------------------------------
 
-    def comp(self, data: Payload) -> None:
+    def compute(self, data: Payload) -> None:
         self.add(Comp(data))
 
     def write(self, ep: Endpoint, value: Payload) -> None:
@@ -238,18 +238,18 @@ class Execution:
         self.add(Spawn(init, chan, sign))
         return Endpoint(chan, sign)
 
-    def dup(self, via: Endpoint, sign: Sign = "+", chan: ChannelName | None = None) -> Endpoint:
+    def duplicate(self, via: Endpoint, sign: Sign = "+", chan: ChannelName | None = None) -> Endpoint:
         chan = self.next_name() if chan is None else chan
         self.add(Dup(via, chan, sign))
         return Endpoint(chan, sign)
 
-    def xfer(self, ep: Endpoint, via: Endpoint) -> None:
+    def transfer(self, ep: Endpoint, via: Endpoint) -> None:
         self.add(Xfer(ep, via))
 
     def close(self, chan: ChannelName) -> None:
         self.add(Close(chan))
 
-    def term(self) -> None:
+    def terminate(self) -> None:
         self.add(Term())
 
     def spawn_data(self, v: Payload, sign: Sign = "+", chan: ChannelName | None = None) -> Endpoint:
@@ -260,7 +260,7 @@ class Execution:
             chan = self.next_name(after=1)
         view, count = self.view, len(self._steps)
         try:
-            self.comp(self._current().data + v)
+            self.compute(self._current().data + v)
             return self.spawn(v, sign, chan)
         except IllegalStep:
             self.undo(count, view)
@@ -272,7 +272,7 @@ class Execution:
         """``comp(d + value); write(ep, value)``: both steps or, when either fails, neither."""
         view, count = self.view, len(self._steps)
         try:
-            self.comp(self._current().data + value)
+            self.compute(self._current().data + value)
             self.write(ep, value)
         except IllegalStep:
             self.undo(count, view)

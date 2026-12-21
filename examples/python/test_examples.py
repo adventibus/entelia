@@ -19,6 +19,7 @@ import nonconforming
 import orders
 import ping_pong
 import recoverable
+import request_reply
 import router
 import spawner
 from entelia import codec
@@ -150,14 +151,34 @@ def test_orders_start_a_job_each(start_server):
     d, = of_type(admin, orders.DISPATCHER)
     assert sorted(d["done"]) == ["a", "b", "c"] and d["queue"] == [] and d["running"] == []
     assert d["phase"] == "idle" and d["received"] == 3
-    jobs = of_type(admin, orders.JOB)
-    assert sorted(j["order"] for j in jobs) == ["a", "b", "c"] and all(j["reported"] for j in jobs)
     # each job was spawned in its initial state, naming its own end of the spawn channel
     spawns = [s for r in records(admin) for s in r["steps"] if s["op"] == "spawn"]
     assert len(spawns) == 3
     for s in spawns:
         t, st = codec.decode_typed(Payload.from_json(s["init"]))
         assert t == orders.JOB and st["reported"] is False and st["dispatcher"] is not None
+    # its whole life: it reported and gave its end back in one commit, the dispatcher closed the
+    # channel, and the job terminated at the first commit of its next activation
+    assert of_type(admin, orders.JOB) == [], "every job has ended"
+    assert len(admin.channels()) == 1, "only the orders channel is left"
+    rs = records(admin)
+    jobs = {r["actor"] for r in rs if any(s["op"] == "term" for s in r["steps"])}
+    assert len(jobs) == 3
+    for j in jobs:
+        assert [ops(r) for r in rs if r["actor"] == j and r["steps"]] == [["comp", "write", "xfer", "comp"], ["term"]]
+    assert sum(ops(r).count("close") for r in rs) == 3
+
+
+def test_a_request_and_its_reply(start_server):
+    server = start_server(request_reply.initial())
+    admin = server.admin()
+    run(server, request_reply.PROGRAMS)
+    c, = of_type(admin, request_reply.CLIENT)
+    sv, = of_type(admin, request_reply.SERVER)
+    assert c["phase"] == "done" and c["result"] == "HELLO" and sv["served"] == 1 and sv["pending"] == []
+    mine = [ops(r) for r in records(admin) if r["actor"] == "gen:0" and r["steps"]]
+    assert mine[0] == ["comp", "write", "comp"], "the request and the new phase in one commit"
+    assert mine[1] == ["read", "comp", "comp"], "the reply taken in by a handler, then F"
 
 
 def test_ender_returns_its_endpoint_then_terms(start_server):

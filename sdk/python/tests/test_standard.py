@@ -203,7 +203,7 @@ def test_shared_handlers_are_inherited_overridden_and_never_ambiguous():
 # ---- the state -------------------------------------------------------------------------------------------
 
 
-@pytest.mark.parametrize("name", ["run", "execute", "initial"])
+@pytest.mark.parametrize("name", ["_run", "execute", "initial"])
 def test_an_entry_point_cannot_replace_a_method_of_the_sdk(name):
     with pytest.raises(TypeError, match="uses this name itself"):
         make((StandardExecutor[S],), {"type": "p", name: state(lambda self, ctx: None)})

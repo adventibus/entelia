@@ -245,11 +245,11 @@ class TransitionContext(_Context[S]):
 
     def duplicate(self, endpoint: Endpoint, sign: Sign = "+") -> Endpoint:
         """A new channel to the owner of the other end of ``endpoint``: this executor's end of it."""
-        return self._open().ex.dup(endpoint, sign)
+        return self._open().ex.duplicate(endpoint, sign)
 
     def transfer(self, endpoint: Endpoint, via: Endpoint) -> None:
         """Gives ``endpoint`` to the owner of the other end of ``via``."""
-        self._open().ex.xfer(endpoint, via)
+        self._open().ex.transfer(endpoint, via)
 
     def close(self, channel: ChannelName | Endpoint) -> None:
         self._open().ex.close(channel.chan if isinstance(channel, Endpoint) else channel)
@@ -263,7 +263,7 @@ class TransitionContext(_Context[S]):
         """Ends this executor, in the same commit as what was done before in this function."""
         run = self._open()
         try:
-            run.ex.term()
+            run.ex.terminate()
         except raw.IllegalStep as e:
             raise IllegalTermination(f"terminate: {e.premise}") from None
         self._finish("terminate")
@@ -347,9 +347,9 @@ class _Run:
         try:
             if payload is not None and via is not None:
                 self.ex.read(via, Payload([payload]))
-            self.ex.comp(codec.typed(self.program.type, new))
+            self.ex.compute(codec.typed(self.program.type, new))
             probe = len(self.ex.steps), self.ex.view
-            self.ex.comp(codec.typed(self.program.type, new))  # room for F, the commit's final compute
+            self.ex.compute(codec.typed(self.program.type, new))  # room for F, the commit's final compute
             self.ex.undo(*probe)
             fits = steps == 0 or self.ex.meter.room(INTAKE)
         except errors.BudgetExceeded:
@@ -380,7 +380,7 @@ class _Run:
             return
         if self.ex.view is not None:  # F, even when only handlers ran
             self.value = self.checked()
-            self.ex.comp(codec.typed(self.program.type, self.value))
+            self.ex.compute(codec.typed(self.program.type, self.value))
         self.version += moved
         ex, inputs = self.ex, self.inputs
         self.activation.commit(ex, inputs)

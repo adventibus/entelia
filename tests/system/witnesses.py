@@ -35,11 +35,11 @@ import copy
 import time
 from typing import Any
 
-from entelia import codec
+from entelia import codec, raw
 from entelia.errors import ProgramError
 from entelia.execution import Execution
 from entelia.wire import Alloc, Endpoint, Init, Payload, View
-from entelia.worker import Activation
+from entelia.worker import current
 
 from functional import NOT_DECODED, ChannelEvent, ExternalEvent, Functional, Transition, build
 
@@ -261,7 +261,7 @@ class Witness(Functional):
             if e is None or over is None or not owned(view, e) or not owned(view, over):
                 return None
             slots = {k: v for k, v in x["slots"].items() if k != a[1]}
-            return Transition({**x, "plan": rest, "slots": slots}, lambda ex: ex.xfer(ep(e), ep(over)))
+            return Transition({**x, "plan": rest, "slots": slots}, lambda ex: ex.transfer(ep(e), ep(over)))
         if kind == "share":  # ["share", slot, over slot, name]: xfer it and name it, one commit (C3.3)
             e, over = self.endpoint_of(x, a[1]), self.endpoint_of(x, a[2])
             if e is None or over is None or not owned(view, e) or not owned(view, over):
@@ -269,7 +269,7 @@ class Witness(Functional):
             slots = {k: v for k, v in x["slots"].items() if k != a[1]}
 
             def share(ex):
-                ex.xfer(ep(e), ep(over))
+                ex.transfer(ep(e), ep(over))
                 ex.send(ep(over), msg(["slot", a[3], e]))
 
             return Transition({**x, "plan": rest, "slots": slots, "log": [*x["log"], ["shared", e]]}, share)
@@ -279,8 +279,8 @@ class Witness(Functional):
                 return None
 
             def introduce(ex):  # dup across the target (it gets one end), the other end to the peer
-                e = ex.dup(ep(target))
-                ex.xfer(e, ep(to))
+                e = ex.duplicate(ep(target))
+                ex.transfer(e, ep(to))
                 ex.send(ep(to), msg(["slot", a[3], ref(e)]))
 
             return Transition({**x, "plan": rest}, introduce)
@@ -293,13 +293,13 @@ class Witness(Functional):
             if e is None or not owned(view, e):
                 return None
             slots = {k: v for k, v in x["slots"].items() if k != a[1]}
-            return Transition({**x, "plan": rest, "slots": slots}, lambda ex: ex.xfer(ep(e), ep(e)))
+            return Transition({**x, "plan": rest, "slots": slots}, lambda ex: ex.transfer(ep(e), ep(e)))
         if kind == "return_all":  # every endpoint whose dual it does not hold, in one commit
             mine = [e for e in view.endpoints if e.dual not in view.endpoints]
 
             def give_back(ex):
                 for e in mine:
-                    ex.xfer(e, e)
+                    ex.transfer(e, e)
 
             return Transition({**x, "plan": rest, "slots": {}}, give_back)
         if kind == "close":  # ["close", slot]: both ends held and drained
@@ -316,7 +316,7 @@ class Witness(Functional):
         if kind == "drop":  # ["drop"]: a registry drops its entries and Res (before giving them away)
             return Transition({**x, "plan": rest, "D": [], "res": []})
         if kind == "term":  # from a closed view owning nothing, at an activation's first commit (K7, D-I)
-            return Transition(x, lambda ex: ex.term()) if not view.endpoints else None
+            return Transition(x, lambda ex: ex.terminate()) if not view.endpoints else None
         raise ProgramError(f"{self.type}: unknown plan action {a!r}")
 
     def regvia(self, x, rest, r: Endpoint, n: str, s: Endpoint) -> Transition:
@@ -325,8 +325,8 @@ class Witness(Functional):
         made: dict = {}
 
         def fragment(ex):
-            g = ex.dup(s)
-            ex.xfer(g, r)
+            g = ex.duplicate(s)
+            ex.transfer(g, r)
             made["req"] = ["register", n, ref(g)]
             ex.send(r, msg(made["req"]))
 
@@ -340,10 +340,10 @@ class Witness(Functional):
 
         def fragment(ex):
             if row in ("inherit", "subst"):
-                d = ex.dup(r)
-                ex.xfer(d, g)
+                d = ex.duplicate(r)
+                ex.transfer(d, g)
             elif row in ("self", "frame"):
-                d = ex.dup(g).dual  # the far end, which the child receives
+                d = ex.duplicate(g).dual  # the far end, which the child receives
             else:
                 raise ProgramError(f"{self.type}: unknown delivery row {row!r}")
             made["d"] = ref(d)
@@ -407,17 +407,17 @@ class Provisioner(Witness):
             s0 = self.child_state(spec, q.dual, grants, h)
             ex.spawn_data(child.initial_data(s0), "+", q.chan)
             for k, f in zip(grants_from, grants):
-                assert ex.dup(k) == f
-                ex.xfer(f, q)
+                assert ex.duplicate(k) == f
+                ex.transfer(f, q)
             made["q"] = ref(q)
             if rho is None:
                 return
             if keep_as is not None:
                 ex.send(rho, msg(["ok", m, []]))
                 return
-            g = ex.dup(q)
+            g = ex.duplicate(q)
             assert g.dual == h
-            ex.xfer(g, rho)
+            ex.transfer(g, rho)
             ex.send(rho, msg(["ok", m, [ref(g)]]))
 
         def state(ex):
@@ -510,7 +510,7 @@ class Registry(Provisioner):
                 return Transition({**x, "fwd_out": rest})
 
             def forward(ex):
-                ex.xfer(ep(g), ep(requester))
+                ex.transfer(ep(g), ep(requester))
                 ex.send(ep(requester), msg(["forward", n, g]))
 
             return Transition({**x, "fwd_out": rest}, forward)
@@ -550,8 +550,8 @@ class Registry(Provisioner):
                 return self.refuse(x, after, m, rho)
 
             def fragment(ex):  # fresh binding: dup across q, xfer the new end over ρ (C5.2(3))
-                g = ex.dup(ep(q))
-                ex.xfer(g, rho)
+                g = ex.duplicate(ep(q))
+                ex.transfer(g, rho)
                 ex.send(rho, msg(["ok", m, [ref(g)]]))
 
             return Transition(after, fragment)
@@ -676,32 +676,35 @@ class User(Functional):
             return Transition(rest)  # no endpoint to register: the item is dropped
 
         def fragment(ex):  # the register path: dup across p, xfer the other end to Root, register
-            g = ex.dup(ep(p))
-            ex.xfer(g, E0_PLUS)
+            g = ex.duplicate(ep(p))
+            ex.transfer(g, E0_PLUS)
             ex.send(E0_PLUS, msg(["register", n, ref(g)]))
 
         return Transition(rest, fragment)
 
 
-class UserProgram:
+class UserProgram(raw.Executor):
     """The User's Level 1 wrapper: translated commits (C9.3), then each channel message they read
     posted as an External API output, keyed by the commit (K4: only after it was applied)."""
 
     type = USER
     program = User()
 
-    def run(self, act: Activation) -> None:
-        while not act.ended and not act.stopping:
-            inputs = [(i.id, i.body) for i in act.inputs()]
-            c = build(self.program, act.view, act.right.x, act.right.n, inputs)
+    def execute(self, activation: raw.Activation) -> None:
+        while not current().stopping:
+            inputs = [(i.id, i.body) for i in activation.inputs]
+            x, n = activation.right_id, activation.commit_count
+            c = build(self.program, activation.view, x, n, inputs)
             if c.kind != "step":  # never a rest (K4); with nothing to do, wait a little, release
                 time.sleep(0.1)
                 return
-            x, n = act.right.x, act.right.n
-            act.commit(c.steps, c.inputs)
+            execution = raw.Execution(activation)
+            for step in c.steps:
+                execution.add(step)
+            activation.commit(execution, c.inputs)
             for i, e in enumerate(e for e in c.events if isinstance(e, ChannelEvent)):
                 for m in e.value:
-                    act.output(f"{x}.{n}.{i}", m)
+                    activation.output(f"{x}.{n}.{i}", m)
 
 
 TYPES = {p.type: p for p in (Registry(), Provider(), Requester(), Leaf(), User())}

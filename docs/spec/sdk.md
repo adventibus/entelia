@@ -131,7 +131,12 @@ class Activation:
     right_id: int; commit_count: int      # for canonical names, not part of the local view
     inputs: Sequence[Input]               # pending external inputs: nondeterminism, not part of the local view
     def commit(self, execution: Execution, inputs: Sequence[int] = ()) -> None
+    def output(self, key: str, body: bytes) -> None   # K4 egress of an exposed executor
 ```
+
+This is the whole program interface of the raw level: a Worker hosts `raw.Executor` programs and nothing
+else (it refuses any other object). How it runs one activation (its adapter, its own activation object, the
+step checks, the wire encoding) is internal to `entelia.worker` and `entelia.execution`.
 
 - `commit` returns once the commit is applied, and advances `view` by the execution itself. There is no new
   observation in an activation: what has arrived since is seen by the next one.
@@ -143,6 +148,10 @@ class Activation:
   resend and the view after a lost answer use that one snapshot; asking the outcome of a lost answer confirms that
   commit, it computes nothing new. An `Execution` is committed only as the commit it was built for, `(x, n)` of the
   right held, else `ProgramError`.
+- `output(key, body)` (K4, api.md §3.7) posts an output of an exposed executor, outside the model: post only
+  what a commit already applied produced, and keep in the state what is still owed, so a Worker that stops
+  in between loses none. The first output per key is kept, so posting again is harmless. An executor that
+  is not exposed has no outputs; committed data is observed from outside with `GET /v1/external/{alias}/data`.
 - Returning from `execute` gives the right back and says nothing else: not that there is nothing more to do. The
   Worker does not read a meaning into it; when the executor is offered again is the scheduler's policy.
 
@@ -152,42 +161,44 @@ class Activation:
 class Execution:
     def __init__(self, view: View, x: int, n: int) -> None
     # the view reached so far, and the steps
-    view: View | None                    # None after term
+    view: View | None                    # None after terminate
     x: int; n: int                       # read-only: the commit it is built as
     steps: tuple[Step, ...]              # only its methods add or undo steps
     def next_name(self) -> Alloc         # alloc(x, n, i) for the next step's position i
-    # one method per local step; each checks the premise (§4 of engine.md) on the current view,
-    # appends the step, updates the view; raises IllegalStep(index, premise) otherwise
-    def comp(self, data: Payload) -> None
+    # one method per local step, named as Formal's steps (D3: Compute, Read, Write, Spawn, Duplicate,
+    # Transfer, Close, Terminate; the HTTP API's names are comp, read, write, spawn, dup, xfer, close,
+    # term); each checks the premise (§4 of engine.md) on the current view, appends the step, updates
+    # the view; raises IllegalStep(index, premise) otherwise
+    def compute(self, data: Payload) -> None
     def write(self, ep: Endpoint, value: Payload) -> None             # rest := data - value
     def read(self, ep: Endpoint, value: Payload) -> None              # rest := incoming - value
     def spawn(self, init: Payload, sign: Sign = "+", chan: ChannelName | None = None) -> Endpoint
-    def dup(self, via: Endpoint, sign: Sign = "+", chan: ChannelName | None = None) -> Endpoint
-    def xfer(self, ep: Endpoint, via: Endpoint) -> None
+    def duplicate(self, via: Endpoint, sign: Sign = "+", chan: ChannelName | None = None) -> Endpoint
+    def transfer(self, ep: Endpoint, via: Endpoint) -> None
     def close(self, chan: ChannelName) -> None
-    def term(self) -> None               # also checks n == 0 and that the initial view is closed
+    def terminate(self) -> None          # also checks n == 0 and that the initial view is closed
     def spawn_data(self, init: Payload, sign: Sign = "+",
-                   chan: ChannelName | None = None) -> Endpoint       # comp(data + init); spawn(init)
+                   chan: ChannelName | None = None) -> Endpoint       # compute(data + init); spawn(init)
     def next_name(self, after: int = 0) -> Alloc  # the name of the allocation `after` steps later
     # helpers, each exactly the listed steps
-    def send(self, ep: Endpoint, value: Payload) -> None              # comp(data + value); write(ep, value)
+    def send(self, ep: Endpoint, value: Payload) -> None              # compute(data + value); write(ep, value)
 ```
 
 - **Any legal execution can be built.** The builder adds no rule: each method is one local step with
   D3's premise; `write` and `read` compute the `rest` field from the current view (the only
   decomposition the premise allows given the value). Raw `Step` lists can also be committed
   directly; the runtime then checks them with `check(view, n, steps)`, the same algorithm.
-- **Canonical names by default.** `spawn` and `dup` without `chan` use `next_name()`, i.e.
+- **Canonical names by default.** `spawn` and `duplicate` without `chan` use `next_name()`, i.e.
   `alloc(x, n, i)` with `i` the 1-based position of the step being added (K3.2), so the name the
   program writes into data in the same commit is the channel's actual name (K3.1). Passing `chan`
   allows any name not in the view; the Engine renames it (D5).
-- **`term`** checks `O = ∅`, `n = 0` and that the activation's observed view is closed (D3); with
+- **`terminate`** checks `O = ∅`, `n = 0` and that the activation's observed view is closed (D3); with
   endpoints to others, end in two activations ([`worker.md`](worker.md) §7).
 - `check(view, n, steps) -> View | None` and `IllegalStep(index, premise)` use the premise names of
   [`engine.md`](engine.md) §4. Counts are unbounded in the check, as in D3, so an illegal step
   is reported as illegal wherever it comes. Only an execution legal to its end, in which some view
   it reaches has a count above `2^64 − 1`, raises `RepresentationLimit(index, limit)` instead, with
-  the first such step. That view includes `comp`'s data, so no payload the SDK would send exceeds
+  the first such step. That view includes `compute`'s data, so no payload the SDK would send exceeds
   the wire's range. The builder methods check premises only; the limit is checked when the steps
   are checked as a whole. The
   check cannot see a limit on an end whose dual is outside the view; the Engine answers that one
@@ -362,20 +373,10 @@ defect. An Engine defect is an `EngineDefect`. All three release the right with 
 
 ## 6. Worker runtime — `entelia.worker` [F, K3; I, worker.md]
 
+The Worker's own activation (one right, its lease, its requests) is internal: a program sees only
+`raw.Activation` (§3), and the runtime context below (§6.1) for its hooks.
+
 ```python
-class Activation:                         # one right; `entelia.raw.Activation` is the program's side of it
-    right: Right
-    view: View                            # the current view (after this activation's own commits)
-    state: tuple[str, Value] | None       # decode_typed(view.data)
-    def execution(self) -> Execution      # a builder on the current view and (x, n)
-    def commit(self, steps: list[Step] | Execution, inputs: list[int] = ()) -> None
-    def rest(self) -> None                # commit []
-    def inputs(self) -> list[Input]       # pending external inputs (exposed executors)
-    def output(self, key: str, body: bytes) -> None
-    ended: bool                           # term committed, or the right was lost
-    stopping: bool                        # the Worker is stopping: finish soon
-
-
 class Worker:
     def __init__(self, engine: str, programs: list[type[Executor] | Executor], *,
                  token: str | None = None, worker_id: str | None = None,

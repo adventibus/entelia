@@ -141,9 +141,21 @@ class Job(StandardExecutor[JobState]):
         if s.dispatcher is not None and not s.reported:
             s.reported = True
             ctx.send(s.dispatcher, Done(s.order))
+            ctx.transfer(s.dispatcher, s.dispatcher)  # its end back to the dispatcher, with the report
+            s.dispatcher = None
+            ctx.commit()
+            return  # a terminate is taken only by an activation's first commit
+        if s.reported and not ctx.view.endpoints:
+            ctx.terminate()
 ```
 
 Without a control field there is one state function, written `@state`.
+
+A job's life is part of the model, so it is written out. It reports, and in the same commit gives its end of
+the channel back (`transfer(e, e)` hands `e` to the owner of the other end). The dispatcher now owns both ends;
+once the report is read, its state function closes the empty channel (`close_finished`). The job owns nothing
+any more; in its next activation its view is closed, and `terminate` ends it. An executor ends only by its own
+`terminate`, and only at the first commit of an activation, from a view with no channel to anyone else.
 
 ## 3. Running it
 

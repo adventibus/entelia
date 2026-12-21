@@ -49,7 +49,7 @@ from . import initialization
 from .initialization import InitError
 
 if TYPE_CHECKING:
-    from .worker import Program
+    from .raw import Executor
 
 GROUP = "entelia.programs"
 API_VERSION = "entelia.adventibus.com/v1"
@@ -269,10 +269,10 @@ def load(value: str) -> Any:
     return obj
 
 
-_classes: dict[str, type[Program]] = {}
+_classes: dict[str, type[Executor]] = {}
 
 
-def program(type_: str) -> type[Program]:
+def program(type_: str) -> type[Executor]:
     """The program class of an installed type (loaded once)."""
     if type_ not in _classes:
         p, sp = spec(type_)
@@ -286,7 +286,7 @@ def program(type_: str) -> type[Program]:
     return _classes[type_]
 
 
-def installed_type(type_: Any) -> type[Program] | None:
+def installed_type(type_: Any) -> type[Executor] | None:
     """The program class of an installed type, or ``None``."""
     try:
         return program(type_) if isinstance(type_, str) else None

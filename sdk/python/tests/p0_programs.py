@@ -15,6 +15,8 @@ from typing import Any
 from entelia import Endpoint, StandardExecutor, State, codec, current, handle, on_refusal, state
 from entelia.wire import Payload
 
+from .programs import OnTheWorker
+
 # ---- an external system: counts its calls in memory and, if given, in a file ------------------
 
 
@@ -220,7 +222,7 @@ class Looker(StandardExecutor[Call]):
 # ---- on the Worker's own activation -----------------------------------------------------------------------------
 
 
-class Grouped:
+class Grouped(OnTheWorker):
     """Starts ``sleep 1000``, writes its pid, ignores SIGTERM and blocks (process slots only)."""
 
     type = "p0.grouped"
@@ -236,7 +238,7 @@ class Grouped:
         a.recv(1)
 
 
-class LateCommit:
+class LateCommit(OnTheWorker):
     """At its first activation (``flag`` absent) sleeps ``seconds``, then tries to commit (a
     reclaimed program waking up); later activations commit at once."""
 
@@ -255,11 +257,11 @@ class LateCommit:
             Path(self.flag).write_text("first")
             time.sleep(self.seconds)
         ex = act.execution()
-        ex.comp(codec.typed(self.type, {"n": 1}))
+        ex.compute(codec.typed(self.type, {"n": 1}))
         act.commit(ex)
 
 
-class Ticker:
+class Ticker(OnTheWorker):
     """Commits every 0.1 s for ever, ignoring its budget (it catches nothing)."""
 
     type = "p0.ticker"
@@ -269,11 +271,11 @@ class Ticker:
             _, x = act.state
             time.sleep(0.1)
             ex = act.execution()
-            ex.comp(codec.typed(self.type, {"n": x["n"] + 1}))
+            ex.compute(codec.typed(self.type, {"n": x["n"] + 1}))
             act.commit(ex)
 
 
-class Raiser:
+class Raiser(OnTheWorker):
     """Raises what ``make(k)`` returns at its k-th activation (1-based), ``None``: commits and
     rests. ``k`` counts activations in this process (a test spy)."""
 
@@ -293,7 +295,7 @@ class Raiser:
         if e is not None:
             raise e
         ex = act.execution()
-        ex.comp(codec.typed(self.type, {"n": 1}))
+        ex.compute(codec.typed(self.type, {"n": 1}))
         act.commit(ex)
 
 

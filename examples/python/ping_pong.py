@@ -8,36 +8,35 @@ executable again (E12.3).
 
 from __future__ import annotations
 
-from entelia import codec
+from entelia import codec, raw
 from entelia.wire import Payload
-from entelia.worker import Activation
 
 TYPE = "ex.pingpong"
 BALL = Payload.of("ball")
 
 
-class Player:
+class Player(raw.Executor):
     type = TYPE
 
-    def run(self, act: Activation) -> None:
-        _, x = act.state
-        [p] = act.view.endpoints
-        incoming = act.view.endpoints[p]
-        ex = act.execution()
+    def execute(self, activation: raw.Activation) -> None:
+        _, x = codec.decode_typed(activation.view.data)
+        [p] = activation.view.endpoints
+        incoming = activation.view.endpoints[p]
+        ex = raw.Execution(activation)
         if x["serve"] and not x["served"]:
             x = {**x, "served": True}
-            ex.comp(codec.typed(TYPE, x))
+            ex.compute(codec.typed(TYPE, x))
             ex.send(p, BALL)
         elif incoming:
             ex.read(p, incoming)  # the ball becomes data, then is replaced by the new state
             x = {**x, "received": x["received"] + len(incoming)}
-            ex.comp(codec.typed(TYPE, x))
+            ex.compute(codec.typed(TYPE, x))
             if x["received"] < x["rally"]:
                 ex.send(p, BALL)
         else:
-            act.rest()
+            activation.commit(raw.Execution(activation))  # a rest
             return
-        act.commit(ex)
+        activation.commit(ex)
 
 
 PROGRAMS = [Player]

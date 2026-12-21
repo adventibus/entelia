@@ -493,7 +493,7 @@ class Careless(raw.Executor):
 
         def one():
             ex = raw.Execution(activation)
-            ex.comp(activation.view.data)
+            ex.compute(activation.view.data)
             return ex
 
         def tries(what, ex, inputs):

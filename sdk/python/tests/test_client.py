@@ -79,7 +79,7 @@ def test_external_and_outputs(start_server):
     [pending] = engine.pending_inputs(right)
     assert (pending.id, pending.body) == (id, b"hello")
     ex = Execution(right.view, right.x, right.n)
-    ex.comp(right.view.data + Payload([pending.body]))
+    ex.compute(right.view.data + Payload([pending.body]))
     result = engine.commit(right, ex.steps, inputs=[id, 99])
     assert result.inputs_ignored == (99,)
     assert x0.status("x0", id)["status"] == "committed"
@@ -102,7 +102,7 @@ def test_a_fenced_input_is_refused_or_never_taken_after_a_restore(start_server):
     engine, admin, x0 = server.engine(), server.admin(), server.external("x0")
     right = engine.acquire("w", executor="gen:0", lease_ms=60_000)
     ex = Execution(right.view, right.x, right.n)
-    ex.comp(right.view.data + Payload([b"one"]))
+    ex.compute(right.view.data + Payload([b"one"]))
     engine.commit(right, ex.steps)
     old = x0.submit("x0", b"old", expected_generation=0)
     open_ = x0.submit("x0", b"open")
@@ -114,7 +114,7 @@ def test_a_fenced_input_is_refused_or_never_taken_after_a_restore(start_server):
     right = engine.acquire("w", executor="gen:0", lease_ms=60_000)
     assert [i.id for i in engine.pending_inputs(right)] == [open_]
     ex = Execution(right.view, right.x, right.n)
-    ex.comp(right.view.data + Payload([b"open"]))
+    ex.compute(right.view.data + Payload([b"open"]))
     assert engine.commit(right, ex.steps, inputs=[old, open_]).inputs_ignored == (old,)
     assert x0.status("x0", old)["status"] == "fenced"
 

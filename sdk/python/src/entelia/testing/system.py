@@ -57,6 +57,10 @@ class _Act:
     def inputs(self) -> list[Input]:
         return list(self.system.inputs.get(self.name, ()))
 
+    def output(self, key: str, body: bytes) -> None:
+        """K4 egress: kept in ``system.outputs``, the first output per key."""
+        self.system.outputs.setdefault(self.name, {}).setdefault(key, body)
+
     def commit(self, execution: Any, inputs: Iterable[int] = (), refusal: bool = False) -> None:
         if self.ended:
             raise errors.ActivationOver("the right has ended")
@@ -76,6 +80,7 @@ class System:
         self.executors: dict[str, _Entity] = {}
         self.incoming: dict[Endpoint, Payload] = {}
         self.inputs: dict[str, list[Input]] = {}
+        self.outputs: dict[str, dict[str, bytes]] = {}  # K4 egress, per executor and key
         self.journal: list[tuple[str, int, list[Any]]] = []  # (executor, right, steps)
         self.history: list[dict] = []  # with ``keep``: the snapshot after each commit, in the form of the admin API
         self.records: list[dict] = []  # the commits themselves, realized, in that form
@@ -170,7 +175,7 @@ class System:
         idle = False
         try:
             act = _Act(self, name, program)
-            program.run(act)
+            program._run(act)
             idle = act.right.n == 0 and not act.ended
         except errors.RetryLater as r:
             e.not_before = self.time + max(1, r.after_ms)

@@ -16,22 +16,22 @@ import pytest
 from entelia import codec, packages
 
 COUNTER = '''
-from entelia import codec
+from entelia import codec, raw
 
 
 def counter(type_):
-    class Counter:
+    class Counter(raw.Executor):
         type = type_
 
-        def run(self, act):
-            while not act.ended and not act.stopping:
-                _, x = act.state
+        def execute(self, activation):
+            while True:
+                _, x = codec.decode_typed(activation.view.data)
+                execution = raw.Execution(activation)
+                if x["count"] < x["limit"]:
+                    execution.compute(codec.typed(type_, {**x, "count": x["count"] + 1}))
+                activation.commit(execution)  # at the limit, the empty execution: a rest
                 if x["count"] >= x["limit"]:
-                    act.rest()
                     return
-                ex = act.execution()
-                ex.comp(codec.typed(type_, {**x, "count": x["count"] + 1}))
-                act.commit(ex)
     return Counter
 '''
 

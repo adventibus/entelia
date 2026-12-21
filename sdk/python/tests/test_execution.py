@@ -134,7 +134,7 @@ def build(right, steps: list) -> tuple[tuple[int, str] | None, Execution]:
             view = ex.view
             match step:
                 case Comp(data):
-                    ex.comp(data)
+                    ex.compute(data)
                 case Write(p, rest, value) if view is not None and value <= view.data and rest == view.data - value:
                     ex.write(p, value)
                 case Read(p, rest, value) if view is not None and p in view.endpoints and value <= view.endpoints[p] \
@@ -143,13 +143,13 @@ def build(right, steps: list) -> tuple[tuple[int, str] | None, Execution]:
                 case Spawn(init, chan, sign):
                     ex.spawn(init, sign, None if chan == ex.next_name() else chan)
                 case Dup(via, chan, sign):
-                    ex.dup(via, sign, None if chan == ex.next_name() else chan)
+                    ex.duplicate(via, sign, None if chan == ex.next_name() else chan)
                 case Xfer(p, via):
-                    ex.xfer(p, via)
+                    ex.transfer(p, via)
                 case Close(chan):
                     ex.close(chan)
                 case Term():
-                    ex.term()
+                    ex.terminate()
                 case _:
                     ex.add(step)
     except IllegalStep as e:
@@ -233,9 +233,9 @@ def test_builder_steps_and_names():
     assert ex.view.data == Payload.of("d", "in")
     child = ex.spawn(Payload.of("d"))
     assert child == plus(Alloc(4, 2, 3)) and ex.view.data == Payload.of("d", "in")
-    f = ex.dup(plus(E), sign="-")  # q̄ = init(0)− is owned: both new ends stay
+    f = ex.duplicate(plus(E), sign="-")  # q̄ = init(0)− is owned: both new ends stay
     assert f == minus(Alloc(4, 2, 4)) and f.dual in ex.view.endpoints
-    ex.xfer(plus(Init(1)), plus(E))  # q̄ owned: p stays
+    ex.transfer(plus(Init(1)), plus(E))  # q̄ owned: p stays
     assert plus(Init(1)) in ex.view.endpoints
     ex.send(plus(Init(1)), Payload.of("m"))
     assert ex.steps[-2:] == (Comp(Payload.of("d", "in", "m")), Write(plus(Init(1)), Payload.of("d", "in"), Payload.of("m")))
@@ -343,13 +343,13 @@ def test_builder_premise_order_and_atomic_helpers():
     ex = Execution(closed, x=1, n=1)
     ex.close(E)
     with pytest.raises(IllegalStep) as e:
-        ex.term()
+        ex.terminate()
     assert e.value.premise == "term_not_first_commit"
     ex = Execution(closed, x=1, n=0)
     ex.close(E)
-    ex.term()
+    ex.terminate()
     with pytest.raises(IllegalStep) as e:
-        ex.comp(Payload.zero)
+        ex.compute(Payload.zero)
     assert (e.value.index, e.value.premise) == (3, "step_after_term")
 
 
@@ -370,7 +370,7 @@ def test_the_steps_of_an_execution_are_its_own():
     from entelia.worker import prepare_commit
 
     ex = Execution(VIEW, x=4, n=0, meter=Meter())
-    ex.comp(Payload.of("d", "a"))
+    ex.compute(Payload.of("d", "a"))
     with pytest.raises(TypeError):
         ex.steps[0] = Comp(Payload.of("d", "b"))
     with pytest.raises(AttributeError):
@@ -390,10 +390,10 @@ def test_an_execution_is_committed_only_under_the_commit_it_was_built_for():
     from entelia.worker import ProgramError, prepare_commit
 
     ex = Execution(VIEW, x=4, n=0)
-    ex.comp(Payload.of("d", "a"))
+    ex.compute(Payload.of("d", "a"))
     with pytest.raises(ProgramError, match=r"built for commit \(4, 0\)"):
         prepare_commit(_act(1), ex)
     other = Execution(VIEW, x=5, n=1)
-    other.comp(Payload.of("d", "a"))
+    other.compute(Payload.of("d", "a"))
     with pytest.raises(ProgramError, match=r"built for commit \(5, 1\)"):
         prepare_commit(_act(1), other)

@@ -49,9 +49,9 @@ from collections import OrderedDict
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import Any, Protocol
+from typing import Any
 
-from . import codec, errors, wire
+from . import codec, errors, raw, wire
 from .budget import UNSET, Budget, Meter, effective
 from .client import EngineClient
 from .errors import (  # noqa: F401 — ActivationOver, CommitApplied and BudgetSpent are part of this module's API
@@ -78,14 +78,6 @@ class WorkerFatal(Exception):
     """The Worker cannot go on (``max_zombies`` reached). A supervised Worker exits with status 75
     (``EX_TEMPFAIL``) so that its supervisor restarts it; an embedded one reports this to its host
     (``on_fatal``, and ``run`` raises it), never exiting the host process."""
-
-
-class Program(Protocol):
-    """A Level 1 program: ``run`` commits zero or more times on the activation and returns."""
-
-    type: str
-
-    def run(self, act: Activation) -> None: ...
 
 
 @dataclass
@@ -447,7 +439,7 @@ def _execute(host: Any, program: Any, act: Any, decide: Callable[[Failure, str],
     try:
         try:
             host.on_activation(program, act.view.data)
-            program.run(act)
+            program._run(act)
             if act.idle and not act.ended:  # the standard model said so: nothing to do on this view
                 out.kind = "idle"
             if act.yielded or (not act.ended and act.spent):
@@ -522,6 +514,8 @@ class Worker:
         self.programs: dict[str, Any] = {}
         for p in programs:
             program = p() if isinstance(p, type) else p
+            if not isinstance(program, raw.Executor):
+                raise TypeError(f"{program!r} is not an entelia.raw.Executor: a Worker hosts only executors (sdk.md §3)")
             if program.type in self.programs:
                 raise ValueError(f"two programs for the type {program.type!r}")
             self.programs[program.type] = program
