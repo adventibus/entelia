@@ -218,14 +218,11 @@ def prepare_commit(act: Any, steps: Sequence[Step] | Execution) -> tuple[tuple[S
     ``check``, and the per-commit ``steps`` and ``messages`` bounds). The check, the request, every resend
     and the view after a lost answer use this one snapshot. An ``Execution`` is committed only as the
     commit it was built for, ``(x, n)`` of the right now held."""
-    encoded: Sequence[str] | None = None
     if isinstance(steps, Execution):
         ex, right = steps, act.right
         if (ex.x, ex.n) != (right.x, right.n):
             raise ProgramError(f"an execution built for commit ({ex.x}, {ex.n}) is committed as ({right.x}, {right.n})")
         steps = ex.steps
-        if ex.meter is not None and len(ex.meter.encoded) == len(steps):
-            encoded = ex.meter.encoded  # made from these steps as they were added: they cannot change
     taken = tuple(steps)
     if taken:
         try:
@@ -239,9 +236,7 @@ def prepare_commit(act: Any, steps: Sequence[Step] | Execution) -> tuple[tuple[S
         m = _messages(taken)
         if isinstance(b.messages, int) and m > b.messages:
             raise errors.BudgetExceeded("messages", m, b.messages)
-    if encoded is None:
-        encoded = [json.dumps(s.to_json(), separators=(",", ":")) for s in taken]
-    return taken, tuple(encoded)
+    return taken, tuple(json.dumps(s.to_json(), separators=(",", ":")) for s in taken)  # from the steps taken, only
 
 
 class Activation:

@@ -137,7 +137,8 @@ def effective(program_budget: Budget | None, ceiling: Budget | None, override: B
 
 class Meter:
     """What one commit under construction uses so far: steps, messages (read and write steps) and
-    the bytes of the steps as encoded for the request (``encoded``, kept and sent). ``limit`` stops
+    the bytes of the steps as encoded for the request (``encoded``, kept to measure; the commit
+    is encoded again from its steps when it is taken). ``limit`` stops
     the construction at the first step over a per-commit bound, before the commit is built."""
 
     __slots__ = ("steps", "messages", "bytes", "encoded", "budget", "intake")

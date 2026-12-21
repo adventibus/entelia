@@ -158,13 +158,22 @@ class Execution:
     def __init__(self, view: View, x: int, n: int, meter: Any = None) -> None:
         self.observed = view
         self.view: View | None = view
-        self.x = x
-        self.n = n
+        self._x, self._n = x, n
         self._steps: list[Step] = []
         self._read: tuple[Step, ...] | None = ()  # ``steps`` as last given out; None once they changed
-        # ``budget.Meter``: measures each step as it is added (and keeps its encoding, which is
-        # sent); with a budget, the first step over a per-commit bound raises ``BudgetExceeded``.
+        # ``budget.Meter``: measures each step as it is added; with a budget, the first step over a
+        # per-commit bound raises ``BudgetExceeded``. It measures only: a commit is encoded from its steps.
         self.meter = meter
+
+    @property
+    def x(self) -> int:
+        """The right this execution is built under: it is committed only under it."""
+        return self._x
+
+    @property
+    def n(self) -> int:
+        """The commit this execution is built as: it is committed only as it."""
+        return self._n
 
     def next_name(self, after: int = 0) -> Alloc:
         """``alloc(x, n, i)`` for the position ``i`` of the next step, or of the step ``after``

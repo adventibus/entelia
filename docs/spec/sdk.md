@@ -139,7 +139,7 @@ class Activation:
   right back, and a release does not say that the program is done.
 - If the answer to a commit is lost, its outcome is asked for. Applied: the activation goes on. Not applied: the
   same commit is sent again. Not to be known: the activation ends (`ActivationEnded`). It is never guessed.
-- A commit is taken once, when it is committed: its steps and their encoding. The local check, the request, every
+- A commit is taken once, when it is committed: its steps, and their encoding made from them then. The local check, the request, every
   resend and the view after a lost answer use that one snapshot; asking the outcome of a lost answer confirms that
   commit, it computes nothing new. An `Execution` is committed only as the commit it was built for, `(x, n)` of the
   right held, else `ProgramError`.
@@ -153,6 +153,7 @@ class Execution:
     def __init__(self, view: View, x: int, n: int) -> None
     # the view reached so far, and the steps
     view: View | None                    # None after term
+    x: int; n: int                       # read-only: the commit it is built as
     steps: tuple[Step, ...]              # only its methods add or undo steps
     def next_name(self) -> Alloc         # alloc(x, n, i) for the next step's position i
     # one method per local step; each checks the premise (§4 of engine.md) on the current view,

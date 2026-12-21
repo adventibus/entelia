@@ -364,7 +364,8 @@ def _act(n: int):
 
 def test_the_steps_of_an_execution_are_its_own():
     """The steps checked, sent, sent again and used for the view after a lost answer are those that were
-    built: no one changes them from outside, so the encoding kept as they were built is theirs."""
+    built: no one changes them from outside, and what is sent is encoded from them when the commit is taken,
+    whatever the meter kept to measure them."""
     from entelia.budget import Meter
     from entelia.worker import prepare_commit
 
@@ -374,9 +375,15 @@ def test_the_steps_of_an_execution_are_its_own():
         ex.steps[0] = Comp(Payload.of("d", "b"))
     with pytest.raises(AttributeError):
         ex.steps.append(Comp(Payload.of("d", "b")))
+    assert ex.meter is not None
+    ex.meter.encoded[0] = json.dumps(Comp(Payload.of("d", "b")).to_json(), separators=(",", ":"))  # same length
     steps, encoded = prepare_commit(_act(0), ex)
     assert steps == (Comp(Payload.of("d", "a")),)
     assert list(encoded) == [json.dumps(s.to_json(), separators=(",", ":")) for s in steps]
+    with pytest.raises(AttributeError):
+        ex.x = 5  # type: ignore[misc]
+    with pytest.raises(AttributeError):
+        ex.n = 1  # type: ignore[misc]
 
 
 def test_an_execution_is_committed_only_under_the_commit_it_was_built_for():
