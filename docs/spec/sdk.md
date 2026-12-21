@@ -36,6 +36,7 @@ these are state and messages of programs.
 | `entelia.failures`, `entelia.isolation` | runtime, internal | the classes of failure (§6.4); the process slots (§6.2) |
 | `entelia.worker` | runtime | `Worker`: the K3 loop, leases, capacity, outcome handling |
 | `entelia.packages`, `entelia.initialization`, `entelia.worker_cli` | runtime | worker packages: found by entry point, initialized from descriptors, hosted by `entelia-worker` (§9) |
+| `entelia.artifacts`, `entelia.host` | packages | the package standard's rules (a wheel's digest, state versions, a compatible replacement) and the package host: install, update, uninstall and supervise packages with no SEL ([`worker-package.md`](worker-package.md) §9, §11) |
 | `entelia.testing` | tests | the test harness, a pytest plugin: a real server per test, the recorder, the oracle check (§8) |
 
 **What is public.** The modules above that are not marked internal, and in them every name without a
