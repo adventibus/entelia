@@ -141,6 +141,14 @@ def _package(m: dict[str, Any], module: str, root: Path, code: bool) -> Package:
                    worker, m, root, code, tuple(specs))
 
 
+def validate(m: Any, module: str, where: str) -> Package:
+    """A manifest read from somewhere else than an installed package (an artifact, ``where``), checked as a
+    Worker checks it, its metadata only; ``PackageError`` if it is not one."""
+    if not isinstance(m, dict) or m.get("apiVersion") != API_VERSION or m.get("kind") != KIND:
+        raise PackageError(f"{where}: not a {KIND} manifest ({API_VERSION})")
+    return _package(m, module, Path(where), code=False)
+
+
 def _version(v: str) -> tuple[int, ...]:
     try:
         return tuple(int(x) for x in v.strip().split("."))

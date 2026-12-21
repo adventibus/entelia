@@ -1,0 +1,310 @@
+"""A package host: installs Worker Packages and runs their Workers, with no system definition and no SEL
+(worker-package.md §11). The Python runtime of the package standard.
+
+Installing and hosting are physical: nothing here creates, connects or ends an executor (worker-package.md §2).
+Executors are made by commits of whoever holds the ends to make them; this host only makes sure that Workers
+able to run their types exist.
+
+The host keeps everything under ``home``:
+
+- ``store/``: every wheel ever installed, never removed by the host (the artifacts a restore may need, §9);
+- ``envs/<package>@<version>/``: one environment per package version, the wheel and the SDK installed into it,
+  nothing of another package (``uv``);
+- ``tokens/``, ``config/``, ``logs/``: each credential's token (``0600``), each Worker's configuration and log;
+- ``host.json``: what is installed, its digest and state versions, the credential it runs under, and its history.
+
+**Credentials** (api.md §2, E-10): one per package version, named ``pkg-<package>@<version>@<digest8>@<random>``,
+with the package's program types as its offer classes, so its Workers are offered and may acquire only executors
+of those types. A credential is never reused: a new version, or hosting again after an uninstall, adds a new one.
+Disabling one revokes the rights held under it, so its executors are offered again, to Workers of the new version.
+
+**Workers** are processes of the package's environment (``python -m entelia.worker_cli --packages <name>``), each
+named ``<credential>/<i>``. ``supervise`` starts again any that has exited: a Worker that dies loses nothing
+committed, and its executors go on, from their committed state, in the next one.
+
+**Replacing a version** (``update``) is refused unless the new one keeps every type and reads every recorded
+state version (``artifacts.incompatible``). Committed states are never rewritten; a type whose states change
+meaning is a new type.
+"""
+
+from __future__ import annotations
+
+import contextlib
+import hashlib
+import json
+import os
+import secrets
+import shutil
+import signal
+import subprocess
+import sys
+import time
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+from . import artifacts, packages
+from .client import AdminClient
+
+PREFIX = "pkg-"
+
+
+def _clean() -> dict[str, str]:
+    """The process environment without anything that would put other code on a package environment's path."""
+    return {k: v for k, v in os.environ.items() if k not in ("PYTHONPATH", "VIRTUAL_ENV", "PYTHONHOME")}
+
+
+class HostError(Exception):
+    """A request the host refuses: nothing was changed."""
+
+
+def slug(package: str) -> str:
+    return package.replace("/", ".")
+
+
+@dataclass
+class Host:
+    home: Path
+    engine: str                              # the Engine's URL, given to every Worker
+    admin_token: str                         # for the Engine's admin API: credentials only
+    sdk: Path | None = None                  # the SDK to install into each environment (a wheel); None: the
+                                             # environment gets it as a dependency of the package
+    python: str = sys.executable             # the interpreter environments are made for
+    index: list[str] = field(default_factory=list)   # extra ``uv pip install`` arguments (``--offline``, ``--find-links``)
+    _procs: dict[str, list[subprocess.Popen]] = field(default_factory=dict, repr=False)
+
+    def __post_init__(self) -> None:
+        self.home = Path(self.home)
+        for d in ("store", "envs", "tokens", "config", "logs"):
+            (self.home / d).mkdir(parents=True, exist_ok=True)
+        self.admin = AdminClient(self.engine, self.admin_token)
+
+    # ---- what is installed ---------------------------------------------------------------------------------
+
+    @property
+    def _file(self) -> Path:
+        return self.home / "host.json"
+
+    def catalog(self) -> dict[str, Any]:
+        """``{package: {current, credential, workers, status, history}}``."""
+        return json.loads(self._file.read_text()) if self._file.exists() else {}
+
+    def _save(self, c: dict[str, Any]) -> None:
+        tmp = self._file.with_suffix(".tmp")
+        tmp.write_text(json.dumps(c, indent=1, sort_keys=True))
+        tmp.replace(self._file)
+
+    def _get(self, name: str) -> dict[str, Any]:
+        found = self.catalog().get(name)
+        if found is None or found["status"] == "uninstalled":
+            raise HostError(f"{name}: not installed")
+        return found
+
+    # ---- install, update, uninstall ------------------------------------------------------------------------
+
+    def _artifact(self, wheel: Path) -> tuple[dict[str, Any], dict[str, Any]]:
+        """A wheel's manifest, checked as a Worker checks it, and the entry recorded for it."""
+        try:
+            m = artifacts.wheel_manifest(wheel)
+            packages.validate(m, artifacts.module_of(wheel), wheel.name)
+            return m, artifacts.entry(m, artifacts.wheel_digest(wheel))
+        except (artifacts.ArtifactError, packages.PackageError) as e:
+            raise HostError(str(e)) from None
+
+    def _environment(self, wheel: Path, e: dict[str, Any]) -> Path:
+        """The package version's own environment, with exactly that wheel's files (checked against the digest)."""
+        stored = self.home / "store" / wheel.name
+        if not stored.exists():
+            shutil.copy2(wheel, stored)
+        elif artifacts.wheel_digest(stored) != e["digest"]:
+            raise HostError(f"{wheel.name}: another artifact of that name is already in the store")
+        env = self.home / "envs" / f"{slug(e['name'])}@{e['version']}"
+        if not (env / "bin" / "python").exists():
+            subprocess.run(["uv", "venv", "--quiet", "--python", self.python, str(env)], check=True, capture_output=True,
+                           env=_clean())
+            want = [str(self.sdk)] if self.sdk else []
+            got = subprocess.run(["uv", "pip", "install", "--quiet", "--python", str(env / "bin" / "python"), *self.index,
+                                  *want, str(stored)], capture_output=True, text=True, env=_clean())
+            if got.returncode != 0:
+                shutil.rmtree(env, ignore_errors=True)
+                raise HostError(f"{e['name']} {e['version']}: its environment could not be made: {got.stderr.strip()[-2000:]}")
+        module = artifacts.module_of(wheel)
+        check = subprocess.run([str(env / "bin" / "python"), "-c",
+                                f"from entelia import artifacts; print(artifacts.installed_digest({module!r}))"],
+                               capture_output=True, text=True, env=_clean())
+        if check.returncode != 0 or check.stdout.strip() != e["digest"]:
+            raise HostError(f"{e['name']} {e['version']}: its environment does not hold the artifact's files "
+                            f"({check.stdout.strip() or check.stderr.strip()[-500:]})")
+        return env
+
+    def install(self, wheel: Path) -> dict[str, Any]:
+        """Places a package: its artifact in the store and its own environment. Starts nothing (``start``)."""
+        wheel = Path(wheel)
+        m, e = self._artifact(wheel)
+        c = self.catalog()
+        if c.get(e["name"], {}).get("status", "uninstalled") != "uninstalled":
+            raise HostError(f"{e['name']}: installed already; a new version is an update")
+        taken = {t: n for n, p in c.items() if p["status"] != "uninstalled" for t in p["current"]["types"]}
+        if clash := sorted(t for t in e["types"] if t in taken):
+            raise HostError(f"{e['name']}: types already of another package: {clash}")
+        env = self._environment(wheel, e)
+        old = c.get(e["name"], {})
+        c[e["name"]] = {"current": {**e, "wheel": wheel.name, "env": str(env)}, "credential": None, "workers": 0,
+                        "config": {}, "status": "installed",
+                        "history": [*old.get("history", []), {"version": e["version"], "digest": e["digest"], "wheel": wheel.name}]}
+        self._save(c)
+        return c[e["name"]]
+
+    def update(self, wheel: Path) -> dict[str, Any]:
+        """Replaces an installed package by a compatible version: its Workers stop, its credential is disabled (the
+        rights held under it revoked), and Workers of the new version start under a new one, as many as before."""
+        wheel = Path(wheel)
+        m, e = self._artifact(wheel)
+        p = self._get(e["name"])
+        if (e["version"], e["digest"]) == (p["current"]["version"], p["current"]["digest"]):
+            return p
+        if e["version"] == p["current"]["version"]:
+            raise HostError(f"{e['name']} {e['version']}: other files under the same version")
+        if why := artifacts.incompatible(p["current"], m):
+            raise HostError(f"{e['name']} {e['version']} cannot replace {p['current']['version']}: {why}")
+        env = self._environment(wheel, e)
+        running = p["status"] == "running"
+        self._retire(e["name"])
+        c = self.catalog()
+        q = c[e["name"]]
+        q["current"] = {**e, "wheel": wheel.name, "env": str(env)}
+        q["history"].append({"version": e["version"], "digest": e["digest"], "wheel": wheel.name})
+        q["status"] = "installed"
+        self._save(c)
+        if running:
+            self.start(e["name"], q["workers"], q["config"])
+        return self.catalog()[e["name"]]
+
+    def uninstall(self, name: str) -> dict[str, Any]:
+        """Stops its Workers and disables its credential. Its executors stay, waiting for a Worker; its artifact and
+        environment stay in the store, for a restore or a later install."""
+        self._get(name)
+        self._retire(name)
+        c = self.catalog()
+        c[name]["status"] = "uninstalled"
+        self._save(c)
+        return c[name]
+
+    def _retire(self, name: str) -> None:
+        self.stop(name)
+        c = self.catalog()
+        if cred := c[name]["credential"]:
+            self.admin.disable_worker_credential(cred)
+            c[name]["credential"] = None
+            self._save(c)
+
+    # ---- Workers -------------------------------------------------------------------------------------------
+
+    def _credential(self, name: str) -> str:
+        c = self.catalog()
+        p = c[name]
+        if p["credential"]:
+            return str(p["credential"])
+        e = p["current"]
+        cred = f"{PREFIX}{slug(name)}@{e['version']}@{e['digest'][:8]}@{secrets.token_hex(3)}"
+        if len(cred) > 64:
+            cred = f"{PREFIX}{hashlib.sha256(cred.encode()).hexdigest()[:40]}@{secrets.token_hex(3)}"
+        token = secrets.token_urlsafe(32)
+        path = self.home / "tokens" / f"{cred}.token"
+        path.touch(mode=0o600)
+        path.write_text(token)
+        self.admin.add_worker_credential(cred, hashlib.sha256(token.encode()).hexdigest(), sorted(e["types"]))
+        p["credential"] = cred
+        self._save(c)
+        return cred
+
+    def start(self, name: str, workers: int = 1, config: dict[str, Any] | None = None) -> list[str]:
+        """Runs ``workers`` Workers of the package, under its credential (added if it has none). ``config``: the
+        Worker configuration (worker_cli: ``lease_ms``, ``max_activations``, …, and the runtime's own keys)."""
+        p = self._get(name)
+        if workers < 1:
+            raise HostError("at least one Worker")
+        cred = self._credential(name)
+        c = self.catalog()
+        c[name].update(workers=workers, config=dict(config or p.get("config") or {}), status="running")
+        self._save(c)
+        (self.home / "config" / f"{cred}.json").write_text(json.dumps(c[name]["config"]))
+        self._procs[name] = [p_ for p_ in self._procs.get(name, []) if p_.poll() is None]
+        while len(self._procs[name]) < workers:
+            self._procs[name].append(self._spawn(name, cred, len(self._procs[name])))
+        return [f"{cred}/{i}" for i in range(workers)]
+
+    def _spawn(self, name: str, cred: str, i: int) -> subprocess.Popen:
+        env_dir = Path(self.catalog()[name]["current"]["env"])
+        log = (self.home / "logs" / f"{cred}-{i}.log").open("ab")
+        return subprocess.Popen(
+            [str(env_dir / "bin" / "python"), "-m", "entelia.worker_cli", "--packages", name, self.engine,
+             str(self.home / "tokens" / f"{cred}.token"), str(self.home / "config" / f"{cred}.json"), f"{cred}/{i}"],
+            stdout=log, stderr=subprocess.STDOUT, env=_clean(), cwd=self.home, start_new_session=True)
+
+    def processes(self, name: str) -> list[subprocess.Popen]:
+        return list(self._procs.get(name, []))
+
+    def supervise(self) -> dict[str, int]:
+        """Starts again every Worker of a running package that has exited; how many, by package."""
+        restarted: dict[str, int] = {}
+        c = self.catalog()
+        for name, p in c.items():
+            if p["status"] != "running" or not p["credential"]:
+                continue
+            procs = self._procs.setdefault(name, [])
+            for i, proc in enumerate(procs):
+                if proc.poll() is not None:
+                    procs[i] = self._spawn(name, p["credential"], i)
+                    restarted[name] = restarted.get(name, 0) + 1
+            while len(procs) < p["workers"]:     # a host started again: its Workers are made anew
+                procs.append(self._spawn(name, p["credential"], len(procs)))
+                restarted[name] = restarted.get(name, 0) + 1
+        return restarted
+
+    def stop(self, name: str, wait_s: float = 30.0) -> None:
+        """Stops the package's Workers (SIGTERM: each finishes its activations), then any left (SIGKILL). Physical
+        only: their executors continue from their committed state when a Worker takes them again."""
+        procs = self._procs.pop(name, [])
+        for p in procs:
+            if p.poll() is None:
+                p.send_signal(signal.SIGTERM)
+        deadline = time.monotonic() + wait_s
+        for p in procs:
+            try:
+                p.wait(max(0.0, deadline - time.monotonic()))
+            except subprocess.TimeoutExpired:
+                with contextlib.suppress(ProcessLookupError):
+                    os.killpg(p.pid, signal.SIGKILL)    # with the activations it runs in processes of its own
+                p.wait()
+        c = self.catalog()
+        if name in c and c[name]["status"] == "running":
+            c[name]["status"] = "stopped"
+            self._save(c)
+
+    def close(self) -> None:
+        """Stops every Worker this host started (the catalog keeps what should run, for ``supervise``)."""
+        for name in list(self._procs):
+            status = self.catalog().get(name, {}).get("status")
+            self.stop(name)
+            if status == "running":             # still meant to run: a new host's supervise starts them again
+                c = self.catalog()
+                c[name]["status"] = "running"
+                self._save(c)
+
+    # ---- restore -------------------------------------------------------------------------------------------
+
+    def restore_problems(self, types: list[str]) -> list[str]:
+        """Before Workers resume on a restored Engine: each type of its executors needs an installed package, and
+        each artifact the catalog recorded must still be in the store with its digest."""
+        c = self.catalog()
+        hosted = {t for p in c.values() if p["status"] != "uninstalled" for t in p["current"]["types"]}
+        bad = [f"type {t}: no installed package" for t in sorted(set(types) - hosted)]
+        for name, p in sorted(c.items()):
+            for h in p["history"]:
+                w = self.home / "store" / h["wheel"]
+                if not w.exists():
+                    bad.append(f"{name} {h['version']}: its artifact is gone from the store")
+                elif artifacts.wheel_digest(w) != h["digest"]:
+                    bad.append(f"{name} {h['version']}: its artifact in the store is not the recorded one")
+        return bad

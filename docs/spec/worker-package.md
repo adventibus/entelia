@@ -12,14 +12,20 @@ This document is the contract, independent of any language. The Python SDK reali
 §9). The Engine knows nothing of packages: it sees program types (strings committed with each
 state) and Workers that acquire executors.
 
-## 1. Four layers
+## 1. Layers
 
 | Layer | Answers | Where it lives |
 |---|---|---|
-| Worker package | which program types a Worker can run, how to initialize them, what running them requires | a deployment's package store |
-| Runtime configuration | which Workers run where, with which backends, resources and secrets | the deployment (supervisor, systemd, Helm) |
-| System definition | which executors to create and how to connect them | an input to an ordinary executor (e.g. SEL's configurator) |
+| Package specification | what a package is: its manifest, types, descriptors, state versions, and what may replace it (§3, §5, §9) | this document; language-neutral |
+| Package installation | which artifacts are placed, in which environments, and which versions are current | a package host (§11) or a deployment's own installer |
+| Worker hosting | which Workers run a package's types, under which credential, with which runtime configuration | the host or the deployment (supervisor, systemd, Helm) |
+| System definition | which executors to create and how to connect them | an input to an ordinary executor, or an operator's initial configuration |
+| Composition by a system | how a system's executors find and use one another (e.g. SEL's registries, providers and sessions) | that system's executors |
 | Engine | what the logical system is: executors, channels, rights, the journal | the Engine |
+
+The layers stay apart: a package is installed and hosted, and its executors run, with no system definition
+of anyone else's and no composition by a system such as SEL. SEL is one system that
+composes packages; it adds rules of its own on top (its lock, `entelia-sel` `proposals/package-switch.md`).
 
 ## 2. Physical and logical stay apart
 
@@ -61,6 +67,7 @@ programs:
     init: init/acme.pdf.reader.json     # its initialization descriptor (§5), if it has one
     provides: [pdf/v1]                  # its program contract: interfaces its executors serve
     requires: [registry/v1]             # interfaces its executors call
+    state: {version: 2, accepts: [1, 2]}  # the state version its code writes, and those it reads (§9)
 provides: []                            # for every program of the package
 requires: []
 permissions: [storage]                  # requested, not granted (§7)
@@ -81,6 +88,9 @@ Validated when the manifest is read:
   type's contract is its own `provides`/`requires` together with the package's.
 - `runtime.worker`, if present, names a Worker runtime. Packages hosted by one Worker must agree on
   it.
+- `state`, optional per program: `version`, the state version its code writes, and `accepts`, the range
+  `[lo, hi]` of versions it reads; without it, version 1 and `[1, 1]`. It is what a replacement is checked by
+  (§9).
 
 ## 4. Three kinds of dependency
 
@@ -165,13 +175,13 @@ The creator fills endpoint parameters with the child's own ends, whose names tha
 The Python `TransitionContext.spawn(type, f)` gives `f` the child's end of the channel to its creator.
 
 **No new operation.** Spawning by type name is an SDK convenience. It is the same two steps as any
-typed spawn: `comp(d + v); spawn(v)`. The Engine sees a spawn of a typed state, as before.
+typed spawn: `compute(d + v); spawn(v)`. The Engine sees a spawn of a typed state, as before.
 
 ## 6. Who does what
 
 | Component | Responsibility |
 |---|---|
-| `entelia` | this contract; the SDK's realization; the platform installer and package catalog (planned) |
+| `entelia` | this contract; the SDK's realization; the package host (§11): store, environments, credentials, supervised Workers |
 | A deployment's supervisor | installs artifacts, runs Workers with their runtime configuration |
 | `entelia-app` | the install and configuration experience; it calls the platform, it defines no packaging |
 | `entelia-sel` | the standard worker packages and system definitions: a consumer of this contract, with no packaging of its own |
@@ -216,9 +226,12 @@ program's package (`entelia-sel` `sel-target.md` §6.0 for the standard ones).
 - `permissions` is a request shown to an administrator. What a package can reach is decided by its
   Workers' runtime configuration (OS confinement, network, credentials) and by the ends the system
   gives its executors. These are two separate authorities, one physical and one logical.
-- The types a Worker names in acquire (api.md §3.1) are a scheduling filter, not an authorization. A
-  worker token can acquire any executor. Until execution rights are scoped per Worker, run untrusted
-  packages against a separate Engine or trust zone.
+- The types a Worker names in acquire (api.md §3.1) are a scheduling filter, not an authorization. What
+  authorizes is the Worker's credential (api.md §2, E-10): a scoped credential with offer classes acquires
+  only executors of those classes, and no credential can use a right acquired under another. The host gives
+  each package version its own credential, with the package's types as its classes (§11), so a package's
+  Workers cannot take another package's executors. The unrestricted Worker token can still acquire any
+  executor: a deployment that hosts untrusted packages gives it to no Worker.
 - Descriptors and manifests are trusted metadata. A creator relies on a descriptor's claim of
   initiality (§5). Install only packages whose authors you trust for it.
 
@@ -236,6 +249,8 @@ program's package (`entelia-sel` `sel-target.md` §6.0 for the standard ones).
   `entelia.initialization`: `describe`, `verify`, `programmatic`, the schema checker (`check`,
   `check_schema`, `check_descriptor`, `VOCABULARY`).
 - `TransitionContext.spawn("type", params | f(end))` creates by type name (sdk.md §4.2).
+- `entelia.artifacts`: the artifact rules of §9 for wheels (`wheel_digest`, `installed_digest`, `wheel_manifest`,
+  `state_version`, `entry`, `incompatible`); `entelia.host`: the package host (§11).
 
 ## 9. Versions, retention, restore
 
@@ -244,8 +259,12 @@ program's package (`entelia-sel` `sel-target.md` §6.0 for the standard ones).
   recover as before; resource bindings name the same resources; and the descriptor builds the same
   states. Otherwise it is a new type (`acme.pdf.reader.v2`), rolled out by reconfiguration (Core
   C6.5). No executor is rewritten.
+- **A replacement is checked** before it is installed: the same package, every type kept, and each type's
+  `accepts` containing the state version recorded for it. Anything else is refused and nothing changes. What a
+  system requires beyond that (SEL: its protocol, operations and effect classes) it checks on top.
 - The package store keeps the artifacts the supported restore points need. An uninstall that would
-  remove one is refused, and so is a restore whose prefix has a type with no installable package.
+  remove one is refused, and so is a restore whose prefix has a type with no installable package. The host
+  removes no artifact at all (§11).
 
 ## 10. Status and limits
 
@@ -261,9 +280,34 @@ program's package (`entelia-sel` `sel-target.md` §6.0 for the standard ones).
 | Metadata compatibility (manifest and descriptor format) separate from execution compatibility (`sdk`, only for the Worker running the code) | implemented |
 | Worker configuration and backends: connectivity, adapters, secret resolution; executors select backends; no fallback; resource identity, not address | specified (§6.1); realized per package in `entelia-sel` (Model first) |
 | Tested: a Worker without a type's code creates it in a non-Root registry; another executor discovers and calls it; its Worker is replaced and the executor continues | `entelia-sel` `tests/test_third_party.py` |
-| Package catalog (artifact digests, versions, types, state schema versions) | **not implemented** |
-| Installer: install, uninstall, artifact retention, restore checks | **not implemented** |
+| Package catalog (artifact digests, versions, types, state versions) | implemented (§11, `host.json`) |
+| Installer: install, update (checked replacement), uninstall, artifact retention, restore checks | implemented for Python (§11); tested with no SEL (`examples/tally`) |
 | Signed offline bundles (`.entpkg`: manifest, locked dependencies, artifacts, schemas, licenses, signature) | **not implemented** (platform-design.md §12.2) |
-| Per-package environments; permissions enforced by the runtime | **not implemented**; the tests separate environments by hand |
-| Execution rights scoped per Worker (untrusted Workers) | **not implemented**; not a logical change |
+| Per-package environments | implemented (§11: one per package version) |
+| Permissions enforced by the runtime (OS confinement, network) | **not implemented**: `permissions` is still a request shown to an administrator |
+| Execution rights scoped per Worker | implemented (E-10); the host issues one credential per package version |
 | Optional configuration definitions shipped in a package | **not implemented** |
+
+## 11. The package host (Python)
+
+`entelia.host.Host(home, engine, admin_token, sdk=…)` installs packages and runs their Workers. It needs the
+Engine's admin API only for credentials, and nothing of any system: no definition, no registry, no SEL.
+
+| Operation | What it does | Logical effect |
+|---|---|---|
+| `install(wheel)` | checks the manifest as a Worker does; keeps the wheel in `store/`; makes `envs/<package>@<version>` (`uv`) with that wheel and the SDK only, and checks that the installed files are the wheel's (§9 digest); records it in `host.json` | none |
+| `start(name, workers, config)` | adds the version's credential if it has none (`pkg-<package>@<version>@<digest8>@<random>`, its types as classes); runs `workers` processes `python -m entelia.worker_cli --packages <name>` of its environment, named `<credential>/<i>` | its executors can run |
+| `supervise()` | starts again every Worker of a running package that has exited | none: executors continue from their committed state |
+| `update(wheel)` | refused unless the replacement is compatible (§9); else installs it, stops the old Workers, disables the old credential (revoking the rights held under it), and starts as many Workers of the new version under a new one | none |
+| `stop(name)` | SIGTERM, then SIGKILL of the Worker's process group after a grace period | none |
+| `uninstall(name)` | stops its Workers and disables its credential; keeps its artifact and environment | none: its executors wait for a Worker |
+| `restore_problems(types)` | the types of a restored system with no installed package, and recorded artifacts missing or changed in the store | — |
+
+A credential is never reused: a new version, or hosting again after an uninstall, gets a new one. A package's
+environment holds nothing of another package. What the host keeps is in `host.json`, read again at every step,
+so a host that stops is replaced by another on the same `home`; its `supervise` starts the Workers that should
+run.
+
+What it does not do: confine Workers (OS sandboxes, network policy), sign or verify bundles, or choose where
+Workers run on more than one machine. Those are a deployment's (Helm, systemd), which can use the same artifacts,
+digests and credentials.

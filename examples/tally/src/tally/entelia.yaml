@@ -1,0 +1,11 @@
+apiVersion: entelia.adventibus.com/v1
+kind: WorkerPackage
+metadata: {name: example/tally, version: 1.0.0}
+compatibility: {api: v1, sdk: ">=0.1"}
+programs:
+  - type: tally.desk
+    entrypoint: "tally:Desk"
+    state: {version: 1, accepts: [1, 1]}
+  - type: tally.counter
+    entrypoint: "tally:Counter"
+    state: {version: 1, accepts: [1, 1]}
