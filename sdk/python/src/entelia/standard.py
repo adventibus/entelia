@@ -348,6 +348,9 @@ class _Run:
             if payload is not None and via is not None:
                 self.ex.read(via, Payload([payload]))
             self.ex.comp(codec.typed(self.program.type, new))
+            probe = len(self.ex.steps), self.ex.view
+            self.ex.comp(codec.typed(self.program.type, new))  # room for F, the commit's final compute
+            self.ex.undo(*probe)
             fits = steps == 0 or self.ex.meter.room(INTAKE)
         except errors.BudgetExceeded:
             if steps == 0:
@@ -370,11 +373,12 @@ class _Run:
         return len(self.ex.steps) > self.base or self.state.to_value() != self.value
 
     def commit(self) -> None:
-        """The steps so far with the final state; nothing if there is neither a handler step nor a change."""
+        """``H₁ … H_k · T · F``: the steps so far, then F, the final state, unless the steps ended with
+        terminate; nothing if there is neither a handler step nor a change."""
         moved = self.changed()
         if not moved and not self.handled:
             return
-        if self.ex.view is not None and moved:  # not after terminate
+        if self.ex.view is not None:  # F, even when only handlers ran
             self.value = self.checked()
             self.ex.comp(codec.typed(self.program.type, self.value))
         self.version += moved

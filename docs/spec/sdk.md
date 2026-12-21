@@ -260,12 +260,15 @@ A subclass inherits them; a method that overrides one is decorated again. Two ha
 ### 4.2 One commit (C9.3)
 
 A commit is `H₁ … H_k · T · F`: for each message taken, its `read` and the state after its handler (for an external
-input, the state, and its id in the commit's `inputs`); the steps of the state function in their order; the final
-state, unless the function changed nothing or terminated. So a message is read in the commit that holds what it changed, or
+input, the state, and its id in the commit's `inputs`); the steps of the state function in their order; `F`, the final
+state, unless the steps ended with `terminate`: also when only handlers ran, and when they changed nothing. A commit is made only
+if a handler ran or the state function did something. So a message is read in the commit that holds what it changed, or
 not at all. The next commits of an activation have no handler steps.
 
 - Messages are offered in the view's order, starting at a place that differs from right to right, so that none waits for ever
   behind others. Handlers may fill a third of a commit's budget (§6.3), the state function the rest; what is left is offered first to a later activation.
+  A handler is taken only if room for `F` is left after it: a message whose read, state and `F` together are over a per-commit
+  bound is refused (`@on_refusal`, §4.4).
 - `ctx.spawn(Program, state)` makes a child and returns this executor's end of a channel to it. `state` is its
   initial state, or a function from the child's own end of that channel to the state. A program given by its type name is made from its
   descriptor (§9), whose code need not be installed.
@@ -289,6 +292,10 @@ makes no empty commit: an input does not change the view, so it would not be run
 - `check(self, before, after) -> bool` is asked about every change of the state, and with `before=None` about an initial
   state. A `False` is a program error: nothing of it is committed. It is where a program states its
   invariants and which changes it allows; it defines no behaviour.
+- C9's handler and transition graphs (`R_h`, `R_t` over control states) are not a separate declaration. The control state
+  changes only by `ctx.enter`; a program that restricts how it may change says so in `check`, which sees the control field before and
+  after. The SDK does not check the graphs themselves; it checks that every commit is the word of §4.2
+  (`tests/test_spm_translation.py` compares recorded commits with it).
 - Legality is checked step by step as the commit is built, and again by the Engine, which knows nothing of §4.
 - `@on_refusal` gets a `TransitionContext` on the state committed last when **this executor's own commit** is over a
   budget or too large for the Engine. What was not committed is dropped, the messages taken in it are unread

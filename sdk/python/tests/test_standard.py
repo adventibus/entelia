@@ -95,7 +95,7 @@ def test_each_commit_is_handlers_then_one_transition_then_the_state():
     o.send(e, Go(1))
     s.run()
     got = [kinds(steps) for _, _, steps in s.journal]
-    assert got == [["Read", "Comp"], ["Comp", "Write", "Comp"], ["Comp"], []]
+    assert got == [["Read", "Comp", "Comp"], ["Comp", "Write", "Comp"], ["Comp"], []]  # H · F, then T · F
 
 
 def test_it_recovers_at_every_commit():
