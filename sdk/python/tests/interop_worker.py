@@ -281,7 +281,7 @@ class InteropWorker:
     def relay(self, right, view, x):
         if self.committed > self.began:
             return None
-        tau, was, inputs = "sp.relay", x, []
+        tau, inputs = "sp.relay", []
         if x["exposed"]:
             status, got = self.call("GET", "/v1/engine/inputs", query=right)
             assert status == 200, got
@@ -317,7 +317,7 @@ class InteropWorker:
             x = {**x, "sent": len(x["got"])}
             steps.append({"op": "comp", "data": payload(plus(d, v))})
             steps.append({"op": "write", "ep": out[0], "rest": payload(d), "value": payload(v)})
-            steps.append({"op": "comp", "data": payload(typed(tau, x))})  # the final state
-        if x != was:
+        if steps:
+            steps.append({"op": "comp", "data": payload(typed(tau, x))})  # F, the final state, after handlers alone too
             return steps, taken, []
         return None if x["exposed"] else ([], [], [])  # an empty commit: nothing to do until the view changes
