@@ -11,6 +11,8 @@ import random
 import threading
 import time
 
+import pytest
+
 from entelia import codec
 from entelia.wire import Comp, Payload, Spawn, View, Write
 
@@ -20,7 +22,7 @@ from api_leaf import ApiLeafWorker
 from core_checks import decoded
 from harness import ROOT, bootstrap, until
 from test_sessions import ROOT_KINDS, build, check_7_8
-from tests.interop_worker import InteropWorker
+from tests.interop_worker import InteropWorker, cbor, payload, typed
 from tests.test_interop import observer
 
 LEASE_MS = 2000
@@ -39,6 +41,20 @@ def committed_states(s, x: str) -> list:
 
 
 CALLS = 3  # each requester calls its leaf three times, each call after the previous answer
+
+
+@pytest.mark.parametrize("message", [["noise"], ["echo", "v"]])
+def test_the_api_only_leaf_and_the_translation_make_the_same_commit(message):
+    """C9.3: ``H₁ … H_k · T · F``, with ``F`` written whether or not a transition is taken. A Leaf
+    that reads a message it does nothing with takes no transition: both still end with ``F``."""
+    p = {"chan": {"alloc": [7, 0, 1]}, "sign": "+"}
+    state = w.Leaf.initial()
+    view = {"data": payload(typed(w.LEAF, state)), "endpoints": [{"ep": p, "incoming": payload({cbor(message): 1})}]}
+    api = ApiLeafWorker._leaf(None, view, state)  # its own computation; no Engine needed
+    assert api is not None
+    commit = commit_of(w.Leaf(), View.from_json(view), 0, 0)
+    assert [st.to_json() for st in commit.steps] == api[0]
+    assert commit.steps[-1].to_json()["op"] == "comp"
 
 
 class Chaos:

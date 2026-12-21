@@ -100,6 +100,7 @@ def build(program: Functional, view: View, x: int, n: int, inputs: Sequence[tupl
         ex.comp(program.written(new))
         s = new
     t = program.transition(ex.view, s)
+    final = program.written(s)  # F: x_k, unless a transition is taken
     if t is not None:
         start, before = len(ex.steps), ex.view
         try:
@@ -108,13 +109,18 @@ def build(program: Functional, view: View, x: int, n: int, inputs: Sequence[tupl
             if e.premise != "term_not_first_commit":
                 raise
             ex.undo(start, before)  # the next activation's first commit takes it
-            return Commit("step", ex.steps, [i for i, _ in taken], events) if events else Commit("none")
+            if not events:
+                return Commit("none")
+            t = None
+    if t is not None:
         assert not any(isinstance(step, Read) for step in ex.steps[start:]), "what is read is read by handlers"
         if ex.view is not None:
             after = t.state(ex) if callable(t.state) else t.state
             if program.control(after) != program.control(s):
                 raise ProgramError(f"{program.type}: a transition does not change the control state")
-            ex.comp(program.written(after))
+            final = program.written(after)
     elif not events:
         return Commit("rest" if program.rest(view, s) else "none")
+    if ex.view is not None:  # F ends every commit, unless its fragment ended with term
+        ex.comp(final)
     return Commit("step", ex.steps, [i for i, _ in taken], events)
