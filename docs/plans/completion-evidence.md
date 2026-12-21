@@ -1,4 +1,4 @@
-# Completion evidence: Engine, SDK, SEL (2026-12-18, review fixes 2026-12-20)
+# Completion evidence: Engine, SDK, SEL (2026-12-18, review fixes 2026-12-20 and 2026-12-21)
 
 What was checked against [`completion-goal.md`](completion-goal.md), on which commits, with what result, and what is open. Nothing is
 merged. The owner decides after reading this.
@@ -7,11 +7,12 @@ merged. The owner decides after reading this.
 
 | Repository | Branch | Head | Base |
 |---|---|---|---|
-| `entelia` | `feature/engine-sdk-sel` | `f9b7bf1` (the review fixes), then this report | `origin/develop` `6a06b88` (0 behind) |
-| `entelia-sel` | `feature/sel-migration` | `f11915a` (after the review fixes) | `origin/develop` |
+| `entelia` | `feature/engine-sdk-sel` | `f9b7bf1` (the review fixes), `50f19a8` (the re-review's fix), `5604249` (a system-test reference), then this report | `origin/develop` `6a06b88` (0 behind) |
+| `entelia-sel` | `feature/sel-migration` | `f11915a` (after the review fixes), `5ba8f57` (the re-review's fix) | `origin/develop` |
 
 The owner's review of `46ebd62` and `137e26d` approved the Engine and SEL structure and asked for SDK fixes before the merge. They
-are in [Review fixes](#review-fixes-2026-12-20); the results below that name `f9b7bf1` or `f11915a` were run again after them.
+are in [Review fixes](#review-fixes-2026-12-20); the results below that name `f9b7bf1` or `f11915a` were run again after them. The re-review of `7e0cd15` and `f11915a` asked for two
+more ([Re-review fixes](#re-review-fixes-2026-12-21)); the first rows below are the full run on the final commits after them.
 
 Formal: `v0.1.2` final, `b43a0f2` (pinned in `tests/vectors/formal/sets.json`). Not changed. The SDK of this goal is the Python SDK;
 Rust and TypeScript SDKs are later, separate work (the owner's decision, in the goal).
@@ -20,6 +21,11 @@ Rust and TypeScript SDKs are later, separate work (the owner's decision, in the 
 
 | Check | Commit | Result |
 |---|---|---|
+| Python SDK, examples, oracle on every history | `50f19a8` | 490, 10 passed; 246 histories conform |
+| System tests, oracle on every history | `5604249` (SDK as `50f19a8`) | 15 passed; 13 histories conform; `test_11` 8 of 8 more runs passed |
+| Python SDK mypy; SEL mypy (with `tests/invocations.py`) | `50f19a8`; `5ba8f57` | no errors in 19 files; no errors in 94 files |
+| SEL full suite, MinIO, OpenBao, Dex and built artifacts present | `5ba8f57`, SDK `50f19a8` | **1 054 passed, 0 failed**, 9 skipped; 100 histories conform (128 481 operations) |
+| SEL 200-turn conversation (opt-in), release server | `5ba8f57`, SDK `50f19a8` | passed; the history (14 838 operations) conforms; Agent state 10 to 30 KB, session 3 KB, no growth |
 | Engine `cargo test --workspace` | `0a3e08e` | 425 passed, 0 failed |
 | Engine `cargo clippy -D warnings` | `0a3e08e` | clean |
 | Formal replay (`b43a0f2`) | `69353c0` | 1 200 runs, 101 456 commands, 33 situations at 100 or more |
@@ -34,6 +40,7 @@ Rust and TypeScript SDKs are later, separate work (the owner's decision, in the 
 | SEL 200-turn conversation (opt-in), release server | `137e26d`, oracle `7a200bd`; again on SDK `f9b7bf1` | passed both times (again: 14 917 operations); the history (14 762 operations) conforms within the 4 GB cap; Agent state 10 to 30 KB, session 3 KB, no growth |
 | SEL real model (gpt-oss-20b, ten scenarios) | `137e26d` | 7 of 7 passed; one call at a time; recall after compaction right |
 | SEL real model on the review fixes | `f11915a`, SDK `f9b7bf1` | 7 of 7 passed; in the worker-kill scenario 1 run, nothing asked for again; one call at a time |
+| SEL real model on the final commits | `5ba8f57`, SDK `50f19a8` | not run again: the re-review fixes change how a commit is encoded and a test check; the deterministic suites above cover both |
 | SEL mypy (`std`, packages, `conformance`, `tools`) | `137e26d`; `f11915a` on SDK `f9b7bf1` | no errors in 93 files |
 | `perf-check.sh` | `69353c0` | no regression (below) |
 
@@ -67,6 +74,20 @@ while a new call for it does. With a real model, a command asked for again is pr
 
 **A race in a test.** The S3 conversation test waited for four archived transcript entries; the first turn alone writes four, and
 the archive is written by calls after the answer. It waits for both turns' answers now; the assertion is unchanged.
+
+## Re-review fixes (2026-12-21)
+
+| Finding | Fix | Reproduction |
+|---|---|---|
+| P1: the snapshot reused `meter.encoded` when its length matched the steps; the meter's list is mutable, so a changed entry was sent while the check and the view after a lost answer used the steps | A commit is encoded from its steps when it is taken; the meter only measures. `Execution.x` and `Execution.n` are read-only. No new API | `test_the_steps_of_an_execution_are_its_own` changes `meter.encoded` (same length) and assigns `x`, `n`; it failed on `7e0cd15` (the changed encoding was sent) |
+| An invocation against a ledger row with no attempts passed; `Ledger.unsettled()` makes such a row for a call never started, so a row is no reservation | An invoked non-repeatable call needs exactly one attempt reserved; a call not invoked may have none, or one of unknown outcome | `test_the_same_call_invoked_twice_is_told` with a row of 0 attempts and one invocation; it failed on `f11915a`'s check |
+
+**A system test's reference.** On the final run `test_11_worker_independence` failed once, then 1 of 3 runs alone. It compares the
+API-only Leaf with `tests/system/functional.py`, the raw translation this branch added for the witnesses in place of `translate`.
+That translation left out the final `comp` (F of `H₁ … H_k · T · F`) when no transition was taken, unlike `translate` on develop and
+the API-only Leaf; chaos timing sometimes gives a Leaf a message it does nothing with. Fixed in the reference (`5604249`); the
+assertion is unchanged. `test_the_api_only_leaf_and_the_translation_make_the_same_commit` compares both on such a view without an
+Engine and failed before the fix. Test code only: the SDK, the standard model and the Engine are not involved.
 
 ## Deterministic checks and the real model, apart
 
