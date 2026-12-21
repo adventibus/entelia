@@ -295,13 +295,17 @@ Engine's admin API only for credentials, and nothing of any system: no definitio
 
 | Operation | What it does | Logical effect |
 |---|---|---|
-| `install(wheel)` | checks the manifest as a Worker does; keeps the wheel in `store/`; makes `envs/<package>@<version>` (`uv`) with that wheel and the SDK only, and checks that the installed files are the wheel's (§9 digest); records it in `host.json` | none |
+| `install(wheel)` | checks the manifest as a Worker does; keeps the wheel in `store/`; makes `envs/<package>@<version>` (`uv`) with that wheel, the SDK and the package's own dependencies, nothing of another package, and checks that the installed files are the wheel's (§9 digest); records it in `host.json` | none |
 | `start(name, workers, config)` | adds the version's credential if it has none (`pkg-<package>@<version>@<digest8>@<random>`, its types as classes); runs `workers` processes `python -m entelia.worker_cli --packages <name>` of its environment, named `<credential>/<i>` | its executors can run |
 | `supervise()` | starts again every Worker of a running package that has exited | none: executors continue from their committed state |
 | `update(wheel)` | refused unless the replacement is compatible (§9); else installs it, stops the old Workers, disables the old credential (revoking the rights held under it), and starts as many Workers of the new version under a new one | none |
 | `stop(name)` | SIGTERM, then SIGKILL of the Worker's process group after a grace period | none |
 | `uninstall(name)` | stops its Workers and disables its credential; keeps its artifact and environment | none: its executors wait for a Worker |
 | `restore_problems(types)` | the types of a restored system with no installed package, and recorded artifacts missing or changed in the store | — |
+
+`sdk` is the SDK wheel installed beside the package; any other dependency comes from the package's own metadata,
+resolved by `uv` from the index, or from local wheels with `index=["--find-links", <dir>]` (add `"--offline"` for
+no network). A package built on SEL depends on `entelia-std`, so its wheels must be found that way.
 
 A credential is never reused: a new version, or hosting again after an uninstall, gets a new one. A package's
 environment holds nothing of another package. What the host keeps is in `host.json`, read again at every step,

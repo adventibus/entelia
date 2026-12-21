@@ -252,7 +252,7 @@ A subclass inherits them; a method that overrides one is decorated again. Two ha
 
 | | Handler (`HandlerContext`) | State function (`TransitionContext`) |
 |---|---|---|
-| both | `ctx.state`, `ctx.control`, `ctx.view` (`endpoints`, `messages()`, `unread()`), `ctx.owns(e)` | |
+| both | `ctx.state`, `ctx.control`, `ctx.view`, `ctx.owns(e)`. `ctx.view` is the standard level's own view, not the raw `View` of §3: `endpoints` (a list of the ends owned), `closed` (no channel to another executor), `unread(e)` (how many messages wait on `e`), `messages(e=None, type=None)` (decoded as `type`, else raw bytes), `has_message(type)` | |
 | only here | `ctx.via` the endpoint it came through, `ctx.input_id`, `ctx.defer()` | `ctx.send`, `ctx.spawn`, `ctx.duplicate`, `ctx.transfer`, `ctx.close`, `ctx.commit`, `ctx.terminate` |
 | returns | the message is read and the state kept | the rest is committed |
 | `ctx.enter(S)` | the same, the control state becomes `S`, and the activation ends after the commit | the same |
