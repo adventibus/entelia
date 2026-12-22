@@ -292,7 +292,9 @@ Outputs are not state; a restore does not take them back.
 ## 4. External API [K4, SEM S6; I]
 
 The outside world owns no endpoint (K4); it addresses an executor the deployment exposes under an
-alias (`/v1/admin/exposure`, or `PUT /v1/exposure/{alias}` below).
+alias (`/v1/admin/exposure`, or `PUT /v1/exposure/{alias}` below). An alias's token is the deployment's
+credential for that alias, not a user's identity: whoever holds it reads all the exposed executor's data and submits
+any input. Users, sessions and per-user rights are a system's own (SEL's gateway and sessions, or an application's).
 
 - `PUT /v1/exposure/{alias}` `{executor, worker, right}` → `204`, with the exposure token
   (`exposure_token_file`, optional: for a gateway that exposes executors it does not administer): binds the alias to the executor only if
