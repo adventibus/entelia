@@ -1140,11 +1140,13 @@ table in the same transactions as its transitions, and a restart keeps it.
   (the old ones are used once, ever, and stay refused). The unrestricted token, if configured, is
   replaced in its file.
 
-- **Scope.** A credential with classes acquires only executors of those classes. The Engine checks
-  the class in the acquire's transaction, on the executor as it is then (`credentials::in_scope`;
-  a program may change its data, and so its class, after the server's quick check of a named
-  acquire, or after an offer it read): `OutOfScope`, `403 forbidden {reason: "out_of_scope"}`,
-  nothing happened. A credential without classes, and the unrestricted token, acquire any class.
+- **Scope.** A credential with classes acquires only executors of those classes, decided in the
+  acquire's transaction on the executors as they are then (a program may change its data, and so
+  its class, after any earlier look). An offered acquire chooses only among them
+  (`credentials::offer_classes`: the request's classes narrowed to the credential's, or all of
+  them); a named acquire of another class is refused (`credentials::in_scope`): `OutOfScope`,
+  `403 forbidden {reason: "out_of_scope"}`, nothing happened. A credential without classes, and
+  the unrestricted token, acquire any class.
 
 - **Integrity.** Damage to what decides access never authenticates or authorizes anyone. The Store
   detects a credential, right or exposure that is changed, missing or older than the last written
