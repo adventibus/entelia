@@ -260,7 +260,10 @@ program's package (`entelia-sel` `sel-target.md` §6.0 for the standard ones).
   states. Otherwise it is a new type (`acme.pdf.reader.v2`), rolled out by reconfiguration (Core
   C6.5). No executor is rewritten.
 - **A replacement is checked** before it is installed: the same package, every type kept, and each type's
-  `accepts` containing the state version recorded for it. Anything else is refused and nothing changes. What a
+  `accepts` containing the state version of *every* version recorded for it, not only the last (an executor that
+  has not run since an early version still holds that version's state). Installing a package again after an
+  uninstall is a replacement too: its executors stayed. A version may not bring a type another installed package
+  provides. Anything else is refused and nothing changes. What a
   system requires beyond that (SEL: its protocol, operations and effect classes) it checks on top.
 - The package store keeps the artifacts the supported restore points need. An uninstall that would
   remove one is refused, and so is a restore whose prefix has a type with no installable package. The host
@@ -295,10 +298,10 @@ Engine's admin API only for credentials, and nothing of any system: no definitio
 
 | Operation | What it does | Logical effect |
 |---|---|---|
-| `install(wheel)` | checks the manifest as a Worker does; keeps the wheel in `store/`; makes `envs/<package>@<version>` (`uv`) with that wheel, the SDK and the package's own dependencies, nothing of another package, and checks that the installed files are the wheel's (§9 digest); records it in `host.json` | none |
+| `install(wheel)` | refused if a type is another installed package's, or, for a package installed here before, unless it is a compatible replacement of every version recorded (§9); checks the manifest as a Worker does; keeps the wheel in `store/`; makes `envs/<package>@<version>` (`uv`) with that wheel, the SDK and the package's own dependencies, nothing of another package, and checks that the installed files are the wheel's (§9 digest); records it in `host.json` | none |
 | `start(name, workers, config)` | adds the version's credential if it has none (`pkg-<package>@<version>@<digest8>@<random>`, its types as classes); runs `workers` processes `python -m entelia.worker_cli --packages <name>` of its environment, named `<credential>/<i>` | its executors can run |
-| `supervise()` | starts again every Worker of a running package that has exited | none: executors continue from their committed state |
-| `update(wheel)` | refused unless the replacement is compatible (§9); else installs it, stops the old Workers, disables the old credential (revoking the rights held under it), and starts as many Workers of the new version under a new one | none |
+| `supervise()` | starts again every Worker of a running package that has exited; on a new host, first replaces the credential it finds (below) | none: executors continue from their committed state |
+| `update(wheel)` | refused unless the replacement is compatible with every recorded version (§9) and brings no type of another package; else installs it, stops the old Workers, disables the old credential (revoking the rights held under it), and starts as many Workers of the new version under a new one | none |
 | `stop(name)` | SIGTERM, then SIGKILL of the Worker's process group after a grace period | none |
 | `uninstall(name)` | stops its Workers and disables its credential; keeps its artifact and environment | none: its executors wait for a Worker |
 | `restore_problems(types)` | the types of a restored system with no installed package, and recorded artifacts missing or changed in the store | — |
@@ -311,6 +314,13 @@ A credential is never reused: a new version, or hosting again after an uninstall
 environment holds nothing of another package. What the host keeps is in `host.json`, read again at every step,
 so a host that stops is replaced by another on the same `home`; its `supervise` starts the Workers that should
 run.
+
+**A host that dies.** One host per `home`: it holds `host.lock` while it lives (a second host is refused; a dead
+one's lock is free at once). Its Workers run in sessions of their own and may outlive it, so a new host never adopts
+them: the first time it runs a package it disables the credential it finds and runs under a new one. Disabling
+revokes the rights held under the old credential, and a Worker refused for a disabled credential gives up
+(worker.md §4.4), so the old Workers can neither hold nor get an executor and exit by themselves. Executors lose
+nothing: they continue from their committed state under the new Workers.
 
 What it does not do: confine Workers (OS sandboxes, network policy), sign or verify bundles, or choose where
 Workers run on more than one machine. Those are a deployment's (Helm, systemd), which can use the same artifacts,

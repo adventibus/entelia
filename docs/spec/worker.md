@@ -131,6 +131,11 @@ computing. The Worker learns it from a heartbeat (`ended`) or from `409 stale_ri
 A late commit from a Worker that lost its right is always refused (D-2), even if another Worker
 has acquired the same executor in the meantime: the new right has a different `x`.
 
+A disabled credential (api.md §2, E-10) is never enabled again: disabling it revokes its rights, and a Worker whose
+acquire is refused `403 forbidden {reason: "disabled"}` gives up (`WorkerFatal`: no new acquires, its rights
+released, status 75 when supervised). A supervisor runs its replacement under an enabled credential; a package host
+uses this to fence off the Workers of a host that died (worker-package.md §11).
+
 ### 4.5 Engine restart and unavailability
 
 Requests fail with connection errors, `503 store_unavailable` or `503 outcome_unknown`. The Worker retries with

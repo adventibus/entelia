@@ -22,14 +22,24 @@ Disabling one revokes the rights held under it, so its executors are offered aga
 named ``<credential>/<i>``. ``supervise`` starts again any that has exited: a Worker that dies loses nothing
 committed, and its executors go on, from their committed state, in the next one.
 
-**Replacing a version** (``update``) is refused unless the new one keeps every type and reads every recorded
-state version (``artifacts.incompatible``). Committed states are never rewritten; a type whose states change
-meaning is a new type.
+**Replacing a version** (``update``, and ``install`` again after an ``uninstall``) is refused unless the new one
+keeps every type and reads the state version of *every* version the package has had here: an executor that has not
+run since an early version still holds that version's state (``artifacts.incompatible`` against each entry of the
+history). Nor may it bring a type another installed package provides: one type, one implementation. Committed
+states are never rewritten; a type whose states change meaning is a new type.
+
+**One host per home, and a host that dies.** A host holds ``host.lock`` while it lives; a second one on the same
+home is refused, and a dead one's lock is free at once. A host's Workers run in sessions of their own, so they may
+outlive it. A new host therefore never adopts them: the first time it runs a package it disables the credential it
+finds and makes a new one. That revokes every right held under the old credential, and a Worker whose credential is
+disabled stops (worker.md: it is never enabled again). So the Workers of a dead host can neither hold nor get an
+executor, and they exit by themselves.
 """
 
 from __future__ import annotations
 
 import contextlib
+import fcntl
 import hashlib
 import json
 import os
@@ -62,6 +72,11 @@ def slug(package: str) -> str:
     return package.replace("/", ".")
 
 
+def _recorded(e: dict[str, Any], wheel: Path) -> dict[str, Any]:
+    """A history entry: the version, its files and the state version of each type its executors may hold."""
+    return {"version": e["version"], "digest": e["digest"], "wheel": wheel.name, "types": e["types"]}
+
+
 @dataclass
 class Host:
     home: Path
@@ -72,9 +87,17 @@ class Host:
     python: str = sys.executable             # the interpreter environments are made for
     index: list[str] = field(default_factory=list)   # extra ``uv pip install`` arguments (``--offline``, ``--find-links``)
     _procs: dict[str, list[subprocess.Popen]] = field(default_factory=dict, repr=False)
+    _mine: set[str] = field(default_factory=set, repr=False)   # credentials this host made: only these it runs under
 
     def __post_init__(self) -> None:
         self.home = Path(self.home)
+        self.home.mkdir(parents=True, exist_ok=True)
+        self._lock = (self.home / "host.lock").open("w")
+        try:
+            fcntl.flock(self._lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            self._lock.close()
+            raise HostError(f"{self.home}: another host runs on this home") from None
         for d in ("store", "envs", "tokens", "config", "logs"):
             (self.home / d).mkdir(parents=True, exist_ok=True)
         self.admin = AdminClient(self.engine, self.admin_token)
@@ -137,6 +160,16 @@ class Host:
                             f"({check.stdout.strip() or check.stderr.strip()[-500:]})")
         return env
 
+    def _admissible(self, c: dict[str, Any], m: dict[str, Any], e: dict[str, Any]) -> None:
+        """Refuses a version that brings a type of another installed package, or cannot read a state some version
+        of this package left (each entry of its history: an executor may not have run since)."""
+        taken = {t: n for n, p in c.items() if n != e["name"] and p["status"] != "uninstalled" for t in p["current"]["types"]}
+        if clash := sorted(t for t in e["types"] if t in taken):
+            raise HostError(f"{e['name']}: types already of another package: {clash}")
+        for h in c.get(e["name"], {}).get("history", []):
+            if why := artifacts.incompatible({"name": e["name"], "types": h["types"]}, m):
+                raise HostError(f"{e['name']} {e['version']} cannot replace {h['version']}: {why}")
+
     def install(self, wheel: Path) -> dict[str, Any]:
         """Places a package: its artifact in the store and its own environment. Starts nothing (``start``)."""
         wheel = Path(wheel)
@@ -144,14 +177,12 @@ class Host:
         c = self.catalog()
         if c.get(e["name"], {}).get("status", "uninstalled") != "uninstalled":
             raise HostError(f"{e['name']}: installed already; a new version is an update")
-        taken = {t: n for n, p in c.items() if p["status"] != "uninstalled" for t in p["current"]["types"]}
-        if clash := sorted(t for t in e["types"] if t in taken):
-            raise HostError(f"{e['name']}: types already of another package: {clash}")
+        self._admissible(c, m, e)
         env = self._environment(wheel, e)
         old = c.get(e["name"], {})
         c[e["name"]] = {"current": {**e, "wheel": wheel.name, "env": str(env)}, "credential": None, "workers": 0,
                         "config": {}, "status": "installed",
-                        "history": [*old.get("history", []), {"version": e["version"], "digest": e["digest"], "wheel": wheel.name}]}
+                        "history": [*old.get("history", []), _recorded(e, wheel)]}
         self._save(c)
         return c[e["name"]]
 
@@ -165,15 +196,14 @@ class Host:
             return p
         if e["version"] == p["current"]["version"]:
             raise HostError(f"{e['name']} {e['version']}: other files under the same version")
-        if why := artifacts.incompatible(p["current"], m):
-            raise HostError(f"{e['name']} {e['version']} cannot replace {p['current']['version']}: {why}")
+        self._admissible(self.catalog(), m, e)
         env = self._environment(wheel, e)
         running = p["status"] == "running"
         self._retire(e["name"])
         c = self.catalog()
         q = c[e["name"]]
         q["current"] = {**e, "wheel": wheel.name, "env": str(env)}
-        q["history"].append({"version": e["version"], "digest": e["digest"], "wheel": wheel.name})
+        q["history"].append(_recorded(e, wheel))
         q["status"] = "installed"
         self._save(c)
         if running:
@@ -197,14 +227,19 @@ class Host:
             self.admin.disable_worker_credential(cred)
             c[name]["credential"] = None
             self._save(c)
+            self._mine.discard(cred)
 
     # ---- Workers -------------------------------------------------------------------------------------------
 
     def _credential(self, name: str) -> str:
         c = self.catalog()
         p = c[name]
-        if p["credential"]:
+        if p["credential"] in self._mine:
             return str(p["credential"])
+        if p["credential"]:     # an earlier host's: its Workers may still live; fenced off before any of ours starts
+            self.admin.disable_worker_credential(p["credential"])
+            p["credential"] = None
+            self._save(c)
         e = p["current"]
         cred = f"{PREFIX}{slug(name)}@{e['version']}@{e['digest'][:8]}@{secrets.token_hex(3)}"
         if len(cred) > 64:
@@ -216,6 +251,7 @@ class Host:
         self.admin.add_worker_credential(cred, hashlib.sha256(token.encode()).hexdigest(), sorted(e["types"]))
         p["credential"] = cred
         self._save(c)
+        self._mine.add(cred)
         return cred
 
     def start(self, name: str, workers: int = 1, config: dict[str, Any] | None = None) -> list[str]:
@@ -228,14 +264,15 @@ class Host:
         c = self.catalog()
         c[name].update(workers=workers, config=dict(config or p.get("config") or {}), status="running")
         self._save(c)
-        (self.home / "config" / f"{cred}.json").write_text(json.dumps(c[name]["config"]))
         self._procs[name] = [p_ for p_ in self._procs.get(name, []) if p_.poll() is None]
         while len(self._procs[name]) < workers:
             self._procs[name].append(self._spawn(name, cred, len(self._procs[name])))
         return [f"{cred}/{i}" for i in range(workers)]
 
     def _spawn(self, name: str, cred: str, i: int) -> subprocess.Popen:
-        env_dir = Path(self.catalog()[name]["current"]["env"])
+        p = self.catalog()[name]
+        env_dir = Path(p["current"]["env"])
+        (self.home / "config" / f"{cred}.json").write_text(json.dumps(p["config"]))   # the package's, for its credential
         log = (self.home / "logs" / f"{cred}-{i}.log").open("ab")
         return subprocess.Popen(
             [str(env_dir / "bin" / "python"), "-m", "entelia.worker_cli", "--packages", name, self.engine,
@@ -250,15 +287,16 @@ class Host:
         restarted: dict[str, int] = {}
         c = self.catalog()
         for name, p in c.items():
-            if p["status"] != "running" or not p["credential"]:
+            if p["status"] != "running":
                 continue
+            cred = self._credential(name)       # a host started again: a credential of its own, the old one fenced
             procs = self._procs.setdefault(name, [])
             for i, proc in enumerate(procs):
                 if proc.poll() is not None:
-                    procs[i] = self._spawn(name, p["credential"], i)
+                    procs[i] = self._spawn(name, cred, i)
                     restarted[name] = restarted.get(name, 0) + 1
-            while len(procs) < p["workers"]:     # a host started again: its Workers are made anew
-                procs.append(self._spawn(name, p["credential"], len(procs)))
+            while len(procs) < p["workers"]:     # its Workers are made anew
+                procs.append(self._spawn(name, cred, len(procs)))
                 restarted[name] = restarted.get(name, 0) + 1
         return restarted
 
@@ -283,7 +321,8 @@ class Host:
             self._save(c)
 
     def close(self) -> None:
-        """Stops every Worker this host started (the catalog keeps what should run, for ``supervise``)."""
+        """Stops every Worker this host started (the catalog keeps what should run, for ``supervise``) and lets the
+        home go."""
         for name in list(self._procs):
             status = self.catalog().get(name, {}).get("status")
             self.stop(name)
@@ -291,6 +330,7 @@ class Host:
                 c = self.catalog()
                 c[name]["status"] = "running"
                 self._save(c)
+        self._lock.close()
 
     # ---- restore -------------------------------------------------------------------------------------------
 

@@ -816,3 +816,28 @@ def test_a_program_that_returns_without_committing_is_offered_again_not_left_idl
     w.stop()
     joined(t)
     assert program.activations[1] - program.activations[0] < 10
+
+
+def test_a_worker_whose_credential_is_disabled_gives_up(start_server):
+    """A disabled credential is never enabled again (E10-04): its Worker stops instead of asking forever. This is
+    how a package host fences off the Workers of a host that died (worker.md §4.4, worker-package.md §11)."""
+    import hashlib
+
+    from entelia.client import EngineClient
+    from entelia.worker import WorkerFatal
+
+    server = start_server(m0([("test.counter", {"count": 0})]))
+    admin = server.admin()
+    admin.add_worker_credential("w", hashlib.sha256(b"w-token").hexdigest(), classes=None)
+    client = EngineClient(server.url, "w-token", hooks=server.hooks)
+    server.clients.append(client)
+    w = Worker(server.url, [Counter(10**9, pause=0.01)], client=client, worker_id="w/1", **FAST)
+    t = w.start()
+    until(lambda: states(admin)["gen:0"]["count"] > 3, what="the Worker counts")
+    admin.disable_worker_credential("w")
+    t.join(30)
+    assert not t.is_alive(), "the Worker went on asking under a disabled credential"
+    assert isinstance(w.fatal, WorkerFatal) and "disabled" in str(w.fatal)
+    count = states(admin)["gen:0"]["count"]
+    time.sleep(1)
+    assert states(admin)["gen:0"]["count"] == count      # nothing commits under the disabled credential

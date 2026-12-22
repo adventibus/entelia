@@ -6,10 +6,12 @@ The package's code is never imported here: it runs only in the environment the h
 
 from __future__ import annotations
 
+import json
 import os
 import shutil
 import signal
 import subprocess
+import sys
 import time
 from pathlib import Path
 from types import SimpleNamespace
@@ -32,19 +34,33 @@ def m0() -> dict:
             "channels": [], "exposure": {"tally": 0}}
 
 
-def build(out: Path, version: str, counter_state: str = "{version: 1, accepts: [1, 1]}") -> Path:
-    """The package at ``version``: the project copied and its version (and the counter's state versions) set."""
-    src = out / f"src-{version}"
+def build(out: Path, version: str, counter_state: str = "{version: 1, accepts: [1, 1]}", name: str = NAME,
+          only: str | None = None) -> Path:
+    """The package at ``version``, its counter's state versions as given; another ``name`` makes another package (the
+    distribution named by its last part); ``only`` keeps that one type."""
+    dist = name.split("/")[-1]
+    src = out / f"src-{dist}-{version}"
     shutil.copytree(HERE, src, ignore=shutil.ignore_patterns("__pycache__", "test_*.py", "conftest.py", "client.py"))
-    for f in (src / "pyproject.toml", src / "src/tally/entelia.yaml", src / "src/tally/__init__.py"):
-        f.write_text(f.read_text().replace("1.0.0", version))
-    y = src / "src/tally/entelia.yaml"
-    lines = y.read_text().splitlines()
-    i = lines.index('    entrypoint: "tally:Counter"')
-    lines[i + 1] = f"    state: {counter_state}"
-    y.write_text("\n".join(lines) + "\n")
+    module = dist.replace("-", "_")                          # a distribution's module bears its name (artifacts.module_of)
+    if module != "tally":
+        (src / "src/tally").rename(src / "src" / module)
+    types = {"tally.desk": (f"{module}:Desk", "{version: 1, accepts: [1, 1]}"),
+             "tally.counter": (f"{module}:Counter", counter_state)}
+    kept = {t: v for t, v in types.items() if only in (None, t)}
+    (src / "src" / module / "entelia.yaml").write_text("\n".join([
+        "apiVersion: entelia.adventibus.com/v1", "kind: WorkerPackage", f"metadata: {{name: {name}, version: {version}}}",
+        'compatibility: {api: v1, sdk: ">=0.1"}', "programs:",
+        *(f'  - type: {t}\n    entrypoint: "{e}"\n    state: {st}' for t, (e, st) in kept.items())]) + "\n")
+    project = (src / "pyproject.toml").read_text().replace('name = "tally"', f'name = "{dist}"').replace("1.0.0", version)
+    project = project.replace('"tally:', f'"{module}:').replace('"src/tally"', f'"src/{module}"')
+    for t, (e, _) in types.items():
+        if t not in kept:
+            project = project.replace(f'"{t}" = "{e}"\n', "")
+    (src / "pyproject.toml").write_text(project)
+    init = src / "src" / module / "__init__.py"
+    init.write_text(init.read_text().replace("1.0.0", version))
     subprocess.run(["uv", "build", "--quiet", "--wheel", "-o", str(out), str(src)], check=True, capture_output=True)
-    return next(out.glob(f"tally-{version}-*.whl"))
+    return next(out.glob(f"{module}-{version}-*.whl"))
 
 
 @pytest.fixture(scope="module")
@@ -53,7 +69,11 @@ def wheels(tmp_path_factory):
     subprocess.run(["uv", "build", "--quiet", "--wheel", "-o", str(out), str(HERE.parents[1] / "sdk" / "python")],
                    check=True, capture_output=True)
     return SimpleNamespace(sdk=next(out.glob("entelia-*.whl")), v1=build(out, "1.0.0"), v2=build(out, "2.0.0"),
-                           v3=build(out, "3.0.0", "{version: 2, accepts: [2, 2]}"))
+                           v3=build(out, "3.0.0", "{version: 2, accepts: [2, 2]}"),
+                           v21=build(out, "2.1.0", "{version: 2, accepts: [1, 2]}"),
+                           desk1=build(out, "1.0.0", name="example/desk-only", only="tally.desk"),
+                           desk2=build(out, "2.0.0", name="example/desk-only"),
+                           counter1=build(out, "1.0.0", name="example/counter-only", only="tally.counter"))
 
 
 def until(what, cond, host: Host, timeout: float = 90.0):
@@ -157,3 +177,117 @@ def test_the_host_refuses_what_is_not_a_compatible_package(wheels, tmp_path):
         host.update(wheels.v3)
     assert host.catalog()[NAME]["current"]["version"] == "1.0.0" and host.catalog()[NAME]["status"] == "installed"
     assert sorted(p.name for p in (tmp_path / "host" / "envs").iterdir()) == ["example.tally@1.0.0"]
+
+
+def test_a_replacement_reads_every_state_a_version_left_and_takes_no_others_type(wheels, tmp_path):
+    """A version must read the state of every version recorded, not only the last: executors that have not run since
+    1.0.0 still hold its states. Installing again after an uninstall is a replacement too (the executors stayed).
+    And no version may bring a type another installed package provides."""
+    host = Host(tmp_path / "host", "http://127.0.0.1:9", "unused", sdk=wheels.sdk)
+    host.install(wheels.v1)                                  # counter state 1
+    host.update(wheels.v21)                                  # writes state 2, reads 1 and 2
+    with pytest.raises(HostError, match="cannot replace 1.0.0: type tally.counter: state version 1 not accepted"):
+        host.update(wheels.v3)                               # reads 2 only: 1.0.0's states would be stranded
+    host.uninstall(NAME)
+    with pytest.raises(HostError, match="cannot replace 1.0.0: type tally.counter: state version 1 not accepted"):
+        host.install(wheels.v3)                              # the same, by uninstall and install
+    assert host.catalog()[NAME]["status"] == "uninstalled"
+    host.install(wheels.v21)
+    assert [h["version"] for h in host.catalog()[NAME]["history"]] == ["1.0.0", "2.1.0", "2.1.0"]
+
+    other = Host(tmp_path / "other", "http://127.0.0.1:9", "unused", sdk=wheels.sdk)
+    other.install(wheels.desk1)                              # tally.desk only
+    other.install(wheels.counter1)                           # tally.counter only
+    with pytest.raises(HostError, match=r"example/desk-only: types already of another package: \['tally.counter'\]"):
+        other.update(wheels.desk2)                           # would take tally.counter from counter-only
+    assert other.catalog()["example/desk-only"]["current"]["types"] == {"tally.desk": 1}
+    host.close()
+    other.close()
+
+
+def test_one_host_per_home(wheels, tmp_path):
+    host = Host(tmp_path / "host", "http://127.0.0.1:9", "unused", sdk=wheels.sdk)
+    with pytest.raises(HostError, match="another host runs on this home"):
+        Host(tmp_path / "host", "http://127.0.0.1:9", "unused", sdk=wheels.sdk)
+    host.close()
+    Host(tmp_path / "host", "http://127.0.0.1:9", "unused", sdk=wheels.sdk).close()
+
+
+HOST_PROCESS = """
+import json, sys, time
+from pathlib import Path
+from entelia.host import Host
+home, url, admin, sdk, wheel = sys.argv[1:6]
+host = Host(Path(home), url, admin, sdk=Path(sdk))
+host.install(Path(wheel))
+host.start("example/tally", workers=2, config={"lease_ms": 2000, "max_activations": 4})
+Path(home, "pids.json").write_text(json.dumps([p.pid for p in host.processes("example/tally")]))
+while True:
+    host.supervise()
+    time.sleep(0.2)
+"""
+
+
+def alive(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    return Path(f"/proc/{pid}/stat").exists() and Path(f"/proc/{pid}/stat").read_text().split()[2] != "Z"
+
+
+def test_a_host_that_dies_leaves_no_worker_running_beside_the_next(start_server, wheels, tmp_path):
+    """The host process is killed (SIGKILL); its Workers, in sessions of their own, live on. A new host on the same
+    home fences them off (their credential disabled, their rights revoked) before its own start, and they exit by
+    themselves; the work goes on from the committed state, nothing lost or counted twice."""
+    server = start_server(m0())
+    server.external("tally")
+    client = Tally(server.url, "tally-token", hooks=server.hooks)
+    home = tmp_path / "host"
+    first = subprocess.Popen([sys.executable, "-c", HOST_PROCESS, str(home), server.url, server.token("admin.token"),
+                              str(wheels.sdk), str(wheels.v1)])
+    expected: dict[str, int] = {}
+    asked: list[str] = []
+
+    def add(key: str, counter: str, n: int) -> None:
+        expected[counter] = expected.get(counter, 0) + n
+        asked.append(key)
+        client.add(key, counter, n)
+
+    def answered() -> bool:
+        a = client.answers()
+        return all(k in a for k in asked)
+
+    deadline = time.monotonic() + 180
+    while not (home / "pids.json").exists():
+        assert first.poll() is None and time.monotonic() < deadline, "the first host did not start its Workers"
+        time.sleep(0.2)
+    orphans = json.loads((home / "pids.json").read_text())
+    for k in range(6):
+        add(f"a{k}", ["red", "green"][k % 2], k + 1)
+    while not answered():
+        assert time.monotonic() < deadline, "the first host's Workers did not answer"
+        time.sleep(0.2)
+
+    first.kill()                                             # the host dies; its Workers do not
+    first.wait()
+    assert all(alive(p) for p in orphans)
+    old = json.loads((home / "host.json").read_text())[NAME]["credential"]
+    for k in range(6, 12):
+        add(f"a{k}", ["red", "blue"][k % 2], k)
+
+    host = Host(home, server.url, server.token("admin.token"), sdk=wheels.sdk)
+    try:
+        until("answers under the new host", answered, host)
+        new = host.catalog()[NAME]["credential"]
+        assert new != old
+        states = {c["name"]: c["state"] for c in host.admin.worker_credentials()["credentials"]}
+        assert states[old] == "disabled" and states[new] == "enabled"
+        until("the old Workers exited", lambda: not any(alive(p) for p in orphans), host)
+        assert client.totals() == expected
+        assert len(host.processes(NAME)) == 2 and not set(orphans) & {p.pid for p in host.processes(NAME)}
+    finally:
+        host.close()
+        for p in orphans:
+            if alive(p):
+                os.killpg(p, signal.SIGKILL)

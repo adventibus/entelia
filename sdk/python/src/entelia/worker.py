@@ -75,9 +75,14 @@ class Reclaimed(ActivationOver):
 
 
 class WorkerFatal(Exception):
-    """The Worker cannot go on (``max_zombies`` reached). A supervised Worker exits with status 75
-    (``EX_TEMPFAIL``) so that its supervisor restarts it; an embedded one reports this to its host
-    (``on_fatal``, and ``run`` raises it), never exiting the host process."""
+    """The Worker cannot go on (``max_zombies`` reached, or its credential disabled). A supervised Worker exits with
+    status 75 (``EX_TEMPFAIL``) so that its supervisor restarts it (under a credential that is enabled); an embedded
+    one reports this to its host (``on_fatal``, and ``run`` raises it), never exiting the host process."""
+
+
+def disabled(e: Exception) -> bool:
+    """A refusal because the Worker's credential is disabled (``403 forbidden {reason: "disabled"}``)."""
+    return isinstance(e, errors.EnteliaError) and e.status == 403 and (e.details or {}).get("reason") == "disabled"
 
 
 @dataclass
@@ -785,6 +790,9 @@ class Worker:
             return None
         except Exception as e:  # noqa: BLE001 — a refusal (token, request) or a garbled answer: keep trying, loudly
             self._left()
+            if disabled(e):  # never enabled again (api.md §2, E10-04): nothing to wait for
+                self._give_up_worker(WorkerFatal(f"its credential is disabled: {e}"))
+                return None
             log.error("acquire failed: %r", e)
             self._sleep(next(delays))
             return None
