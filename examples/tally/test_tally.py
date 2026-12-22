@@ -186,14 +186,15 @@ def test_a_replacement_reads_every_state_a_version_left_and_takes_no_others_type
     host = Host(tmp_path / "host", "http://127.0.0.1:9", "unused", sdk=wheels.sdk)
     host.install(wheels.v1)                                  # counter state 1
     host.update(wheels.v21)                                  # writes state 2, reads 1 and 2
-    with pytest.raises(HostError, match="cannot replace 1.0.0: type tally.counter: state version 1 not accepted"):
+    with pytest.raises(HostError, match=r"cannot replace 2.1.0: type tally.counter: state version 1 not accepted \(2..2\)"):
         host.update(wheels.v3)                               # reads 2 only: 1.0.0's states would be stranded
     host.uninstall(NAME)
-    with pytest.raises(HostError, match="cannot replace 1.0.0: type tally.counter: state version 1 not accepted"):
+    with pytest.raises(HostError, match=r"cannot replace 2.1.0: type tally.counter: state version 1 not accepted \(2..2\)"):
         host.install(wheels.v3)                              # the same, by uninstall and install
     assert host.catalog()[NAME]["status"] == "uninstalled"
     host.install(wheels.v21)
     assert [h["version"] for h in host.catalog()[NAME]["history"]] == ["1.0.0", "2.1.0", "2.1.0"]
+    assert host.catalog()[NAME]["current"]["states"] == {"tally.desk": [1], "tally.counter": [1, 2]}
 
     other = Host(tmp_path / "other", "http://127.0.0.1:9", "unused", sdk=wheels.sdk)
     other.install(wheels.desk1)                              # tally.desk only
@@ -201,6 +202,9 @@ def test_a_replacement_reads_every_state_a_version_left_and_takes_no_others_type
     with pytest.raises(HostError, match=r"example/desk-only: types already of another package: \['tally.counter'\]"):
         other.update(wheels.desk2)                           # would take tally.counter from counter-only
     assert other.catalog()["example/desk-only"]["current"]["types"] == {"tally.desk": 1}
+    other.uninstall("example/counter-only")                  # its executors stay: tally.counter is still its type
+    with pytest.raises(HostError, match=r"types already of another package: \['tally.counter'\]"):
+        other.update(wheels.desk2)
     host.close()
     other.close()
 

@@ -343,6 +343,9 @@ pub enum EngineError {
     /// The right was acquired under another Worker credential (or the unrestricted token) than the
     /// request's (§18): no credential uses another's right. Refused, nothing happened.
     OtherCredential,
+    /// An acquire of an executor whose class is outside the request credential's classes (§18), checked
+    /// in the acquire's transaction. Refused, nothing happened.
+    OutOfScope,
     /// `add_credential`: the name was used before, by another credential, or the token is another
     /// credential's (§18). Nothing happened.
     CredentialExists,
@@ -395,6 +398,7 @@ impl EngineError {
             | EngineError::InvalidInitialConfig(_)
             | EngineError::CredentialDisabled { .. }
             | EngineError::OtherCredential
+            | EngineError::OutOfScope
             | EngineError::CredentialExists
             | EngineError::UnknownCredential
             | EngineError::InvalidCredential(_) => ErrorClass::Refused,
@@ -429,7 +433,9 @@ impl EngineError {
             EngineError::StoreUnavailable(_) => "store_unavailable",
             EngineError::OutcomeUnknown(_) => "outcome_unknown",
             EngineError::InvalidInitialConfig(_) => "invalid_initial_config",
-            EngineError::CredentialDisabled { .. } | EngineError::OtherCredential => "forbidden",
+            EngineError::CredentialDisabled { .. }
+            | EngineError::OtherCredential
+            | EngineError::OutOfScope => "forbidden",
             EngineError::CredentialExists => "exists",
             EngineError::UnknownCredential => "unknown_credential",
             EngineError::InvalidCredential(_) => "invalid_credential",

@@ -397,3 +397,32 @@ def test_an_execution_is_committed_only_under_the_commit_it_was_built_for():
     other.compute(Payload.of("d", "a"))
     with pytest.raises(ProgramError, match=r"built for commit \(5, 1\)"):
         prepare_commit(_act(1), other)
+
+
+@pytest.mark.parametrize("helper", ["send", "spawn_data"])
+def test_a_helper_refused_by_the_budget_leaves_neither_step(helper):
+    """A helper is its listed steps or none: a budget that refuses the second leaves the builder and its meter as
+    they were, and the builder goes on as if the helper had never been asked (C-05 of the pre-merge review)."""
+    from entelia.budget import Budget, Meter
+
+    ex = Execution(VIEW, x=4, n=2, meter=Meter(Budget(steps=2)))
+    ex.compute(Payload.of("d", "v", "x"))                # one step taken: room for one more
+    before = (ex.steps, ex.view, ex.meter.steps, ex.meter.bytes, list(ex.meter.encoded))
+    with pytest.raises(errors.BudgetExceeded):
+        if helper == "send":
+            ex.send(plus(E), Payload.of("m"))
+        else:
+            ex.spawn_data(Payload.of("child"))
+    assert (ex.steps, ex.view, ex.meter.steps, ex.meter.bytes, list(ex.meter.encoded)) == before
+    ex.compute(Payload.of("d", "v"))                     # the room left is still one step
+    assert len(ex.steps) == 2 and ex.meter.steps == 2
+
+
+def test_a_step_over_the_budget_is_not_counted():
+    from entelia.budget import Budget, Meter
+
+    ex = Execution(VIEW, x=4, n=2, meter=Meter(Budget(steps=1)))
+    ex.compute(Payload.of("d"))
+    with pytest.raises(errors.BudgetExceeded):
+        ex.compute(Payload.of("d", "v"))
+    assert len(ex.steps) == 1 and ex.meter.steps == 1 and len(ex.meter.encoded) == 1

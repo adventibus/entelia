@@ -1056,6 +1056,7 @@ Every error has one class; a caller acts on the class (`ErrorClass` in the code,
 | `invalid_initial_config` | refused | init | §12 | K5 |
 | `forbidden {reason: disabled, credential}` | refused | every Worker operation | the request's Worker credential is disabled or unknown (§18); nothing happened | [I] access control |
 | `forbidden {reason: other_credential}` | refused | commit, release, renew, pending inputs, output | the right was acquired under another credential, or the unrestricted token (§18) | [I] access control |
+| `forbidden {reason: out_of_scope}` | refused | acquire | the executor's class, as it is in the acquire's transaction, is outside the credential's classes (§18) | [I] access control |
 | `exists` | refused | add a credential | the name, or the token digest, is used by another credential, enabled or disabled (§18) | [I] |
 | `unknown_credential` | refused | disable a credential | no credential of that name | [I] |
 | `Corrupt`, `VerifyFailed` (no API code) | defect | any | the store violates its format or a check of the Engine failed; a transition may have applied (§9); the server answers `outcome_unknown` and stops | — |
@@ -1138,6 +1139,12 @@ table in the same transactions as its transitions, and a restart keeps it.
   rights in one write transaction; then fresh credentials are added, under new names and tokens
   (the old ones are used once, ever, and stay refused). The unrestricted token, if configured, is
   replaced in its file.
+
+- **Scope.** A credential with classes acquires only executors of those classes. The Engine checks
+  the class in the acquire's transaction, on the executor as it is then (`credentials::in_scope`;
+  a program may change its data, and so its class, after the server's quick check of a named
+  acquire, or after an offer it read): `OutOfScope`, `403 forbidden {reason: "out_of_scope"}`,
+  nothing happened. A credential without classes, and the unrestricted token, acquire any class.
 
 - **Integrity.** Damage to what decides access never authenticates or authorizes anyone. The Store
   detects a credential, right or exposure that is changed, missing or older than the last written

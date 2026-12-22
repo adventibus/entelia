@@ -214,3 +214,37 @@ fn a_restore_classifies_the_restored_executors() {
     assert_eq!(engine.acquire(&acquire(None, Some(&["agent2"]))).unwrap(), None);
     assert_eq!(engine.acquire(&acquire(None, Some(&["agent"]))).unwrap().map(|a| a.executor), Some(g(0)));
 }
+
+#[test]
+fn a_scoped_credential_is_checked_on_the_executor_as_it_is_at_the_acquire() {
+    // engine.md §18: the scope is checked in the acquire's own transaction, on the executor's class then. A program
+    // may change its data, and so its class, after any earlier look (the server's quick check of a named acquire).
+    use entelia_engine::engine::EngineError;
+    let (clock, notifier) = (ManualClock::new(0), RecordingNotifier::default());
+    let store = SqliteStore::memory().unwrap();
+    Engine::<_, _, &RecordingNotifier, _>::init(&store, &Fifo, &&clock, &m0(&["a", "a"])).unwrap();
+    let engine = Engine::open_with(store, &clock, &notifier, Fifo, config(TEXT)).unwrap();
+    engine.add_credential("tools", &[7; 32], Some(&["a".to_string()])).unwrap();
+    engine.add_credential("all", &[8; 32], None).unwrap();
+    // gen:0 was of class a; its program makes it b
+    let a = engine.acquire(&acquire(Some(g(0)), None)).unwrap().unwrap();
+    let steps = vec![LocalStep::Comp { data: Payload::single(b"b".to_vec()) }];
+    engine
+        .commit(&CommitRequest { executor: g(0), worker: "w".into(), x: a.x, n: 0, steps, inputs: vec![] })
+        .unwrap();
+    engine
+        .release(&ReleaseRequest { executor: g(0), worker: "w".into(), x: a.x, retry_after_ms: None })
+        .unwrap();
+    let length = engine.position().unwrap().1;
+    let named = |k| AcquireRequest {
+        worker: "w".into(),
+        executor: Some(g(k)),
+        lease_ms: Some(60_000),
+        classes: None,
+    };
+    assert_eq!(engine.acquire_as(Some("tools"), &named(0)).unwrap_err(), EngineError::OutOfScope);
+    assert_eq!(engine.position().unwrap().1, length, "nothing happened");
+    assert_eq!(engine.acquire_as(Some("tools"), &named(1)).unwrap().map(|a| a.executor), Some(g(1)));
+    // a credential without classes, and the unrestricted token, acquire any class
+    assert_eq!(engine.acquire_as(Some("all"), &named(0)).unwrap().map(|a| a.executor), Some(g(0)));
+}

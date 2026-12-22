@@ -42,6 +42,7 @@ impl<S: Store, C: Clock, N: Notifier, P: Scheduler> Engine<S, C, N, P> {
             };
             // The premises, in order, whoever named the executor: a wrong choice gives no right.
             let row = tx.executor(&cre)?.ok_or(EngineError::NotLive)?;
+            credentials::in_scope(tx, credential, row.class.as_deref())?;
             if tx.right(&cre)?.is_some() {
                 return Err(EngineError::RightHeld);
             }

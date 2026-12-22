@@ -2,14 +2,17 @@
 for Python wheels.
 
 - **Digest.** The package's own files, as ``path,sha256=…`` lines (a wheel's RECORD format), sorted and hashed.
-  From a wheel, it is read from the wheel. From an installed package, every file is hashed again from disk and
-  must equal its RECORD entry, so the digest names the code that would run.
+  From a wheel or from an installed package, every file is hashed again (from the archive, from disk) and must
+  equal its RECORD entry, so the digest names the code that would run. It names the package's code only: its
+  dependencies are not in it (they are its environment's, resolved at install). The artifact itself, every byte of
+  the wheel, is named by ``file_digest``.
 - **State version.** Each program's manifest entry may declare ``state: {version: N, accepts: [M, N]}``: the
   version of the states its code writes, and the range of versions it reads. Without it, version 1 and accepts
   ``[1, 1]``.
 - **Compatible replacement.** A new version of a package may replace the installed one only if it keeps every
-  type, and each type's ``accepts`` contains the state version recorded for it: existing states keep their
-  meaning. What else a consumer requires of a replacement (its own protocol, its operations) it checks on top
+  type, and each type's ``accepts`` contains every state version its executors may hold (``states``: every
+  version recorded, since an executor that has not run keeps an early version's state): existing states keep
+  their meaning. What else a consumer requires of a replacement (its own protocol, its operations) it checks on top
   (``entelia_std.lock`` for SEL)."""
 
 from __future__ import annotations
@@ -39,12 +42,21 @@ def module_of(wheel: Path) -> str:
 
 
 def wheel_digest(wheel: Path, module: str | None = None) -> str:
+    """The digest of the package's own files in a wheel, each file hashed again and checked against RECORD."""
     module = module or module_of(wheel)
     with zipfile.ZipFile(wheel) as z:
         record = next((n for n in z.namelist() if n.endswith(".dist-info/RECORD")), None)
         if record is None:
             raise ArtifactError(f"{wheel.name}: no RECORD")
         lines = [ln for ln in z.read(record).decode().splitlines() if ln.startswith(f"{module}/") and ",sha256=" in ln]
+        names = set(z.namelist())
+        for ln in lines:
+            path, recorded = ln.split(",")[0], ln.split(",sha256=")[1].split(",")[0]
+            if path not in names or _b64sha(z.read(path)) != recorded:
+                raise ArtifactError(f"{wheel.name}: {path} differs from its record")
+        if unrecorded := sorted(n for n in names if n.startswith(f"{module}/") and not n.endswith("/")
+                                and n not in {ln.split(",")[0] for ln in lines}):
+            raise ArtifactError(f"{wheel.name}: files not in its record: {unrecorded[:5]}")
     return _digest([ln.rsplit(",", 1)[0] for ln in lines])
 
 
@@ -59,6 +71,19 @@ def wheel_manifest(wheel: Path) -> dict[str, Any]:
     if not isinstance(m, dict):
         raise ArtifactError(f"{wheel.name}: {path} is not a manifest")
     return m
+
+
+def file_digest(path: Path) -> str:
+    """The sha256 of an artifact's bytes: what a store keeps it by."""
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for block in iter(lambda: f.read(1 << 20), b""):
+            h.update(block)
+    return h.hexdigest()
+
+
+def _b64sha(data: bytes) -> str:
+    return base64.urlsafe_b64encode(hashlib.sha256(data).digest()).rstrip(b"=").decode()
 
 
 def installed_digest(module: str) -> str:
@@ -91,21 +116,33 @@ def state_version(program: dict) -> tuple[int, list[int]]:
 
 
 def entry(manifest: dict, digest: str) -> dict:
-    """What is recorded of an installed package: its name, version, digest and each type's state version."""
+    """What is recorded of an installed package: its name, version, digest, each type's state version, and
+    ``states``: each type's state versions its executors may hold (this version's only, until ``successor``)."""
+    types = {p["type"]: state_version(p)[0] for p in manifest.get("programs", [])}
     return {"name": manifest["metadata"]["name"], "version": str(manifest["metadata"]["version"]), "digest": digest,
-            "types": {p["type"]: state_version(p)[0] for p in manifest.get("programs", [])}}
+            "types": types, "states": {t: [v] for t, v in types.items()}}
 
 
 def incompatible(recorded: dict, new_manifest: dict) -> str | None:
     """Why ``new_manifest`` cannot replace the package ``recorded`` (an ``entry``); None if it can: it is the same
-    package, keeps every type, and reads every type's recorded state version."""
+    package, keeps every type, and reads every state version its executors may hold (``recorded["states"]``: not
+    only the last version's, since an executor that has not run since an earlier version still holds its state)."""
     if new_manifest.get("metadata", {}).get("name") != recorded["name"]:
         return "another package"
+    if not isinstance(recorded.get("states"), dict):
+        return "its record names no state versions (an earlier record format: record it again)"
     programs = {p["type"]: p for p in new_manifest.get("programs", [])}
-    for t, v in recorded["types"].items():
+    for t, held in recorded["states"].items():
         if t not in programs:
             return f"type {t} removed"
         lo, hi = state_version(programs[t])[1]
-        if not lo <= v <= hi:
-            return f"type {t}: state version {v} not accepted ({lo}..{hi})"
+        if stranded := [v for v in held if not lo <= v <= hi]:
+            return f"type {t}: state version {stranded[0]} not accepted ({lo}..{hi})"
     return None
+
+
+def successor(recorded: dict, new: dict) -> dict:
+    """The entry of ``new`` replacing ``recorded`` (checked by ``incompatible``): its ``states`` keep every version
+    the executors may still hold. Committed states are never rewritten, so none is forgotten."""
+    states = {t: sorted({*recorded["states"].get(t, []), *vs}) for t, vs in new["states"].items()}
+    return {**new, "states": states}

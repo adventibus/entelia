@@ -22,6 +22,23 @@ pub(crate) fn enabled<T: ReadTx + ?Sized>(tx: &T, credential: Option<&str>) -> R
     }
 }
 
+/// Scope (§18): a credential with classes acquires only executors of those classes, checked in the acquire's
+/// transaction on the executor as it is then (a program may change its data, and so its class, between any
+/// earlier look and the acquire). The unrestricted token and a credential without classes: any class.
+pub(crate) fn in_scope<T: ReadTx + ?Sized>(
+    tx: &T,
+    credential: Option<&str>,
+    class: Option<&str>,
+) -> Result<(), EngineError> {
+    let Some(name) = credential else { return Ok(()) };
+    match tx.credential(name)?.and_then(|row| row.classes) {
+        Some(classes) if !class.is_some_and(|c| classes.iter().any(|k| k == c)) => {
+            Err(EngineError::OutOfScope)
+        }
+        _ => Ok(()),
+    }
+}
+
 /// Provenance (§18): a held right is used only under the credential it was acquired under, the
 /// unrestricted token's rights only with that token. Checked after [`enabled`], so the
 /// credential is enabled as well. (A disable revokes the rights under it in its own transaction.)

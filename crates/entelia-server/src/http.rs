@@ -206,7 +206,9 @@ impl From<EngineError> for ApiError {
             | EngineError::StoreUnavailable(_)
             | EngineError::OutcomeUnknown(_) => S::SERVICE_UNAVAILABLE,
             EngineError::InvalidInitialConfig(_) => S::BAD_REQUEST,
-            EngineError::CredentialDisabled { .. } | EngineError::OtherCredential => S::FORBIDDEN,
+            EngineError::CredentialDisabled { .. }
+            | EngineError::OtherCredential
+            | EngineError::OutOfScope => S::FORBIDDEN,
             EngineError::CredentialExists => S::CONFLICT,
             EngineError::UnknownCredential => S::NOT_FOUND,
             EngineError::InvalidCredential(message) => return ApiError::malformed(message.clone()),
@@ -239,6 +241,10 @@ impl From<EngineError> for ApiError {
             EngineError::OtherCredential => {
                 error.message = "the right was acquired under another Worker credential".into();
                 error.details = Some(json!({"reason": "other_credential"}));
+            }
+            EngineError::OutOfScope => {
+                error.message = "an executor outside this credential's classes".into();
+                error.details = Some(json!({"reason": "out_of_scope"}));
             }
             _ => {}
         }
@@ -571,8 +577,9 @@ async fn acquire(
         return Ok(StatusCode::NO_CONTENT.into_response()); // nothing in this credential's scope
     }
     if let (Some(cre), Some(allowed)) = (request.executor, cred.classes.clone()) {
-        // A named acquire is checked against the scope too: the class is the executor's type,
-        // which never changes, so the check holds at the acquire.
+        // A quick refusal for a named acquire outside the scope. Not the authorization: a program may
+        // change its data (and class) before the acquire, so the Engine checks the scope again in the
+        // acquire's own transaction (`OutOfScope`).
         let class = app.call(move |e| e.offer_class(&cre)).await?;
         if !class.is_some_and(|c| allowed.contains(&c)) {
             return Err(ApiError::new(

@@ -46,8 +46,10 @@ long-lived special right (K4).
   credentials act as the same Worker); since a right is held by the Worker that acquired it,
   another credential's Workers cannot commit, release, renew or read inputs under it. With
   `classes`, an offer lists only executors of those classes (the request's `types` narrowed to
-  them) and a named acquire of another class is refused. Both refusals are `403 forbidden`, a
-  refused premise; nothing happened. This is access control on the API, not a program contract: it
+  them) and a named acquire of another class is refused. The class is checked by the Engine in the
+  acquire's own transaction, on the executor's class at that point (a program may change its data, and so
+  its class, after any earlier look): `403 forbidden {reason: "out_of_scope"}`. Both refusals are
+  `403 forbidden`, a refused premise; nothing happened. This is access control on the API, not a program contract: it
   limits which Worker may realize which executors and adds no state, step or rule of the model
   (`architecture.md` §3.11).
 - **Credentials held in the store [I] (E-10, [`engine.md`](engine.md) §18).** Credentials are

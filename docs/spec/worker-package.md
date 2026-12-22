@@ -260,10 +260,17 @@ program's package (`entelia-sel` `sel-target.md` §6.0 for the standard ones).
   states. Otherwise it is a new type (`acme.pdf.reader.v2`), rolled out by reconfiguration (Core
   C6.5). No executor is rewritten.
 - **A replacement is checked** before it is installed: the same package, every type kept, and each type's
-  `accepts` containing the state version of *every* version recorded for it, not only the last (an executor that
-  has not run since an early version still holds that version's state). Installing a package again after an
-  uninstall is a replacement too: its executors stayed. A version may not bring a type another installed package
-  provides. Anything else is refused and nothing changes. What a
+  `accepts` containing every state version its executors may hold, not only the last version's (an executor that
+  has not run since an early version still holds that version's state). The recorded entry keeps these as
+  `states` (`entelia.artifacts`: `entry`, `incompatible`, `successor`); committed states are never rewritten, so
+  none is ever dropped. Installing a package again after an uninstall is a replacement too: its executors stayed.
+  A version may not bring a type another package provides, installed or uninstalled (its executors stay). Anything
+  else is refused and nothing changes.
+- **Two digests.** `digest` names the package's code: its own files, each hashed again from the wheel (or from
+  disk, for an installed package) and checked against the wheel's RECORD, so a file changed under an unchanged
+  RECORD, or a file the RECORD does not name, is refused. It does not cover the dependencies, which the
+  package's environment resolves at install. `file` (the host's) is the sha256 of the artifact's bytes, the
+  identity the store keeps it by. What a
   system requires beyond that (SEL: its protocol, operations and effect classes) it checks on top.
 - The package store keeps the artifacts the supported restore points need. An uninstall that would
   remove one is refused, and so is a restore whose prefix has a type with no installable package. The host
@@ -298,10 +305,10 @@ Engine's admin API only for credentials, and nothing of any system: no definitio
 
 | Operation | What it does | Logical effect |
 |---|---|---|
-| `install(wheel)` | refused if a type is another installed package's, or, for a package installed here before, unless it is a compatible replacement of every version recorded (§9); checks the manifest as a Worker does; keeps the wheel in `store/`; makes `envs/<package>@<version>` (`uv`) with that wheel, the SDK and the package's own dependencies, nothing of another package, and checks that the installed files are the wheel's (§9 digest); records it in `host.json` | none |
+| `install(wheel)` | refused if a type is another package's (installed or not), or, for a package recorded here before, unless it reads every state version its executors may hold (§9); checks the manifest as a Worker does; keeps the wheel in `store/`; makes `envs/<package>@<version>` (`uv`) with that wheel, the SDK and the package's own dependencies, nothing of another package, and checks that the installed files are the wheel's (§9 digest); records it in `host.json` | none |
 | `start(name, workers, config)` | adds the version's credential if it has none (`pkg-<package>@<version>@<digest8>@<random>`, its types as classes); runs `workers` processes `python -m entelia.worker_cli --packages <name>` of its environment, named `<credential>/<i>` | its executors can run |
 | `supervise()` | starts again every Worker of a running package that has exited; on a new host, first replaces the credential it finds (below) | none: executors continue from their committed state |
-| `update(wheel)` | refused unless the replacement is compatible with every recorded version (§9) and brings no type of another package; else installs it, stops the old Workers, disables the old credential (revoking the rights held under it), and starts as many Workers of the new version under a new one | none |
+| `update(wheel)` | refused unless the replacement reads every state version its executors may hold (§9) and brings no type of another package; else installs it, stops the old Workers, disables the old credential (revoking the rights held under it), and starts as many Workers of the new version under a new one | none |
 | `stop(name)` | SIGTERM, then SIGKILL of the Worker's process group after a grace period | none |
 | `uninstall(name)` | stops its Workers and disables its credential; keeps its artifact and environment | none: its executors wait for a Worker |
 | `restore_problems(types)` | the types of a restored system with no installed package, and recorded artifacts missing or changed in the store | — |

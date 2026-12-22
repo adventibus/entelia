@@ -152,18 +152,18 @@ class Meter:
         self.intake = False  # set by translate while it reads: intake stops at half of each bound
 
     def add(self, step: Any) -> None:
+        """Counts ``step``; over a bound, ``BudgetExceeded`` and nothing counted (the step is not taken)."""
         text = json.dumps(step.to_json(), separators=(",", ":"))
-        self.encoded.append(text)
-        self.steps += 1
-        self.messages += isinstance(step, (Read, Write))
-        self.bytes += len(text) + 1
+        after = {"steps": self.steps + 1, "messages": self.messages + isinstance(step, (Read, Write)),
+                 "bytes": self.bytes + len(text) + 1}
         b = self.budget
-        if b is None:
-            return
-        for name in ("steps", "messages", "bytes"):
-            bound = getattr(b, name)
-            if isinstance(bound, int) and getattr(self, name) > bound:
-                raise BudgetExceeded(name, getattr(self, name), bound)
+        if b is not None:
+            for name in ("steps", "messages", "bytes"):
+                bound = getattr(b, name)
+                if isinstance(bound, int) and after[name] > bound:
+                    raise BudgetExceeded(name, after[name], bound)
+        self.encoded.append(text)
+        self.steps, self.messages, self.bytes = after["steps"], after["messages"], after["bytes"]
 
     def truncate(self, count: int) -> None:
         """Forgets the steps after the first ``count`` (a helper's steps undone together)."""

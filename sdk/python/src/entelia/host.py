@@ -7,7 +7,8 @@ able to run their types exist.
 
 The host keeps everything under ``home``:
 
-- ``store/``: every wheel ever installed, never removed by the host (the artifacts a restore may need, §9);
+- ``store/``: every wheel ever installed, never removed by the host (the artifacts a restore may need, §9), each
+  recorded by the sha256 of its bytes (``file``) beside the digest of its code (``digest``);
 - ``envs/<package>@<version>/``: one environment per package version, the wheel and the SDK installed into it,
   nothing of another package (``uv``);
 - ``tokens/``, ``config/``, ``logs/``: each credential's token (``0600``), each Worker's configuration and log;
@@ -23,9 +24,9 @@ named ``<credential>/<i>``. ``supervise`` starts again any that has exited: a Wo
 committed, and its executors go on, from their committed state, in the next one.
 
 **Replacing a version** (``update``, and ``install`` again after an ``uninstall``) is refused unless the new one
-keeps every type and reads the state version of *every* version the package has had here: an executor that has not
-run since an early version still holds that version's state (``artifacts.incompatible`` against each entry of the
-history). Nor may it bring a type another installed package provides: one type, one implementation. Committed
+keeps every type and reads every state version its executors may hold: an executor that has not run since an early
+version still holds that version's state (the entry's ``states``, kept by ``artifacts.successor``). Nor may it bring
+a type another package recorded here provides, installed or not (its executors stay): one type, one implementation. Committed
 states are never rewritten; a type whose states change meaning is a new type.
 
 **One host per home, and a host that dies.** A host holds ``host.lock`` while it lives; a second one on the same
@@ -73,8 +74,8 @@ def slug(package: str) -> str:
 
 
 def _recorded(e: dict[str, Any], wheel: Path) -> dict[str, Any]:
-    """A history entry: the version, its files and the state version of each type its executors may hold."""
-    return {"version": e["version"], "digest": e["digest"], "wheel": wheel.name, "types": e["types"]}
+    """A history entry: the version and its files."""
+    return {"version": e["version"], "digest": e["digest"], "file": e["file"], "wheel": wheel.name}
 
 
 @dataclass
@@ -130,7 +131,7 @@ class Host:
         try:
             m = artifacts.wheel_manifest(wheel)
             packages.validate(m, artifacts.module_of(wheel), wheel.name)
-            return m, artifacts.entry(m, artifacts.wheel_digest(wheel))
+            return m, {**artifacts.entry(m, artifacts.wheel_digest(wheel)), "file": artifacts.file_digest(wheel)}
         except (artifacts.ArtifactError, packages.PackageError) as e:
             raise HostError(str(e)) from None
 
@@ -139,7 +140,7 @@ class Host:
         stored = self.home / "store" / wheel.name
         if not stored.exists():
             shutil.copy2(wheel, stored)
-        elif artifacts.wheel_digest(stored) != e["digest"]:
+        elif artifacts.file_digest(stored) != e["file"]:
             raise HostError(f"{wheel.name}: another artifact of that name is already in the store")
         env = self.home / "envs" / f"{slug(e['name'])}@{e['version']}"
         if not (env / "bin" / "python").exists():
@@ -160,15 +161,19 @@ class Host:
                             f"({check.stdout.strip() or check.stderr.strip()[-500:]})")
         return env
 
-    def _admissible(self, c: dict[str, Any], m: dict[str, Any], e: dict[str, Any]) -> None:
-        """Refuses a version that brings a type of another installed package, or cannot read a state some version
-        of this package left (each entry of its history: an executor may not have run since)."""
-        taken = {t: n for n, p in c.items() if n != e["name"] and p["status"] != "uninstalled" for t in p["current"]["types"]}
+    def _admitted(self, c: dict[str, Any], m: dict[str, Any], e: dict[str, Any]) -> dict[str, Any]:
+        """The entry to record for ``e``: refused if a type is another package's (installed or not: an uninstalled
+        package's executors stay), or, for a package recorded here before, unless it reads every state version
+        its executors may hold (``artifacts.incompatible``); then its ``states`` keep those (``artifacts.successor``)."""
+        taken = {t for n, p in c.items() if n != e["name"] for t in p["current"]["types"]}
         if clash := sorted(t for t in e["types"] if t in taken):
             raise HostError(f"{e['name']}: types already of another package: {clash}")
-        for h in c.get(e["name"], {}).get("history", []):
-            if why := artifacts.incompatible({"name": e["name"], "types": h["types"]}, m):
-                raise HostError(f"{e['name']} {e['version']} cannot replace {h['version']}: {why}")
+        before = c.get(e["name"], {}).get("current")
+        if before is None:
+            return e
+        if why := artifacts.incompatible(before, m):
+            raise HostError(f"{e['name']} {e['version']} cannot replace {before['version']}: {why}")
+        return artifacts.successor(before, e)
 
     def install(self, wheel: Path) -> dict[str, Any]:
         """Places a package: its artifact in the store and its own environment. Starts nothing (``start``)."""
@@ -177,7 +182,7 @@ class Host:
         c = self.catalog()
         if c.get(e["name"], {}).get("status", "uninstalled") != "uninstalled":
             raise HostError(f"{e['name']}: installed already; a new version is an update")
-        self._admissible(c, m, e)
+        e = self._admitted(c, m, e)
         env = self._environment(wheel, e)
         old = c.get(e["name"], {})
         c[e["name"]] = {"current": {**e, "wheel": wheel.name, "env": str(env)}, "credential": None, "workers": 0,
@@ -192,11 +197,11 @@ class Host:
         wheel = Path(wheel)
         m, e = self._artifact(wheel)
         p = self._get(e["name"])
-        if (e["version"], e["digest"]) == (p["current"]["version"], p["current"]["digest"]):
+        if (e["version"], e["file"]) == (p["current"]["version"], p["current"]["file"]):
             return p
         if e["version"] == p["current"]["version"]:
             raise HostError(f"{e['name']} {e['version']}: other files under the same version")
-        self._admissible(self.catalog(), m, e)
+        e = self._admitted(self.catalog(), m, e)
         env = self._environment(wheel, e)
         running = p["status"] == "running"
         self._retire(e["name"])
@@ -345,6 +350,6 @@ class Host:
                 w = self.home / "store" / h["wheel"]
                 if not w.exists():
                     bad.append(f"{name} {h['version']}: its artifact is gone from the store")
-                elif artifacts.wheel_digest(w) != h["digest"]:
+                elif artifacts.file_digest(w) != h["file"]:
                     bad.append(f"{name} {h['version']}: its artifact in the store is not the recorded one")
         return bad

@@ -262,18 +262,19 @@ class Execution:
         try:
             self.compute(self._current().data + v)
             return self.spawn(v, sign, chan)
-        except IllegalStep:
+        except BaseException:  # an illegal step, a budget, anything: neither step stays
             self.undo(count, view)
             raise
 
     # ---- helpers, each exactly the listed steps --------------------------------------------------
 
     def send(self, ep: Endpoint, value: Payload) -> None:
-        """``comp(d + value); write(ep, value)``: both steps or, when either fails, neither."""
+        """``comp(d + value); write(ep, value)``: both steps or, when either fails (an illegal step, a budget),
+        neither."""
         view, count = self.view, len(self._steps)
         try:
             self.compute(self._current().data + value)
             self.write(ep, value)
-        except IllegalStep:
+        except BaseException:
             self.undo(count, view)
             raise
