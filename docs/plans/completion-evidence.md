@@ -1,7 +1,119 @@
-# Completion evidence: Engine, SDK, SEL (2026-12-18, review fixes 2026-12-20 and 2026-12-21)
+# Completion evidence: Engine, SDK, SEL (2026-12-18, review fixes 2026-12-20 and 2026-12-21, SDK draft and packages 2026-12-22)
 
 What was checked against [`completion-goal.md`](completion-goal.md), on which commits, with what result, and what is open. Nothing is
 merged. The owner decides after reading this.
+
+## The SDK draft, the package standard and two third-party applications (2026-12-22)
+
+The goal: finish the first Python SDK and the package standard, finish SEL for applications built on it, and prove
+both with applications built apart from SEL's development. Plan approved with the owner's conditions (fidelity,
+public SDK, SEL review, package layers, Test A and Test B, gate G1–G9).
+
+| Repository | Commits |
+|---|---|
+| `entelia` | `09a309e` F in every standard commit; `8d7c172` interop Worker; `3ed479b` one public raw interface, Formal step names, examples; `f7317e6` package host, Test A; `08969d0` docs from Test B; `8ba818b` sdk.md module table, api.md list shapes |
+| `entelia-sel` | `8f88541` structured input, subagent type, docs; `9dc6aed` std.session format 5, package rules from entelia; `4d143f6` building-on-sel.md from Test B; `a80b772` test Workers import what the tests import; `8627cea` retained histories recorded anew |
+| `graph-engineering` (local, not pushed) | Test B, built by a separate agent from the public docs and the frozen exports |
+
+### What changed
+
+- **SDK fidelity.** Every standard commit is `H₁…H_k · T · F` (C9.3): the final compute was missing after
+  handlers alone. The budget keeps room for F. `tests/test_spm_translation.py` translates real journals into the
+  Formal word (handler only; control change; several handlers then a transition; several commits; a lost answer;
+  F over the budget).
+- **Public SDK.** Two levels: `raw.Executor.execute(activation)` with `raw.Activation`/`raw.Execution`, and
+  `StandardExecutor`. The builder uses Formal's names (`compute`, `read`, `write`, `spawn`, `duplicate`,
+  `transfer`, `close`, `terminate`). The Worker adapter, activation management, step checks and the wire are
+  internal. Examples: counter, router, request/reply, recoverable, delegation, lifecycle.
+- **Package standard.** Six layers kept apart (worker-package.md §1). `entelia.artifacts` holds the language-free
+  rules (digest, state versions, compatible replacement); `entelia.host` installs and hosts a package with no SEL:
+  an environment per version, a scoped Worker credential per version (E-10), supervised Workers, update and
+  uninstall that keep state. SEL's lock adds its own rules on top of `entelia.artifacts`.
+- **SEL for applications.** A task may carry a structured `input` (kept until dispatch, then only its digest);
+  a subagent's type comes from the agents description; a Tool's unknown-effect limit counts per calling end;
+  `building-on-sel.md` answers, per type, creation, protocol, rights, recovery and ending, and covers a target of
+  one's own, the library and running a system. std.session is format 5; format 4 is refused, not converted.
+
+### Test A: a package with no SEL (`examples/tally`)
+
+`entelia.host` installs the `tally` wheel (a raw exposed `Desk` and a `Counter` per name) into an environment of
+its own with a credential scoped to its types, runs two Workers, and a client uses only the External API.
+Checked: 24 adds; every Worker killed (SIGKILL) and restarted by `supervise`; update to 2.0.0 (old credential
+disabled, state kept); 3.0.0 with a state version 1.0.0's states are not accepted is refused; uninstall leaves the
+inputs pending and `restore_problems` names both types; installing 2.0.0 again commits them with the totals kept;
+a wheel that is not a compatible package is refused. 2 passed; the history conforms.
+
+### Test B: a graph application on SEL, built apart
+
+A separate agent built Graph Engineering from the public docs (and, where they fell short, named SEL sources it
+read). 12 scenarios, 10 tests, all on real Engines with the oracle. Its gaps, and what was done:
+
+| Gap | Kind | Done |
+|---|---|---|
+| a session target: what it is given, when it ends (`once`) | docs | building-on-sel.md "A session target of your own" |
+| `entelia_std` library, a Tool's answer to the model | docs | building-on-sel.md "The library" |
+| Worker and gateway configuration, scripted model, `ENTELIA_CATALOG`, inspecting without the recorder | docs | building-on-sel.md "Running a system" |
+| `entelia.host` with a package depending on `entelia-std` | docs | worker-package.md §11 (`index`) |
+| standard `ctx.view` | docs | sdk.md §5 |
+| snapshot formats | docs | the snapshot is engine.md §14's (`+`/`-` sides); the `/executors` and `/channels` lists (`plus`/`minus`, as M0) now have their shapes in api.md §5; `entelia.testing.system`'s snapshot is the test kit's |
+| one target per system (one Session Provider) | platform limit | stated in building-on-sel.md; not changed |
+| the caller and ending protocol hand-written on `StandardExecutor` | awkward | std.agent is the reference; no new SDK abstraction (the goal excludes it) |
+| SEL's package switch needs the artifacts layout; Test B used `entelia.host` | awkward | by design: the host is the SEL-free path |
+| Auth not exercised | coverage | the application needs no outside credential |
+
+On the final commits (entelia `08969d0`, SEL `4d143f6`, exported fresh, the application unchanged): 10 passed;
+5 histories conform (10 427 operations).
+
+### Gate on the final commits
+
+| Check | Commit | Result |
+|---|---|---|
+| Engine `cargo test --workspace` | `8ba818b` | 425 passed, 0 failed (62 test binaries) |
+| Python SDK, oracle on every history | `8ba818b` | 498 passed; 244 histories conform |
+| `examples/python`; `examples/tally` (Test A); system tests | `8ba818b` | 11; 2; 15 passed; 11, 1, 13 histories conform |
+| Test B (graph application, apart) | entelia `08969d0`, SEL `4d143f6` | 10 passed; 5 histories conform (10 427 operations) |
+| SEL full suite, MinIO, OpenBao, Dex, built artifacts with `acme-pdf` | SEL `8627cea`, SDK `8ba818b` | **1 057 passed, 0 failed**, 13 skipped; 100 histories conform (129 644 operations) |
+| SEL contract mutations (in the suite) | `8627cea` | 122 of 122 caught |
+| SEL 200-turn conversation (opt-in), release server | `8627cea` | passed; the history (14 839 operations) conforms; Agent state 10 to 29 KB, session 3 KB, no growth |
+| SEL real model (gpt-oss-20b): interop and six scenarios | `8627cea` | six scenarios passed; interop passed on its own run and again, failed once (below); 7 histories conform (19 199 operations) |
+| Formal replay (`b43a0f2`) | `08969d0` | 1 200 runs, 101 456 commands, 33 situations each at least 100 times |
+| Engine mutants | `08969d0` | all caught |
+| `perf-check.sh` | `08969d0` | no regression (minimum p95 3.72, 4.83, 9.14, 5.51 ms at 1/4/16/16×3) |
+| Python SDK mypy; SEL mypy | `f7317e6`; `9dc6aed` | no errors in 21 files; no errors in 93 files |
+
+Engine code is unchanged since `08969d0` (`8ba818b` changes docs only); SEL since `9dc6aed` changes docs, a test
+harness and test data only. The 13 skips: seven real-model tests (run here apart, above), three scale runs
+(opt-in), one local inference (no local model here), the S3 variant of a link test (S3 has no links), and the
+200-turn conversation (run apart, above).
+
+**G1–G9.** G1 Formal: F in every commit, the SPM translation test, Formal replay, Engine mutants. G2 expressiveness:
+the six SDK examples, Test A, Test B. G3 SEL: the full suite, contract mutations, 200 turns, the real model. G4
+package: Test A (host, update, refusal, uninstall, reinstall) and SEL's lock on `entelia.artifacts`. G5 composition:
+Test B's two systems from definitions. G6 external interface: Test A's client (K4 only), Test B's client (User API
+only). G7 recovery: Workers killed in Test A, Test B and the suites. G8 verification: the oracle on every history
+above. G9 documentation: the gaps Test B met, closed (above). Each row above is a run on these commits.
+
+**Found by the gate and fixed.**
+- SEL's deployment tests started some Workers on the tests' interpreter with the tests' `PYTHONPATH` replaced,
+  so those Workers imported the SDK installed in that interpreter, an older worktree (`entelia-sdkp0`), since
+  2026-12-17. SEL deployment results recorded between 2026-12-17 and 2026-12-22 (above in this file) ran those
+  Workers on that tree, not on the SDK they name. Fixed in `a80b772`; every SEL result in this section runs them
+  on the SDK under test.
+- std.session format 5 left the retained histories unreadable (format-4 states, omitted defaults unknown): no
+  conversion kept for an unreleased format; recorded anew (`8627cea`).
+- The real-model interop test failed once in three runs: the model asked the Workspace for `base64`, got the
+  file's bytes right (`UGxhbjogc2hpcCB0aGUgc3RhbmRhcmQgbGlicmFyeQ…`, "Plan: ship the standard library") and decoded
+  them itself as "Plan: ship the sandwich library". A model error, read from the archived transcript; the assertion
+  is unchanged. The real model is an interoperability check, not a contract check.
+- sdk.md's module table lacked `entelia.artifacts` and `entelia.host` (`8ba818b`).
+
+### Not guaranteed for external effects
+
+Unchanged and restated: no exactly-once external execution, no external rollback, no unrestricted live restore.
+Where H_NR does not hold a Tool is not fully conformant; its guarantees are the effect ledger's. Unknown effects
+stay recorded until the operator or a resolver settles them.
+
+The sections below are the earlier goal's (2026-12-18 to 2026-12-21).
 
 ## Commits
 
