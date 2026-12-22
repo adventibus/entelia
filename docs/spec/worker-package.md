@@ -324,10 +324,15 @@ run.
 
 **A host that dies.** One host per `home`: it holds `host.lock` while it lives (a second host is refused; a dead
 one's lock is free at once). Its Workers run in sessions of their own and may outlive it, so a new host never adopts
-them: the first time it runs a package it disables the credential it finds and runs under a new one. Disabling
-revokes the rights held under the old credential, and a Worker refused for a disabled credential gives up
-(worker.md §4.4), so the old Workers can neither hold nor get an executor and exit by themselves. Executors lose
-nothing: they continue from their committed state under the new Workers.
+them: its first `supervise` disables every credential an earlier host made, whether `host.json` records it (a
+package of any status) or only its token file is there (made, then the host died before recording it), and runs
+the packages under new ones. Disabling revokes the rights held under the old credentials, and a Worker refused for a
+disabled credential gives up (worker.md §4.4), so the old Workers can neither hold nor get an executor and exit by
+themselves. Executors lose nothing: they continue from their committed state under the new Workers.
+
+`host.json` records what should run (`status`) before the host acts on it. An `update` that dies part way leaves
+either the old version or the new one, with the status it had; an `uninstall` records `uninstalled` first. The next
+host's `supervise` brings the Workers to what `host.json` says.
 
 What it does not do: confine Workers (OS sandboxes, network policy), sign or verify bundles, or choose where
 Workers run on more than one machine. Those are a deployment's (Helm, systemd), which can use the same artifacts,

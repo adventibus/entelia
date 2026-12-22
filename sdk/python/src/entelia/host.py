@@ -31,10 +31,15 @@ states are never rewritten; a type whose states change meaning is a new type.
 
 **One host per home, and a host that dies.** A host holds ``host.lock`` while it lives; a second one on the same
 home is refused, and a dead one's lock is free at once. A host's Workers run in sessions of their own, so they may
-outlive it. A new host therefore never adopts them: the first time it runs a package it disables the credential it
-finds and makes a new one. That revokes every right held under the old credential, and a Worker whose credential is
-disabled stops (worker.md: it is never enabled again). So the Workers of a dead host can neither hold nor get an
-executor, and they exit by themselves.
+outlive it. A new host therefore never adopts them: its first ``supervise`` disables every credential an earlier host
+made, recorded or not (a token file without a record: made, then the host died), and runs the packages under new
+ones. That revokes every right held under the old credentials, and a Worker whose credential is disabled stops
+(worker.md: it is never enabled again). So the Workers of a dead host can neither hold nor get an executor, and they
+exit by themselves.
+
+The catalog says what should run (``status``), and every change records it before acting on it: an ``update`` that
+dies part way leaves the old version or the new one, running as before; an ``uninstall`` is recorded first, so
+the package is not started again. ``supervise`` of the next host brings the Workers to what the catalog says.
 """
 
 from __future__ import annotations
@@ -56,6 +61,7 @@ from typing import Any
 
 from . import artifacts, packages
 from .client import AdminClient
+from .errors import EnteliaError
 
 PREFIX = "pkg-"
 
@@ -89,6 +95,7 @@ class Host:
     index: list[str] = field(default_factory=list)   # extra ``uv pip install`` arguments (``--offline``, ``--find-links``)
     _procs: dict[str, list[subprocess.Popen]] = field(default_factory=dict, repr=False)
     _mine: set[str] = field(default_factory=set, repr=False)   # credentials this host made: only these it runs under
+    _reconciled: bool = field(default=False, repr=False)
 
     def __post_init__(self) -> None:
         self.home = Path(self.home)
@@ -203,15 +210,13 @@ class Host:
             raise HostError(f"{e['name']} {e['version']}: other files under the same version")
         e = self._admitted(self.catalog(), m, e)
         env = self._environment(wheel, e)
-        running = p["status"] == "running"
-        self._retire(e["name"])
+        self._retire(e["name"])     # its status stays: what should run (a host that dies here runs the old version)
         c = self.catalog()
         q = c[e["name"]]
         q["current"] = {**e, "wheel": wheel.name, "env": str(env)}
         q["history"].append(_recorded(e, wheel))
-        q["status"] = "installed"
-        self._save(c)
-        if running:
+        self._save(c)               # from here a host that dies is replaced by one that runs the new version
+        if q["status"] == "running":
             self.start(e["name"], q["workers"], q["config"])
         return self.catalog()[e["name"]]
 
@@ -219,22 +224,47 @@ class Host:
         """Stops its Workers and disables its credential. Its executors stay, waiting for a Worker; its artifact and
         environment stay in the store, for a restore or a later install."""
         self._get(name)
-        self._retire(name)
         c = self.catalog()
-        c[name]["status"] = "uninstalled"
+        c[name]["status"] = "uninstalled"   # first: a host that dies before the rest does not start it again
         self._save(c)
-        return c[name]
+        self._retire(name)
+        return self.catalog()[name]
 
     def _retire(self, name: str) -> None:
-        self.stop(name)
+        """Its Workers stop and its credential is disabled (the rights held under it revoked); its status stays."""
+        self._halt(name)
         c = self.catalog()
         if cred := c[name]["credential"]:
             self.admin.disable_worker_credential(cred)
             c[name]["credential"] = None
             self._save(c)
             self._mine.discard(cred)
+            (self.home / "tokens" / f"{cred}.token").unlink(missing_ok=True)
 
     # ---- Workers -------------------------------------------------------------------------------------------
+
+    def _reconcile(self) -> None:
+        """What an earlier host on this home left, made safe before anything runs: every credential it made is
+        disabled (the rights held under it revoked, so its Workers, if any live, give up), whether the catalog
+        names it (a package of any status) or only its token file does (made, then the host died before it was
+        recorded); its token file is removed. Running packages then get credentials of this host's own."""
+        c = self.catalog()
+        for p in c.values():
+            if p["credential"] and p["credential"] not in self._mine:
+                self.admin.disable_worker_credential(p["credential"])
+                p["credential"] = None
+        self._save(c)
+        for token in sorted((self.home / "tokens").glob("*.token")):
+            cred = token.name.removesuffix(".token")
+            if cred in self._mine:
+                continue
+            try:
+                self.admin.disable_worker_credential(cred)
+            except EnteliaError as e:
+                if e.status != 404:     # never added: nothing to disable
+                    raise
+            token.unlink()
+        self._reconciled = True
 
     def _credential(self, name: str) -> str:
         c = self.catalog()
@@ -288,7 +318,10 @@ class Host:
         return list(self._procs.get(name, []))
 
     def supervise(self) -> dict[str, int]:
-        """Starts again every Worker of a running package that has exited; how many, by package."""
+        """Starts again every Worker of a running package that has exited; how many, by package. A host's first
+        call also fences off what an earlier host left (``_reconcile``)."""
+        if not self._reconciled:
+            self._reconcile()
         restarted: dict[str, int] = {}
         c = self.catalog()
         for name, p in c.items():
@@ -308,6 +341,14 @@ class Host:
     def stop(self, name: str, wait_s: float = 30.0) -> None:
         """Stops the package's Workers (SIGTERM: each finishes its activations), then any left (SIGKILL). Physical
         only: their executors continue from their committed state when a Worker takes them again."""
+        self._halt(name, wait_s)
+        c = self.catalog()
+        if name in c and c[name]["status"] == "running":
+            c[name]["status"] = "stopped"
+            self._save(c)
+
+    def _halt(self, name: str, wait_s: float = 30.0) -> None:
+        """Stops the Workers this host runs for ``name``; what should run (the catalog) is unchanged."""
         procs = self._procs.pop(name, [])
         for p in procs:
             if p.poll() is None:
@@ -320,21 +361,12 @@ class Host:
                 with contextlib.suppress(ProcessLookupError):
                     os.killpg(p.pid, signal.SIGKILL)    # with the activations it runs in processes of its own
                 p.wait()
-        c = self.catalog()
-        if name in c and c[name]["status"] == "running":
-            c[name]["status"] = "stopped"
-            self._save(c)
 
     def close(self) -> None:
         """Stops every Worker this host started (the catalog keeps what should run, for ``supervise``) and lets the
         home go."""
         for name in list(self._procs):
-            status = self.catalog().get(name, {}).get("status")
-            self.stop(name)
-            if status == "running":             # still meant to run: a new host's supervise starts them again
-                c = self.catalog()
-                c[name]["status"] = "running"
-                self._save(c)
+            self._halt(name)
         self._lock.close()
 
     # ---- restore -------------------------------------------------------------------------------------------

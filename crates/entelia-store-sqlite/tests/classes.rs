@@ -248,3 +248,21 @@ fn a_scoped_credential_is_checked_on_the_executor_as_it_is_at_the_acquire() {
     // a credential without classes, and the unrestricted token, acquire any class
     assert_eq!(engine.acquire_as(Some("all"), &named(0)).unwrap().map(|a| a.executor), Some(g(0)));
 }
+
+#[test]
+fn a_scoped_credential_is_offered_only_its_classes() {
+    // engine.md §18: an offered acquire under a credential with classes chooses only among them, whatever the
+    // request asks: none asked is all of them, others asked are narrowed to them, and none left offers nothing.
+    let (clock, notifier) = (ManualClock::new(0), RecordingNotifier::default());
+    let store = SqliteStore::memory().unwrap();
+    Engine::<_, _, &RecordingNotifier, _>::init(&store, &Fifo, &&clock, &m0(&["b", "a", "b"])).unwrap();
+    let engine = Engine::open_with(store, &clock, &notifier, Fifo, config(TEXT)).unwrap();
+    engine.add_credential("tools", &[7; 32], Some(&["a".to_string()])).unwrap();
+    let offered = |classes: Option<&[&str]>| {
+        engine.acquire_as(Some("tools"), &acquire(None, classes)).unwrap().map(|a| a.executor)
+    };
+    assert_eq!(offered(Some(&["b"])), None, "b is outside its classes");
+    assert_eq!(offered(None), Some(g(1)), "none asked: its own classes");
+    assert_eq!(offered(Some(&["b", "a"])), None, "the only a holds a right; b is never offered to it");
+    assert_eq!(engine.acquire(&acquire(None, None)).unwrap().map(|a| a.executor), Some(g(0)));
+}

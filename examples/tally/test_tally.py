@@ -6,6 +6,7 @@ The package's code is never imported here: it runs only in the environment the h
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import shutil
@@ -18,6 +19,7 @@ from types import SimpleNamespace
 
 import pytest
 from entelia import codec
+from entelia.client import AdminClient
 from entelia.host import Host, HostError
 
 from client import Tally
@@ -243,7 +245,8 @@ def alive(pid: int) -> bool:
 def test_a_host_that_dies_leaves_no_worker_running_beside_the_next(start_server, wheels, tmp_path):
     """The host process is killed (SIGKILL); its Workers, in sessions of their own, live on. A new host on the same
     home fences them off (their credential disabled, their rights revoked) before its own start, and they exit by
-    themselves; the work goes on from the committed state, nothing lost or counted twice."""
+    themselves; the work goes on from the committed state, nothing lost or counted twice. A credential the dead host
+    made but had not recorded (only its token file is there) is disabled too."""
     server = start_server(m0())
     server.external("tally")
     client = Tally(server.url, "tally-token", hooks=server.hooks)
@@ -277,6 +280,11 @@ def test_a_host_that_dies_leaves_no_worker_running_beside_the_next(start_server,
     first.wait()
     assert all(alive(p) for p in orphans)
     old = json.loads((home / "host.json").read_text())[NAME]["credential"]
+    # a credential the dead host had made, with its token file, but not yet recorded when it died
+    stray = "pkg-stray@1"
+    (home / "tokens" / f"{stray}.token").write_text("stray-secret")
+    AdminClient(server.url, server.token("admin.token")).add_worker_credential(
+        stray, hashlib.sha256(b"stray-secret").hexdigest(), ["tally.counter"])
     for k in range(6, 12):
         add(f"a{k}", ["red", "blue"][k % 2], k)
 
@@ -287,6 +295,7 @@ def test_a_host_that_dies_leaves_no_worker_running_beside_the_next(start_server,
         assert new != old
         states = {c["name"]: c["state"] for c in host.admin.worker_credentials()["credentials"]}
         assert states[old] == "disabled" and states[new] == "enabled"
+        assert states[stray] == "disabled" and not (home / "tokens" / f"{stray}.token").exists()
         until("the old Workers exited", lambda: not any(alive(p) for p in orphans), host)
         assert client.totals() == expected
         assert len(host.processes(NAME)) == 2 and not set(orphans) & {p.pid for p in host.processes(NAME)}

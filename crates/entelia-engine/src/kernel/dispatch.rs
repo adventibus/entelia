@@ -20,7 +20,9 @@ impl<S: Store, C: Clock, N: Notifier, P: Scheduler> Engine<S, C, N, P> {
 
     /// [`Engine::acquire`] under the Worker credential `credential` (§18; `None`: the global
     /// token): refused as `CredentialDisabled` unless it is enabled, checked in the acquire's
-    /// transaction; the right records it.
+    /// transaction; the right records it. A credential with classes is offered only executors of
+    /// them, and a named acquire of another class is refused (`OutOfScope`), both decided in
+    /// that transaction.
     pub fn acquire_as(
         &self,
         credential: Option<&str>,
@@ -30,10 +32,13 @@ impl<S: Store, C: Clock, N: Notifier, P: Scheduler> Engine<S, C, N, P> {
             credentials::enabled(tx, credential)?;
             let now = self.clock.now_ms();
             let mut meta = meta(tx)?;
+            // An offer chooses from these; with them (a scoped credential too) the executor's stored
+            // class is checked against its data, since the scope is decided by it.
+            let classes = credentials::offer_classes(tx, credential, r.classes.as_deref())?;
             let cre = match r.executor {
                 Some(cre) => cre,
                 None => {
-                    let choice = choose(&self.scheduler, tx, now, r.classes.as_deref())?;
+                    let choice = choose(&self.scheduler, tx, now, classes.as_deref())?;
                     match choice {
                         Some(cre) => cre,
                         None => return Ok(None),
@@ -51,7 +56,7 @@ impl<S: Store, C: Clock, N: Notifier, P: Scheduler> Engine<S, C, N, P> {
             }
             let x = next(&mut meta.next_right)?;
             let view = observe(tx, &cre)?.ok_or(EngineError::NotLive)?;
-            if r.classes.is_some() {
+            if classes.is_some() {
                 credentials::check_class(&meta, self.config.classifier, &row, &view.data)?;
             }
             let observed_at = meta.journal_length;

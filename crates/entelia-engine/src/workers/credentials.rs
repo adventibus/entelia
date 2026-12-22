@@ -39,6 +39,25 @@ pub(crate) fn in_scope<T: ReadTx + ?Sized>(
     }
 }
 
+/// The classes an offered acquire under `credential` chooses from (§18), read in the acquire's
+/// transaction: the request's, narrowed to the credential's classes if it has any (none asked: all
+/// of the credential's). The unrestricted token and a credential without classes: the request's.
+pub(crate) fn offer_classes<T: ReadTx + ?Sized>(
+    tx: &T,
+    credential: Option<&str>,
+    requested: Option<&[String]>,
+) -> Result<Option<Vec<String>>, EngineError> {
+    let scope = match credential {
+        Some(name) => tx.credential(name)?.and_then(|row| row.classes),
+        None => None,
+    };
+    Ok(match (scope, requested) {
+        (None, r) => r.map(<[String]>::to_vec),
+        (Some(scope), None) => Some(scope),
+        (Some(scope), Some(r)) => Some(r.iter().filter(|c| scope.contains(c)).cloned().collect()),
+    })
+}
+
 /// Provenance (§18): a held right is used only under the credential it was acquired under, the
 /// unrestricted token's rights only with that token. Checked after [`enabled`], so the
 /// credential is enabled as well. (A disable revokes the rights under it in its own transaction.)
