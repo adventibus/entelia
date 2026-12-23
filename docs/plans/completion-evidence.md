@@ -1,7 +1,84 @@
-# Completion evidence: Engine, SDK, SEL (2026-12-18, review fixes 2026-12-20 and 2026-12-21, SDK draft and packages 2026-12-22)
+# Completion evidence: Engine, SDK, SEL (2026-12-18, review fixes 2026-12-20 and 2026-12-21, SDK draft and packages 2026-12-22, pre-merge review fixes 2026-12-23)
 
 What was checked against [`completion-goal.md`](completion-goal.md), on which commits, with what result, and what is open. Nothing is
 merged. The owner decides after reading this.
+
+## Pre-merge review fixes (2026-12-22 and 2026-12-23)
+
+Reviews of the 2026-12-22 work: the first (C-01 to C-09), then two of entelia `2b86971` and SEL `251bfe2` (the
+second: C-07's boundary, C-08, the oracle's scope, this evidence; the third: also the tally order and the Session's
+implicit coupling to the standard Agent).
+Review PRs: adventibus/entelia#61 and adventibus/entelia-sel#7, both into `develop`, not merged.
+
+| Repository | Final commit | Commits since the 2026-12-22 gate |
+|---|---|---|
+| `entelia` (`feature/engine-sdk-sel`) | `340d639` | `567ffd1`, `1935324`, `a5a2130`, `2b86971` (first review); `207dfc9`, `07b844b`, `972c5e3` (second); `340d639` (third) |
+| `entelia-sel` (`feature/sel-migration`) | `fe900d9` | `9abae91`, `4e15fab`, `251bfe2` (first review); `cefe749` (second); `fe900d9` (third) |
+| `graph-engineering` (local) | `fc30461` | one line: its `std.agent` target names `session_fields` (below) |
+
+| Finding | Fix | Commit | Regression test |
+|---|---|---|---|
+| C-01/C-02 successive updates, reinstall | a record names every state version its executors may hold (`states`); `successor` carries them; host, SEL lock and Configurator check all; a record without `states` is refused, not converted | entelia `567ffd1`, `1935324`; SEL `9abae91` | `test_artifacts.py` chain; tally replacement; SEL successive-upgrade test |
+| C-03 type clash | install and update refuse a type of any other package (installed, switching, uninstalled) | entelia `567ffd1`, `1935324`; SEL `9abae91` | tally; SEL `test_no_package_brings_a_type_of_another` |
+| C-04 scope in the acquire's transaction | a named acquire of another class `OutOfScope` (403 `out_of_scope`); an offer narrowed to the credential's classes, both inside the transaction | `1935324`, `a5a2130` | `classes.rs` (class changed by a commit, then refused; offers narrowed); offer baseline re-recorded (35 runs; 59 grants all in scope, 45 refusals all named acquires of another class) |
+| C-05 helper atomicity | `Meter.add` checks before counting; `send`/`spawn_data` undo on any failure | `1935324` | `test_execution.py` |
+| C-06 digest meaning | `wheel_digest` checks each file against RECORD and refuses unrecorded files; the host keeps the wheel's own sha256 apart | `1935324` | `test_artifacts.py` (tampered file, extra file) |
+| C-07 host crash, concurrency | `host.lock`; desired status recorded before acting; a Worker gives up on a disabled credential; a new host fences everything an earlier one left (recorded credentials, stray tokens) **before it first runs, retires or makes a credential**, so a first `start`, `update` or `uninstall` is fenced as a first `supervise` is | `567ffd1`, `a5a2130`, `207dfc9` | tally crash test, parametrized on the first call (`supervise`, `start`): old and stray credential disabled right after it; `test_worker` disabled credential |
+| C-08 background obligations | at 32 unfinished background calls (started and not stopped, or asked for and unanswered) a new one is refused `too_many_started` before it is sent; none is dropped | SEL `cefe749` | `test_agent.py`: 33 starts, 32 sent, one refused, the close cancels all 32 |
+| Oracle: credential scope | an answered acquire under a credential with classes must give an executor of one of them; class = the facts' `classifier` (`typed-state`, written again in the oracle) on the answer's view; classes from the credential's add or the facts' initial set | `07b844b` | `tests/check.rs` (in scope passes, out of scope fails, initial set, no classifier); two scope mutants in `engine_mutations.py`, each removing the server's and the Engine's check, **both caught** by the oracle on `test_client.py::test_the_oracle_checks_a_credentials_scope` |
+| Tally replies read in any order (third review) | a payload is a multiset; the desk kept the last reply in byte order, so `z1` (total 1) after `a2` (total 2) recorded 1. A count only grows (`n ≥ 0` is checked), so the desk keeps the largest total | entelia `340d639` | `test_tally.py`: the desk starts with both replies waiting in the breaking order; it records 2 |
+| Session coupled to the standard Agent by a field name (third review) | `U` added `home`, `descs`, `once`, `stream` to any target whose `init` had `home`. Now only those the definition names in `sessions.target.session_fields` (none by default; the standard definition names all four); the settings file only under a `home` so given; the conformance check likewise | SEL `fe900d9` | `test_user_api.py`: a type of its own with a `home` gets it unchanged and no settings path; the standard target gets all four; `test_checks.py`: a changed home is flagged when not named. The old code fails the first test |
+| C-09 multi-Engine conditions | after the merge (docs), as the review allows | — | — |
+
+`972c5e3` fixes the mutation script itself: a tree extracted by `git archive` keeps the commit's file dates, so a
+later run reusing `--out` took the previous mutant's build as current. Found when the unchanged tree failed the scope
+test with a mutant's binary; extracted dated now.
+
+### Results on the final commits
+
+| Check | Commit | Result |
+|---|---|---|
+| Engine `cargo test --workspace` | entelia `92dc663` (`340d639` changes only a test of `examples/tally`) | 428 passed, 0 failed (62 test binaries; counted over the whole log) |
+| Python SDK, oracle (with the scope check) on every history | `972c5e3` (`340d639` changes only `examples/tally`) | 507 passed; 246 histories conform (24 948 operations) |
+| `examples/python`; system tests | `972c5e3` | 11 passed, 11 histories conform; 15 passed, 13 histories conform |
+| `examples/tally` (Test A) | `340d639` | 7 passed; 4 histories conform (777 operations). The new test fails on the old desk code (`{'c': 1} != {'c': 2}`) |
+| SEL, file by file (below), MinIO, OpenBao, Dex, artifacts rebuilt | SEL `fe900d9`, SDK `340d639` | **1 062 passed, 0 failed**, 13 skipped as usual (7 real-model, 3 scale, 1 local inference, 1 S3 link, 1 200-turn); 100 histories conform (128 740 operations); highest peak 3.2 GB (`test_commit_bounds.py`) |
+| Test B (graph application, apart) | entelia `340d639`, SEL `fe900d9`, application `fc30461` | 10 passed; 5 histories conform (10 791 operations) |
+| Scope mutants | `07b844b` | 2 of 2 caught |
+| Engine mutants | `2b86971` | all caught (Engine code unchanged since) |
+| Formal replay | `2b86971` | 1 200 runs, 101 456 commands, 33 situations at least 100 times (Engine code unchanged since) |
+| SEL 200-turn conversation, release server | SEL `251bfe2` | passed; 14 951 operations conform; Agent state 10.5 to 30.3 KB, session 3 KB |
+| mypy | SDK `972c5e3`; SEL `fe900d9` | no errors in 21 files; no errors in 93 files |
+
+**How SEL was run.** This machine had about 6 GB free (other work held the rest), and the whole SEL suite in one
+process was killed at a 4 GB cap twice. So each test file ran alone in its own process under a 4 GB cap, and
+`test_commit_bounds.py`, whose cases peak at up to 3.2 GB, one test function at a time under 5 GB. Each run had the
+oracle check every history it recorded, as in a whole run. Limits: no single uninterrupted SEL run on these commits
+(the last one, on `4e15fab`, had 1 059 passed and one failure fixed in `251bfe2`); interactions between files that
+only a single process would show are not covered.
+
+**Found by the gate and fixed.** The new tally test first put the counter's replies on the desk's own side of
+the channel (a side's payload is what its owner wrote, read by the other side), so the desk never read them and the
+test timed out. Moved to the counter's side (`340d639`); against the old desk code it fails (`{'c': 1}`), against
+the new it passes.
+
+**Not run again, and why.**
+- The real model (gpt-oss-20b): last run on SEL `8627cea` (above); the review does not require a rerun. Since then
+  the Agent's model path is unchanged: `cefe749` changes background starts, `fe900d9` which session fields a target
+  is given (the standard definition names the same four the Agent had).
+- The 200-turn conversation: last run on SEL `251bfe2`; since then `cefe749` changes background starts and
+  `fe900d9` how the target's session fields are chosen (the standard definition names the same four).
+- Formal replay and the full Engine mutants: the Engine's code is unchanged since `2b86971`; `207dfc9`, `07b844b`,
+  `972c5e3` and `340d639` change the Python host, the oracle, the test harness, the mutation script and the tally
+  example.
+- `perf-check.sh`: last run on `08969d0`; the scope check in the acquire (C-04) has not been measured since.
+
+**Not verified.** Multi-Engine conditions (C-09, docs after the merge). A custom Agent of an outside developer taken
+through SEL's whole package lifecycle (install by the Configurator, upgrade with conversations open, uninstall):
+Test B runs its own target type, installed by the test kit, not by SEL's package switch. The scope check reads typed-state data only;
+under another classifier it is skipped. The Graph Engineering repository is local, not pushed (needs the owner's approval).
+Test B's application was changed by one line for `fe900d9` (its second system's `std.agent` target names
+`session_fields`); the rest is as its separate builder left it.
 
 ## The SDK draft, the package standard and two third-party applications (2026-12-22)
 
