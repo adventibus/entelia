@@ -236,7 +236,7 @@ class Host:
         self._halt(name)
         c = self.catalog()
         if cred := c[name]["credential"]:
-            self.admin.disable_worker_credential(cred)
+            self._disable(cred)
             c[name]["credential"] = None
             self._save(c)
             self._mine.discard(cred)
@@ -252,25 +252,30 @@ class Host:
         c = self.catalog()
         for p in c.values():
             if p["credential"] and p["credential"] not in self._mine:
-                self.admin.disable_worker_credential(p["credential"])
+                self._disable(p["credential"])
                 p["credential"] = None
         self._save(c)
         for token in sorted((self.home / "tokens").glob("*.token")):
             cred = token.name.removesuffix(".token")
             if cred in self._mine:
                 continue
-            try:
-                self.admin.disable_worker_credential(cred)
-            except EnteliaError as e:
-                if e.status != 404:     # never added: nothing to disable
-                    raise
+            self._disable(cred)
             token.unlink()
         self._reconciled = True
 
+    def _disable(self, cred: str) -> None:
+        """The credential is disabled. One the Engine does not know (never added, or the store was restored from a
+        backup taken before it was: engine.md §18) holds no right: nothing to disable."""
+        try:
+            self.admin.disable_worker_credential(cred)
+        except EnteliaError as e:
+            if e.status != 404:
+                raise
+
     def _fenced(self) -> None:
-        """At this host's first ``supervise`` (even with no package running), or before it first runs, retires or
-        makes a credential (``start``, ``update``, ``uninstall``), whichever comes first: everything an earlier host
-        left is fenced off (``_reconcile``)."""
+        """At this host's first ``supervise`` (even with no package running) or ``stop``, or before it first runs,
+        retires or makes a credential (``start``, ``update``, ``uninstall``), whichever comes first: everything an
+        earlier host left is fenced off (``_reconcile``)."""
         if not self._reconciled:
             self._reconcile()
 
@@ -345,7 +350,9 @@ class Host:
 
     def stop(self, name: str, wait_s: float = 30.0) -> None:
         """Stops the package's Workers (SIGTERM: each finishes its activations), then any left (SIGKILL). Physical
-        only: their executors continue from their committed state when a Worker takes them again."""
+        only: their executors continue from their committed state when a Worker takes them again. Workers an
+        earlier host left are fenced off first (``_fenced``): a stopped package has none running."""
+        self._fenced()
         self._halt(name, wait_s)
         c = self.catalog()
         if name in c and c[name]["status"] == "running":

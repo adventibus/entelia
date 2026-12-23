@@ -275,7 +275,7 @@ def alive(pid: int) -> bool:
     return Path(f"/proc/{pid}/stat").exists() and Path(f"/proc/{pid}/stat").read_text().split()[2] != "Z"
 
 
-@pytest.mark.parametrize("first", ["supervise", "start", "uninstalling"])
+@pytest.mark.parametrize("first", ["supervise", "start", "uninstalling", "stop", "restored"])
 def test_a_host_that_dies_leaves_no_worker_running_beside_the_next(start_server, wheels, tmp_path, first):
     """The host process is killed (SIGKILL); its Workers, in sessions of their own, live on. A new host on the same
     home fences them off (their credential disabled, their rights revoked) before its own start, and they exit by
@@ -283,7 +283,9 @@ def test_a_host_that_dies_leaves_no_worker_running_beside_the_next(start_server,
     made but had not recorded (only its token file is there) is disabled too. Whichever call of the new host comes
     first (``first``), everything is fenced off before it runs a Worker. ``uninstalling``: the host died uninstalling
     its last package (the status recorded, the credential not yet disabled), so no package is running; the new host's
-    ``supervise`` fences it all the same, and starts nothing."""
+    ``supervise`` fences it all the same, and starts nothing. ``stop``: the new host's first call stops the package;
+    the dead host's Workers are fenced off too. ``restored``: the catalog names a credential the Engine does not know
+    (its store restored from a backup taken before it was added); the new host fences the rest and goes on."""
     server = start_server(m0())
     server.external("tally")
     client = Tally(server.url, "tally-token", hooks=server.hooks)
@@ -325,19 +327,24 @@ def test_a_host_that_dies_leaves_no_worker_running_beside_the_next(start_server,
     for k in range(6, 12):
         add(f"a{k}", ["red", "blue"][k % 2], k)
 
-    if first == "uninstalling":                             # uninstall's first step, then the host died
+    if first in ("uninstalling", "restored"):
         record = json.loads((home / "host.json").read_text())
-        record[NAME]["status"] = "uninstalled"
+        if first == "uninstalling":                         # uninstall's first step, then the host died
+            record[NAME]["status"] = "uninstalled"
+        else:                                               # the old credential stays known by its token file only
+            record[NAME]["credential"] = "pkg-lost-in-the-restore@1"
         (home / "host.json").write_text(json.dumps(record))
     host = Host(home, server.url, server.token("admin.token"), sdk=wheels.sdk)
     try:
         if first == "start":
             host.start(NAME, workers=2)
+        elif first == "stop":
+            host.stop(NAME)
         else:
             host.supervise()
         states = {c["name"]: c["state"] for c in host.admin.worker_credentials()["credentials"]}
         assert states[old] == states[stray] == "disabled"     # fenced by the first call, before anything else
-        if first == "uninstalling":
+        if first in ("uninstalling", "stop"):
             assert host.processes(NAME) == []
             until("the old Workers exited", lambda: not any(alive(p) for p in orphans), host)
             assert not (home / "tokens" / f"{stray}.token").exists() and not (home / "tokens" / f"{old}.token").exists()
