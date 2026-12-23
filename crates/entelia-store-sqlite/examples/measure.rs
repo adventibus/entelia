@@ -16,6 +16,11 @@
 //! `examples/perf-baseline.txt` (`ENTELIA_PERF_BASELINE` names another): a rate below its
 //! minimum, or a p95 more than 20 % above the baseline's, is a regression, and so is a run whose
 //! store does not `verify`. It exits 1 on a regression.
+//!
+//! `… --example measure -- scope` measures what a Worker credential's scope costs (engine.md §18):
+//! the same one-Worker activations with the global token, a credential without classes, and a
+//! credential limited to one class of two (each acquire checks the credential, narrows the offer to
+//! its classes and checks the executor's class, in the acquire's transaction). A report, not a gate.
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -25,7 +30,7 @@ use entelia_engine::engine::{
     AcquireRequest, CommitRequest, Engine, EngineConfig, InitialChannel, InitialConfig, ReleaseRequest,
 };
 use entelia_engine::notify::NoNotifier;
-use entelia_engine::scheduler::Fair;
+use entelia_engine::scheduler::{Classifier, Fair};
 use entelia_engine::store::{ReadTx, Store};
 use entelia_engine::{LocalStep, Payload, Sign};
 use entelia_store_sqlite::SqliteStore;
@@ -145,6 +150,10 @@ fn main() {
     }
     if std::env::args().any(|a| a == "check") {
         check(&dir);
+        return;
+    }
+    if std::env::args().any(|a| a == "scope") {
+        scope(&dir, scale);
         return;
     }
     let all: [fn(&tempfile::TempDir, bool, u64); 9] =
@@ -790,5 +799,114 @@ impl TapMkdir for std::path::PathBuf {
     fn tap_mkdir(self) -> Self {
         std::fs::create_dir_all(&self).unwrap();
         self
+    }
+}
+
+/// The class of a datum `<class>:…` held once (a classifier for this measurement only).
+const PREFIX: Classifier = Classifier {
+    id: "measure-prefix",
+    classify: |data| {
+        let mut messages = data.iter();
+        let (message, count) = messages.next()?;
+        if count != 1 || messages.next().is_some() {
+            return None;
+        }
+        let text = std::str::from_utf8(message).ok()?;
+        text.split_once(':').map(|(class, _)| class.to_string())
+    },
+};
+
+/// One activation under `credential` (`None`: the global token), as [`cycle`] but keeping the
+/// executor's class in its data. Returns its class, the acquire's latency and the whole activation's.
+fn scoped_cycle(
+    engine: &Bench,
+    credential: Option<&str>,
+    round: u64,
+) -> Option<(String, Duration, Duration)> {
+    let t0 = Instant::now();
+    let a = engine
+        .acquire_as(
+            credential,
+            &AcquireRequest { classes: None, worker: "w".into(), executor: None, lease_ms: Some(60_000) },
+        )
+        .unwrap()?;
+    let t1 = Instant::now();
+    let class = (PREFIX.classify)(&a.view.data).expect("a classified executor");
+    let mut steps = Vec::new();
+    for (ep, incoming) in &a.view.endpoints {
+        if !incoming.is_empty() {
+            steps.push(LocalStep::Read { p: *ep, u: Payload::default(), v: incoming.clone() });
+        }
+    }
+    steps.push(LocalStep::Comp { data: p(&format!("{class}:{round}")) });
+    engine
+        .commit_as(
+            credential,
+            &CommitRequest { executor: a.executor, worker: "w".into(), x: a.x, n: 0, steps, inputs: vec![] },
+        )
+        .unwrap();
+    engine
+        .release_as(
+            credential,
+            &ReleaseRequest { executor: a.executor, worker: "w".into(), x: a.x, retry_after_ms: None },
+        )
+        .unwrap();
+    engine.checkpoint_if_due().unwrap();
+    Some((class, t1 - t0, Instant::now() - t0))
+}
+
+fn scope(dir: &tempfile::TempDir, scale: u64) {
+    const EXECUTORS: u64 = 128; // half of class a, half of class b
+    let cycles = 4_000 / scale;
+    let m0 = InitialConfig {
+        executors: (0..EXECUTORS)
+            .map(|k| (k, p(&format!("{}:{k}", if k % 2 == 0 { "a" } else { "b" }))))
+            .collect(),
+        channels: vec![],
+        exposure: Default::default(),
+    };
+    println!(
+        "## What a Worker credential's scope costs ({EXECUTORS} executors of two classes, 1 Worker, {cycles} activations, 3 runs)\n"
+    );
+    println!(
+        "| acquire under | activations/s (runs) | acquire p50 ms | acquire p95 ms | activation p50 ms |"
+    );
+    println!("|---|---|---|---|---|");
+    for (label, credential, classes) in [
+        ("the global token", None, None),
+        ("a credential without classes", Some("plain"), None),
+        ("a credential of class a (of a, b)", Some("scoped"), Some(vec!["a".to_string()])),
+    ] {
+        let (mut rates, mut acquires, mut whole) = (Vec::new(), Vec::new(), Vec::new());
+        for run in 0..3 {
+            let at = dir.path().join(format!("scope-{}-{run}", credential.unwrap_or("global"))).tap_mkdir();
+            let path = at.join("state.db");
+            let store = SqliteStore::create(&path).unwrap();
+            Bench::init(&store, &Fair::default(), &SystemClock, &m0).unwrap();
+            let config = EngineConfig { classifier: PREFIX, ..EngineConfig::default() };
+            let engine = Engine::open_with(store, SystemClock, NoNotifier, Fair::default(), config).unwrap();
+            if let Some(name) = credential {
+                engine.add_credential(name, &[run as u8 + 1; 32], classes.as_deref()).unwrap();
+            }
+            let start = Instant::now();
+            let mut done = 0u64;
+            for round in 0..cycles {
+                let (class, a, w) = scoped_cycle(&engine, credential, round).expect("an executor to acquire");
+                assert!(classes.is_none() || class == "a", "a scoped credential was given class {class}");
+                acquires.push(a);
+                whole.push(w);
+                done += 1;
+            }
+            rates.push(done as f64 / start.elapsed().as_secs_f64());
+        }
+        acquires.sort();
+        whole.sort();
+        let runs = rates.iter().map(|r| format!("{r:.0}")).collect::<Vec<_>>().join(", ");
+        println!(
+            "| {label} | {runs} | {} | {} | {} |",
+            ms(percentile(&acquires, 0.5)),
+            ms(percentile(&acquires, 0.95)),
+            ms(percentile(&whole, 0.5))
+        );
     }
 }
