@@ -1,7 +1,7 @@
 //! SQLite-specific behaviour (`store-sqlite.md` §2, §3, §6). Process kills and fault injection
 //! (SQ-1, SQ-2) and backup (SQ-5) come with the durable runtime and the server.
 
-use entelia_engine::store::{Meta, ReadTx, Store, StoreFault, TxError, WriteTx};
+use entelia_engine::store::{LogicalWrite, Meta, ReadTx, Store, StoreFault, TxError};
 use entelia_store_sqlite::SqliteStore;
 
 fn meta(generation: u64) -> Meta {
@@ -34,16 +34,64 @@ fn another_schema_version_is_refused_unchanged() {
     drop(store);
 
     let raw = rusqlite::Connection::open(&path).unwrap();
-    raw.execute_batch("PRAGMA user_version = 9").unwrap();
+    raw.execute_batch("PRAGMA user_version = 10").unwrap();
     drop(raw);
-    let error = SqliteStore::open(&path).err().expect("version 9 is refused");
-    assert!(error.0.contains("schema version 9"), "{error}");
+    let error = SqliteStore::open(&path).err().expect("version 10 is refused");
+    assert!(error.0.contains("schema version 10"), "{error}");
     let raw = rusqlite::Connection::open(&path).unwrap();
     let version: i64 = raw.query_row("PRAGMA user_version", [], |row| row.get(0)).unwrap();
-    assert_eq!(version, 9, "refusing changed nothing");
-    raw.execute_batch("PRAGMA user_version = 8").unwrap();
+    assert_eq!(version, 10, "refusing changed nothing");
+    raw.execute_batch("PRAGMA user_version = 9").unwrap();
     drop(raw);
     assert_eq!(generation(&SqliteStore::open(&path).unwrap()), Some(4));
+}
+
+/// SQ-3: a store of a newer or an unknown schema is refused with both versions named, by `open` and
+/// by `backup`, and its file and its WAL stay byte for byte what they were: also one that is not in
+/// WAL mode, and one whose last commits are still only in the WAL (its process was killed).
+#[test]
+fn a_store_of_an_unknown_schema_is_left_byte_for_byte() {
+    for version in [10, 9_999, 0, -1] {
+        for in_wal in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let (made, path) = (dir.path().join("made.db"), dir.path().join("state.db"));
+            let store = SqliteStore::create(&made).unwrap();
+            store.write(|tx| tx.put_meta(&meta(4))).unwrap();
+            drop(store);
+            let raw = rusqlite::Connection::open(&made).unwrap();
+            let wal = |of: &std::path::Path| of.with_extension("db-wal");
+            let files = || (std::fs::read(&path).unwrap(), std::fs::read(wal(&path)).ok());
+            if in_wal {
+                raw.execute_batch(&format!("PRAGMA user_version = {version}")).unwrap();
+                // as a killed process leaves them: the commit is in the WAL only
+                std::fs::copy(&made, &path).unwrap();
+                std::fs::copy(wal(&made), wal(&path)).unwrap();
+                assert!(files().1.is_some_and(|w| !w.is_empty()), "the WAL has frames");
+            } else {
+                raw.execute_batch(&format!("PRAGMA journal_mode = DELETE; PRAGMA user_version = {version}"))
+                    .unwrap();
+                std::fs::copy(&made, &path).unwrap();
+            }
+            let before = files();
+            let copy = dir.path().join("copy.db");
+            for (what, result) in [
+                ("open", SqliteStore::open(&path).map(drop)),
+                ("backup", SqliteStore::backup(&path, &copy)),
+                ("open again", SqliteStore::open(&path).map(drop)),
+            ] {
+                assert!(files() == before, "{what}, version {version}, WAL {in_wal}: the files changed");
+                let error = result.expect_err(what).0;
+                let says = format!("schema version {version}: this build reads versions 1 to 9");
+                assert!(error.contains(&says), "{what}: {error}");
+            }
+            assert!(!copy.exists());
+            let left = |n: &str| std::fs::read_dir(dir.path()).unwrap().flatten().any(|f| f.file_name() == n);
+            assert!(
+                !left("state.db.undecided") && !left("state.db.archive-lock"),
+                "nothing was made beside it"
+            );
+        }
+    }
 }
 
 #[test]

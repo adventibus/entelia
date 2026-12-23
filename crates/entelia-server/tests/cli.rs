@@ -16,8 +16,38 @@ use serde_json::{Value, json};
 
 const BIN: &str = env!("CARGO_BIN_EXE_entelia-server");
 
+/// Runs a command that must end by itself: one that has not after two minutes is killed and fails the
+/// test, so a server that starts although it must refuse is a failure and not a hang.
 fn run(dir: &Path, args: &[&str]) -> Output {
-    Command::new(BIN).args(args).current_dir(dir).output().unwrap()
+    let mut command = Command::new(BIN);
+    command.args(args).current_dir(dir).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    let mut child = command.spawn().unwrap();
+    fn read(mut from: impl std::io::Read + Send + 'static) -> std::thread::JoinHandle<Vec<u8>> {
+        std::thread::spawn(move || {
+            let mut all = vec![];
+            from.read_to_end(&mut all).unwrap();
+            all
+        })
+    }
+    let (stdout, stderr) = (read(child.stdout.take().unwrap()), read(child.stderr.take().unwrap()));
+    let deadline = Instant::now() + Duration::from_secs(120);
+    let status = loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            break status;
+        }
+        if Instant::now() > deadline {
+            child.kill().unwrap();
+            child.wait().unwrap();
+            let said = String::from_utf8_lossy(&stderr.join().unwrap()).into_owned();
+            let what = match args.first() {
+                Some(&"serve") => "the server started although it had to refuse",
+                _ => "the command did not end",
+            };
+            panic!("{what}: {args:?}: {said}");
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    };
+    Output { status, stdout: stdout.join().unwrap(), stderr: stderr.join().unwrap() }
 }
 
 fn free_port() -> u16 {
@@ -68,7 +98,9 @@ impl Serving {
             .unwrap();
         let port = std::fs::read_to_string(dir.join("port")).unwrap().parse().unwrap();
         let deadline = Instant::now() + Duration::from_secs(20);
-        while TcpStream::connect(("127.0.0.1", port)).is_err() {
+        // Any answer, here the refusal of no token. A connection alone does not show that it serves:
+        // the port is bound before the store is opened and the token files are created.
+        while http(port, "GET", "/v1/admin/snapshot", "", None).is_err() {
             assert!(Instant::now() < deadline, "the server did not start listening");
             std::thread::sleep(Duration::from_millis(20));
         }
@@ -101,6 +133,14 @@ impl Serving {
         let mut log = String::new();
         self.child.stderr.take().unwrap().read_to_string(&mut log).unwrap();
         (status, log)
+    }
+}
+
+/// A test that fails leaves no server running.
+impl Drop for Serving {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
     }
 }
 
@@ -279,4 +319,82 @@ fn usage_and_configuration_errors() {
     assert!(!d.join("x.db").exists());
     let out = run(d, &["serve", "--config", "server.toml"]);
     assert_eq!(out.status.code(), Some(1), "{}", String::from_utf8_lossy(&out.stderr));
+}
+
+/// `credentials`: add, list, disable and the recovery step `disable-all`, on the store directly.
+#[test]
+fn credentials_are_managed_on_the_store() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("m0.json"), ring(2, 0).to_string()).unwrap();
+    assert!(run(dir.path(), &["init", "--initial", "m0.json"]).status.success());
+    let digest = |c: char| c.to_string().repeat(64);
+    let ok = |args: &[&str]| {
+        let out = run(dir.path(), args);
+        assert!(out.status.success(), "{args:?}: {}", String::from_utf8_lossy(&out.stderr));
+        String::from_utf8(out.stdout).unwrap()
+    };
+    assert!(ok(&["credentials", "add", "a", &digest('a'), "t1"]).starts_with("added"));
+    assert!(ok(&["credentials", "add", "a", &digest('a'), "t1"]).starts_with("already there"));
+    let refused = run(dir.path(), &["credentials", "add", "b", &digest('a')]);
+    assert!(!refused.status.success(), "a token is used once");
+    ok(&["credentials", "add", "b", &digest('b')]);
+    assert!(ok(&["credentials", "disable", "a"]).contains("disabled"));
+    let listed = ok(&["credentials", "list"]);
+    assert!(listed.contains("a\tdisabled at") && listed.contains("b\tenabled"), "{listed}");
+    assert!(ok(&["credentials", "disable-all"]).starts_with("1 credentials disabled"));
+    assert!(!ok(&["credentials", "list"]).contains("enabled"));
+    assert!(!run(dir.path(), &["credentials", "add", "c", "zz"]).status.success());
+    assert!(!run(dir.path(), &["credentials", "frobnicate"]).status.success());
+}
+
+/// A store whose rows that decide access are damaged (`store-sqlite.md` §4.9): `verify` says so, a
+/// backup of it is refused and removed, the credentials cannot be changed, and no server starts on it.
+#[test]
+fn a_store_with_a_damaged_credential_is_refused_by_every_command() {
+    let dir = workdir();
+    let d = dir.path();
+    ok(&run(d, &["init", "--initial", "m0.json", "--config", "server.toml"]));
+    ok(&run(d, &["credentials", "add", "a", &"01".repeat(32), "--config", "server.toml"]));
+    ok(&run(d, &["credentials", "disable", "a", "--config", "server.toml"]));
+    ok(&run(d, &["verify", "--config", "server.toml"]));
+    let raw = rusqlite::Connection::open(d.join("state.db")).unwrap();
+    assert_eq!(raw.execute("UPDATE worker_credential SET disabled = NULL", []).unwrap(), 1);
+    drop(raw);
+    for command in [
+        vec!["verify"],
+        vec!["backup", "copy.db"],
+        vec!["credentials", "list"],
+        vec!["credentials", "add", "b", &"02".repeat(32)],
+        vec!["serve"],
+    ] {
+        let out = run(d, &[&command[..], &["--config", "server.toml"]].concat());
+        let said = String::from_utf8_lossy(&out.stderr);
+        assert!(!out.status.success(), "{command:?}");
+        assert!(said.contains("the credential \\\"a\\\" differs from its digest"), "{command:?}: {said}");
+    }
+    assert!(!d.join("copy.db").exists(), "no backup of a damaged store is kept");
+}
+
+/// A disable that cannot get the store's write lock (`store-sqlite.md` §3.2) fails, says that nothing
+/// was disabled and what to do, and has disabled nothing; repeated once the lock is free, it succeeds.
+#[test]
+fn a_disable_that_does_not_get_the_write_lock_says_that_nothing_was_disabled() {
+    let dir = workdir();
+    let d = dir.path();
+    ok(&run(d, &["init", "--initial", "m0.json", "--config", "server.toml"]));
+    ok(&run(d, &["credentials", "add", "a", &"01".repeat(32), "--config", "server.toml"]));
+    let other = rusqlite::Connection::open(d.join("state.db")).unwrap();
+    for command in [&["credentials", "disable", "a"][..], &["credentials", "disable-all"]] {
+        let command = [command, &["--config", "server.toml"]].concat();
+        other.execute_batch("BEGIN IMMEDIATE").unwrap();
+        let out = run(d, &command);
+        let said = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(1), "{command:?}: {said}");
+        assert!(said.contains("nothing was changed"), "{command:?}: {said}");
+        assert!(said.contains("repeat the command, or use the admin API"), "{command:?}: {said}");
+        assert!(out.stdout.is_empty(), "{command:?}: {}", String::from_utf8_lossy(&out.stdout));
+        other.execute_batch("ROLLBACK").unwrap();
+        assert!(ok(&run(d, &["credentials", "list", "--config", "server.toml"])).contains("a\tenabled"));
+    }
+    assert!(ok(&run(d, &["credentials", "disable", "a", "--config", "server.toml"])).contains("disabled"));
 }

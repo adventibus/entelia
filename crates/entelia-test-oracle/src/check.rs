@@ -29,6 +29,19 @@
 //! No revoke is synthesized to fit the history. A `stale_right` answer must be explained by one
 //! of those events; it is never evidence of one.
 //!
+//! **Worker credentials** (engine.md §18; E-10), access control outside the model, are checked
+//! with it: a disable (or the recovery step that disables every credential) revokes, at its point,
+//! every right acquired under the credentials it disables; no acquire succeeds and no commit
+//! applies under a credential disabled at its point; and a refusal as `disabled` must come after
+//! the disable. The credential of a right is the acquire answer's `credential` (absent: the
+//! unrestricted token); a lost acquire is tried under each credential whose Workers its Worker
+//! name could be, and under the unrestricted token. A credential's **scope** is checked too: an
+//! answered acquire under a credential with classes gives an executor of one of them. Its class is
+//! the facts' `classifier` applied to the answer's view (which the model checks against its own
+//! state); a credential's classes are those of its add (`201`) in the log, or of the facts'
+//! `credential_classes` for the initial set. Without a `classifier`, or for a credential whose
+//! classes are not known, the scope is not checked.
+//!
 //! **Operations whose answer was lost** (a 5xx, or no answer before the server died):
 //! - settled by a server fact when there is one (a commit by its outcome);
 //! - otherwise tried both ways, and reported as inferred.
@@ -74,6 +87,12 @@ pub enum Kind {
         requested: Option<String>,
         lease_ms: Option<u64>,
         answer: Answer<Acquired>,
+        /// The Worker credentials it may have been under (`None`: the unrestricted token): one,
+        /// from the answer; for a lost answer, every one its Worker name allows.
+        credential: Vec<Option<String>>,
+        /// For an answered acquire: why its executor is outside its credential's classes (engine.md
+        /// §18), read from the answer's view; `None` if it is not, or that is not known.
+        outside: Option<String>,
     },
     AcquireRefused {
         worker: String,
@@ -117,6 +136,12 @@ pub enum Kind {
     Snapshot {
         snapshot: Value,
     },
+    /// Journal records from `from` on (`api.md` §5): the page, or the horizon of a refusal
+    /// `beyond_retention`.
+    Journal {
+        from: u64,
+        answer: Result<Value, u64>,
+    },
     /// With `right`, the guarded revoke: it ends the right only if it is that one.
     Revoke {
         executor: String,
@@ -151,6 +176,21 @@ pub enum Kind {
     /// The server started again: its start rule revokes every unleased right, or keeps them.
     Start {
         revoke_unleased: bool,
+    },
+    /// A Worker credential added (`201`): enabled from its point, even after a `DisableAll`.
+    AddCredential {
+        name: String,
+        answer: Answer<()>,
+    },
+    /// A Worker credential disabled (engine.md §18): at its point it is disabled and every right
+    /// acquired under it revoked. `name: None`: every credential (the recovery step).
+    DisableCredential {
+        name: Option<String>,
+        answer: Answer<()>,
+    },
+    /// A request refused because its credential is disabled: the disable came before.
+    RefusedDisabled {
+        credential: String,
     },
     /// Recorded, with no DEM meaning or not checked here (the External API, exposure, reads).
     Other {
@@ -209,9 +249,27 @@ struct Lease {
     earliest_end: Option<f64>,
 }
 
+/// The credentials' states as the checker knows them: those disabled, and whether the recovery
+/// step disabled every one before, except those added since.
+#[derive(Clone, Default, Hash)]
+struct Credentials {
+    disabled: BTreeSet<String>,
+    all: bool,
+    added_since: BTreeSet<String>,
+    /// The credential each right was acquired under, by right identity.
+    of_right: BTreeMap<u64, Option<String>>,
+}
+
+impl Credentials {
+    fn is_disabled(&self, name: &str) -> bool {
+        self.disabled.contains(name) || (self.all && !self.added_since.contains(name))
+    }
+}
+
 #[derive(Clone)]
 struct State {
     oracle: Oracle,
+    credentials: Credentials,
     /// `(x, n) → (record, generation)` of applied commits: the outcome contract (`api.md` §3.5).
     receipts: BTreeMap<(u64, u64), (u64, u64)>,
     leases: BTreeMap<u64, Lease>,
@@ -232,6 +290,8 @@ pub struct Checker {
 }
 
 const DEFAULT_BUDGET: u64 = 2_000_000;
+/// Where the search has a choice, the state is kept whole every this many levels (`Checker::search`).
+const KEPT_EVERY: usize = 8;
 
 impl Checker {
     pub fn new(mut ops: Vec<Op>) -> Checker {
@@ -266,6 +326,7 @@ impl Checker {
     pub fn run(mut self, oracle: Oracle) -> Verdict {
         let state = State {
             oracle,
+            credentials: Credentials::default(),
             receipts: BTreeMap::new(),
             leases: BTreeMap::new(),
             x_floor: 0,
@@ -273,7 +334,7 @@ impl Checker {
             inferred: vec![],
         };
         let placed = vec![false; self.ops.len()];
-        match self.search(state, &placed, 0, 0) {
+        match self.search(state, None, &mut vec![], &placed, 0, 0) {
             Ok(Some(inferred)) => Verdict::Pass { inferred },
             Ok(None) => {
                 let (depth, why) = &self.deepest;
@@ -295,9 +356,13 @@ impl Checker {
     }
 
     /// Depth-first: the next operation is one that no unplaced operation precedes in real time.
+    /// `path` is how this state was reached: for each level, the operation placed and which of
+    /// its states was taken. `kept` is the state at a level of that path, kept whole (`KEPT_EVERY`).
     fn search(
         &mut self,
         state: State,
+        kept: Option<(&State, usize)>,
+        path: &mut Vec<(usize, usize)>,
         placed: &[bool],
         count: usize,
         key: u64,
@@ -320,18 +385,41 @@ impl Checker {
         let mut candidates: Vec<usize> =
             (0..self.ops.len()).filter(|&i| !placed[i] && self.ops[i].send <= first_answer).collect();
         candidates.sort_by(|&a, &b| self.ops[a].recv.total_cmp(&self.ops[b].recv));
-        // The state is cloned only where there is a choice; the last candidate takes it.
+        // A refusal as disabled changes no state. Where its credential is disabled already, it is placed here and nowhere
+        // else: an order that places it later is one with it here, every other operation then in the same state, at a
+        // time no later than any unplaced answer (it is a candidate). Without this, each order of overlapping refusals
+        // counted as another search.
+        if let Some(&i) = candidates.iter().find(|&&i| {
+            matches!(&self.ops[i].kind, Kind::RefusedDisabled { credential } if state.credentials.is_disabled(credential))
+        }) {
+            candidates = vec![i];
+        }
+        // The first candidate takes the state. The others need it again: where there is a choice, it is kept whole
+        // every KEPT_EVERY levels, and in between made again, when a later candidate is tried, from the last one kept by
+        // placing again the operations placed since; once made here, it is kept here. Keeping it at every level made
+        // memory the depth times the state, which grows with the history, while most choices are never taken back.
+        let mut here_kept = (candidates.len() > 1 && kept.is_none_or(|(_, at)| count - at >= KEPT_EVERY))
+            .then(|| state.clone());
         let mut state = Some(state);
-        let last = candidates.len().saturating_sub(1);
-        for (k, i) in candidates.into_iter().enumerate() {
+        for i in candidates {
+            let here = match state.take() {
+                Some(s) => s,
+                None => {
+                    if here_kept.is_none() {
+                        here_kept = Some(self.again(kept.expect("kept where there is a choice"), path));
+                    }
+                    here_kept.clone().expect("kept here")
+                }
+            };
+            let below = here_kept.as_ref().map(|h| (h, count)).or(kept);
             let ops = Arc::clone(&self.ops);
-            let op = &ops[i];
-            let here = if k == last { state.take() } else { state.clone() };
-            let Some(here) = here else { break };
-            for next in self.apply(here, op, count) {
+            for (b, next) in self.apply(here, &ops[i], count).into_iter().enumerate() {
                 let mut placed = placed.to_vec();
                 placed[i] = true;
-                if let Some(found) = self.search(next, &placed, count + 1, key ^ self.keys[i])? {
+                path.push((i, b));
+                let found = self.search(next, below, path, &placed, count + 1, key ^ self.keys[i]);
+                path.pop();
+                if let Some(found) = found? {
                     return Ok(Some(found));
                 }
             }
@@ -346,6 +434,23 @@ impl Checker {
         }
     }
 
+    /// The state at the end of `path`, from the one kept at level `at`: each operation placed again leads to the
+    /// same states, in the same order. What it notes was noted the first time.
+    fn again(&mut self, (state, at): (&State, usize), path: &[(usize, usize)]) -> State {
+        let deepest = self.deepest.clone();
+        let ops = Arc::clone(&self.ops);
+        let mut s = state.clone();
+        for (level, &(i, b)) in path.iter().enumerate().skip(at) {
+            s = self
+                .apply(s, &ops[i], level)
+                .into_iter()
+                .nth(b)
+                .expect("an operation placed again leads to the same states");
+        }
+        self.deepest = deepest;
+        s
+    }
+
     /// Every state the operation can lead to at this point (none: it cannot be placed here).
     fn apply(&mut self, state: State, op: &Op, depth: usize) -> Vec<State> {
         let now = state.now.max(op.send);
@@ -356,11 +461,42 @@ impl Checker {
         let mut s = state;
         s.now = now;
         let result = match &op.kind {
-            Kind::Acquire { worker, requested, lease_ms, answer } => match answer {
+            Kind::Acquire { worker, requested, lease_ms, answer, credential, outside } => match answer {
                 Answer::Known(a) => {
-                    self.acquire_known(s, op, worker, requested, lease_ms, a).map(|s| vec![s])
+                    let credential = credential.first().cloned().flatten();
+                    if let Some(why) = outside {
+                        Err(why.clone())
+                    } else if credential.as_deref().is_some_and(|c| s.credentials.is_disabled(c)) {
+                        Err(format!("right {} acquired under the disabled credential {credential:?}", a.x))
+                    } else {
+                        self.acquire_known(s, op, worker, requested, lease_ms, a).map(|mut s| {
+                            s.credentials.of_right.insert(a.x, credential);
+                            vec![s]
+                        })
+                    }
                 }
-                Answer::Unknown => Ok(self.acquire_lost(s, op, worker, requested, *lease_ms)),
+                Answer::Unknown => {
+                    let mut out = vec![];
+                    for c in credential {
+                        if c.as_deref().is_some_and(|c| s.credentials.is_disabled(c)) {
+                            continue;
+                        }
+                        let issued = s.oracle.issued_count() as u64;
+                        for mut t in self.acquire_lost(s.clone(), op, worker, requested, *lease_ms) {
+                            if t.oracle.issued_count() as u64 > issued {
+                                t.credentials.of_right.insert(issued, c.clone());
+                            }
+                            out.push(t);
+                        }
+                    }
+                    if out.is_empty() {
+                        // under a disabled credential only: refused, nothing happened
+                        let mut not = s;
+                        not.inferred.push(Inference::Lost { op: op.id, happened: false });
+                        out.push(not);
+                    }
+                    Ok(out)
+                }
             },
             Kind::AcquireRefused { worker, executor, code } => {
                 expect_with_expiries(s, op, |o| match o.clone().acquire(executor, worker) {
@@ -372,8 +508,13 @@ impl Checker {
             }
             Kind::Commit { executor, worker, x, n, steps, answer } => match answer {
                 Answer::Known(CommitAnswer::Applied { record, generation, view }) => {
-                    commit_applied(s, executor, worker, *x, *n, steps, *record, *generation, view)
-                        .map(|s| vec![s])
+                    match s.credentials.of_right.get(x).cloned().flatten() {
+                        Some(c) if s.credentials.is_disabled(&c) => {
+                            Err(format!("a commit applied under right {x} of the disabled credential {c:?}"))
+                        }
+                        _ => commit_applied(s, executor, worker, *x, *n, steps, *record, *generation, view)
+                            .map(|s| vec![s]),
+                    }
                 }
                 Answer::Known(CommitAnswer::NotApplied) => Ok(vec![s]),
                 Answer::Known(CommitAnswer::Refused { code, index, premise }) => {
@@ -542,6 +683,20 @@ impl Checker {
                 }
             })
             .map(|s| vec![s]),
+            Kind::Journal { from, answer } => {
+                let differs = match answer {
+                    Ok(page) => s.oracle.page_difference(*from, page),
+                    Err(h) => (*h != s.oracle.horizon() || *from > *h).then(|| {
+                        format!("refused from {from} at horizon {h}, the oracle's is {}", s.oracle.horizon())
+                    }),
+                };
+                match differs {
+                    None => Ok(vec![s]),
+                    Some(why) => {
+                        Err(format!("the journal differs: {}", why.chars().take(2000).collect::<String>()))
+                    }
+                }
+            }
             Kind::Revoke { executor, right, answer } => {
                 let mut yes = s.clone();
                 if right.is_none_or(|x| yes.oracle.right(executor).is_some_and(|r| r.1 == x)) {
@@ -693,6 +848,51 @@ impl Checker {
                     }
                 }
                 Ok(vec![s])
+            }
+            Kind::AddCredential { name, answer } => {
+                let mut yes = s.clone();
+                if yes.credentials.all {
+                    yes.credentials.added_since.insert(name.clone());
+                }
+                match answer {
+                    Answer::Known(()) => Ok(vec![yes]),
+                    Answer::Unknown => Ok(vec![s, yes]),
+                }
+            }
+            Kind::DisableCredential { name, answer } => {
+                let mut yes = s.clone();
+                let disables = |c: &str| name.as_deref().is_none_or(|n| n == c);
+                for (c, _, x, _) in yes.oracle.rights() {
+                    if yes.credentials.of_right.get(&x).cloned().flatten().is_some_and(|r| disables(&r)) {
+                        yes.oracle.revoke(&c);
+                    }
+                }
+                match name {
+                    Some(n) => {
+                        yes.credentials.disabled.insert(n.clone());
+                    }
+                    None => {
+                        let since = std::mem::take(&mut yes.credentials.added_since);
+                        yes.credentials.disabled.extend(since);
+                        yes.credentials.all = true;
+                    }
+                }
+                match answer {
+                    Answer::Known(()) => Ok(vec![yes]),
+                    Answer::Unknown => {
+                        let mut not = s;
+                        not.inferred.push(Inference::Lost { op: op.id, happened: false });
+                        yes.inferred.push(Inference::Lost { op: op.id, happened: true });
+                        Ok(vec![not, yes])
+                    }
+                }
+            }
+            Kind::RefusedDisabled { credential } => {
+                if s.credentials.is_disabled(credential) {
+                    Ok(vec![s])
+                } else {
+                    Err(format!("refused as disabled before the credential {credential:?} was disabled"))
+                }
             }
             Kind::Other { .. } => Ok(vec![s]),
         };
@@ -909,6 +1109,7 @@ fn fingerprint(s: &State) -> u64 {
     for (x, l) in &s.leases {
         (x, l.earliest_end.map(f64::to_bits)).hash(&mut h);
     }
+    s.credentials.hash(&mut h);
     h.finish()
 }
 
@@ -966,7 +1167,8 @@ impl Rejection {
 /// - then `{"id", "t", "status", "answer"}`, or `{"id", "t", "error": "not_sent" | "lost"}`;
 /// - marks: `{"t", "mark": "down" | "up"}`.
 ///
-/// **Facts:** `{"outcomes": {"x/n": outcome}, "unleased_on_start": "revoke" | "keep"}`.
+/// **Facts:** `{"outcomes": {"x/n": outcome}, "unleased_on_start": "revoke" | "keep",
+/// "credentials": [name, …]}` (`credentials`: the initial set, optional).
 ///
 /// Returns the operations, and what made the evidence insufficient (empty if nothing did).
 /// A commit's steps in the JSON form of `api.md` §2.3, parsed (panics on a malformed step).
@@ -1025,6 +1227,26 @@ pub fn read_history_lines(
         outcomes.retain(|key, _| carried.get(key).copied().unwrap_or(0) <= 1);
     }
     let facts = &facts;
+    // Credential names, for the Worker names a lost acquire may have used (api.md §2.1): those the
+    // log adds or disables, and those of the facts (`credentials`: the initial set).
+    let mut names: BTreeSet<String> = facts["credentials"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .map(str::to_string)
+        .collect();
+    for (_, request) in sent.values() {
+        let path = request["path"].as_str().unwrap_or_default();
+        if path == "/v1/admin/worker-credentials" {
+            names.extend(request["body"]["name"].as_str().map(str::to_string));
+        } else if let Some(name) =
+            path.strip_prefix("/v1/admin/worker-credentials/").and_then(|p| p.strip_suffix("/disable"))
+        {
+            names.insert(name.to_string());
+        }
+    }
+    let scope = Scope::read(facts, &sent, &ended, names);
     let revoke_unleased = facts["unleased_on_start"].as_str() != Some("keep");
     let mut ops = vec![];
     let mut next_id = sent.keys().max().map_or(0, |m| m + 1);
@@ -1066,7 +1288,7 @@ pub fn read_history_lines(
         };
         fences.observe(&request, answer.as_ref());
         let steps = request["body"]["steps"].take(); // moved, never copied: the commit's data
-        let kind = classify(&request, steps, answer, facts, &mut problems, id);
+        let kind = classify(&request, steps, answer, facts, &scope, &mut problems, id);
         ops.push(Op { id, send: t_send, recv, kind });
     }
     problems.extend(fences.problems());
@@ -1135,6 +1357,7 @@ fn classify(
     steps: Value,
     answer: Option<Value>,
     facts: &Value,
+    scope: &Scope,
     problems: &mut Vec<String>,
     id: u64,
 ) -> Kind {
@@ -1147,14 +1370,44 @@ fn classify(
     // A 5xx answer leaves the outcome open; a 4xx that is no DEM refusal changed nothing.
     let lost = status.is_none_or(|s| s >= 500);
     let other = |what: &str| Kind::Other { what: format!("{method} {path}: {what}") };
+    // Refused because the request's credential is disabled (engine.md §18): on any Worker request.
+    if path.starts_with("/v1/engine/") && status == Some(403) {
+        let r = reply.cloned().unwrap_or_default();
+        if r["reason"] == "disabled" {
+            return Kind::RefusedDisabled { credential: s(&r["credential"]) };
+        }
+    }
     match (method, path) {
         ("POST", "/v1/engine/acquire") => {
             let worker = s(&body["worker"]);
             let requested = body["executor"].as_str().map(str::to_string);
             let lease_ms = body["lease_ms"].as_u64();
             match (lost, status, reply) {
-                (true, _, _) => Kind::Acquire { worker, requested, lease_ms, answer: Answer::Unknown },
+                (true, _, _) => {
+                    // a credential acts only as Workers named after it, or `name/…`
+                    let mut credential = vec![None];
+                    credential.extend(
+                        scope
+                            .names
+                            .iter()
+                            .filter(|n| {
+                                worker == **n
+                                    || worker.strip_prefix(n.as_str()).is_some_and(|r| r.starts_with('/'))
+                            })
+                            .map(|n| Some(n.clone())),
+                    );
+                    Kind::Acquire {
+                        worker,
+                        requested,
+                        lease_ms,
+                        answer: Answer::Unknown,
+                        credential,
+                        outside: None,
+                    }
+                }
                 (_, Some(200), Some(r)) => Kind::Acquire {
+                    outside: scope.outside(r),
+                    credential: vec![r["credential"].as_str().map(str::to_string)],
                     worker,
                     requested,
                     lease_ms,
@@ -1300,6 +1553,20 @@ fn classify(
         ("GET", "/v1/admin/snapshot") if status == Some(200) && request["query"]["prefix"].is_null() => {
             Kind::Snapshot { snapshot: reply.cloned().unwrap_or_default() }
         }
+        ("GET", "/v1/admin/journal")
+            if status == Some(200) || code.as_deref() == Some("beyond_retention") =>
+        {
+            let from = match &request["query"]["from"] {
+                Value::Null => 1,
+                from => from.as_str().and_then(|f| f.parse().ok()).unwrap_or(u64::MAX),
+            };
+            let reply = reply.cloned().unwrap_or_default();
+            let answer = match status {
+                Some(200) => Ok(reply),
+                _ => Err(reply["horizon"].as_u64().unwrap_or(u64::MAX)),
+            };
+            Kind::Journal { from, answer }
+        }
         ("POST", "/v1/admin/revoke") => match (lost, status) {
             (true, _) => Kind::Revoke {
                 executor: s(&body["executor"]),
@@ -1361,6 +1628,26 @@ fn classify(
             };
             Kind::Forget { before, expected, answer, changed }
         }
+        ("POST", "/v1/admin/worker-credentials") => match (lost, status) {
+            (true, _) => Kind::AddCredential { name: s(&body["name"]), answer: Answer::Unknown },
+            (_, Some(201)) => Kind::AddCredential { name: s(&body["name"]), answer: Answer::Known(()) },
+            _ => other("an existing credential, or refused"),
+        },
+        ("POST", "/v1/admin/worker-credentials/disable-all") => match (lost, status) {
+            (true, _) => Kind::DisableCredential { name: None, answer: Answer::Unknown },
+            (_, Some(200)) => Kind::DisableCredential { name: None, answer: Answer::Known(()) },
+            _ => other("refused"),
+        },
+        ("POST", p) if p.starts_with("/v1/admin/worker-credentials/") && p.ends_with("/disable") => {
+            let name = p.trim_start_matches("/v1/admin/worker-credentials/").trim_end_matches("/disable");
+            match (lost, status) {
+                (true, _) => Kind::DisableCredential { name: Some(name.into()), answer: Answer::Unknown },
+                (_, Some(200)) => {
+                    Kind::DisableCredential { name: Some(name.into()), answer: Answer::Known(()) }
+                }
+                _ => other("refused"),
+            }
+        }
         ("GET", p) if p.starts_with("/v1/engine/commits/") && status == Some(200) => {
             let parts: Vec<&str> = p.trim_start_matches("/v1/engine/commits/").split('/').collect();
             match parts.as_slice() {
@@ -1407,4 +1694,82 @@ pub fn oracle_m0(m0: &Value) -> Value {
         })
         .collect();
     json!({"executors": executors, "channels": channels})
+}
+
+/// What the checker knows of the credentials (engine.md §18): their names (the Worker names a lost
+/// acquire may have used), the classifier, and the classes of each credential whose classes are
+/// known (`None`: it has none, so any class).
+struct Scope {
+    names: BTreeSet<String>,
+    classifier: Option<String>,
+    classes: BTreeMap<String, Option<Vec<String>>>,
+}
+
+impl Scope {
+    fn read(
+        facts: &Value,
+        sent: &BTreeMap<u64, (f64, Value)>,
+        ended: &BTreeMap<u64, (f64, Value)>,
+        names: BTreeSet<String>,
+    ) -> Self {
+        let list = |v: &Value| {
+            v.as_array().map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect())
+        };
+        let mut classes: BTreeMap<String, Option<Vec<String>>> = facts["credential_classes"]
+            .as_object()
+            .into_iter()
+            .flatten()
+            .map(|(name, c)| (name.clone(), list(c)))
+            .collect();
+        for (id, (_, request)) in sent {
+            let added = ended.get(id).is_some_and(|(_, e)| e["status"] == 201);
+            if added && request["method"] == "POST" && request["path"] == "/v1/admin/worker-credentials" {
+                if let Some(name) = request["body"]["name"].as_str() {
+                    classes.insert(name.to_string(), list(&request["body"]["classes"]));
+                }
+            }
+        }
+        Scope { names, classifier: facts["classifier"].as_str().map(str::to_string), classes }
+    }
+
+    /// For an acquire's answer: why its executor is outside its credential's classes, if it is.
+    fn outside(&self, answer: &Value) -> Option<String> {
+        let classifier = self.classifier.as_deref()?;
+        let credential = answer["credential"].as_str()?;
+        let classes = self.classes.get(credential)?.as_ref()?;
+        let class = match classifier {
+            "typed-state" => typed_state(&answer["view"]["data"]),
+            _ => None,
+        };
+        if class.as_ref().is_some_and(|c| classes.contains(c)) {
+            return None;
+        }
+        Some(format!(
+            "right {} of {} acquired under the credential {credential:?} of classes {classes:?}, but its class is {class:?}",
+            answer["right"], answer["executor"]
+        ))
+    }
+}
+
+/// The class of typed-state data (the server's `typed-state` classifier, written again here): data
+/// holding one message once, the deterministic-CBOR map `{"type": τ, …}` with `"type"` first; τ.
+fn typed_state(data: &Value) -> Option<String> {
+    let [item] = data.as_array()?.as_slice() else { return None };
+    if item["count"].as_u64()? != 1 {
+        return None;
+    }
+    let message = crate::base64::decode(item["msg"].as_str()?)?;
+    let rest = message.strip_prefix(&[0xa2, 0x64, b't', b'y', b'p', b'e'])?;
+    let (&first, rest) = rest.split_first()?;
+    if first >> 5 != 3 {
+        return None;
+    }
+    let (len, rest) = match first & 0x1f {
+        n @ 0..=23 => (usize::from(n), rest),
+        24 => (usize::from(*rest.first()?), rest.get(1..)?),
+        25 => (usize::from(u16::from_be_bytes(rest.get(..2)?.try_into().ok()?)), rest.get(2..)?),
+        26 => (usize::try_from(u32::from_be_bytes(rest.get(..4)?.try_into().ok()?)).ok()?, rest.get(4..)?),
+        _ => return None,
+    };
+    String::from_utf8(rest.get(..len)?.to_vec()).ok()
 }

@@ -6,6 +6,7 @@
 //! WAL readers and see the last commit before they start. Everything here is product-specific
 //! and invisible to the Engine.
 
+mod access;
 mod chunks;
 mod group;
 mod keys;
@@ -140,8 +141,10 @@ impl SqliteStore {
         Self::open(path)
     }
 
-    /// Opens an existing store file; refuses another schema version.
+    /// Opens an existing store file; refuses another schema version, and a store whose rows that
+    /// decide access are damaged, missing or not the last written (§4.9).
     pub fn open(path: &Path) -> Result<Self, OpenError> {
+        schema::check_known(path)?;
         let conn = schema::connect(path, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
         // One name for the files beside the store, whatever link each instance opened it by.
         let path = &real(path)?;
@@ -149,10 +152,11 @@ impl SqliteStore {
         if (1..schema::VERSION).contains(&old) {
             // The way back to an older build: a copy taken before the upgrade, while nothing
             // has used the upgraded store yet (store-sqlite.md §4.1).
-            copy_into(&conn, &pre_upgrade_copy(path, old), |_| Ok(()))?;
+            copy_before_upgrade(&conn, path, old)?;
             schema::upgrade(&conn)?;
         }
         schema::check_version(&conn)?;
+        check_access(&conn)?;
         let readers = (0..READERS)
             .map(|_| schema::connect(path, OpenFlags::SQLITE_OPEN_READ_ONLY))
             .collect::<Result<Vec<_>, _>>()?;
@@ -177,6 +181,7 @@ impl SqliteStore {
         if dest.exists() {
             return Err(OpenError(format!("{} exists", dest.display())));
         }
+        schema::check_known(source)?;
         let conn = schema::connect(source, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
         let source = &real(source)?;
         schema::check_version(&conn)?;
@@ -319,7 +324,8 @@ impl SqliteStore {
         checked.map_err(archive_error)?
     }
 
-    /// Checks every receipt, input and output row against its digest (§4.7, §5.2): the rows that
+    /// Checks every receipt, input and output row against its digest (§4.7, §5.2), and every row
+    /// that decides access, none missing and none older than the last written (§4.9): the rows that
     /// the Engine's `verify` does not derive from the journal. Returns the number of rows checked.
     pub fn check_rows(&self) -> Result<u64, ArchiveError> {
         self.read(|tx: &SqliteTx<'_>| tx.check_rows()).map_err(archive_error)
@@ -620,6 +626,9 @@ impl SqliteStore {
         let guard = RollbackOnUnwind(conn);
         let mut tx = SqliteTx::new(conn);
         let result = f(&mut tx);
+        if result.is_ok() {
+            tx.finish();
+        }
         std::mem::forget(guard);
         if let Some(fault) = tx.fault() {
             return (Err(from_fault(fault)), !rollback(conn));
@@ -688,6 +697,9 @@ fn member<'c, T, E: From<StoreFault>>(
     conn.execute_batch("SAVEPOINT member").map_err(|e| e.to_string())?;
     let mut tx = SqliteTx::new(conn);
     let result = f(&mut tx);
+    if result.is_ok() {
+        tx.finish();
+    }
     let own = match (tx.fault(), result) {
         (Some(fault), _) => Err(from_fault(fault)),
         (None, Err(error)) => Err(TxError::Aborted(error)),
@@ -827,6 +839,39 @@ impl Store for SqliteStore {
     }
 }
 
+/// Copies the version-`old` store beside itself before its upgrade. Another process may open the
+/// store for the first time at the same moment (§3.2): a copy whose name it took is written under
+/// another, and none is needed once it has upgraded the store, for it took its own before.
+fn copy_before_upgrade(conn: &Connection, path: &Path, old: i64) -> Result<(), OpenError> {
+    let of_the_old_version = |copy: &Path| -> Result<(), OpenError> {
+        let copy = Connection::open_with_flags(copy, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        match schema::version(&copy)? {
+            version if version == old => Ok(()),
+            version => Err(OpenError(format!("the store became version {version} meanwhile"))),
+        }
+    };
+    let mut attempts = 0;
+    loop {
+        attempts += 1;
+        let dest = pre_upgrade_copy(path, old);
+        let Err(error) = copy_into(conn, &dest, of_the_old_version) else { return Ok(()) };
+        if schema::version(conn)? != old {
+            return Ok(());
+        }
+        if attempts == 16 || !dest.exists() {
+            return Err(error);
+        }
+    }
+}
+
+/// Checks the rows that decide access (§4.9) in one read transaction.
+fn check_access(conn: &Connection) -> Result<(), OpenError> {
+    conn.execute_batch("BEGIN")?;
+    let checked = access::check(conn);
+    rollback(conn);
+    checked.map(drop).map_err(|e| OpenError(e.message))
+}
+
 /// `VACUUM INTO` a new file `dest`, synced with its directory entry before it is reported done.
 /// The copy is written under a temporary name, `<dest>.partial-<process>-<n>`, and takes the name
 /// `dest` only once it is whole, synced, and `then` (given the temporary file) has succeeded: a
@@ -963,7 +1008,7 @@ fn pre_upgrade_copy(path: &Path, old: i64) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use entelia_engine::store::{Meta, ReadTx, WriteTx};
+    use entelia_engine::store::{LogicalWrite, Meta, ReadTx};
 
     fn decisions(store: &SqliteStore) -> i64 {
         let raw = Connection::open(store.path().unwrap()).unwrap();
@@ -983,6 +1028,23 @@ mod tests {
             base_digest: vec![],
             x_floor: 0,
             input_floor: 0,
+        }
+    }
+
+    /// A kept statement is compiled once, whatever is bound to it (`schema::configure`): the three
+    /// of every activation that SQLite would otherwise compile again for each value.
+    #[test]
+    fn a_new_value_compiles_no_statement_again() {
+        let store = SqliteStore::memory().unwrap();
+        let writer = store.writer();
+        for query in [tx::right_of(), tx::channels_of(), tx::undelayed()] {
+            let mut statement = writer.conn.prepare(&query).unwrap();
+            for value in [1, 2, 3] {
+                let mut rows = statement.query([value]).unwrap();
+                while rows.next().unwrap().is_some() {}
+            }
+            let again = statement.get_status(rusqlite::StatementStatus::RePrepare);
+            assert_eq!(again, 0, "{query}");
         }
     }
 

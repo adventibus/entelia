@@ -3,8 +3,11 @@
 //! acquires among many executors. Results are recorded in `docs/measurements/phase-5.md`.
 //!
 //! `cargo run --release -p entelia-store-sqlite --example measure [-- [quick] [section…]]`, where a
-//! section is a number 1–6; none selects all. Section 6 (history growth, `history-lifecycle.md`
+//! section is a number 1–9; none selects all. Section 6 (history growth, `history-lifecycle.md`
 //! §7) takes `ENTELIA_MEASURE_TURNS` (default 2 000) and `ENTELIA_MEASURE_TURN_BYTES` (200).
+//! Sections 7–9 (idle exposed executors, delays due at once, commits by Workers, Engines and
+//! commits per activation) are recorded in `docs/measurements/engine-kernel.md`; section 9 runs
+//! each cell for `ENTELIA_MEASURE_CELL_MS` (1 500).
 //!
 //! `… --example measure -- check` is the automated performance check (directive gate G1, E-08;
 //! `scripts/perf-check.sh`): the workloads of sections 1 and 2 (1 Worker; 4 and 16 Workers; 16
@@ -13,6 +16,11 @@
 //! `examples/perf-baseline.txt` (`ENTELIA_PERF_BASELINE` names another): a rate below its
 //! minimum, or a p95 more than 20 % above the baseline's, is a regression, and so is a run whose
 //! store does not `verify`. It exits 1 on a regression.
+//!
+//! `… --example measure -- scope` measures what a Worker credential's scope costs (engine.md §18):
+//! the same one-Worker activations with the global token, a credential without classes, and a
+//! credential limited to one class of two (each acquire checks the credential, narrows the offer to
+//! its classes and checks the executor's class, in the acquire's transaction). A report, not a gate.
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -22,7 +30,7 @@ use entelia_engine::engine::{
     AcquireRequest, CommitRequest, Engine, EngineConfig, InitialChannel, InitialConfig, ReleaseRequest,
 };
 use entelia_engine::notify::NoNotifier;
-use entelia_engine::scheduler::Fair;
+use entelia_engine::scheduler::{Classifier, Fair};
 use entelia_engine::store::{ReadTx, Store};
 use entelia_engine::{LocalStep, Payload, Sign};
 use entelia_store_sqlite::SqliteStore;
@@ -96,6 +104,7 @@ fn cycle(engine: &Bench, worker: &str, round: u64) -> Option<[Duration; 3]> {
         })
         .unwrap();
     let t3 = Instant::now();
+    engine.checkpoint_if_due().unwrap();
     Some([t1 - t0, t2 - t1, t3 - t2])
 }
 
@@ -143,8 +152,12 @@ fn main() {
         check(&dir);
         return;
     }
-    let all: [fn(&tempfile::TempDir, bool, u64); 6] =
-        [section1, section2, section3, section4, section5, section6];
+    if std::env::args().any(|a| a == "scope") {
+        scope(&dir, scale);
+        return;
+    }
+    let all: [fn(&tempfile::TempDir, bool, u64); 9] =
+        [section1, section2, section3, section4, section5, section6, section7, section8, section9];
     for (k, run) in (1..).zip(all) {
         if want(k) {
             run(&dir, quick, scale);
@@ -596,6 +609,188 @@ forget below {horizon} of {length}: {} ms; {collected} archive files collected i
     );
 }
 
+/// An Engine over a store in memory: what a transaction computes, without the disk.
+fn in_memory(m0: &InitialConfig) -> Bench {
+    let store = SqliteStore::memory().unwrap();
+    Bench::init(&store, &Fair::default(), &SystemClock, m0).unwrap();
+    Engine::open(store, SystemClock, NoNotifier, Fair::default()).unwrap()
+}
+
+fn take(engine: &Bench, executor: Option<u64>) -> Option<entelia_engine::engine::Activation> {
+    let executor = executor.map(entelia_engine::Identity::Gen);
+    engine
+        .acquire(&AcquireRequest { classes: None, worker: "w".into(), executor, lease_ms: Some(60_000) })
+        .unwrap()
+}
+
+fn give_back(engine: &Bench, a: &entelia_engine::engine::Activation, hint: Option<u64>) {
+    let release = ReleaseRequest { executor: a.executor, worker: "w".into(), x: a.x, retry_after_ms: hint };
+    engine.release(&release).unwrap();
+}
+
+fn section7(_: &tempfile::TempDir, _: bool, scale: u64) {
+    // 7. Offered acquires while n exposed executors are idle, all ahead of the one that is ready.
+    println!("\n## Offered acquire among n idle exposed executors (store in memory)\n");
+    println!("| n, answer | p50 ms | p99 ms | max ms |\n|---|---|---|---|");
+    for n in [100u64, 1_000, 10_000] {
+        let mut m0 = ring(n, n);
+        m0.executors.push((n, p("ready")));
+        let engine = in_memory(&m0);
+        for k in 0..n {
+            let a = take(&engine, Some(k)).expect("executable");
+            give_back(&engine, &a, None);
+        }
+        let (mut found, mut nothing) = (Vec::new(), Vec::new());
+        for _ in 0..(200 / scale) {
+            let t = Instant::now();
+            let a = take(&engine, None).expect("the ready executor");
+            found.push(t.elapsed());
+            let t = Instant::now();
+            assert!(take(&engine, None).is_none(), "the others are idle");
+            nothing.push(t.elapsed());
+            give_back(&engine, &a, None);
+        }
+        report(&format!("{n}, an executor"), &mut found);
+        report(&format!("{n}, nothing"), &mut nothing);
+    }
+}
+
+fn section8(dir: &tempfile::TempDir, _: bool, _: u64) {
+    // 8. n delays due at the same time: the acquire that finds them, and the next ones.
+    println!("\n## n retry delays due at once (file store)\n");
+    println!("| n | first acquire ms | next acquires p50 ms |\n|---|---|---|");
+    for n in [100u64, 1_000, 10_000] {
+        let engine = open(&dir.path().join(format!("due{n}")).tap_mkdir(), &ring(n, 0), 0);
+        // by many Workers, so that their transactions share the disk's syncs
+        std::thread::scope(|scope| {
+            for w in 0..50 {
+                let engine = &engine;
+                scope.spawn(move || {
+                    for k in (w..n).step_by(50) {
+                        let a = take(engine, Some(k)).expect("executable");
+                        give_back(engine, &a, Some(1));
+                    }
+                });
+            }
+        });
+        std::thread::sleep(Duration::from_millis(5));
+        let mut samples = Vec::new();
+        for _ in 0..20 {
+            let t = Instant::now();
+            take(&engine, None).expect("due");
+            samples.push(t.elapsed());
+        }
+        let first = samples.remove(0);
+        samples.sort();
+        println!("| {n} | {} | {} |", ms(first), ms(percentile(&samples, 0.5)));
+    }
+}
+
+/// The processor time of this process so far, user and system, and the bytes it wrote to disk.
+fn used() -> (Duration, u64) {
+    let stat = std::fs::read_to_string("/proc/self/stat").unwrap_or_default();
+    // after the command's closing parenthesis; `utime` and `stime` in ticks of 10 ms
+    let fields: Vec<&str> = stat.rsplit(')').next().unwrap_or("").split_whitespace().collect();
+    let ticks = |i: usize| fields.get(i).and_then(|v| v.parse::<u64>().ok()).unwrap_or(0);
+    let io = std::fs::read_to_string("/proc/self/io").unwrap_or_default();
+    let written = io.lines().find_map(|l| l.strip_prefix("write_bytes: ")?.parse().ok()).unwrap_or(0);
+    (Duration::from_millis(10 * (ticks(11) + ticks(12))), written)
+}
+
+/// One Worker until `end`: offered acquires, `commits` commits in each activation, releases.
+/// Returns the latency of each commit.
+fn commits_until(engine: &Bench, worker: &str, commits: u64, end: Instant) -> Vec<Duration> {
+    let mut latencies = Vec::new();
+    let mut round = 0u64;
+    while Instant::now() < end {
+        let request =
+            AcquireRequest { classes: None, worker: worker.into(), executor: None, lease_ms: Some(60_000) };
+        let Some(a) = engine.acquire(&request).unwrap() else { continue };
+        let mut view = a.view;
+        for n in 0..commits {
+            round += 1;
+            let mut steps: Vec<LocalStep> = view
+                .endpoints
+                .iter()
+                .filter(|(_, incoming)| !incoming.is_empty())
+                .map(|(ep, incoming)| LocalStep::Read { p: *ep, u: Payload::default(), v: incoming.clone() })
+                .collect();
+            let (kept, v) = (p(&format!("{worker}:{round}")), p("m"));
+            let ep = *view.endpoints.keys().find(|e| e.sign == Sign::Plus).expect("its end of the ring");
+            steps.push(LocalStep::Comp { data: kept.checked_add(&v).unwrap() });
+            steps.push(LocalStep::Write { p: ep, d0: kept, v });
+            let commit = CommitRequest {
+                executor: a.executor,
+                worker: worker.into(),
+                x: a.x,
+                n,
+                steps,
+                inputs: vec![],
+            };
+            let t = Instant::now();
+            let done = engine.commit(&commit).unwrap();
+            latencies.push(t.elapsed());
+            view = done.next.expect("the right goes on").1;
+        }
+        let release =
+            ReleaseRequest { executor: a.executor, worker: worker.into(), x: a.x, retry_after_ms: None };
+        engine.release(&release).unwrap();
+    }
+    latencies
+}
+
+fn section9(dir: &tempfile::TempDir, quick: bool, _: u64) {
+    // 9. Commits by Workers, Engines over one store, and commits per activation.
+    let cell = Duration::from_millis(env_u64("ENTELIA_MEASURE_CELL_MS", if quick { 300 } else { 1_500 }));
+    println!(
+        "\n## Commits, {} ms a cell, 1 000 executors (file store, synchronous = FULL)\n",
+        cell.as_millis()
+    );
+    println!(
+        "| Workers | Engines | commits per activation | commits/s | CPU µs/commit | p50 ms | p95 ms | p99 ms | KiB written/commit |"
+    );
+    println!("|---|---|---|---|---|---|---|---|---|");
+    for engines in [1usize, 3] {
+        for workers in [1u64, 4, 16, 64] {
+            for commits in [1u64, 4, 16, 64] {
+                let at = dir.path().join(format!("commits{workers}-{engines}-{commits}")).tap_mkdir();
+                let mut all = vec![open(&at, &ring(1_000, 0), 10_000)];
+                for _ in 1..engines {
+                    let store = SqliteStore::open(&at.join("state.db")).unwrap();
+                    all.push(Engine::open(store, SystemClock, NoNotifier, Fair::default()).unwrap());
+                }
+                let (cpu, written) = used();
+                let start = Instant::now();
+                let mut latencies: Vec<Duration> = std::thread::scope(|scope| {
+                    let running: Vec<_> = (0..workers)
+                        .map(|w| {
+                            let engine = &all[w as usize % engines];
+                            scope
+                                .spawn(move || commits_until(engine, &format!("w{w}"), commits, start + cell))
+                        })
+                        .collect();
+                    running.into_iter().flat_map(|r| r.join().unwrap()).collect()
+                });
+                let took = start.elapsed();
+                let (cpu_after, written_after) = used();
+                all[0].verify().expect("the store verifies after the run");
+                latencies.sort();
+                let n = latencies.len() as f64;
+                println!(
+                    "| {workers} | {engines} | {commits} | {:.0} | {:.0} | {} | {} | {} | {:.1} |",
+                    n / took.as_secs_f64(),
+                    (cpu_after - cpu).as_secs_f64() * 1e6 / n,
+                    ms(percentile(&latencies, 0.5)),
+                    ms(percentile(&latencies, 0.95)),
+                    ms(percentile(&latencies, 0.99)),
+                    (written_after - written) as f64 / 1024.0 / n,
+                );
+                let _ = std::fs::remove_dir_all(&at);
+            }
+        }
+    }
+}
+
 trait TapMkdir {
     fn tap_mkdir(self) -> Self;
 }
@@ -604,5 +799,114 @@ impl TapMkdir for std::path::PathBuf {
     fn tap_mkdir(self) -> Self {
         std::fs::create_dir_all(&self).unwrap();
         self
+    }
+}
+
+/// The class of a datum `<class>:…` held once (a classifier for this measurement only).
+const PREFIX: Classifier = Classifier {
+    id: "measure-prefix",
+    classify: |data| {
+        let mut messages = data.iter();
+        let (message, count) = messages.next()?;
+        if count != 1 || messages.next().is_some() {
+            return None;
+        }
+        let text = std::str::from_utf8(message).ok()?;
+        text.split_once(':').map(|(class, _)| class.to_string())
+    },
+};
+
+/// One activation under `credential` (`None`: the global token), as [`cycle`] but keeping the
+/// executor's class in its data. Returns its class, the acquire's latency and the whole activation's.
+fn scoped_cycle(
+    engine: &Bench,
+    credential: Option<&str>,
+    round: u64,
+) -> Option<(String, Duration, Duration)> {
+    let t0 = Instant::now();
+    let a = engine
+        .acquire_as(
+            credential,
+            &AcquireRequest { classes: None, worker: "w".into(), executor: None, lease_ms: Some(60_000) },
+        )
+        .unwrap()?;
+    let t1 = Instant::now();
+    let class = (PREFIX.classify)(&a.view.data).expect("a classified executor");
+    let mut steps = Vec::new();
+    for (ep, incoming) in &a.view.endpoints {
+        if !incoming.is_empty() {
+            steps.push(LocalStep::Read { p: *ep, u: Payload::default(), v: incoming.clone() });
+        }
+    }
+    steps.push(LocalStep::Comp { data: p(&format!("{class}:{round}")) });
+    engine
+        .commit_as(
+            credential,
+            &CommitRequest { executor: a.executor, worker: "w".into(), x: a.x, n: 0, steps, inputs: vec![] },
+        )
+        .unwrap();
+    engine
+        .release_as(
+            credential,
+            &ReleaseRequest { executor: a.executor, worker: "w".into(), x: a.x, retry_after_ms: None },
+        )
+        .unwrap();
+    engine.checkpoint_if_due().unwrap();
+    Some((class, t1 - t0, Instant::now() - t0))
+}
+
+fn scope(dir: &tempfile::TempDir, scale: u64) {
+    const EXECUTORS: u64 = 128; // half of class a, half of class b
+    let cycles = 4_000 / scale;
+    let m0 = InitialConfig {
+        executors: (0..EXECUTORS)
+            .map(|k| (k, p(&format!("{}:{k}", if k % 2 == 0 { "a" } else { "b" }))))
+            .collect(),
+        channels: vec![],
+        exposure: Default::default(),
+    };
+    println!(
+        "## What a Worker credential's scope costs ({EXECUTORS} executors of two classes, 1 Worker, {cycles} activations, 3 runs)\n"
+    );
+    println!(
+        "| acquire under | activations/s (runs) | acquire p50 ms | acquire p95 ms | activation p50 ms |"
+    );
+    println!("|---|---|---|---|---|");
+    for (label, credential, classes) in [
+        ("the global token", None, None),
+        ("a credential without classes", Some("plain"), None),
+        ("a credential of class a (of a, b)", Some("scoped"), Some(vec!["a".to_string()])),
+    ] {
+        let (mut rates, mut acquires, mut whole) = (Vec::new(), Vec::new(), Vec::new());
+        for run in 0..3 {
+            let at = dir.path().join(format!("scope-{}-{run}", credential.unwrap_or("global"))).tap_mkdir();
+            let path = at.join("state.db");
+            let store = SqliteStore::create(&path).unwrap();
+            Bench::init(&store, &Fair::default(), &SystemClock, &m0).unwrap();
+            let config = EngineConfig { classifier: PREFIX, ..EngineConfig::default() };
+            let engine = Engine::open_with(store, SystemClock, NoNotifier, Fair::default(), config).unwrap();
+            if let Some(name) = credential {
+                engine.add_credential(name, &[run as u8 + 1; 32], classes.as_deref()).unwrap();
+            }
+            let start = Instant::now();
+            let mut done = 0u64;
+            for round in 0..cycles {
+                let (class, a, w) = scoped_cycle(&engine, credential, round).expect("an executor to acquire");
+                assert!(classes.is_none() || class == "a", "a scoped credential was given class {class}");
+                acquires.push(a);
+                whole.push(w);
+                done += 1;
+            }
+            rates.push(done as f64 / start.elapsed().as_secs_f64());
+        }
+        acquires.sort();
+        whole.sort();
+        let runs = rates.iter().map(|r| format!("{r:.0}")).collect::<Vec<_>>().join(", ");
+        println!(
+            "| {label} | {runs} | {} | {} | {} |",
+            ms(percentile(&acquires, 0.5)),
+            ms(percentile(&acquires, 0.95)),
+            ms(percentile(&whole, 0.5))
+        );
     }
 }

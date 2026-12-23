@@ -1,33 +1,39 @@
 """An exposed echo using the External API (Level 1, K4, api.md §4).
 
 The echo is exposed under the alias ``echo``. Clients submit inputs; the Worker holding the echo
-takes in every pending input with a ``comp`` and lists the ids in its commit, which marks them
-taken in the same transaction (P-5); only after the commit is applied does it post one output per
-input, keyed by the input id (posting again is harmless: the first output per key is kept). An
-exposed executor waiting for input never rests: with nothing to do it releases.
+takes in every pending input with a ``compute`` and lists the ids in its commit, which marks them
+taken in the same transaction (P-5). Only after that commit is applied does it post one output per
+input, keyed by the input id (``activation.output``: K4 egress, outside the model; posting again is
+harmless, the first output per key is kept). The outputs it owes are in its state until they are
+posted, so a Worker that stops in between loses none. An exposed executor waiting for input never
+rests: with nothing to do it returns, which releases the right.
 """
 
 from __future__ import annotations
 
-from entelia import codec
-from entelia.worker import Activation
+from entelia import codec, raw
 
 ECHO = "ex.echo"
 
 
-class Echo:
+class Echo(raw.Executor):
     type = ECHO
 
-    def run(self, act: Activation) -> None:
-        inputs = act.inputs()
-        if not inputs:
+    def execute(self, activation: raw.Activation) -> None:
+        inputs = activation.inputs
+        _, x = codec.decode_typed(activation.view.data)
+        echoed, owed = x["echoed"] + len(inputs), x.get("owed", []) + [[i.id, i.body] for i in inputs]
+        if inputs:
+            execution = raw.Execution(activation)
+            execution.compute(codec.typed(ECHO, {"echoed": echoed, "owed": owed}))
+            activation.commit(execution, inputs=[i.id for i in inputs])
+        if not owed:
             return  # release, never rest (K4)
-        _, x = act.state
-        ex = act.execution()
-        ex.comp(codec.typed(ECHO, {"echoed": x["echoed"] + len(inputs)}))
-        act.commit(ex, inputs=[i.id for i in inputs])
-        for i in inputs:
-            act.output(f"echo-{i.id}", b"echo:" + i.body)
+        for id_, body in owed:
+            activation.output(f"echo-{id_}", b"echo:" + body)
+        execution = raw.Execution(activation)
+        execution.compute(codec.typed(ECHO, {"echoed": echoed}))
+        activation.commit(execution)
 
 
 PROGRAMS = [Echo]

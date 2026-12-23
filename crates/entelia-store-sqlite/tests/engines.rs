@@ -74,6 +74,7 @@ fn worker(engines: &[TestEngine<'_>], k: u64, seen: &Mutex<Seen>, kept: &AtomicB
                 Ok(done) => {
                     seen.lock().unwrap().applied.push((a.x, n, done.generation, done.record));
                     n += 1;
+                    at(1 + c).checkpoint_if_due().unwrap();
                 }
                 Err(EngineError::StaleRight) => break,
                 Err(e) => panic!("commit {k}:{i}: {e:?}"),
@@ -419,13 +420,23 @@ fn a_forget_whose_history_changes_after_its_replay_forgets_nothing() {
     other.verify().unwrap();
 }
 
-/// E-09 across Engines over one store: one Engine restores again and again, another submits
-/// inputs fenced to the generation it last read, a third serves the exposed executor and takes
-/// every input it is offered. No fenced input is ever stored after a restore its submitter had
-/// already seen, and none is taken by a commit of another generation than its own.
+/// E-09 across Engines over one store: one Engine restores, another submits inputs fenced to the
+/// generation it last read, a third serves the exposed executor and takes every input it is offered.
+/// No fenced input is ever stored after a restore its submitter had already seen, none is taken by a
+/// commit of another generation than its own, and the store holds exactly what was answered.
+///
+/// Each round makes three interleavings. In the free one the restore and the submissions race, and
+/// either may come first. The other two are arranged, since which Engine gets SQLite's write lock
+/// next, and after how long, is not determined (`store-sqlite.md` §3.2): a restore between the
+/// submitter's read of the generation and its submission, which must be refused, and none until
+/// the input is taken, which must be accepted.
 #[test]
 fn fenced_inputs_hold_across_engines_while_another_restores() {
+    use std::collections::{BTreeMap, BTreeSet};
     use std::sync::atomic::AtomicU64;
+    use std::sync::mpsc::channel;
+    const ROUNDS: usize = 40;
+    const FREE: usize = 5;
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("state.db");
     let (clock, notifier) = (ManualClock::new(0), RecordingNotifier::default());
@@ -446,64 +457,59 @@ fn fenced_inputs_hold_across_engines_while_another_restores() {
             .unwrap()
         })
         .collect();
-    let (restored, done) = (AtomicU64::new(0), AtomicBool::new(false));
-    let accepted = Mutex::new(Vec::<(u64, u64)>::new()); // (input, fence)
-    let taken = Mutex::new(Vec::<(u64, u64)>::new()); // (input, generation of the taking commit)
-    let refused_seen = std::sync::atomic::AtomicU64::new(0);
+    let restored = AtomicU64::new(0); // the newest generation whose restore has been answered
+    let (restore, restores) = channel::<()>();
+    let (restore_done, restores_done) = channel::<u64>();
+    let (serve, serves) = channel::<()>();
+    let (served, servings) = channel::<Vec<(u64, u64)>>(); // (input, generation of the taking commit)
+    let mut accepted = BTreeMap::<u64, (u64, Vec<u8>)>::new(); // input: its fence and body
+    let mut taken = Vec::<(u64, u64)>::new();
+    let mut refused = 0u64;
     std::thread::scope(|scope| {
-        let administrator = scope.spawn(|| {
-            while !done.load(Ordering::SeqCst) {
+        let (engines, restored) = (&engines, &restored);
+        scope.spawn(move || {
+            for () in restores {
                 let (_, length) = engines[0].position().unwrap();
                 let g = engines[0].restore(length).unwrap().generation;
                 restored.fetch_max(g, Ordering::SeqCst);
-                std::thread::sleep(std::time::Duration::from_millis(3));
+                restore_done.send(g).unwrap();
             }
         });
-        let submitter = scope.spawn(|| {
-            let mut k = 0u32;
-            while !done.load(Ordering::SeqCst) {
-                k += 1;
-                let (g, _) = engines[1].position().unwrap();
-                let seen = restored.load(Ordering::SeqCst);
-                match engines[1].submit_input("u", &k.to_be_bytes(), Some(g)) {
-                    Ok(id) => {
-                        assert!(seen <= g, "input {id} stored fenced to {g} after restore {seen} was seen");
-                        accepted.lock().unwrap().push((id, g));
-                    }
-                    Err(EngineError::GenerationChanged { generation }) => {
-                        assert!(generation > g);
-                        refused_seen.fetch_add(1, Ordering::SeqCst);
-                    }
-                    Err(e) => panic!("submit: {e:?}"),
-                }
-            }
-        });
-        let worker = scope.spawn(|| {
-            let worker = String::from("w");
-            while !done.load(Ordering::SeqCst) {
+        // One activation of the executor for each request: it takes the inputs it is offered, unless
+        // a restore ends its right.
+        scope.spawn(move || {
+            for () in serves {
+                let worker = String::from("w");
                 let request = AcquireRequest {
                     classes: None,
                     worker: worker.clone(),
                     executor: Some(Identity::Gen(0)),
                     lease_ms: None,
                 };
-                let Ok(Some(a)) = engines[2].acquire(&request) else { continue };
-                let Ok(inputs) = engines[2].pending_inputs(&a.executor, &worker, a.x) else { continue };
-                let ids: Vec<u64> = inputs.iter().map(|i| i.id).collect();
-                let steps = vec![LocalStep::Comp { data: a.view.data.clone() }];
-                let request = CommitRequest {
-                    executor: a.executor,
-                    worker: worker.clone(),
-                    x: a.x,
-                    n: a.n,
-                    steps,
-                    inputs: ids.clone(),
-                };
-                if let Ok(r) = engines[2].commit(&request) {
-                    let mut t = taken.lock().unwrap();
-                    t.extend(
-                        ids.iter().filter(|id| !r.inputs_ignored.contains(id)).map(|id| (*id, r.generation)),
-                    );
+                let a = engines[2].acquire(&request).unwrap().expect("named");
+                let mut took = vec![];
+                match engines[2].pending_inputs(&a.executor, &worker, a.x) {
+                    Ok(inputs) => {
+                        let ids: Vec<u64> = inputs.iter().map(|i| i.id).collect();
+                        let request = CommitRequest {
+                            executor: a.executor,
+                            worker: worker.clone(),
+                            x: a.x,
+                            n: a.n,
+                            steps: vec![LocalStep::Comp { data: a.view.data.clone() }],
+                            inputs: ids.clone(),
+                        };
+                        match engines[2].commit(&request) {
+                            Ok(r) => {
+                                let applied = ids.iter().filter(|id| !r.inputs_ignored.contains(id));
+                                took = applied.map(|id| (*id, r.generation)).collect();
+                            }
+                            Err(EngineError::StaleRight) => {}
+                            Err(e) => panic!("commit: {e:?}"),
+                        }
+                    }
+                    Err(EngineError::StaleRight) => {}
+                    Err(e) => panic!("pending inputs: {e:?}"),
                 }
                 let release = ReleaseRequest {
                     executor: a.executor,
@@ -511,31 +517,87 @@ fn fenced_inputs_hold_across_engines_while_another_restores() {
                     x: a.x,
                     retry_after_ms: None,
                 };
-                let _ = engines[2].release(&release);
+                match engines[2].release(&release) {
+                    Ok(_) | Err(EngineError::StaleRight) => {}
+                    Err(e) => panic!("release: {e:?}"),
+                }
+                served.send(took).unwrap();
             }
         });
-        std::thread::sleep(std::time::Duration::from_secs(2));
-        done.store(true, Ordering::SeqCst);
-        for t in [submitter, administrator, worker] {
-            t.join().unwrap();
+
+        let mut k = 0u32;
+        // Submits fenced to `g`; the input's id, or the generation that refused it.
+        let mut submit = |g: u64| {
+            k += 1;
+            let body = k.to_be_bytes();
+            let seen = restored.load(Ordering::SeqCst);
+            match engines[1].submit_input("u", &body, Some(g)) {
+                Ok(id) => {
+                    assert!(seen <= g, "input {id} stored fenced to {g} after restore {seen} was seen");
+                    assert!(accepted.insert(id, (g, body.to_vec())).is_none(), "input {id} twice");
+                    Ok(id)
+                }
+                Err(EngineError::GenerationChanged { generation }) => {
+                    assert!(generation > g);
+                    refused += 1;
+                    Err(generation)
+                }
+                Err(e) => panic!("submit: {e:?}"),
+            }
+        };
+        for _ in 0..ROUNDS {
+            // free: a restore and an activation while submissions run
+            restore.send(()).unwrap();
+            serve.send(()).unwrap();
+            for _ in 0..FREE {
+                let (g, _) = engines[1].position().unwrap();
+                let _ = submit(g);
+            }
+            restores_done.recv().unwrap();
+            taken.extend(servings.recv().unwrap());
+
+            // a restore between the read of the generation and the submission
+            let (g, _) = engines[1].position().unwrap();
+            restore.send(()).unwrap();
+            let newer = restores_done.recv().unwrap();
+            assert_eq!(submit(g), Err(newer), "fenced to {g}, after the restore to {newer}");
+
+            // no restore until the input is taken; those of older generations never are
+            let (g, _) = engines[1].position().unwrap();
+            assert_eq!(g, newer);
+            let id = submit(g).expect("no restore since");
+            serve.send(()).unwrap();
+            assert_eq!(servings.recv().unwrap(), [(id, g)], "only the input of this generation is taken");
+            taken.push((id, g));
         }
+        drop((restore, serve));
     });
-    let (accepted, taken) = (accepted.into_inner().unwrap(), taken.into_inner().unwrap());
-    eprintln!(
-        "{} fenced inputs accepted, {} refused, {} taken",
-        accepted.len(),
-        refused_seen.load(Ordering::SeqCst),
-        taken.len()
-    );
-    assert!(!accepted.is_empty() && refused_seen.load(Ordering::SeqCst) > 0, "both outcomes occurred");
-    assert!(!taken.is_empty(), "inputs were taken");
-    let fence: std::collections::BTreeMap<u64, u64> = accepted.iter().copied().collect();
+    eprintln!("{} fenced inputs accepted, {refused} refused, {} taken", accepted.len(), taken.len());
+    assert!(accepted.len() >= ROUNDS && refused >= ROUNDS as u64, "both outcomes occurred");
+    assert!(taken.len() >= ROUNDS, "inputs were taken");
+    let distinct: BTreeSet<u64> = taken.iter().map(|(id, _)| *id).collect();
+    assert_eq!(distinct.len(), taken.len(), "none taken twice");
     for (id, g) in &taken {
-        assert_eq!(fence.get(id), Some(g), "input {id} taken by a commit of generation {g}");
+        assert_eq!(accepted.get(id).map(|a| a.0), Some(*g), "input {id} taken by a commit of generation {g}");
+    }
+    // the store holds the accepted inputs, each once, as submitted, taken as answered
+    let taken: BTreeMap<u64, u64> = taken.into_iter().collect();
+    let raw = rusqlite::Connection::open(&path).unwrap();
+    let mut rows = raw.prepare("SELECT id, fence, body, taken_generation FROM input").unwrap();
+    let rows: Vec<(i64, i64, Vec<u8>, Option<i64>)> = rows
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
+    assert_eq!(rows.len(), accepted.len(), "none lost, none of those refused");
+    for (id, fence, body, taken_generation) in rows {
+        let id = id as u64;
+        assert_eq!(accepted.get(&id), Some(&(fence as u64, body)), "input {id}");
+        assert_eq!(taken_generation.map(|g| g as u64), taken.get(&id).copied(), "input {id}");
     }
     // The store agrees: every fenced row taken, if at all, in its own generation.
     let (final_generation, _) = engines[0].position().unwrap();
-    for (id, g) in &accepted {
+    for (id, (g, _)) in &accepted {
         let row = engines[0].store().read(|tx| tx.input(*id)).unwrap().expect("kept");
         assert_eq!(row.fence, Some(*g));
         if let Some((_, tg)) = row.taken {

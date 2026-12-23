@@ -245,7 +245,11 @@ Checked after every transition of the generated histories, on the Engine alone:
   suites run with `fair` and with the test schedulers `random` and `adversarial`; legality, results
   and every safety property hold with each; logical snapshots are equal for the same named
   transitions whatever the policy; `fair` is tested separately for order, starvation, retry bound
-  and idle offering.
+  and idle offering, and compared with its rule in random histories (`tests/eligibility.rs`).
+- **Recorded behaviour** (`entelia-store-sqlite/tests/baseline.rs`): deterministic command
+  sequences with a fixed clock, compared step by step with a record of their answers, refusals,
+  notices and rows; the policy's own metadata are recorded apart, so a change of the scheduling
+  representation shows there and nowhere else.
 - **Other policies are parameters** (leases, checkpoint interval, limits): the property suite runs
   with extreme values (lease 1 s and 10 min; checkpoints every record and never) and nothing but
   timing changes.
@@ -287,6 +291,7 @@ Each is a named test in at least one of the layers above; the Phase 8 gate requi
 | the store is damaged at rest | `corruption.rs` (SQ-7); a server reading a damaged record, meta, receipt, input or output row stops (`faults.rs`) |
 | the WAL is damaged or cut at open | `wal.rs` (SQ-7): opened at a commit or refused, never a state no commit made |
 | power is lost, unsynced writes with it | `power_loss.rs` (SQ-9): at each `sync`, every acknowledged operation kept and the store verifying |
+| a row that decides access is damaged, missing, or an older one put back | `access.rs` (SQ-10): never an access; every read `Corrupt`, the server stops, the store no longer opens |
 | a version-7 store is opened | `upgrade_8.rs`: rows unchanged, digests as written by this build; a damaged chunk refuses it, unchanged |
 | a segment is collected while an older read names it | `forget.rs`, across two instances; archive, collection, backup and Engine replacement under load (`engines.rs`) |
 | notifications are lost | §6a notifications |
@@ -318,23 +323,16 @@ checked when the test ends (§8b).
 
 | C9 | Test |
 |---|---|
-| translation (C9.3) | for sample programs, the steps of each commit equal C9.3's: intake fragments `[read, comp]` / `[comp]`, then `ô`, then the final `comp`, none after `term`; `admit` and `handle` receive the same pre-event view (a program that records the views it was given); the final state is `t.state` even when it is falsy (`0`, `""`, `[]`, `None`), and `x_k` when no transition is taken; `None` and nested `None` are states and inputs (generated codec values); the checks run on the state as written, and one commit taking `k` events writes what `k` commits write from the decoded committed states (generated key orders); a callable state is a state, `StateAfter` a function; a NaN input is taken by its id |
-| typed input | an external input whose body `decode_input` rejects is never offered and stays pending, and the Worker does not spin on it: activations that commit nothing release with the idle hint, so the executor is acquired a bounded number of times; one it accepts reaches `handle` decoded; a schedule cannot change its value; a rest while one is pending is refused (K4) |
-| P-1 | the data after every commit is exactly one typed state of `τ`; `decode(encode(x)) == x` on every written state; commits are legal (`check` agrees with the Engine); a program whose `encode` is not injective is refused locally |
-| several handlers | one commit takes in several events (channel and external, mixed); each handler sees the view after the previous reads; a batch event (a payload of several occurrences in one read) by a custom schedule |
-| handler-only commit | intake only, no transition: one record with reads and `comp`s, `x' = x_k` |
-| transition-only commit | no event admitted, a transition taken (also one that keeps the state): a step, not a rest |
-| neither | no event admitted, no transition: rest if `Rest(Λ0, x0)`, else nothing is committed and the right is released; `prefer_rest` makes the rest win over a possible step |
-| P-2 graph | a program without graphs is not checked (and claims nothing); a program with `Rh` and `Rt`; every committed expansion follows them (checked by decoding the journal's comps); a program whose handler or transition leaves the graph is refused locally and nothing is committed, also when it changes the state it was given in place; with a projection, the π-image of the expansion is a base run up to stuttering |
-| P-3 deferred admission | an event `admit` declines stays in `h(p)` and is taken by a later commit; it is never lost across Worker kill and restore to a prefix before it was read |
-| P-3 deferred work | an admitted event kept in `D` by its handler and acted on by a later transition, across a Worker kill between the two commits |
-| P-4 | a state-preserving handler leaves `control` unchanged; a handler that changes `control` outside `Rh` is refused |
-| P-5 atomic intake | a Worker killed after a read's handler ran and before commit: the occurrence is still in `h(p)` and the state unchanged; after commit, the read and the handler's state change are one record; an external input is marked taken by exactly that record, and rolled back with it by a restore |
-| P-6 invariants | an invariant checked on every state of the expansion; a violating edge is refused locally; across restores every committed state satisfies it |
-| typed spawn | `spawn_typed` emits exactly `comp(d + v); spawn(v, …)` and copies a typed initial state; a raw spawn of a non-typed payload, of a non-initial state of a hosted type, or of an undecodable one is refused locally; the child's first activation decodes an initial state of its type |
-| P-7 Worker replacement | a program's executors moved between Workers at random (kill, restart) continue from the committed state; no program state is kept in a Worker |
-| P-7 restore | after a restore, each executor's decoded state is the state its last kept record wrote (or its initial state), and the program continues from it |
-| schedule | a custom schedule (reverse order, external first, batches) changes the order of intake, never the meaning: each run's expansion still satisfies P-2, P-6 |
+| translation (C9.3) | the steps of each commit are `H₁ … H_k · T · F`: `[read, comp]` for a message, `[comp]` for an external input, the steps of the state function, the final `comp`, none after `term` (`test_standard.py`); a Worker written by hand makes the same commits from the same views (`test_interop.py`) |
+| external input | an input no handler takes stays pending, and the Worker does not spin on it; one that is taken is marked by exactly that record, and rolled back with it by a restore (`test_standard_engine.py`) |
+| P-1 | the data after every commit is one typed state of `τ`; decoding is strict and each state has one encoding (`test_schema.py`); commits are legal (`check` agrees with the Engine) |
+| P-2, P-6 | `check` sees every change of the state and refuses it locally; nothing is committed |
+| P-3 | a deferred message stays unread and is taken by a later commit, also across a Worker kill and a restore (`examples/python/recoverable.py`); deferred work kept in the state is done by a later activation |
+| P-5 | a Worker killed after a handler ran and before the commit: the message is unread and the state unchanged; after it, the read and the change are one record |
+| the empty commit | made exactly when the state function changed nothing on the present view and no message is left but deferred ones; a message that arrives before it is not lost; a program that takes inputs makes none |
+| spawn | `comp(d + v); spawn(v, …)` with an initial state `check` allows; the child's state may name its own end; a type known by its descriptor only gives the same commit (`test_initialization.py`) |
+| refusal | a commit over a budget: `@on_refusal` commits from the state committed last, and the messages taken in the dropped one are unread again |
+| P-7 | every scenario is run once for each of its commits, with the Worker lost right after it, and ends the same way (`crash_everywhere`); executors moved between Workers at random (kill, restart) and restored continue from the committed state |
 
 ### 8b. The recorded history and its check
 
@@ -348,14 +346,23 @@ exactly as by a stopped server), `down` once the server has stopped, `up` once i
 Before checking, the test takes a final snapshot through the recorder, and asks the server
 directly for the outcome of each commit whose answer was lost.
 
+A journal over the snapshot's limit (api.md §5: 64 MiB) is read in parts, all through the recorder
+and all checked: first every kept record, by pages of `/v1/admin/journal`; then a `forget` of
+exactly the records read, in the generation they were read in; then the snapshot, whole, with
+everything else (executors, channels, rights, `issued`, `executable`, the horizon and any record
+committed meanwhile). What the forget deletes is used before it: the store is verified, and the
+outcomes are asked. If a part cannot be read, if the journal is restored meanwhile, or if the
+`oracle-check` used did not check the pages, the history is *not checked* and the test fails.
+
 **What is checked.** `oracle-check` (a binary of `entelia-test-oracle`, `src/check.rs`) asks
 whether the history is *linearizable* with the oracle as its sequential specification: is there one
 order of the operations, each placed between its request and its answer, in which the oracle
 accepts every operation and gives every recorded answer? The answers compared are the issued right,
 its view and observation point, each commit's record, generation and view, the refusal codes,
-release, revoke and restore effects, a heartbeat's ended rights, rights listings, commit outcomes
-and the final snapshot. Each restart of the server is an operation between its `down` and `up`
-marks (with the configured treatment of unleased rights).
+release, revoke and restore effects, a heartbeat's ended rights, rights listings, journal pages
+(position and every record, or the horizon of a refusal), commit outcomes and the final snapshot.
+Each restart of the server is an operation between its `down` and `up` marks (with the configured
+treatment of unleased rights).
 
 Three kinds of fact are kept apart:
 
@@ -382,8 +389,8 @@ time. A test fails on anything but a pass.
 
 **What is not checked.** Operations the oracle does not model are logged but not checked (and left
 out of the search, which changes no verdict): an acquire answered "none" (offering is the
-Scheduler's liveness, not a safety property), the admin listings of executors, channels and the
-journal, the pending inputs and outputs of the External API, and the External API itself. A
+Scheduler's liveness, not a safety property), the admin listings of executors and
+channels, the pending inputs and outputs of the External API, and the External API itself. A
 lease's exact end and a release's exact moment are known only within their windows. A pass shows
 the recorded history conforms; it does not show that every reachable history does (§4 and §6 cover
 breadth).
@@ -402,7 +409,10 @@ make a required check wrong.
 histories (passes, including overlapping and reordered ones) and non-conforming ones: a second
 right while one is held, an expiry before the lease can end, a commit after its release, a
 `stale_right` with no cause, a release that keeps the right, a wrong observation point; a lost
-commit settled or tried both ways; an exhausted budget (inconclusive). Against the real server and
+commit settled or tried both ways; an exhausted budget (inconclusive); journal pages with a record,
+its place or the position altered. `sdk/python/tests/test_long_history.py` checks a real history
+over the snapshot's limit, and rejects it with one record, right, channel or other part of the final
+state altered. Against the real server and
 SDK, four faulty builds of the server were each detected through the recorder: a release that
 does nothing, a second right issued while one is held, a spurious `stale_right`, and an
 observation point off by one (this one passes every test assertion and is caught by the check

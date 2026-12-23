@@ -417,6 +417,35 @@ impl Oracle {
             && self.kept().zip(journal).all(|((i0, j), t)| record_json(i0, j) == *t)
     }
 
+    /// The first difference between a journal page read from record `from` on (1-based; `api.md`
+    /// §5) and this state, or `None`. A page may hold fewer records than there are (its limits),
+    /// but not none where there is one.
+    pub fn page_difference(&self, from: u64, page: &Value) -> Option<String> {
+        let position = json!([self.eta, self.journal_len()]);
+        let theirs = json!([page["generation"], page["journal_length"]]);
+        if position != theirs {
+            return Some(format!("(generation, journal length): oracle {position}, server {theirs}"));
+        }
+        if from <= self.horizon() {
+            return Some(format!("a page from record {from}, at or below the horizon {}", self.horizon()));
+        }
+        let Some(records) = page["records"].as_array() else { return Some("no records".into()) };
+        let mut mine = self.kept().skip((from - 1 - self.horizon()) as usize);
+        for (k, theirs) in records.iter().enumerate() {
+            let Some((i0, j)) = mine.next() else {
+                return Some(format!("record {}: the journal has none", from + k as u64));
+            };
+            let mut record = record_json(i0, j);
+            if j.decl.is_none() {
+                record.as_object_mut().expect("a record").remove("decl"); // a page leaves it out
+            }
+            if record != *theirs {
+                return Some(format!("record {}: oracle {record}, server {theirs}", i0 + 1));
+            }
+        }
+        (records.is_empty() && mine.next().is_some()).then(|| format!("no record {from} in the page"))
+    }
+
     /// The records a horizon representation keeps (D-R6 `drop H J`), with their 0-based index.
     fn kept(&self) -> impl Iterator<Item = (usize, &Record)> {
         let h = self.horizon() as usize;

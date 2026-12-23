@@ -1,6 +1,6 @@
 """Interoperability (verification.md §8, criteria 10 and 14): a Worker written against the API
 document alone (``interop_worker.py``: standard library only) runs the counter, the ping-pong
-players and a Standard Program translated by hand as C9.3, alongside and alternately with SDK
+players and a StandardExecutor's commits made by hand, alongside and alternately with SDK
 Workers on the same executors; each continues from the state the other committed. Every answer
 it gets is checked against the API document, and every run is replayed on the oracle."""
 
@@ -14,7 +14,6 @@ import httpx
 import pytest
 
 from entelia import codec
-from entelia.program import translate
 from entelia.wire import Payload, View, step_from_json
 from entelia.worker import Worker
 
@@ -22,8 +21,12 @@ from . import interop_worker as raw
 from .conftest import REPO, conforms
 from .programs import Counter, PingPong
 from .programs import m0 as typed_m0
-from .standard_programs import Idle, Relay, m0
-from .test_program import FAST, states, until
+from .standard_programs import Idle, Relay, first_commit, m0
+from .test_worker import FAST, until
+
+
+def states(admin) -> dict:
+    return {e["executor"]: codec.decode_typed(Payload.from_json(e["data"])) for e in admin.executors()}
 
 VECTORS = json.loads((REPO / "tests" / "vectors" / "encoding" / "cbor.json").read_text())["vectors"]
 INVALID = json.loads((REPO / "tests" / "vectors" / "encoding" / "invalid.json").read_text())["vectors"]
@@ -130,11 +133,11 @@ RELAY = [("sp.relay", {"got": [], "sent": 0, "exposed": True}), ("sp.idle", {}),
 RELAY_CHANNELS = [(1, 0, [], ["a", "late"]), (0, 2)]
 
 
-def test_a_standard_program_translated_by_hand(start_server):
-    """The API-only Worker's commits are C9.3's: one with a channel ``[read, comp]`` and an
-    external ``[comp]`` listed in ``inputs``, then a transition that writes, then the final
-    ``comp``; ``late`` declined and taken in by a later commit; a rest by the executor that may
-    rest. They equal the SDK's translation of the same view. Then an SDK Worker continues."""
+def test_a_standard_executor_by_hand(start_server):
+    """The API-only Worker's commits are the SDK's: one with the handler steps of a channel message ``[read, comp]``
+    and of an external input ``[comp]`` listed in ``inputs``, then those of the state function, then the final
+    ``comp``; ``late`` is left unread and taken by a later commit; the empty commit by the executor that takes no
+    input. They equal what the SDK makes of the same view. Then an SDK Worker continues."""
     server = start_server(m0(RELAY, RELAY_CHANNELS, exposure={"r": 0}))
     admin, ext = server.admin(), server.external("r")
     x_id, junk = ext.submit("r", b"v:x"), ext.submit("r", b"junk")
@@ -151,16 +154,10 @@ def test_a_standard_program_translated_by_hand(start_server):
     assert any(s["op"] == "read" and Payload.from_json(s["value"]) == Payload.of("late") for s in second["steps"])
     assert states(admin)["gen:0"][1]["got"] == ["a", "x", "late"]
     assert ext.status("r", junk)["status"] == "pending"
-    assert any(c["executor"] == "gen:2" and c["steps"] == [] for c in recorded_commits(server)), "a rest"
+    assert any(c["executor"] == "gen:2" and c["steps"] == [] for c in recorded_commits(server)), "an empty commit"
     # gen:2 is a Relay too: the forwarded ``late`` waits in its h(p) while it holds fewer than two.
     assert got2() == ["a|x"]
     assert [Payload.from_json(c["plus"]["h"]) for c in admin.channels() if c["name"] == {"init": 1}] == [Payload.of("late")]
-    # The same view through the SDK's translation gives the same steps.
-    acquire = next(a for a in server.recorder.acquires() if a["executor"] == "gen:0")
-    sdk = translate(Relay(), View.from_json(acquire["view"]), acquire["right"], 0,
-                    [(x_id, b"v:x"), (junk, b"junk")])
-    assert [s.to_json() for s in sdk.steps] == [step_from_json(s).to_json() for s in first["steps"]]
-    assert sdk.inputs == first["inputs"]
     # An SDK Worker continues from the committed state.
     y = ext.submit("r", b"v:y")
     w = Worker(server.url, [Relay, Idle], client=server.engine(), worker_id="sdk", **FAST)
@@ -183,23 +180,13 @@ def test_a_standard_program_translated_by_hand(start_server):
     api_only.run(lambda: any(not r["committed"] for r in api_only.releases))
     assert all(r.get("retry_after_ms") == (None if r["committed"] else api_only.idle_retry_ms)
                for r in api_only.releases), api_only.releases
-    # Every API-only Relay commit equals the SDK's translation of its pre-commit view.
+    # Every API-only Relay commit is what the SDK makes of the same view under the same right.
     bodies = {x_id: b"v:x", junk: b"junk", y: b"v:y", z: b"v:z"}
-    events = server.recorder.events()
-    views = {}  # (executor, right, n) -> the view that commit n is made on
-    for e in events:
-        if "acquire" in e:
-            a = e["acquire"]
-            views[(a["executor"], a["right"], 0)] = a["view"]
-        elif "commit" in e and e["commit"]["view"] is not None:
-            c = e["commit"]
-            views[(c["executor"], c["right"], c["n"] + 1)] = c["view"]
-    mine = [e["commit"] for e in events if "commit" in e and e["commit"]["worker"] == "api-only"
-            and e["commit"]["executor"] in ("gen:0", "gen:2")]
+    acquired = {(a["executor"], a["right"]): a for a in server.recorder.acquires()}
+    mine = [c for c in recorded_commits(server) if c["worker"] == "api-only" and c["executor"] in ("gen:0", "gen:2")]
     assert len(mine) >= 4
     for c in mine:
-        pending = [(i, bodies[i]) for i in (*c["inputs"], junk) if i in bodies]
-        sdk = translate(Relay(), View.from_json(views[(c["executor"], c["right"], c["n"])]), c["right"], c["n"],
-                        pending)
-        assert [s.to_json() for s in sdk.steps] == [step_from_json(s).to_json() for s in c["steps"]], c
-        assert sdk.inputs == c["inputs"]
+        view = View.from_json(acquired[c["executor"], c["right"]]["view"])
+        steps, taken = first_commit(Relay, view, c["right"], [(i, bodies[i]) for i in (*c["inputs"], junk)])
+        assert [s.to_json() for s in steps] == [step_from_json(s).to_json() for s in c["steps"]], c
+        assert taken == c["inputs"]

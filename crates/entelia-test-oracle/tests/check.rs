@@ -56,6 +56,8 @@ impl History {
             requested: Some(cre.into()),
             lease_ms: lease_expires.map(|end| (end - send) as u64),
             answer: Answer::Known(answer),
+            credential: vec![None],
+            outside: None,
         });
         x
     }
@@ -383,6 +385,8 @@ fn a_lease_shorter_than_asked_fails() {
             observed_at,
             lease_expires: Some(send + 1.0),
         }),
+        credential: vec![None],
+        outside: None,
     });
     h.commit_answered("gen:0", "w", x, 0, send_a(), stale());
     let why = fails(h.check());
@@ -620,4 +624,320 @@ fn a_fenced_input_taken_in_another_generation_is_reported() {
     assert!(!problems(lines(json!([7]), Some(0))).iter().any(|p| p.contains("fenced")));
     assert!(!problems(lines(json!([]), Some(1))).iter().any(|p| p.contains("fenced")));
     assert!(!problems(lines(json!([]), None)).iter().any(|p| p.contains("fenced")));
+}
+
+// ---- Worker credentials (engine.md §18; E-10) ----------------------------------------------------
+
+impl History {
+    /// An acquire of `cre` under the credential `credential`, no lease.
+    fn acquire_under(&mut self, cre: &str, worker: &str, credential: &str) -> u64 {
+        let (x, view, observed_at) = self.reference.acquire(cre, worker).expect("reference acquire");
+        let answer = Acquired { executor: cre.into(), x, view, observed_at, lease_expires: None };
+        self.push(Kind::Acquire {
+            worker: worker.into(),
+            requested: Some(cre.into()),
+            lease_ms: None,
+            answer: Answer::Known(answer),
+            credential: vec![Some(credential.into())],
+            outside: None,
+        });
+        x
+    }
+
+    fn disable(&mut self, name: &str) {
+        self.push(Kind::DisableCredential { name: Some(name.into()), answer: Answer::Known(()) });
+    }
+}
+
+fn stale_right() -> CommitAnswer {
+    CommitAnswer::Refused { code: "stale_right".into(), index: None, premise: None }
+}
+
+/// A commit racing a disable: applied, it is placed before the disable, which then revokes the
+/// right, so a later commit is refused; that passes.
+#[test]
+fn a_commit_overlapping_a_disable_lands_before_it() {
+    let mut h = History::new();
+    let x = h.acquire_under("gen:0", "a/1", "a");
+    h.commit("gen:0", "a/1", x, 0, send_a());
+    h.reference.revoke("gen:0");
+    h.disable("a");
+    h.commit_answered("gen:0", "a/1", x, 1, json!([]), stale_right());
+    h.push(Kind::RefusedDisabled { credential: "a".into() });
+    h.snapshot();
+    // the commit and the disable overlap, the disable sent first
+    h.ops[1].send = h.ops[2].send - 1.0;
+    h.ops[1].recv = h.ops[2].recv + 1.0;
+    assert_eq!(passes(h.check()), vec![]);
+}
+
+/// A commit sent after the disable answered and applied: no order explains it.
+#[test]
+fn a_commit_applied_after_a_disable_fails() {
+    let mut h = History::new();
+    let x = h.acquire_under("gen:0", "a/1", "a");
+    h.disable("a");
+    // a faulty server applies it: the reference keeps the right
+    h.commit("gen:0", "a/1", x, 0, send_a());
+    h.snapshot();
+    let why = fails(h.check());
+    assert!(why.contains("disabled credential") || why.contains("refuses the commit"), "{why}");
+}
+
+#[test]
+fn an_acquire_under_a_disabled_credential_fails() {
+    let mut h = History::new();
+    h.disable("a");
+    let _ = h.acquire_under("gen:0", "a/1", "a");
+    h.snapshot();
+    let why = fails(h.check());
+    assert!(why.contains("disabled credential"), "{why}");
+}
+
+#[test]
+fn a_refusal_as_disabled_before_the_disable_fails() {
+    let mut h = History::new();
+    h.push(Kind::RefusedDisabled { credential: "a".into() });
+    h.disable("a");
+    let why = fails(h.check());
+    assert!(why.contains("before the credential"), "{why}");
+}
+
+/// Many requests refused as disabled at once, around a fault: the refusals change no state, so their orders are not tried one
+/// by one. The fault is found, and the same history without it passes, both well within the search budget.
+#[test]
+fn many_overlapping_refusals_as_disabled_are_decided() {
+    for faulty in [false, true] {
+        let mut h = History::new();
+        let x = h.acquire_under("gen:0", "a/1", "a");
+        if !faulty {
+            h.reference.revoke("gen:0");
+        }
+        h.disable("a");
+        let first = h.ops.len();
+        for _ in 0..40 {
+            h.push(Kind::RefusedDisabled { credential: "a".into() });
+        }
+        if faulty {
+            h.commit("gen:0", "a/1", x, 0, send_a()); // applied after the disable
+        } else {
+            h.commit_answered("gen:0", "a/1", x, 0, json!([]), stale_right());
+        }
+        h.snapshot();
+        let last = h.ops.len() - 1;
+        let (from, to) = (h.ops[first].send, h.ops[last - 1].recv);
+        for op in &mut h.ops[first..last] {
+            (op.send, op.recv) = (from, to); // every refusal and the commit overlap one another
+        }
+        if faulty {
+            assert!(fails(h.check()).contains("disabled credential"));
+        } else {
+            assert_eq!(passes(h.check()), vec![]);
+        }
+    }
+}
+
+/// The recovery step disables every credential, except those added after it.
+#[test]
+fn the_recovery_step_disables_every_credential_but_later_ones() {
+    let mut h = History::new();
+    let x = h.acquire_under("gen:0", "a", "a");
+    h.reference.revoke("gen:0");
+    h.push(Kind::DisableCredential { name: None, answer: Answer::Known(()) });
+    h.commit_answered("gen:0", "a", x, 0, json!([]), stale_right());
+    h.push(Kind::AddCredential { name: "c".into(), answer: Answer::Known(()) });
+    let _ = h.acquire_under("gen:1", "c", "c");
+    h.push(Kind::RefusedDisabled { credential: "a".into() });
+    h.snapshot();
+    assert_eq!(passes(h.check()), vec![]);
+}
+
+/// The recorder's log of a credential's acquire, its disable, a commit refused as disabled and one
+/// applied after the disable: read with their credentials, the last fails.
+#[test]
+fn a_recorded_disable_is_read_and_checked() {
+    let view = json!({"data": [{"msg": "YQ==", "count": 1}], "endpoints": [{"ep": {"chan": {"init": 0}, "sign": "+"}, "incoming": []}]});
+    let line = |id: u64, t: f64, send: Value| json!({"id": id, "t": t, "send": send}).to_string();
+    let answer = |id: u64, t: f64, status: u64, answer: Value| {
+        json!({"id": id, "t": t, "status": status, "answer": answer}).to_string()
+    };
+    let acquire = json!({"method": "POST", "path": "/v1/engine/acquire", "query": {}, "body": {"worker": "a/1", "executor": "gen:0"}});
+    let disable = json!({"method": "POST", "path": "/v1/admin/worker-credentials/a/disable", "query": {}, "body": null});
+    let commit = json!({"method": "POST", "path": "/v1/engine/commit", "query": {}, "body": {"executor": "gen:0", "worker": "a/1", "right": 0, "n": 0, "steps": []}});
+    let mut log = vec![
+        line(0, 10.0, acquire),
+        answer(
+            0,
+            11.0,
+            200,
+            json!({"executor": "gen:0", "right": 0, "n": 0, "view": view, "observed_at": 0, "credential": "a"}),
+        ),
+        line(1, 20.0, disable),
+        answer(1, 21.0, 200, json!({"credential": {}, "revoked": [{"executor": "gen:0", "right": 0}]})),
+        line(2, 30.0, commit.clone()),
+        answer(
+            2,
+            31.0,
+            403,
+            json!({"error": "forbidden", "message": "", "reason": "disabled", "credential": "a"}),
+        ),
+    ];
+    let (ops, problems) = entelia_test_oracle::check::read_history(&log.join("\n"), &json!({}));
+    assert!(problems.is_empty(), "{problems:?}");
+    assert!(
+        matches!(&ops[0].kind, Kind::Acquire { credential, .. } if *credential == vec![Some("a".to_string())])
+    );
+    assert!(matches!(&ops[1].kind, Kind::DisableCredential { name: Some(n), .. } if n == "a"));
+    assert!(matches!(&ops[2].kind, Kind::RefusedDisabled { credential } if credential == "a"));
+    passes(Checker::new(ops).run(Oracle::new(&m0())));
+    // a faulty server applies a commit after the disable
+    log.push(line(3, 40.0, commit));
+    log.push(answer(
+        3,
+        41.0,
+        200,
+        json!({"record": 1, "generation": 0, "inputs_ignored": [], "n": 1, "view": view}),
+    ));
+    let (ops, _) = entelia_test_oracle::check::read_history(&log.join("\n"), &json!({}));
+    fails(Checker::new(ops).run(Oracle::new(&m0())));
+}
+
+/// The journal read by pages (a history too long for one snapshot): each record is compared, and
+/// the position, the horizon and a page's place in the journal.
+#[test]
+fn a_journal_page_is_compared_record_by_record() {
+    let history = |from: u64, answer: Result<Value, u64>| {
+        let mut h = History::new();
+        let x = h.acquire("gen:0", "w", None);
+        h.commit("gen:0", "w", x, 0, send_a());
+        h.commit("gen:0", "w", x, 1, json!([{"op": "comp", "data": []}]));
+        h.push(Kind::Journal { from, answer });
+        h
+    };
+    let whole = {
+        let journal = history(1, Err(0)).reference.snapshot()["journal"].clone();
+        let mut records = journal.as_array().expect("records").clone();
+        for r in &mut records {
+            if r["decl"].is_null() {
+                r.as_object_mut().expect("a record").remove("decl"); // as a page shows it
+            }
+        }
+        json!({"generation": 0, "journal_length": 2, "records": records})
+    };
+    let altered = |change: &dyn Fn(&mut Value)| {
+        let mut page = whole.clone();
+        change(&mut page);
+        page
+    };
+    let shorter = |from: usize, to: usize| {
+        altered(&|p| p["records"] = whole["records"].as_array().expect("records")[from..to].into())
+    };
+    passes(history(1, Ok(whole.clone())).check());
+    passes(history(1, Ok(shorter(0, 1))).check()); // a page may be short of its limit
+    passes(history(2, Ok(shorter(1, 2))).check());
+    passes(history(3, Ok(shorter(0, 0))).check());
+
+    for (from, page) in [
+        (1, shorter(0, 0)), // none where there is one
+        (1, shorter(1, 2)), // a record missing at the start
+        (2, whole.clone()),
+        (1, altered(&|p| p["records"][1]["steps"] = json!([]))),
+        (1, altered(&|p| p["records"][0]["actor"] = json!("gen:1"))),
+        (1, altered(&|p| p["records"][1]["generation"] = json!(1))),
+        (1, altered(&|p| p["records"][1]["index"] = json!(3))),
+        (1, altered(&|p| p["records"].as_array_mut().expect("records").push(whole["records"][1].clone()))),
+        (1, altered(&|p| p["generation"] = json!(1))),
+        (1, altered(&|p| p["journal_length"] = json!(3))),
+        (1, altered(&|p| p["records"] = Value::Null)),
+    ] {
+        assert!(fails(history(from, Ok(page)).check()).contains("the journal differs"));
+    }
+    assert!(fails(history(1, Err(1)).check()).contains("the journal differs")); // nothing was forgotten
+
+    let forgotten = |from: u64, answer: Result<Value, u64>| {
+        let mut h = history(1, Ok(whole.clone()));
+        h.push(Kind::Forget {
+            before: 1,
+            expected: Some(0),
+            answer: Answer::Known(Some((1, 0, 2))),
+            changed: None,
+        });
+        h.push(Kind::Journal { from, answer });
+        h.check()
+    };
+    passes(forgotten(1, Err(1)));
+    passes(forgotten(2, Ok(shorter(1, 2))));
+    fails(forgotten(1, Err(2))); // another horizon
+    fails(forgotten(2, Err(1))); // a kept record refused
+    fails(forgotten(1, Ok(whole.clone()))); // a forgotten record shown
+}
+
+/// The recorder's log of journal reads: a page, its default start, and a refusal with its horizon.
+#[test]
+fn recorded_journal_reads_are_read_and_checked() {
+    let page = json!({"generation": 0, "journal_length": 0, "records": []});
+    let read = |query: Value, status: u64, answer: Value| {
+        let send = json!({"method": "GET", "path": "/v1/admin/journal", "query": query, "body": null});
+        let log = format!(
+            "{}\n{}",
+            json!({"id": 0, "t": 10.0, "send": send}),
+            json!({"id": 0, "t": 11.0, "status": status, "answer": answer})
+        );
+        let (ops, problems) = entelia_test_oracle::check::read_history(&log, &json!({}));
+        assert!(problems.is_empty(), "{problems:?}");
+        ops
+    };
+    let ops = read(json!({}), 200, page.clone());
+    assert!(matches!(&ops[0].kind, Kind::Journal { from: 1, answer: Ok(p) } if *p == page));
+    passes(Checker::new(ops).run(Oracle::new(&m0())));
+    let ops = read(json!({"from": "7", "limit": "9"}), 200, page);
+    assert!(matches!(&ops[0].kind, Kind::Journal { from: 7, answer: Ok(_) }));
+    let refused = json!({"error": "beyond_retention", "message": "", "horizon": 4});
+    let ops = read(json!({"from": "2"}), 422, refused);
+    assert!(matches!(&ops[0].kind, Kind::Journal { from: 2, answer: Err(4) }));
+    fails(Checker::new(ops).run(Oracle::new(&m0())));
+}
+
+/// A recorded acquire under a credential with classes (engine.md §18): an executor of another class
+/// fails the history, one of its classes passes; without a classifier the scope is not checked.
+#[test]
+fn a_scoped_credential_acquires_only_its_classes() {
+    // gen:0's data: one message, {"type": "a.tool", "state": 0} in deterministic CBOR, as base64
+    let msg = "omR0eXBlZmEudG9vbGVzdGF0ZQA=";
+    let m0 = json!({
+        "executors": [{"cre": "gen:0", "data": [{"msg": msg, "count": 1}]}, {"cre": "gen:1", "data": []}],
+        "channels": [{"name": {"init": 0}, "plus": {"owner": "gen:0", "payload": []}, "minus": {"owner": "gen:1", "payload": []}}],
+    });
+    let view = json!({"data": [{"msg": msg, "count": 1}], "endpoints": [{"ep": {"chan": {"init": 0}, "sign": "+"}, "incoming": []}]});
+    let line = |id: u64, t: f64, send: Value| json!({"id": id, "t": t, "send": send}).to_string();
+    let answer = |id: u64, t: f64, status: u64, answer: Value| {
+        json!({"id": id, "t": t, "status": status, "answer": answer}).to_string()
+    };
+    let history = |classes: Value| {
+        let add = json!({"method": "POST", "path": "/v1/admin/worker-credentials", "query": {},
+                         "body": {"name": "a", "token_sha256": "00", "classes": classes}});
+        let acquire = json!({"method": "POST", "path": "/v1/engine/acquire", "query": {}, "body": {"worker": "a/1", "executor": "gen:0"}});
+        [
+            line(0, 1.0, add),
+            answer(0, 2.0, 201, json!({"name": "a"})),
+            line(1, 10.0, acquire),
+            answer(1, 11.0, 200, json!({"executor": "gen:0", "right": 0, "n": 0, "view": view, "observed_at": 0, "credential": "a"})),
+        ]
+        .join("\n")
+    };
+    let facts = json!({"classifier": "typed-state"});
+    let check = |log: &str, facts: &Value| {
+        let (ops, problems) = entelia_test_oracle::check::read_history(log, facts);
+        assert!(problems.is_empty(), "{problems:?}");
+        Checker::new(ops).run(Oracle::new(&m0))
+    };
+    passes(check(&history(json!(["a.tool"])), &facts));
+    passes(check(&history(Value::Null), &facts)); // a credential without classes: any class
+    let why = fails(check(&history(json!(["b.agent"])), &facts));
+    assert!(why.contains("of classes [\"b.agent\"], but its class is Some(\"a.tool\")"), "{why}");
+    // the initial set's classes come from the facts
+    let initial = json!({"classifier": "typed-state", "credential_classes": {"a": ["b.agent"]}});
+    let log = history(json!(["b.agent"])).lines().skip(2).collect::<Vec<_>>().join("\n");
+    fails(check(&log, &initial));
+    passes(check(&history(json!(["b.agent"])), &json!({}))); // no classifier: not checked
 }

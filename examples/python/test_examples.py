@@ -13,22 +13,24 @@ from pathlib import Path
 
 import counter
 import crasher
-import dispatcher
 import echo
 import ender
 import nonconforming
 import orders
 import ping_pong
 import recoverable
+import request_reply
 import router
 import spawner
 from entelia import codec
 from entelia.client import EngineClient
 from entelia.wire import Payload
 from entelia.worker import Backoff, Worker
+from tests.programs import TEST_ISOLATION
 
 HERE = Path(__file__).resolve().parent
-FAST = {"wait_ms": 500, "backoff": Backoff(0.02, 0.2), "error_retry_ms": 100, "idle_retry_ms": 200}
+FAST = {"wait_ms": 500, "backoff": Backoff(0.02, 0.2), "error_retry_ms": 100, "idle_retry_ms": 200,
+        "isolation": TEST_ISOLATION}
 
 
 def until(condition, timeout: float = 30.0, what: str = "") -> None:
@@ -142,38 +144,41 @@ def test_router_connects_clients_to_the_service_directly(start_server):
             assert set(ops(rec)) <= {"read", "dup", "xfer", "comp"}
 
 
-def test_dispatcher_spawns_typed_jobs(start_server):
-    server = start_server(dispatcher.initial(orders=("a", "b", "c")))
-    admin = server.admin()
-    run(server, dispatcher.PROGRAMS)
-    d, = of_type(admin, dispatcher.DISPATCHER)
-    assert sorted(d["done"]) == ["a", "b", "c"] and d["queue"] == [] and d["running"] == []
-    assert d["received"] == 3 and dispatcher.Dispatcher().invariant(d)
-    jobs = of_type(admin, dispatcher.JOB)
-    assert sorted(j["order"] for j in jobs) == ["a", "b", "c"] and all(j["done"] for j in jobs)
-    # Every job was spawned with a typed initial state: its first data is {⟨ex.job, initial⟩}.
-    spawns = [s for r in records(admin) for s in r["steps"] if s["op"] == "spawn"]
-    assert len(spawns) == 3
-    for s in spawns:
-        t, st = codec.decode_typed(Payload.from_json(s["init"]))
-        assert t == dispatcher.JOB and st["done"] is False
-
-
-def test_orders_declared_with_the_program_api(start_server):
+def test_orders_start_a_job_each(start_server):
     server = start_server(orders.initial(orders=("a", "b", "c")))
     admin = server.admin()
     run(server, orders.PROGRAMS)
     d, = of_type(admin, orders.DISPATCHER)
     assert sorted(d["done"]) == ["a", "b", "c"] and d["queue"] == [] and d["running"] == []
     assert d["phase"] == "idle" and d["received"] == 3
-    jobs = of_type(admin, orders.JOB)
-    assert sorted(j["order"] for j in jobs) == ["a", "b", "c"] and all(j["reported"] for j in jobs)
     # each job was spawned in its initial state, naming its own end of the spawn channel
     spawns = [s for r in records(admin) for s in r["steps"] if s["op"] == "spawn"]
     assert len(spawns) == 3
     for s in spawns:
         t, st = codec.decode_typed(Payload.from_json(s["init"]))
         assert t == orders.JOB and st["reported"] is False and st["dispatcher"] is not None
+    # its whole life: it reported and gave its end back in one commit, the dispatcher closed the
+    # channel, and the job terminated at the first commit of its next activation
+    assert of_type(admin, orders.JOB) == [], "every job has ended"
+    assert len(admin.channels()) == 1, "only the orders channel is left"
+    rs = records(admin)
+    jobs = {r["actor"] for r in rs if any(s["op"] == "term" for s in r["steps"])}
+    assert len(jobs) == 3
+    for j in jobs:
+        assert [ops(r) for r in rs if r["actor"] == j and r["steps"]] == [["comp", "write", "xfer", "comp"], ["term"]]
+    assert sum(ops(r).count("close") for r in rs) == 3
+
+
+def test_a_request_and_its_reply(start_server):
+    server = start_server(request_reply.initial())
+    admin = server.admin()
+    run(server, request_reply.PROGRAMS)
+    c, = of_type(admin, request_reply.CLIENT)
+    sv, = of_type(admin, request_reply.SERVER)
+    assert c["phase"] == "done" and c["result"] == "HELLO" and sv["served"] == 1 and sv["pending"] == []
+    mine = [ops(r) for r in records(admin) if r["actor"] == "gen:0" and r["steps"]]
+    assert mine[0] == ["comp", "write", "comp"], "the request and the new phase in one commit"
+    assert mine[1] == ["read", "comp", "comp"], "the reply taken in by a handler, then F"
 
 
 def test_ender_returns_its_endpoint_then_terms(start_server):
@@ -227,19 +232,19 @@ def worker_process(server, tmp_path: Path, name: str, body: str) -> subprocess.P
 
 
 def test_recoverable_across_a_worker_kill_and_a_restore(start_server, tmp_path: Path):
-    # The SDK's Standard Program event order takes occurrences in canonical order: by bytes, "1" < "10" < "2".
-    order = [int(m) for m in sorted(str(k) for k in range(1, 21))]
     server = start_server(recoverable.initial(range(1, 21)))
     admin = server.admin()
     mark = tmp_path / "mark"
     child = worker_process(server, tmp_path, "slow", f"""
         import time
         import recoverable
+        from entelia import handle
         class Slow(recoverable.Tally):
-            def handle(self, view, x, event):
-                Path({str(mark)!r}).write_text(str(len(x["items"])))
-                time.sleep(60 if len(x["items"]) >= 6 else 0.05)  # killed here: no request in flight
-                return super().handle(view, x, event)
+            @handle()
+            def number(self, ctx, message):
+                Path({str(mark)!r}).write_text(str(len(ctx.state.items)))
+                time.sleep(60 if len(ctx.state.items) >= 6 else 0.005)  # killed here: no request in flight
+                return super().number(ctx, message)
         Worker(sys.argv[1], [Slow, recoverable.Feeder], client=client, lease_ms=1000, wait_ms=500).run()
         """)
     try:
@@ -249,18 +254,19 @@ def test_recoverable_across_a_worker_kill_and_a_restore(start_server, tmp_path: 
         child.send_signal(signal.SIGKILL)
         child.wait()
     tally, = of_type(admin, recoverable.TALLY)
-    assert 6 <= len(tally["items"]) < 20 and tally["items"] == order[:len(tally["items"])]
+    had = tally["items"]
+    assert 5 <= len(had) < 20  # the sixth was taken in the commit that was never made
     run(server, recoverable.PROGRAMS)
     tally, = of_type(admin, recoverable.TALLY)
-    assert tally["items"] == order and tally["total"] == 210, "each number once, in order"
+    assert tally["items"][:len(had)] == had and sorted(tally["items"]) == [*range(1, 21)] and tally["total"] == 210, "each once"
     # Restore to the prefix that holds three numbers: they are the state, the rest unread again.
     third = [r for r in records(admin) if r["actor"] == "gen:0" and "read" in ops(r)][2]
     admin.restore(third["index"])
     tally, = of_type(admin, recoverable.TALLY)
-    assert tally["items"] == order[:3]
+    assert tally["items"] == had[:3]
     run(server, recoverable.PROGRAMS)
     tally, = of_type(admin, recoverable.TALLY)
-    assert tally["items"] == order and tally["total"] == 210
+    assert tally["items"][:3] == had[:3] and sorted(tally["items"]) == [*range(1, 21)] and tally["total"] == 210
 
 
 def test_nonconforming_commits_are_refused_and_nothing_is_applied(start_server):
@@ -284,7 +290,8 @@ def test_a_worker_crashing_mid_activation_loses_nothing_committed(start_server, 
     child = worker_process(server, tmp_path, "crashing", f"""
         import crasher
         crasher.Crashy.marker = Path({str(marker)!r})
-        Worker(sys.argv[1], crasher.PROGRAMS, client=client, lease_ms=1000, wait_ms=500).run()
+        # thread mode: the program runs in the Worker process, so its crash is the Worker's
+        Worker(sys.argv[1], crasher.PROGRAMS, client=client, lease_ms=1000, wait_ms=500, isolation="thread").run()
         """)
     try:
         assert child.wait(30) == 17 and marker.exists()

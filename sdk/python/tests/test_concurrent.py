@@ -72,9 +72,10 @@ def worker(server, name: str, seed: int, seen: Counter, lock: threading.Lock) ->
 
     # ITERATIONS rounds that got work or a refusal: a round offered nothing (the pool drained for a
     # moment, or the machine is loaded) does not count, so the volume does not depend on timing.
-    # The deadline only bounds a run that never gets work; the coverage check then reports it.
+    # A fast run goes on until a restore has happened beside it. The deadline only bounds a run that
+    # never gets work; the coverage check then reports it.
     i, deadline = 0, time.monotonic() + 120
-    while i < ITERATIONS and time.monotonic() < deadline:
+    while (i < ITERATIONS or not seen["restore"]) and time.monotonic() < deadline:
         lease_ms = rng.choice([None, SHORT_LEASE_MS, 60_000])
         executor = f"gen:{rng.randrange(EXECUTORS)}" if rng.random() < 0.4 else None
         try:

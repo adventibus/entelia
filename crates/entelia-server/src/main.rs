@@ -1,4 +1,5 @@
-//! `entelia-server`: `init`, `serve`, `verify`, `backup`, `forget` (`architecture.md` §2.3, §6).
+//! `entelia-server`: `init`, `serve`, `verify`, `backup`, `forget`, `credentials` (`architecture.md`
+//! §2.3, §6).
 
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -17,6 +18,10 @@ usage:
   entelia-server verify [--state <file>] [--config <file>]
   entelia-server backup <destination> [--state <file>] [--config <file>]
   entelia-server forget <before> <generation> [--state <file>] [--config <file>]
+  entelia-server credentials list [--state <file>] [--config <file>]
+  entelia-server credentials add <name> <token_sha256> [<class>…] [--state <file>] [--config <file>]
+  entelia-server credentials disable <name> [--state <file>] [--config <file>]
+  entelia-server credentials disable-all [--state <file>] [--config <file>]
 
   --config  the configuration file (TOML); without it, every value is its default
   --state   the store file; overrides [store] path";
@@ -116,7 +121,7 @@ fn run(args: Args) -> Result<(), String> {
             let segments = engine.store().check_archive().map_err(|e| format!("verify failed: {e}"))?;
             let rows = engine.store().check_rows().map_err(|e| format!("verify failed: {e}"))?;
             println!(
-                "verified {} ({segments} archived segments checked whole, {rows} receipt, input and output rows checked)",
+                "verified {} ({segments} archived segments checked whole, {rows} receipt, input, output and access rows checked)",
                 config.store.path.display()
             );
             Ok(())
@@ -166,7 +171,74 @@ fn run(args: Args) -> Result<(), String> {
             }
             Ok(())
         }
+        "credentials" => credentials(&config, &args.positional),
         other => Err(format!("unknown command {other}")),
+    }
+}
+
+/// What a failed change of the credentials says: whether it happened, and what to do. A server that
+/// writes without a pause can keep this process from the store's write lock (store-sqlite.md §3.2).
+fn not_done(what: &str, error: &entelia_engine::engine::EngineError) -> String {
+    use entelia_engine::engine::EngineError as E;
+    match error {
+        E::StoreUnavailable(why) => format!(
+            "{what} failed: nothing was changed: the store is busy or unavailable ({why}); repeat the \
+             command, or use the admin API of the server that serves the store"
+        ),
+        E::OutcomeUnknown(why) => format!(
+            "{what}: it is unknown whether it took effect ({why}); repeat the command, or look at \
+             `credentials list`"
+        ),
+        _ => format!("{what} failed: {error:?}"),
+    }
+}
+
+/// The store's Worker credentials (engine.md §18), on the store directly; servers on the same store
+/// see the change at their next request. `disable-all` is the recovery step after the store was
+/// replaced by a backup: run it before serving, then add fresh credentials.
+fn credentials(config: &Config, positional: &[String]) -> Result<(), String> {
+    let engine: ServerEngine = serve::open_engine(config, Waiters::default())?;
+    let show = |c: &entelia_engine::engine::Credential| {
+        let state = match c.disabled {
+            Some(at) => format!("disabled at {at}"),
+            None => "enabled".into(),
+        };
+        let classes = c.classes.as_ref().map_or("every class".into(), |c| c.join(","));
+        println!("{}\t{state}\t{classes}\t{} rights", c.name, c.rights.len());
+    };
+    match positional {
+        [list] if list == "list" => {
+            for c in engine.credentials().map_err(|e| format!("{e:?}"))? {
+                show(&c);
+            }
+            Ok(())
+        }
+        [add, name, digest, classes @ ..] if add == "add" => {
+            let digest = entelia_server::http::parse_digest(digest).map_err(|e| e.message)?;
+            let classes = (!classes.is_empty()).then_some(classes);
+            if classes.is_some() && config.acquire.classifier == "none" {
+                return Err("classes need a classifier; acquire.classifier is \"none\"".into());
+            }
+            let added = engine.add_credential(name, &digest, classes).map_err(|e| not_done("add", &e))?;
+            println!("{}", if added.created { "added" } else { "already there, unchanged" });
+            show(&added.credential);
+            Ok(())
+        }
+        [disable, name] if disable == "disable" => {
+            let done = engine.disable_credential(name).map_err(|e| not_done("disable", &e))?;
+            println!("disabled; {} rights revoked", done.revoked.len());
+            show(&done.credential);
+            Ok(())
+        }
+        [all] if all == "disable-all" => {
+            let done = engine.disable_all_credentials().map_err(|e| not_done("disable-all", &e))?;
+            println!("{} credentials disabled, {} rights revoked", done.disabled.len(), done.revoked.len());
+            Ok(())
+        }
+        _ => {
+            Err("credentials: list | add <name> <token_sha256> [<class>…] | disable <name> | disable-all"
+                .into())
+        }
     }
 }
 

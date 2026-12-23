@@ -51,7 +51,8 @@ activations concurrently, up to its own capacity (§5).
   or expired right (`409 stale_right`, D-2).
 - A computation that may take longer than the lease is fine as long as heartbeats continue; the
   lease is not a time limit on computation. A successful heartbeat does not show progress,
-  though. A Worker also has its own time limit on an activation that commits nothing (§4.6).
+  though. A Worker also has its own time limit on an activation that commits nothing (`stall_ms`,
+  §4.6), and its budgets bound the rest ([`sdk.md`](sdk.md) §6.3).
 
 ## 4. Outcomes and failures
 
@@ -68,6 +69,10 @@ activations concurrently, up to its own capacity (§5).
 | `503 rights_exhausted` | the Engine's event counter is at its bound; not applied | release with `retry_after_ms` (§4.6) and report it as an exhausted resource |
 | `503 store_unavailable` | not applied | retry the same commit (after backoff) |
 | `503 outcome_unknown`, other `5xx`, timeout, connection lost | unknown | §4.2 — never resubmit before settling |
+
+**Sending a commit again** means sending the same request: the same right, count, steps and input ids. A Worker
+keeps the request until its outcome is settled. It never runs the program again to make a commit
+whose outcome is unknown: the program could choose differently.
 
 A Worker never changes a rejected execution to make it fit actual state: there is nothing to fit.
 A legal `LExec_n` under a held right is applied (D-T at the DEM) unless a limit of the
@@ -89,8 +94,13 @@ If the outcome query itself fails, the Worker retries it with backoff; the answe
 possible: false` is final, the others are facts about one consistent snapshot.
 
 After `applied`, releasing and re-acquiring (rather than continuing) is the default because it
-needs no knowledge of the renaming `ρ`. A Worker that used canonical names may instead continue at
-`n + 1` with its locally computed view.
+needs no knowledge of the renaming `ρ`. Every committed state is a valid start of a new activation, so
+it is always correct. A Worker that used canonical names may instead continue at `n + 1` with its
+locally computed view, if the commit listed no external input: which of them the Engine took is said
+in the lost answer only.
+
+The next activation starts at once: the Worker releases with hint 0 (§4.6), and an executor whose right
+ended without a word from its Worker, as after a crash, is offered at once too (`scheduler.md` §3).
 
 ### 4.2a Unknown acquire result
 
@@ -121,6 +131,11 @@ computing. The Worker learns it from a heartbeat (`ended`) or from `409 stale_ri
 A late commit from a Worker that lost its right is always refused (D-2), even if another Worker
 has acquired the same executor in the meantime: the new right has a different `x`.
 
+A disabled credential (api.md §2, E-10) is never enabled again: disabling it revokes its rights, and a Worker whose
+acquire is refused `403 forbidden {reason: "disabled"}` gives up (`WorkerFatal`: no new acquires, its rights
+released, status 75 when supervised). A supervisor runs its replacement under an enabled credential; a package host
+uses this to fence off the Workers of a host that died (worker-package.md §11).
+
 ### 4.5 Engine restart and unavailability
 
 Requests fail with connection errors, `503 store_unavailable` or `503 outcome_unknown`. The Worker retries with
@@ -130,17 +145,33 @@ moment of the failure is settled by §4.2. A long-poll acquire ends; the Worker 
 
 ### 4.6 Programs that cannot run
 
+What the SDK Worker does, by failure class ([`sdk.md`](sdk.md) §6.4 has the full classification):
+
 | Situation | Worker action |
 |---|---|
 | no program for the decoded type, or no decodable type | release with `retry_after_ms` (default 60 000): another Worker may host it; the executor stays executable. A Worker that names its types in acquire (the default, `offer_types`) is offered such an executor only if the server's classifier disagrees with its decoding |
-| the program raises; or its commit is refused by a limit (`limit_exceeded`, `rights_exhausted`) or an Engine defect (`realization_failed`) | release with `retry_after_ms` (default 5 000, doubling per consecutive failure of the same executor in this Worker, cap 300 000). Each is logged as what it is: a program failure, a limit of the implementation, or an Engine defect |
-| `422 illegal_step` | as above, and log the step index and premise |
-| the activation commits nothing for the Worker's time limit (`activation_limit_ms`, default 600 000; none for no limit) | the Worker stops renewing the right and releases it once, with the doubling `retry_after_ms` of a program failure, without holding up other renewals (if that fails, the right ends by its lease). The program itself cannot always be stopped; nothing it does later is sent, since its activation is over. Its slot stays taken until the program returns |
-| a Level 2 activation that commits nothing (no step, no rest: the program waits, for example for an input it does not yet take) | release with `retry_after_ms` (default 1 000): the executor may still be eligible (a pending body the program does not take, an occurrence it declines), and without a hint the Worker would acquire it again at once |
+| the program asks to be retried later (`RetryLater(after_ms)`) | release with exactly `after_ms` (bounded by `max_error_retry_ms`) |
+| a commit is refused by a limit of the implementation (`limit_exceeded`, `rights_exhausted`) | release with the longest hint (`max_error_retry_ms`, default 300 000), logged as a limit of the implementation. Never a refusal of the program: the executor is not at fault |
+| a transient failure: the Engine or a backend is unavailable, rate-limited or slow (`unavailable`, `outcome_unknown` once settled, a transport error, HTTP 408/425/429/5xx, `Transient`), or the activation stalled waiting on one of them | release with exponential backoff and jitter (default 1 000 doubling to 60 000, each hint in [½, 1] of its step, `Retry-After` honoured); the executor is reported degraded. Never turned into a refusal, however often it repeats |
+| a refusal: `ProgramError` (a C9 obligation broken), `422 illegal_step` (logged with the step index and premise), `413 too_large`, a commit over its budget, an uncertain external effect | nothing is committed, the right is released with 300 000, and the executor is reported stuck. A program may handle its own commit being over a budget or too large (`@on_refusal`, [`sdk.md`](sdk.md) §4.4): then it commits something smaller under the same right |
+| a defect: the program raises anything else, or runs past its stall bound, hard deadline or computation time in its own code | release with `retry_after_ms` (default 5 000, doubling per consecutive failure of the same executor on the same view in this Worker, cap 300 000); at the third failure on the same view, 300 000, and the executor is reported stuck |
+| an Engine defect (`realization_failed`) | release with the doubling hint, logged as an Engine defect |
+| the activation commits nothing and makes no progress for `stall_ms` (default 600 000; `None` at the Worker for no limit) | the activation is reclaimed ([`sdk.md`](sdk.md) §6.2): nothing more is sent under the right, the right is released once with the hint of its class, without holding up other renewals (if that fails, the right ends by its lease), and its slot is freed: a process slot's child is killed (SIGTERM, then SIGKILL after `kill_grace_ms`); a thread slot is replaced, and the old thread is a zombie until it returns |
+| the activation committed something and returned | release with `retry_after_ms` 0: there may be more to do, as there would be after a crash at that point |
+| the standard model committed nothing (no step, no rest: it waits, for example for an external input) | release **without** a hint, which says that there is nothing to do now: an exposed executor is then offered at a new input, a touch, or after its idle interval |
+| a raw program returned having committed nothing | release with `retry_after_ms` 0: returning gives the right back and says nothing about what is left to do |
+| either of the last two, back at once on the same view | release with `idle_retry_ms` (default 1 000), so that it does not spin: a pace of this Worker, which the Engine's policy may bound, not a contract |
+| an activation that yields at its budget (commits, messages or bytes per activation, its quantum) | release with `retry_after_ms` 0: it is ready to continue |
+
+Only the standard model, having committed nothing, releases without a hint: it knows that there is nothing to do on this
+view. Every other release says when, because a release without one lets an exposed executor wait for its idle interval.
 
 `retry_after_ms` is a hint to the Engine's scheduling policy, which may honour, bound or ignore it
 ([`scheduler.md`](scheduler.md) §4); it never removes the executor from `Executable` (E-X2). The
-values above are SDK defaults, configurable per Worker. In Milestone 1 every Worker of a deployment hosts the same programs
+values above are SDK defaults, configurable per Worker. The failure counts are the Worker's own,
+in memory: a restart starts them again, and another Worker counts on its own; the Worker's health
+report keeps stuck executors traceable across its restarts. The Engine holds nothing back
+because of a failure. In Milestone 1 every Worker of a deployment hosts the same programs
 (`architecture.md` §5).
 
 ### 4.7 Restore
@@ -163,16 +194,26 @@ effects performed for it are not undone (K4).
 For an executor exposed under an alias ([`api.md`](api.md) §4, §5):
 
 1. acquire as usual (the Engine offers an exposed executor when it has pending inputs, was
-   touched by another commit, or its idle interval passed);
+   touched by another commit, its last right ended without saying that there was nothing to do, or its
+   idle interval passed);
 2. `GET /v1/engine/inputs?executor=&worker=&right=` → pending inputs, oldest first;
 3. the program takes inputs in by `comp` (SEM S6) inside its local execution, and the commit lists
-   their ids in `inputs`; ids that are no longer pending come back in `inputs_ignored`;
+   their ids in `inputs`, under the rules below;
 4. outputs and acknowledgements are external effects: `POST /v1/engine/outputs`
    `{executor, worker, right, key, output}` with a key the program derives from its state, so a
    repeated post after a failure is kept once per `(executor, key)`. Post only after the commit
    that produced the output was applied (K4 acknowledgement rule);
 5. never commit `[]`: a program that waits for external input does not rest (K4, E12.3). With
    nothing to do, release.
+
+**Accepting an input.** An id comes back in `inputs_ignored` if it was already taken, belongs to another
+executor, is fenced to another generation, or is listed with an empty commit, which takes none. A
+restore ends every right. So a Worker that lists only ids it received under this right, each once,
+with a commit that has steps, gets none back. A Worker lists no others.
+
+If one comes back all the same, the commit **is applied**: the program's state already says that it took the input. The
+Worker reports it (executor, record, ids) as a broken protocol and ends the activation. It does not count the commit as
+refused and does not repeat its work. The next activation starts from the committed state.
 
 Logical duplicates (the same input taken in again by a new activation after a failure before its
 commit) are possible and are the program's concern (K4, C3.7); the inbox marking only records which

@@ -20,12 +20,13 @@ Applied on every connection:
 |---|---|---|
 | `journal_mode` | `WAL` | readers never block the writer and see a committed snapshot |
 | `synchronous` | `FULL` | a commit returns after the WAL is synced: durability of §3.3 across power loss |
+| `SQLITE_DBCONFIG_ENABLE_QPSG` | on | a kept statement is compiled once. Without it SQLite compiles some again for every new bound value, in case another plan suits it better (a right with its executor's row, a `UNION`, a bound `LIMIT`). So a query names the condition of the partial index it is for, never through a parameter |
 | `foreign_keys` | `ON` | the schema's references are checked |
 | `busy_timeout` | `5000` ms | read connections wait for checkpoints of the WAL instead of failing |
 | `wal_autocheckpoint` | default (1000 pages) | bounds the WAL file |
 | `trusted_schema` | `OFF` | no functions from the schema |
 
-`PRAGMA user_version` holds the schema version (`8`). Opening a store of version 1 to 7
+`PRAGMA user_version` holds the schema version (`9`). Opening a store of version 1 to 8
 upgrades it, one transaction per version (§4.1); any other value is refused.
 `PRAGMA application_id` counts decided indeterminate commits (§3) and has no other meaning.
 `create` writes the schema to a temporary file beside the store (with a rollback journal, so the
@@ -116,6 +117,19 @@ transactions (`BEGIN IMMEDIATE`; a writer waits up to `busy_timeout`, then the t
 `Unavailable`); each instance's readers see every commit that returned before they began, whichever
 instance made it.
 
+The write lock is not fair between instances. SQLite gives it to whoever asks while it is free; a
+waiting writer asks again after at most 100 ms, and the lock is free only for microseconds when
+another instance commits one transaction after another. Measured (2 instances, one of them writing
+without a pause, 40 s): the other's writes waited 1.8 s in the median, and 5 of 13 were `Unavailable`
+after `busy_timeout`; in another run a restore waited 2 131 ms while 1 938 submissions succeeded. This
+limits availability, not safety: nothing is lost or applied twice; the caller repeats. Within one instance
+writers share its batches (§3.1), so this does not concern the threads of one server.
+A disable of a Worker credential through the admin API of a server whose Workers commit without a pause
+took 4.7 ms in the median and 12 ms at most with 16 writers, 33 ms and 304 ms with 200; none of 1 200
+was refused (`entelia-server/tests/disable_under_load.rs`). Through another Engine (the command
+line, a second server) the same disable may be `Unavailable`: then nothing was disabled; repeat it,
+or use the admin API of the server that is writing (engine.md §18).
+
 An undecided commit (§3) must be decided before a later transaction of *any* instance: a reader
 of another instance writes nothing, so it would read the commit absent while a later recovery
 could still count its frames. The failing instance therefore marks it before any member of its
@@ -138,10 +152,12 @@ deletion outside SQLite: a collection commits a deciding transaction first (§4.
 
 Segment files are written, collected and copied by a backup under one lock across processes,
 an exclusive transaction on `<store>.archive-lock` (§4.3). Not supported: network file systems
-(SQLite's WAL needs shared memory on one host), and opening a store of an older version from
-several processes at once (the upgrade, §4.1, runs at the first open; open one process first).
+(SQLite's WAL needs shared memory on one host), and opening a store of version 1 to 6 from several
+processes at once (the upgrade, §4.1, runs at the first open; open one process first). From version 7
+or 8 it is tested: the first upgrades the store, the others find it upgraded, and every copy taken is
+of the old version (`tests/upgrade_9.rs`).
 
-## 4. Schema (version 8)
+## 4. Schema (version 9)
 
 Keys are stored as text whose byte order is the contract's key order (`ORDER BY` serves the
 ordered operations and ties of `offer_candidates`): a variant digit, then each number zero-padded
@@ -199,10 +215,12 @@ CREATE TABLE "right" (
   n             INTEGER NOT NULL,
   view          BLOB    NOT NULL,
   observed_at   INTEGER NOT NULL,
-  lease_expires INTEGER
+  lease_expires INTEGER,
+  credential    TEXT                          -- version 9 (§4.8); NULL: the unrestricted token
 ) STRICT;
 CREATE INDEX right_lease ON "right" (lease_expires) WHERE lease_expires IS NOT NULL;
 CREATE INDEX right_worker ON "right" (worker);
+CREATE INDEX right_credential ON "right" (credential) WHERE credential IS NOT NULL;
 
 CREATE TABLE record (
   idx        INTEGER PRIMARY KEY,           -- 1-based; equals rowid
@@ -263,10 +281,12 @@ classes: a scan of `executor_offer_class` per class, each up to `limit`) and
 the due delayed executors found through `executor_delay` (`not_before ≤ now`, filtered by
 `executable = 1 AND has_right = 0`); `clear_due_delays` is an `UPDATE` through `executor_delay`.
 `has_right` is written only by `put_right`, `delete_right`, `delete_all_rights` and
-`replace_resources` (from the `right` table), so the index holds exactly the executors without a
+`replace_resources` (from the `right` table), `put_offer` writes its three columns only, so the index holds exactly the executors without a
 right; `put_executor` is `INSERT … ON CONFLICT (cre) DO UPDATE` of every column except
 `has_right`, never `REPLACE`. `outputs` uses `output_by_executor`; `expired_rights` uses `right_lease`;
-`checkpoint_at_or_before(i)` is `ORDER BY idx DESC LIMIT 1` on the primary key.
+`checkpoint_at_or_before(i)` is `ORDER BY idx DESC LIMIT 1` on the primary key; `last_checkpoint()`
+the same without reading the state. `renew_lease` reads the right and checks its digests, then writes
+`lease_expires` and the digests of the right, of its executor's row and of the set (§4.9).
 
 
 ### 4.2 Chunked steps (version 3)
@@ -439,7 +459,152 @@ as they are: the upgrade rewrites every record row, so its time and its WAL grow
 table. Run `entelia-server verify` on the old build before upgrading; the pre-upgrade copy is kept
 (§4.1).
 
-### 4.1 Upgrade from versions 1 to 7
+### 4.8 Worker credentials (version 9)
+
+Version 9 adds the Worker credentials (engine.md §18) and the credential of each right:
+
+```sql
+CREATE TABLE worker_credential (
+  name         TEXT    PRIMARY KEY,
+  token_sha256 BLOB    NOT NULL UNIQUE CHECK (length(token_sha256) = 32),
+  scoped       INTEGER NOT NULL CHECK (scoped IN (0, 1)),   -- 1: classes listed below
+  added        INTEGER NOT NULL,
+  disabled     INTEGER,                                    -- NULL: enabled
+  digest       BLOB    NOT NULL                            -- of the row and its classes (§4.9)
+) STRICT;
+CREATE TABLE worker_credential_class (
+  name  TEXT NOT NULL REFERENCES worker_credential (name),
+  class TEXT NOT NULL,
+  PRIMARY KEY (name, class)
+) STRICT, WITHOUT ROWID;
+ALTER TABLE "right" ADD COLUMN credential TEXT;
+CREATE INDEX right_credential ON "right" (credential) WHERE credential IS NOT NULL;
+```
+
+No row is ever deleted from `worker_credential`, and the `UNIQUE` token digest makes a token
+usable by one credential, ever. Restore, `replace_resources` and `delete_all_rights` do not touch
+either table. A backup (`VACUUM INTO`, §5) copies them like every table; putting a backup back
+therefore brings back the credentials as of the backup, which is why the recovery step of
+engine.md §18 disables them all.
+
+### 4.9 Integrity of the rows that decide access (version 9)
+
+Damage must never authenticate or authorize anyone. The rows that decide it are:
+
+- `worker_credential` and `worker_credential_class`: whose token, which classes, disabled or not;
+- `right`: which Worker may commit, under which credential, until when;
+- `exposure`: which executor the holder of an alias's token reaches;
+- `executor.class`: what a credential limited to classes may acquire.
+
+**Digests.** A credential (its row and its classes), a right and an exposure each carry a `digest`
+of every column, made as in §4.7, written with the row and checked whenever the row is read.
+
+A digest does not show that a row is **missing**, or that an **older row was put back** (a lost
+write, a page restored from elsewhere), which has the valid digest it had then. Either would give
+back access that was taken away:
+
+| What happens | What it would allow | What shows it |
+|---|---|---|
+| a disabled credential's older row (not disabled) comes back | its token works again | the `access` row, at the next read of that credential or of the list |
+| a disabled credential's row is gone | its name and token are free: the initial set of `worker_credentials_file`, or an administrator, adds it again, enabled | the same |
+| a revoked or released right comes back | its old holder commits on a past view, perhaps beside a new holder | the executor's `right_digest`, at the next read of the right |
+| a held right is gone | a second Worker acquires the executor | the same |
+| an exposure comes back, or is gone | an alias reaches an executor it was unbound from; the alias or the executor is free for another | the `access` row, at the next read of that exposure or of the list |
+
+```sql
+ALTER TABLE "right"   ADD COLUMN digest BLOB NOT NULL;
+ALTER TABLE exposure  ADD COLUMN digest BLOB NOT NULL;
+ALTER TABLE executor  ADD COLUMN right_digest BLOB NOT NULL; -- its right's digest; 32 zeros: none
+CREATE TABLE access (
+  id             INTEGER PRIMARY KEY CHECK (id = 1),
+  generation     INTEGER NOT NULL,   -- these three: the meta row's, as of the last change
+  journal_length INTEGER NOT NULL,
+  next_right     INTEGER NOT NULL,
+  credentials    INTEGER NOT NULL,   -- the number of rows
+  credential_sum BLOB    NOT NULL,   -- the sum of their digests modulo 2^256
+  exposures      INTEGER NOT NULL,
+  exposure_sum   BLOB    NOT NULL,
+  rights         INTEGER NOT NULL,
+  right_sum      BLOB    NOT NULL,
+  digest         BLOB    NOT NULL    -- of the other columns
+) STRICT;
+```
+
+- **The `access` row** says which rows there are. A transaction that writes or deletes a credential,
+  a right or an exposure takes the old digest from the sum and adds the new one, whatever the
+  size of the table, and writes the row once, at its end. Each read of it checks its digest, and
+  that its three counters are the meta row's. Every transition moves one of them or a right, so an
+  older `access` row that came back, alone or with the rows it agrees with, is refused if any
+  transition came between.
+- **Credentials and exposures** are few and change seldom. A read of one reads the `access` row and
+  compares the row it found (or did not find) with the rows the whole table had when it was last
+  checked against that sum (`access.rs` `known`). The table is read whole once for each state
+  of it and remembered in the process **by its sum**: only as what to expect. The row and the
+  `access` row are read from the store in the request's transaction every time, so neither a change
+  by another Engine nor damage is hidden, and a state remembered never stands for another.
+- **Rights** change at every transition. Their executor's row holds the digest of its right
+  (`right_digest`, written by the `UPDATE` that sets `has_right`), so each read of a right, and each read that finds
+  none, is checked by one lookup. The whole table is checked against the `access` row at open and by
+  `check_rows`.
+- **An executor's class** is derived from its data (engine.md §7.1). The Engine computes it
+  again when a credential limited to classes acquires, named or offered, and in `verify`; a
+  stored class that is not its data's is `Corrupt`.
+
+**When.** `SqliteStore::open` checks the `access` row and the three tables whole, so no server,
+and no command, starts on a store that fails. `check_rows` does too, and also that every executor's
+`has_right` and `right_digest` agree with the rights; `entelia-server verify` and the check of a new
+backup run it. Between, every read checks what it reads. Anything found is `Corrupt`: the
+transaction writes nothing, the request answers `outcome_unknown`, the server stops (§5.2).
+
+**The server's memory.** The server keeps the credentials it has seen by token digest (name, classes,
+and that one is disabled, which is permanent), so a token is not looked up at every request.
+It decides nothing by itself: every Worker operation reads the credential's row in its own
+transaction (engine.md §18), checked as above. A token it remembers as disabled stays refused.
+
+**Not detected**, or not at once:
+
+- An older `access` row that came back alone, with no transition between: a credential whose own row
+  is the last written goes on, as it may; the one that changed is refused at its next read, and the
+  next list, open, `verify` or backup refuses the store.
+- A whole transaction undone, every row it wrote as it was before it, with no transition between. That
+  is the store before it, as an older backup is (`access.rs`
+  `a_whole_transaction_undone_is_the_store_before_it` pins this); the recovery step of
+  engine.md §18 is for that.
+- An older right that came back together with its executor's older row, in a store that is open:
+  each read of the right finds them in agreement. The next open, `verify` or backup refuses it.
+- These are checks against damage, not against someone who can write the store file: whoever can
+  computes the digests as well. The file's permissions protect it.
+
+`tests/access.rs` damages, deletes and puts back each kind of row under an Engine that has already used
+it, and asserts each refusal by the check that makes it; `entelia-server/tests/faults.rs` does it
+to a serving server, `tests/cli.rs` to every command.
+
+### 4.1 Upgrade from versions 1 to 8
+
+Version 9 adds the Worker credentials (§4.8) and the integrity of the rows that decide access (§4.9).
+Opening a version-8 store, after the copy taken before every upgrade (`<store>.v8-<seconds>`), does,
+in one `BEGIN IMMEDIATE` transaction:
+1. read the version again (a process that upgraded meanwhile leaves nothing to do);
+2. create the two credential tables, empty; add `right.credential`, `NULL` on every existing row, so
+   every right held at the upgrade was acquired under the unrestricted token and stays usable
+   by it alone; add the columns and the table of §4.9;
+3. refuse, if the old rows cannot be what the old build wrote: the meta row differs from its
+   digest, an executor's `has_right` disagrees with the rights, or a right was never issued
+   (`x ≥ next_right`). The transaction is rolled back; the store stays at version 8, unchanged;
+4. compute the digest of every right and exposure from the rows as they are, each executor's
+   `right_digest`, and the `access` row;
+5. set `user_version = 9`.
+
+Nothing logical changes. A version-8 build refuses the upgraded store (SQ-3). A version-7 store
+goes 7 → 8 → 9, never past the digests of 8.
+
+`tests/upgrade_9.rs` opens `tests/fixtures/develop-v8.db`, a store written by the version-8 build
+(`develop` at `b18ac76`): every row is as before, its version-8 digests included, the store verifies,
+and its held right goes on as the unrestricted token's. It also checks that a store of this build
+taken back to version 8 upgrades to the very rows this build writes, each refusal, and several
+processes opening a version-7 or version-8 store for the first time at once.
+`tests/credentials.rs` and `tests/upgrade_8.rs` do it from the version-7 build's own store
+(`develop-v7.db`), and `operations.rs` kills and faults the upgrade at each `write` and `sync`.
 
 Version 8 adds the digests of record, meta, receipt, input and output rows (§4.7); opening a
 version-7 store computes them in one transaction.
@@ -526,8 +691,9 @@ What the tests show (`crates/entelia-sqlite-faults`: `crash.rs`, `vfs_faults.rs`
 of the store is killed (`SIGKILL`) at each `write` and `sync` call SQLite makes: the transitions of
 the crash workload (acquires, commits with their checkpoints, heartbeats, releases, revokes, lease
 expiries, restores, forgets), and each of: an input submitted, fenced or not; a commit that takes an
-input; an output posted, outputs acknowledged; an exposure set; a checkpoint; a forget; a restore;
-an archive; a collection; a backup; the upgrades 6 → 8 and 4 → 8; the deciding transaction of an
+input; an output posted, outputs acknowledged; an exposure set; a Worker credential added, and one
+disabled with the right held under it; a checkpoint; a forget; a restore;
+an archive; a collection; a backup; the upgrades 8 → 9, 6 → 9 and 4 → 9; the deciding transaction of an
 indeterminate commit; a group-commit batch of several commits (§3.1). The segment files, which
 the store writes itself, are killed at a file-size limit. In a process that goes on, each `write`
 from each call on fails with `SQLITE_FULL` (a full disk, until it is freed), each `write` and each
@@ -594,11 +760,14 @@ reported, those a digest covers by their digest:
 - a receipt: its right, its commit number, its index, its generation (§4.7);
 - an input: a byte of its body, its alias, its fence, its time, taken (§4.7);
 - an output: a byte of its body, its key, its executor, acknowledged or not (§4.7);
+- a Worker credential, a right, an exposure, the `access` row: any column; a row that is missing; an
+  older row put back (§4.9, `tests/access.rs`);
+- an executor's class that is not its data's (§4.9);
 - the materialized state: an executor's data (`verify` replays the journal and compares);
 - the database file truncated.
 
 The same checks run on every read, so a server that reads a damaged record, meta, receipt, input
-or output row answers that request `outcome_unknown` and stops serving (`Corrupt`), its process
+or output row, or one that decides access, answers that request `outcome_unknown` and stops serving (`Corrupt`), its process
 exiting with a failure, rather than answering from the damage; requests that read nothing damaged
 are served until then (`crates/entelia-server/tests/faults.rs`). An acknowledgement of outputs
 that meets a damaged one changes nothing (`corruption.rs`).
@@ -614,9 +783,11 @@ removed, stores open in states no commit made and the test fails.
 
 Not detected:
 
-- rows that no digest covers and `verify` does not derive: the rights', exposures' and
-  scheduler's other columns (`damage_to_rights_and_exposures_is_not_reported` pins this). Page
-  checksums (SQLite's `cksumvfs`) would cover every page; they are not used.
+- columns that no digest covers and `verify` does not derive: the executors' scheduling columns
+  (`damage_to_scheduling_columns_is_not_reported` pins this). Page checksums (SQLite's
+  `cksumvfs`) would cover every page; they are not used.
+- receipts, inputs and outputs that are missing, or older ones put back: their digests show neither.
+  For the rows that decide access, the two limits of §4.9.
 - the commits a damaged WAL loses. Recovery ends the WAL before the damage: the transactions from
   it on are lost and the store opens at the earlier committed state, which verifies. Nothing in the
   store remembers the lost commits; a Worker holding their answers sees them `not_applied`.
@@ -629,13 +800,14 @@ Besides the conformance suite (contract §4):
 |---|---|
 | SQ-1 | Kill the process (`SIGKILL`) at random points of a stream of transitions, reopen, run `verify`: every transition acknowledged before the kill is present, and nothing partial is. Implemented in `crates/entelia-sqlite-faults/tests/crash.rs`: a child process runs a workload of acquires (named and offered, with and without a lease), commits (some empty), heartbeats, releases, revokes, lease expiries and restores, and kills itself inside every write transaction (after its function, before its commit), after every commit (before the response), and at every `write` and `sync` call SQLite makes (through the VFS wrapper of SQ-2: inside `COMMIT`, between its writes, before and after its `fsync`); the parent also kills it at random times while it runs. Each transition's intent is written before it runs and its result once it returns. After each kill: `open` and `verify` pass; the store equals the test oracle's state after every acknowledged transition, with the unacknowledged last one either applied or not (the full logical snapshot, rights included, and every right's lease); killed inside the transition's first write transaction it was not applied, after it or inside a later one it was; every commit of that history has its outcome (applied, or rolled back by a later restore; an unapplied pending one has none); a new Worker continues. A store without transactions is caught by the kills at `write` and `sync` calls
 | SQ-2 | Fault injection with a SQLite VFS wrapper that fails a chosen `write`, `sync` or `truncate` call: the transaction is rolled back or `Indeterminate`; after an `Indeterminate`, the next transaction (a read included) sees the commit absent, and so does a reopen after a simulated crash; after reopen the store is a committed state. Implemented in `crates/entelia-sqlite-faults` (test only; the one crate allowed `unsafe`): every `write` and `sync` call of an Engine commit fails in turn (an even sample of 40 for a 6 MB commit); the simulated crash is a copy of the database and WAL files taken while the store is open, both right at the fault (a committed state: present if applied, absent if rolled back, either if indeterminate) and after the next transaction (the same decision as the store's). A commit that fits in the page cache writes only at `COMMIT`, so its faults are indeterminate; one that spills pages writes them before `COMMIT` (those faults roll back), and faults in the WAL checkpoint after a commit leave it applied. A fault in the deciding transaction makes it `Unavailable`, and the next one decides. An indeterminate commit is always decided absent: §3 allows present only when the WAL index already counted the frames, which a failed `write` or `sync` never leaves. A commit never calls `truncate`
-| SQ-3 | Opening a database with another `user_version` or `format` fails without changing it |
+| SQ-3 | Opening or backing up a database of a newer or unknown `user_version` fails, naming both versions, and leaves the file and its WAL byte for byte (`tests/sqlite.rs`); one of another `format` fails without changing it. An upgrade that fails at any step rolls that step back whole (§4.1) |
 | SQ-4 | Concurrent readers during writes see only committed snapshots (WAL) |
 | SQ-5 | Backup taken under load restores to a store that passes `verify` |
 | SQ-6 | Every write path killed at each `write` and `sync`, its segment files at a file-size limit, and faulted (a full disk from each `write` on, each `write` and `sync` failing once, a segment file failing): whole before or after, the answer agreeing, copies whole or absent, the store continuing (§5.1; `crates/entelia-sqlite-faults/tests/operations.rs`; the server on a full disk, `crates/entelia-server/tests/faults.rs`) |
 | SQ-7 | Damage at rest reported by `verify`, `check_archive` and `check_rows`, and a server reading it stops; what is not detected pinned; a damaged or cut WAL opens at a commit or is refused (§5.2; `crates/entelia-store-sqlite/tests/corruption.rs`, `tests/wal.rs`, `crates/entelia-server/tests/faults.rs`) |
 | SQ-8 | A group-commit batch of several commits killed at each `write` and `sync` of its `COMMIT`, each failing once, and the disk full from each `write`: all or nothing, no answer before the `COMMIT`, answers alike and agreeing with `outcome`, the store verifying and continuing (§5.1; `crates/entelia-sqlite-faults/tests/group_crash.rs`) |
 | SQ-9 | A power loss at each `sync`, unsynced writes lost or half kept: every acknowledged operation kept, the state one after an operation, the store verifying (§5.1; `crates/entelia-sqlite-faults/tests/power_loss.rs`) |
+| SQ-10 | Damage to a row that decides access, one missing, or an older one put back never authenticates or authorizes: every read that meets it is `Corrupt` and writes nothing, a server stops although it remembers the credential, the store no longer opens, and no backup of it is kept (§4.9; `crates/entelia-store-sqlite/tests/access.rs`, `crates/entelia-server/tests/faults.rs`, `tests/cli.rs`) |
 
 ## 7. Limits
 

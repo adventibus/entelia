@@ -9,18 +9,17 @@ Labels: **[F]** formal, **[I]** implementation decision, **[P]** product detail 
 The SDK is a convenience. Everything it does can be done with the API alone; the Engine checks
 everything again and trusts nothing the SDK computed.
 
-**Two levels for developers.**
+**Two levels.**
 
-- **Program API** (§7, `from entelia import Program, State, …`): a program is its state class, its
-  handlers, its transitions and its invariants. It is what developers write programs with, and
-  what the standard Agent System (`adventibus/entelia-sel`) is written with.
-- **Raw API** (§1–§3, §5): wire values, the program-data codec, the HTTP clients and local
-  executions with local legality — the Engine's semantics directly, for other program models,
-  other runtimes and other languages.
+- **Standard** (§4, `from entelia import StandardExecutor, State, Message, Endpoint, handle, state, Worker`): a
+  program is its state class, its handlers and its state functions, in ordinary Python. Programs are written with
+  this level; so is the standard Agent System (`adventibus/entelia-sel`).
+- **Raw** (§3, `entelia.raw`): an `Executor` is given an `Activation` and commits `Execution`s, the steps of
+  Formal. It adds nothing to the Engine's semantics. It is for other program models, for tools and for what the
+  standard level leaves out.
 
-The Standard Program Model layer (§4, `entelia.program`) is what the Program API compiles to: every
-commit of a declared program is built by its translation (C9.3). It stays usable directly, for a
-program that needs a part the Program API does not derive (a custom codec, a projection).
+There is no third one. The SDK has no notion of a workflow, a future, a wait, an effect or a retry of a call:
+these are state and messages of programs.
 
 ## 0. Modules and dependencies
 
@@ -29,17 +28,25 @@ program that needs a part the Program API does not derive (a custom codec, a pro
 | `entelia.wire` | 0 | value types of the wire model, JSON conversion |
 | `entelia.codec` | 0 | deterministic encoding of program data (CBOR) |
 | `entelia.client` | 0 | `EngineClient`, `ExternalClient`, `AdminClient` |
-| `entelia.execution` | 1 | `Execution`: a local-execution builder with local legality and canonical names |
-| `entelia.program` | 2 | `StandardProgram`: the Standard Program Model (Core C9), the translation |
-| `entelia.declarative` | Program API | `Program`, `State`, `Message`, the decorators, `Transaction` (exported by `entelia`) |
-| `entelia.schema`, `entelia.rules`, `entelia.transaction` | Program API, internal | the parts `entelia.declarative` compiles: `State`/`Message` and their encoding; the decorators and `Idle`; the guard and handler contexts and `Transaction` |
+| `entelia.raw` | raw | `Executor`, `Activation`, `Execution`, the steps (§3) |
+| `entelia.execution` | raw, internal | the builder and `check` under `entelia.raw` |
+| `entelia.standard` | standard | `StandardExecutor` and the decorators (§4), exported by `entelia` |
+| `entelia.schema` | standard, internal | `State` and `Message`: their encoding (§4.6) |
+| `entelia.errors`, `entelia.budget` | both | the exceptions; the budgets of a commit and an activation (§6.3) |
+| `entelia.failures`, `entelia.isolation` | runtime, internal | the classes of failure (§6.4); the process slots (§6.2) |
 | `entelia.worker` | runtime | `Worker`: the K3 loop, leases, capacity, outcome handling |
 | `entelia.packages`, `entelia.initialization`, `entelia.worker_cli` | runtime | worker packages: found by entry point, initialized from descriptors, hosted by `entelia-worker` (§9) |
+| `entelia.artifacts`, `entelia.host` | packages | the package standard's rules (a wheel's digest, state versions, a compatible replacement) and the package host: install, update, uninstall and supervise packages with no SEL ([`worker-package.md`](worker-package.md) §9, §11) |
 | `entelia.testing` | tests | the test harness, a pytest plugin: a real server per test, the recorder, the oracle check (§8) |
+
+**What is public.** The modules above that are not marked internal, and in them every name without a
+leading underscore. A program, a library of programs or a tool uses nothing else. What a library
+needs beyond writing programs is in §7; if something is missing there, it is added there.
 
 [P] Runtime dependencies: `httpx` (HTTP client), `cbor2` (encoding), `pyyaml` (package manifests).
 Nothing else. No async
-framework is required: the Worker uses threads, one per activation.
+framework is required: the Worker uses threads, one per activation, and by default runs each
+slot's programs in a long-lived child process (§6.2).
 
 ## 1. Values — `entelia.wire` [F, D2, D3, K2.1, K3.1]
 
@@ -112,308 +119,230 @@ def decode_typed(data: Payload) -> tuple[str, Value] | None
 - **Messages** programs exchange may use any encoding the programs agree on; `encode` is the
   default; the Core protocol's encoding is decided after the integration gate.
 
-## 3. Level 1 — `entelia.execution` [F, D3, K3.2]
+## 3. Raw level — `entelia.raw` [F, D3, K3, K3.2]
+
+```python
+class Executor(ABC):
+    type: str
+    budget: Budget | None = None
+    def execute(self, activation: Activation) -> None: ...   # returning releases the right
+
+class Activation:
+    view: View                            # the local view: data, owned endpoints, their incoming payloads
+    right_id: int; commit_count: int      # for canonical names, not part of the local view
+    inputs: Sequence[Input]               # pending external inputs: nondeterminism, not part of the local view
+    def commit(self, execution: Execution, inputs: Sequence[int] = ()) -> None
+    def output(self, key: str, body: bytes) -> None   # K4 egress of an exposed executor
+```
+
+This is the whole program interface of the raw level: a Worker hosts `raw.Executor` programs and nothing
+else (it refuses any other object). How it runs one activation (its adapter, its own activation object, the
+step checks, the wire encoding) is internal to `entelia.worker` and `entelia.execution`.
+
+- `commit` returns once the commit is applied, and advances `view` by the execution itself. There is no new
+  observation in an activation: what has arrived since is seen by the next one.
+- An `Execution` without steps is the empty commit: nothing to do until the view changes. It does not give the
+  right back, and a release does not say that the program is done.
+- If the answer to a commit is lost, its outcome is asked for. Applied: the activation goes on. Not applied: the
+  same commit is sent again. Not to be known: the activation ends (`ActivationEnded`). It is never guessed.
+- A commit is taken once, when it is committed: its steps, and their encoding made from them then. The local check, the request, every
+  resend and the view after a lost answer use that one snapshot; asking the outcome of a lost answer confirms that
+  commit, it computes nothing new. An `Execution` is committed only as the commit it was built for, `(x, n)` of the
+  right held, else `ProgramError`.
+- `output(key, body)` (K4, api.md §3.7) posts an output of an exposed executor, outside the model: post only
+  what a commit already applied produced, and keep in the state what is still owed, so a Worker that stops
+  in between loses none. The first output per key is kept, so posting again is harmless. An executor that
+  is not exposed has no outputs; committed data is observed from outside with `GET /v1/external/{alias}/data`.
+- Returning from `execute` gives the right back and says nothing else: not that there is nothing more to do. The
+  Worker does not read a meaning into it; when the executor is offered again is the scheduler's policy.
+
+`raw.Execution(activation)` is the builder below on the activation's view:
 
 ```python
 class Execution:
     def __init__(self, view: View, x: int, n: int) -> None
     # the view reached so far, and the steps
-    view: View | None                    # None after term
-    steps: list[Step]
+    view: View | None                    # None after terminate
+    x: int; n: int                       # read-only: the commit it is built as
+    steps: tuple[Step, ...]              # only its methods add or undo steps
     def next_name(self) -> Alloc         # alloc(x, n, i) for the next step's position i
-    # one method per local step; each checks the premise (§4 of engine.md) on the current view,
-    # appends the step, updates the view; raises IllegalStep(index, premise) otherwise
-    def comp(self, data: Payload) -> None
+    # one method per local step, named as Formal's steps (D3: Compute, Read, Write, Spawn, Duplicate,
+    # Transfer, Close, Terminate; the HTTP API's names are comp, read, write, spawn, dup, xfer, close,
+    # term); each checks the premise (§4 of engine.md) on the current view, appends the step, updates
+    # the view; raises IllegalStep(index, premise) otherwise
+    def compute(self, data: Payload) -> None
     def write(self, ep: Endpoint, value: Payload) -> None             # rest := data - value
     def read(self, ep: Endpoint, value: Payload) -> None              # rest := incoming - value
     def spawn(self, init: Payload, sign: Sign = "+", chan: ChannelName | None = None) -> Endpoint
-    def dup(self, via: Endpoint, sign: Sign = "+", chan: ChannelName | None = None) -> Endpoint
-    def xfer(self, ep: Endpoint, via: Endpoint) -> None
+    def duplicate(self, via: Endpoint, sign: Sign = "+", chan: ChannelName | None = None) -> Endpoint
+    def transfer(self, ep: Endpoint, via: Endpoint) -> None
     def close(self, chan: ChannelName) -> None
-    def term(self) -> None               # also checks n == 0 and that the initial view is closed
-    def spawn_typed(self, program: StandardProgram | type[StandardProgram],
-                    state: object | Callable[[Endpoint], object],
-                    sign: Sign = "+", chan: ChannelName | None = None) -> Endpoint   # §4.4
+    def terminate(self) -> None          # also checks n == 0 and that the initial view is closed
+    def spawn_data(self, init: Payload, sign: Sign = "+",
+                   chan: ChannelName | None = None) -> Endpoint       # compute(data + init); spawn(init)
     def next_name(self, after: int = 0) -> Alloc  # the name of the allocation `after` steps later
     # helpers, each exactly the listed steps
-    def send(self, ep: Endpoint, value: Payload) -> None              # comp(data + value); write(ep, value)
+    def send(self, ep: Endpoint, value: Payload) -> None              # compute(data + value); write(ep, value)
 ```
 
 - **Any legal execution can be built.** The builder adds no rule: each method is one local step with
   D3's premise; `write` and `read` compute the `rest` field from the current view (the only
   decomposition the premise allows given the value). Raw `Step` lists can also be committed
   directly; the runtime then checks them with `check(view, n, steps)`, the same algorithm.
-- **Canonical names by default.** `spawn` and `dup` without `chan` use `next_name()`, i.e.
+- **Canonical names by default.** `spawn` and `duplicate` without `chan` use `next_name()`, i.e.
   `alloc(x, n, i)` with `i` the 1-based position of the step being added (K3.2), so the name the
   program writes into data in the same commit is the channel's actual name (K3.1). Passing `chan`
   allows any name not in the view; the Engine renames it (D5).
-- **`term`** checks `O = ∅`, `n = 0` and that the activation's observed view is closed (D3); with
+- **`terminate`** checks `O = ∅`, `n = 0` and that the activation's observed view is closed (D3); with
   endpoints to others, end in two activations ([`worker.md`](worker.md) §7).
 - `check(view, n, steps) -> View | None` and `IllegalStep(index, premise)` use the premise names of
   [`engine.md`](engine.md) §4. Counts are unbounded in the check, as in D3, so an illegal step
   is reported as illegal wherever it comes. Only an execution legal to its end, in which some view
   it reaches has a count above `2^64 − 1`, raises `RepresentationLimit(index, limit)` instead, with
-  the first such step. That view includes `comp`'s data, so no payload the SDK would send exceeds
+  the first such step. That view includes `compute`'s data, so no payload the SDK would send exceeds
   the wire's range. The builder methods check premises only; the limit is checked when the steps
   are checked as a whole. The
   check cannot see a limit on an end whose dual is outside the view; the Engine answers that one
   with `limit_exceeded`.
 
-## 4. Level 2 — `entelia.program` [F, Core C9]
-
-The Standard Program Model is a first-class programming model of the SDK: a program is written as
-its parts `P = (S, D, Init, T, H)` with `Admit` and `Rest`, its graphs, and optionally an invariant
-and a refinement projection; the SDK translates each commit exactly as C9.3 and checks at run time
-what can be checked. Normative source: Core C9.2–C9.4 (`v0.1.1`); the names follow the Lean
-structure `StandardProgram` (`lean/Entelia/Core/StandardProgram.lean`): `X`, `control`, `Input`, `dec`/`enc`, `Init`,
-`Admit`, `H`, `T`, `Rest`, `Rh`, `Rt`. Level 1 (§3) stays: a program may be written as
-`Program.run` directly, without the model.
-
-### 4.1 Parts of a program
+## 4. Standard level — `entelia` [F, Core C9]
 
 ```python
-X = TypeVar("X")                  # program states, X = S × D (C9.2)
-In = TypeVar("In")                # external input values (C9.2 typed input)
-Ctl = Hashable                    # control states S
+class Phase(Enum): IDLE = "idle"; ASKING = "asking"
 
-class StandardProgram(Generic[X]):
-    type: ClassVar[str]                                    # τ
+class ClientState(State):
+    phase: Phase = Phase.IDLE
+    service: Endpoint
+    open: int | None = None
+    answers: list[str] = []
 
-    # state, codec and control (C9.2; Lean dec, enc, control)
-    def encode(self, x: X) -> Value                        # enc, into the codec's data model (§2)
-    def decode(self, v: Value) -> X | NotDecoded           # dec; NOT_DECODED: not a state of this program
-    def control(self, x: X) -> Ctl                         # control : X → S
-    def is_initial(self, x: X) -> bool                     # Init ⊆ X
-    def initial(self, **params) -> X                       # a constructor of initial states
-    def construct(self, params: dict) -> X                 # the same from data-model values (spawn by name)
-    def decode_input(self, body: bytes) -> In | NotDecoded # typed external input (C9.2; Lean `Input`)
+class Client(StandardExecutor[ClientState]):
+    type = "example.client"
+    control_field = "phase"
 
-    # events and their policy (C9.2)
-    def admit(self, view: View, x: X, event: Event) -> bool               # Admit(Λ, x, e)
-    def handle(self, view: View, x: X, event: Event) -> X                 # one x' with H(Λ, x, e, x')
-    def transition(self, view: View, x: X) -> Transition[X] | None        # one (ô, x') ∈ T, or none
-    def rest(self, view: View, x: X) -> bool                              # Rest(Λ, x)
-    def exposed(self, x: X) -> bool                    # default False; True: never rest (K4)
+    @handle(Answer)
+    def answered(self, ctx, message):
+        if message.key == ctx.state.open:
+            ctx.state.answers.append(message.text)
+            ctx.state.open = None
 
-    # graphs (C9.2) and optional properties (C9.2, C9.4 P-2, P-6)
-    handler_graph: ClassVar[Graph | None] = None           # Rh ⊆ S × S; None: not declared
-    transition_graph: ClassVar[Graph | None] = None        # Rt ⊆ S × S; None: not declared
-    def invariant(self, x: X) -> bool: return True         # Inv ⊆ X
-    projection: ClassVar[Projection | None] = None         # π : X → X_base with R_base
-
-    # the program-level schedule (C9.3 "a parameter"); not Engine scheduling
-    schedule: ClassVar[Schedule] = DefaultSchedule()
-
-@dataclass(frozen=True) class ChannelEvent:  ep: Endpoint; value: Payload     # (p, m), m a payload
-@dataclass(frozen=True) class ExternalEvent: input_id: int; value: In        # ι ∈ In, decoded
-Event = ChannelEvent | ExternalEvent
-
-NOT_DECODED: NotDecoded                                    # "not a state" / "not an input", out of band
-
-@dataclass(frozen=True) class Transition(Generic[X]):
-    state: X | StateAfter[X]                               # x' (any value, a callable one too), or StateAfter
-    fragment: Callable[[Execution], None]                  # builds ô on the Execution
-@dataclass(frozen=True) class StateAfter(Generic[X]):
-    function: Callable[[Execution], X]                     # x' from the Execution after ô
-
-Graph = Callable[[Ctl, Ctl], bool] | frozenset[tuple[Ctl, Ctl]]
-@dataclass(frozen=True) class Projection:
-    image: Callable[[X], Hashable]                         # π
-    base: Graph                                            # R_base on π-images
+    @state(Phase.ASKING)
+    def ask(self, ctx):
+        ctx.state.open = 1
+        ctx.send(ctx.state.service, Ask(1))
+        ctx.enter(Phase.IDLE)
 ```
 
-- **States and their codec.** The executor's private data between commits is exactly
-  `{⟨τ, enc(x)⟩}` (`codec.typed(τ, encode(x))`, §2), and `x` is `decode` of it. `encode` must be
-  injective with `decode(encode(x)) = x` in `X` (Lean `WellFormed.dec_enc`); the type of `enc(x)` is `τ`
-  by construction (`WellFormed.typed`). `decode` returns `NOT_DECODED` for a value that is not a
-  state (Lean `get : C → Option X`, `none`), never `None`: `X` is any type, and `None` (`null`) is
-  a state of every program whose `decode` accepts it, as with the default identity codec. A
-  program whose states exclude `None` returns `NOT_DECODED` for it; a handler that forgets to
-  return is then refused (§4.5). A program keeps **no state outside its data**: program
-  objects are stateless, and nothing a Worker remembers between commits is part of `x` (P-7).
-- **Control.** `control` is the projection onto `S` (Lean `control`); the graphs are relations on `S`. A
-  program without a separate control part uses `control = lambda x: x`.
-- **Initial states.** `Init` is `is_initial`; `initial(**params)` constructs states and the SDK
-  checks `is_initial` (and `invariant`) on every state it constructs. The SEM instance's initial
-  states of type `τ` are defined from the program: `Init_τ = {s | decode(s) ≠ NOT_DECODED ∧
-  is_initial(decode(s))}`, so the program's `Init` and the instance's agree by construction (Lean
-  `InitAgree`). A spawn copies a typed initial state (§4.4); executors of `M0` with this type must
-  start in such a state (a hypothesis of P-2, P-6 and P-7, §4.5).
-- **Graphs.** `handler_graph` and `transition_graph` are `Rh` and `Rt`. A program that declares
-  neither makes no P-2 claim and the SDK checks no edge; a program that declares one is checked
-  against it, and an undeclared one of the pair is then taken as empty (every edge of that kind
-  must keep `control`).
-- **Channel events.** C9.2's prose says "a message `m` read from an observed endpoint", and P-5
-  speaks of "a message occurrence"; the Lean definition `InputEvent.channel (p : Endpoint E) (m : C)` reads a value
-  `m` of the payload monoid, so `B_τ[P]` also contains reads of several occurrences at once. The
-  SDK follows the prose by default — **the default schedule offers one occurrence per event** —
-  and allows a schedule to offer a larger sub-payload (a *batch*: one read, one handler step),
-  which is inside `B_τ[P]` as Lean defines it. For a batch, P-5 holds per occurrence: each
-  occurrence in the batch is read once, in the commit of the handler's state change (G5,
-  `read_occurrences_written`). The difference between the prose and the Lean is noted for the formal
-  maintainers; nothing in the model changes.
-- **External events** are the program's typed input (C9.2; Lean `InputEvent.external (i : Input)`): a pending
-  input of an exposed executor (`api.md` §3.5) whose body `decode_input` accepts, taken in by
-  Compute (`cem.md` K4). `In` is any type, `None` included; `decode_input` returns `NOT_DECODED`
-  for a body that is not an input of the program (the default for every body). Such a body is
-  never offered as an event; it stays pending (the program may log it through an output). An
-  event is identified by its input id, never compared by value.
-- **Defaults.** `admit` admits every event when the program defines `handle`, none otherwise;
-  `transition` is none; `rest` is false; `encode`, `decode` and `control` are the identity.
-- **Relations, functions.** `H` and `T` are relations; a program gives one choice (`handle`
-  returns one successor, `transition` one pair or none). Any choice that is a function of
-  `(Λ, x, e)` and `(Λ, x)` is an element of the relation, so the translation stays in
-  `B_τ[P]`.
-- **What each part may depend on (P-1 clause 1).** `admit`, `handle`, `transition` and `rest`
-  depend only on the view and the state they are given (they must give the same answers on
-  agreeing views, DEM D-O), and on external functionality only where the program is `P[F]`
-  (C3.7). This is the author's obligation; the SDK cannot check it (§4.5).
+An instance is not an executor and keeps nothing between activations: everything is in the state. Every
+activation starts from committed state, and **every committed state must be one the program can go on from**.
 
-### 4.2 The schedule (program-level)
+### 4.1 One activation
 
-C9.3: "The order of intake, and whether a commit takes events in or advances `T`, is the
-program's scheduling, a parameter." The SDK makes it a replaceable object, separate from the
-Engine's Scheduler (`scheduler.md`), which only decides which executor is acquired.
+1. Each observed message is given to its handler once, then each external input (§4.5).
+2. The function of the control state runs once, if it has one.
+3. What is not yet committed is committed, and the right is released.
 
-```python
-class Schedule(Protocol):
-    def next_event(self, view: View, x: X, external: Sequence[ExternalEvent],
-                   declined: Set[Event]) -> Event | None
-    def take_transition(self, view: View, x: X, events_taken: int) -> bool
-    def prefer_rest(self, view: View, x: X) -> bool
-```
+| Entry point | For |
+|---|---|
+| `@handle(MessageType)`, `@handle()` | a message of that type; any message without a handler of its own (`Unhandled`) |
+| `@on_input(InputType)`, `@on_input()` | an external input of that type; any other (`bytes`) |
+| `@state(S)`, `@state` | the function of control state `S`; of a program without a control field. A control state need not have one |
+| `@on_refusal` | a commit of this executor that is over a budget (§4.4) |
 
-- `next_event` proposes the next candidate from the view reached so far (`Λ_{i−1}`), the state
-  `x_{i−1}` and the not-yet-taken external inputs; candidates `admit` declined in this commit are
-  passed back so the schedule moves on. A channel event's `value` must be a sub-payload of the
-  current incoming payload of `ep` (`view.endpoints[ep]`, i.e. `h^Λ(p)`); an external event
-  must be a pending input not yet taken in this commit, identified by its `input_id`; the SDK
-  takes it with its own decoded value. `None` ends intake.
-- `take_transition` decides whether the commit asks `transition` after intake (default: yes).
-- `prefer_rest` decides, when `Rest(Λ0, x0)` holds, whether the commit is the rest even if a step
-  could be built (default: no).
-- **Default schedule:** endpoints in canonical order, each occurrence of its incoming payload in
-  canonical order as a one-occurrence event, then external inputs oldest first; transition after
-  intake; a step before a rest.
-- A schedule's choices need not be invariant under view agreement: every choice yields an
-  execution of `B_τ[P]` (C9.3 quantifies over intake orders), so the schedule is not a clause of
-  P-1. It changes which commits happen, never what they mean.
+A subclass inherits them; a method that overrides one is decorated again. Two handlers for one tag are refused when the class is made.
 
-### 4.3 Translation of one commit (C9.3)
+| | Handler (`HandlerContext`) | State function (`TransitionContext`) |
+|---|---|---|
+| both | `ctx.state`, `ctx.control`, `ctx.view`, `ctx.owns(e)`. `ctx.view` is the standard level's own view, not the raw `View` of §3: `endpoints` (a list of the ends owned), `closed` (no channel to another executor), `unread(e)` (how many messages wait on `e`), `messages(e=None, type=None)` (decoded as `type`, else raw bytes), `has_message(type)` | |
+| only here | `ctx.via` the endpoint it came through, `ctx.input_id`, `ctx.defer()` | `ctx.send`, `ctx.spawn`, `ctx.duplicate`, `ctx.transfer`, `ctx.close`, `ctx.commit`, `ctx.terminate` |
+| returns | the message is read and the state kept | the rest is committed |
+| `ctx.enter(S)` | the same, the control state becomes `S`, and the activation ends after the commit | the same |
+| `ctx.defer()` | the message stays unread and the changes are dropped | – |
+| `ctx.commit()` | – | commits and goes on; with nothing to commit, nothing happens |
+| `ctx.terminate()` | – | the executor ends: only in the first commit of an activation, with no endpoint left |
 
-With `Λ0` the right's current view, `x0 = decode(Λ0)` (the commit fails locally if the data is not
-exactly one typed state of `τ`):
+- **A handler acts on the state only.** It can neither send nor commit, and it may run again for the same message,
+  so it calls nothing outside.
+- Handlers run in every control state. One that applies only in some checks `ctx.control`, and defers otherwise.
+- A message without a handler stays unread. A channel with an unread message cannot be closed, so a stale
+  answer is read and dropped, not deferred.
+- The control field is changed by `enter` only. After `enter`, `defer` or `terminate`, and once its function has
+  returned, a `ctx` raises.
 
-1. **Rest.** If `rest(Λ0, x0)` and `schedule.prefer_rest(Λ0, x0)`: commit `[]`.
-2. **Intake**, `i = 1, 2, …`: `e_i = schedule.next_event(Λ_{i−1}, x_{i−1}, …)`; stop at `None`. If
-   `admit(Λ_{i−1}, x_{i−1}, e_i)`: `x_i = handle(Λ_{i−1}, x_{i−1}, e_i)` — **`admit` and `handle`
-   see the same pre-event view `Λ_{i−1}`** (Lean `Intake.channel`/`.external`); append
-   `read(p, u, m)` with `u = Λ_{i−1}.endpoints[p] − m` (the incoming payload of `p` in the view,
-   D3's `h^Λ(p) = u + m`) and `comp({⟨τ, enc(x_i)⟩})` for a channel event, only the
-   `comp` for an external event (its id goes in the commit's `inputs`); `Λ_i` is the view after
-   these steps. Otherwise add `e_i` to the declined set (deferred admission: the occurrence stays in
-   `h(p)`, P-3).
-3. **Transition.** If `schedule.take_transition(Λ_k, x_k, k)`: `t = transition(Λ_k, x_k)`; if `t`
-   is not `None`, run `t.fragment(execution)` on the view `Λ_k`. A fragment that ends with `term`
-   is taken only by the activation's first commit (`term` needs `n = 0`, engine.md §4): at a later
-   commit it is dropped as if no transition were chosen, so the commit is intake only or nothing
-   (never the rest: an executor that rests may stay dormant for good), the activation releases,
-   and the next activation's first commit takes it. A fragment must therefore have no effect
-   outside the execution it builds.
-4. **Final state.** `x' = t.state if t is not None else x_k`; when `t.state` is
-   `StateAfter(f)`, `x'` is `f` of the execution after the fragment (any other value, a callable
-   one included, is the state itself) — for a state that names channels the
-   fragment allocated (a registry's entry `D(n) = q` for the spawn end `q` of the same commit,
-   C5.1), whose canonical names `alloc(x, n, i)` are known only there (K3.2). It is called once and
-   must depend only on the fragment's steps and add none. The checks of §4.5
-   apply to that `x'` as written. Append `comp({⟨τ, enc(x')⟩})`
-   unless the fragment ended with `term` (then nothing; Lean `FinalFragment`).
-5. **Step or not.** The steps form a commit (B's step alternative) when `k ≥ 1` or a transition was
-   chosen; it must be a legal local execution (checked locally, §3, and by the Engine). Otherwise,
-   if `rest(Λ0, x0)`, commit `[]` (B's rest alternative); otherwise commit nothing and release.
-   This last case is the normal waiting path, for example of a program waiting for external input
-   that must not rest (K4), not an error.
+### 4.2 One commit (C9.3)
 
-Both alternatives of C9.3 are therefore available exactly as stated: **rest** — `[]` when
-`Rest(Λ0, x0)`, whatever is observable; **step** — at least one handler step or a transition.
-A Level 2 activation repeats translated commits while each is a step; a rest or a non-step ends it.
+A commit is `H₁ … H_k · T · F`: for each message taken, its `read` and the state after its handler (for an external
+input, the state, and its id in the commit's `inputs`); the steps of the state function in their order; `F`, the final
+state, unless the steps ended with `terminate`: also when only handlers ran, and when they changed nothing. A commit is made only
+if a handler ran or the state function did something. So a message is read in the commit that holds what it changed, or
+not at all. The next commits of an activation have no handler steps.
 
-### 4.4 Typed spawn
+- Messages are offered in the view's order, starting at a place that differs from right to right, so that none waits for ever
+  behind others. Handlers may fill a third of a commit's budget (§6.3), the state function the rest; what is left is offered first to a later activation.
+  A handler is taken only if room for `F` is left after it: a message whose read, state and `F` together are over a per-commit
+  bound is refused (`@on_refusal`, §4.4).
+- `ctx.spawn(Program, state)` makes a child and returns this executor's end of a channel to it. `state` is its
+  initial state, or a function from the child's own end of that channel to the state. A program given by its type name is made from its
+  descriptor (§9), whose code need not be installed.
+- The state is encoded at each of these points, and every activation decodes a new object from what is committed.
 
-A transition's fragment spawns with `Execution.spawn_typed(program, state, sign=…, chan=…)`.
-`chan` defaults to `next_name(after=1)` (the name the spawn's allocation gets). `state` may be a
-function of the new channel's parent end, `Endpoint(chan, sign)`, for a child whose initial state
-names its own spawn end (SEL6 `InitLinked`); no program needs to count steps. With
-`v = {⟨τ', enc'(state)⟩}` of program type `τ'` and `d` the current data, it appends exactly
-`comp(d + v)` and `spawn(v, chan, sign)` (D3: a spawn copies a part of the private data without
-consuming it); the final `comp` of §4.3 then replaces the data by the parent's typed state. C9.3 clause 4 (Lean
-`WellFormed.spawns_typed`) requires every spawn in `ô` to copy a typed initial state of some type. The SDK
-checks, for every `spawn` in a fragment (also raw `Spawn` steps): its payload is exactly one typed
-state `⟨τ', s⟩`; when `τ'` is a type the Worker hosts, `decode` of that type accepts `s` and
-`is_initial` (and `invariant`) holds, i.e. the payload is in `Init_τ'` (Lean `TypedInitialData`),
-and the decoded state encodes back to exactly that payload (the child's first commit checks it); for a
-type it does not host, only the typed form is checked and initiality is the author's obligation. After the spawn the child's data is that payload (Foundation 4.9), so the
-child starts in a state of its program (type preservation across the spawn).
+### 4.3 When nothing is left to do
 
-`Execution.spawn_data(v, sign, chan)` is the same two steps for a typed initial state `v` built
-elsewhere. `Transaction.spawn("type", params | f(ends), links=k)` uses it with the payload of
-`packages.initial_payload` (§9; worker-package.md §5): the type's descriptor, without its code, or
-its code. Spawning by name is a convenience over the same legal steps, not a new operation; the
-spawn check above applies unchanged, and for a type the Worker does not host the descriptor's
-verified claim is what makes the state initial.
+> A state function that returns without having changed anything says: on this view there is nothing to do; do not run
+> me again until it changes.
 
-### 4.5 Checks, guarantees and obligations
+That is `Rest` in Core C9. The SDK then makes the empty commit, if no message is left, or every message left was deferred on that same view.
+If the function did something, the activation only releases, and the next one finds out. What lies outside the view
+breaks this contract: a time not reached, a service that had no answer yet. Such a function raises
+`RetryLater(after_ms)`. An exception never leads to an empty commit.
 
-| C9 | What | Runtime check by the SDK | Guarantee (formal) | Author's obligation |
-|---|---|---|---|---|
-| P-1 | the translation is an SEM program | structure of the commit (§4.3), legality (`check`), no read in fragments, the final typed state, the boundary below on every state written, typed spawns (§4.4) | every execution of `P` is a CEM execution (`programs_of_wellFormed`) | view-agreement of `admit`, `handle`, `transition`, `rest` (clause 1) |
-| P-2 | graph conformance; refinement | each handler edge: `control(x_i) == control(x_{i−1})` or `handler_graph`; each transition edge likewise with `transition_graph`; with a projection, `π(x') == π(x)` or `R_base`; a violation refuses the commit locally. No graph declared: nothing checked, P-2 not claimed | the expansion of the history follows the graph; its π-image is a base run up to stuttering (`history_follows_graph`, `history_refines`), restores included. Hypotheses: `WellFormed`, `FollowsGraph`, `InitAgree` (by construction, §4.1), executors starting in typed initial states | the graphs say what is intended; `M0` executors of the type start initial; spawned states of unhosted types are initial |
-| P-3 | event handling, deferral | reads only in intake, only of admitted events (structure) | every read is an admitted, handled event (`translation_read_handled`); a declined occurrence stays in `h(p)` (G5) | deferred work kept in `D`; eventual handling is not claimed |
-| P-4 | state preservation | `control` unchanged on a state-preserving handler edge (part of P-2's check) | by definition | what a preserving handler changes in `D` |
-| P-5 | atomic consumption | read and handler `comp` in one commit (structure); external inputs listed in that commit's `inputs` | channel occurrences read at most once, in one record with the handler's state change (derived; for a batch, per occurrence) | external duplicates: the input bookkeeping of `api.md` §3.5 is the external contract |
-| P-6 | invariants | `invariant` on every state of the expansion (`x0` at decode, each `x_i` and `x'`), on constructed initial states and on hosted spawned states; a violation refuses the commit locally | holds at every state of the expansion, committed states included (`history_preserves_invariant`); hypotheses as P-2 | the invariant holds initially and is preserved by the edges |
-| P-7 | recovery | state decoded from the data at every activation; nothing kept in the Worker | after failure, revoke or restore, `x` decodes to a committed state of `P` (`history_expansion`); hypotheses as P-2 | progress is not claimed |
+An executor that takes external inputs in its present state (`accepts_input(state)`, by default if the program has an `@on_input`)
+makes no empty commit: an input does not change the view, so it would not be run for one.
 
-**The boundary of a written state.** Every state the SDK writes — a constructed or spawned
-initial state, each handler state `x_i` and a transition's `x'` (unless the fragment ended with
-`term`) — passes one boundary: `b = {⟨τ, enc(x)⟩}` and `x̂ = decode(b)`, which must not be
-`NOT_DECODED`; with checks on, `enc(x̂)` must give `b` again (byte idempotence) and `x̂ == x`. The
-edge, invariant, control and projection checks run on `x̂`, `b` is committed, and `x̂` is the
-state every later handler, transition and the schedule see; the final `comp` of a commit
-without a transition writes the last handler's `b`, never a re-encoding. So the SDK never accepts before a
-commit a state it would refuse after it, and one commit taking `k` events writes what `k`
-commits write, each from the decoded committed state (P-7). `x0` is the decoded committed
-state; with checks on, `enc(x0)` must give the committed data again. Byte idempotence and Python
-`==` do not prove `decode(encode(x)) = x` in `X` for a custom codec: a codec that maps a state to
-a different state that compares equal passes them. That round trip is the author's obligation;
-a property that depends on what the codec does not keep (the order of a map's keys, a subclass)
-is not a property of `X`.
+### 4.4 Checks and refusals
 
-Every callback — `admit`, `handle`, `transition`, `rest`, the schedule, `invariant`,
-`is_initial`, `control` and `π` — receives its own copy of the state (`copy.deepcopy`), and the
-schedule, `admit` and `handle` their own copies of the events: changing them in place changes
-nothing, and every edge is checked between the state before and the state returned. **The SDK adds two conditions** to C9: states must survive
-`copy.deepcopy`, and a schedule must not offer again, in the same commit, an event `admit`
-declined (a program error). An external event the schedule returns must be one of the pending
-inputs it was given, identified by its id. A Level 2 activation never rests while a pending
-input decodes (`decode_input` is not `NOT_DECODED`): the rest would leave the input waiting on
-an executor that no longer runs (K4); such a rest is a program error.
+- `check(self, before, after) -> bool` is asked about every change of the state, and with `before=None` about an initial
+  state. A `False` is a program error: nothing of it is committed. It is where a program states its
+  invariants and which changes it allows; it defines no behaviour.
+- C9's handler and transition graphs (`R_h`, `R_t` over control states) are not a separate declaration. The control state
+  changes only by `ctx.enter`; a program that restricts how it may change says so in `check`, which sees the control field before and
+  after. The SDK does not check the graphs themselves; it checks that every commit is the word of §4.2
+  (`tests/test_spm_translation.py` compares recorded commits with it).
+- Legality is checked step by step as the commit is built, and again by the Engine, which knows nothing of §4.
+- `@on_refusal` gets a `TransitionContext` on the state committed last when **this executor's own commit** is over a
+  budget or too large for the Engine. What was not committed is dropped, the messages taken in it are unread
+  again, and the function commits something smaller. It is a state function like any other: it returns nothing, its
+  context ends with it, and nothing changes after `enter` or `terminate`. If it neither committed nor changed
+  anything, the refusal stands. Any other failure goes to the Worker (§6.4).
 
-A local check that fails is a program error: nothing is sent; the activation releases with a
-`retry_after_ms` hint (§6, `worker.md` §4.6). Checks can be disabled per Worker for measurement
-only; tests run with them on. With checks disabled, or in a Worker that does not make them, P-2
-and P-6 rest on the author's obligations alone: the Engine checks legality and nothing of C9. The Engine checks legality again and nothing else of C9: C9 is a
-property of programs, never of the Engine.
+### 4.5 What C9 says and who sees to it
 
-### 4.6 Without the SDK
+| C9 | Guarantee | By the SDK | The author's obligation |
+|---|---|---|---|
+| P-1 | every execution is one of the model | the commit's structure and legality, the final state | functions depend on the view and the state only |
+| P-2, P-6 | allowed changes, invariants | `check` on every change | `check` says what is intended |
+| P-3 | each read message is handled; a deferred one stays | reads only with a handler | deferred work is kept in the state |
+| P-5 | a message is taken once, with what it changes | one commit; inputs listed in it | – |
+| P-7 | recovery | the state is decoded at every activation | every committed state can be gone on from |
 
-Every part of §4 is a computation over values the API returns and accepts: the view and `(x, n)`
-from `acquire`, pending inputs, steps as JSON, `inputs` on commit, the codec of §2 bound by its
-vectors (`tests/vectors/encoding/`). A Worker written against the API alone can run a Standard
-Program with the same translation and the same checks; the interoperability test runs one
-(`verification.md` §8). Nothing in the Engine or the API knows the model.
+Progress is claimed by none of them.
 
-## 5. Level 0 — `entelia.client`
+### 4.6 States and messages
+
+`State` and `Message` are dataclasses; the fields' types are the encoding (§2). Allowed: `bool`, `int`, `str`, `bytes`,
+`None`, `Enum`, `Endpoint`, a `State` or `Message`, `list`, `tuple`, `set`, `dict` (keys `str`, `int`, `Endpoint`), unions, `Any`. `float` is refused.
+
+- Decoding is strict: every field, each of its declared type, no other. A `Message` field with a default may be absent.
+- `class Order(Message, tag="order")`: the tag is under `"type"`, or under `tag_key=`.
+- `omit_defaults = ("field",)` leaves a field out while it has its default; its presence with the default is
+  refused, so each state has one encoding. `field(default_factory=…)` as in dataclasses.
+
+### 4.7 Without the SDK
+
+Every part of §4 is a computation over values the API returns and accepts. A Worker written against the API alone can
+run the same programs with the same commits; the interoperability test runs one (`verification.md` §8).
+
+## 5. The HTTP API — `entelia.client`
 
 ```python
 class EngineClient:
@@ -445,274 +374,275 @@ defect. An Engine defect is an `EngineDefect`. All three release the right with 
 
 ## 6. Worker runtime — `entelia.worker` [F, K3; I, worker.md]
 
+The Worker's own activation (one right, its lease, its requests) is internal: a program sees only
+`raw.Activation` (§3), and the runtime context below (§6.1) for its hooks.
+
 ```python
-class Activation:                         # given to a program; one right
-    right: Right
-    view: View                            # the current view (after this activation's own commits)
-    state: tuple[str, Value] | None       # decode_typed(view.data)
-    def execution(self) -> Execution      # a builder on the current view and (x, n)
-    def commit(self, steps: list[Step] | Execution, inputs: list[int] = ()) -> None
-    def rest(self) -> None                # commit []
-    def inputs(self) -> list[Input]       # pending external inputs (exposed executors)
-    def output(self, key: str, body: bytes) -> None
-    ended: bool                           # term committed, or the right was lost
-    stopping: bool                        # the Worker is stopping: finish soon
-
-class Program(Protocol):                  # Level 1 programs
-    type: str
-    def run(self, act: Activation) -> None    # commit zero or more times; return to release
-
 class Worker:
-    def __init__(self, engine: str, programs: list[Program | type[StandardProgram]], *,
+    def __init__(self, engine: str, programs: list[type[Executor] | Executor], *,
                  token: str | None = None, worker_id: str | None = None,
                  max_activations: int = 8, lease_ms: int = 30_000, wait_ms: int = 30_000,
                  heartbeat_ms: int | None = None,   # default lease_ms / 3
-                 activation_limit_ms: int | None = 600_000,  # without a commit; None: no limit
-                 ...)                               # retry hints, backoff, checks: worker.md defaults
-    def run(self) -> None                 # until stop(); handles SIGINT/SIGTERM gracefully
+                 isolation: str = "process",        # or "thread": not for production (§6.2)
+                 supervised: bool = False,          # a standalone Worker under a supervisor (§6.2)
+                 budget: Budget | None = None,      # the operator's ceiling (§6.3)
+                 budgets: Mapping[str, Budget] | None = None,  # the operator's, per type
+                 stall_ms: int | None = ...,        # default 600 000; None: no limit (§6.3)
+                 transient_retry_ms: int = 1_000, max_transient_retry_ms: int = 60_000,
+                 defect_attempts: int = 3,          # §6.4
+                 max_zombies: int | None = None,    # default max_activations (§6.2)
+                 child_max_activations: int = 1_000,
+                 health_file: str | None = None,    # health() written at every heartbeat
+                 on_fatal: Callable[[WorkerFatal], None] | None = None,
+                 ...)                               # retry hints, backoff: worker.md defaults
+    def run(self) -> None                 # until stop(); handles SIGINT/SIGTERM gracefully;
+                                          # raises WorkerFatal at the zombie cap (embedded)
     def stop(self) -> None                # finish running activations, then return
+    def health(self) -> dict              # stuck, degraded, uncertain, counters, previous (§6.4)
+    def classify(self, exc) -> Failure | None   # a subclass's own classification first (§6.4)
 ```
 
 ### 6.1 Activation context and lifecycle hooks [I]
 
 ```python
-class ActivationContext:                  # read-only properties of the running activation
+class ActivationContext:                  # the running activation: nothing here can change it
     executor: str; worker: str; right: int
     n: int                                # the number of the next commit under this right
-    ended: bool; stopping: bool
+    ended: bool; stopping: bool           # (the lease and budget properties: §6.3, worker.md §3)
+    def check_live(self) -> None          # ActivationOver if it can no longer act
+    def outcome(self, x, n) -> Outcome    # what the Engine knows of the commit (x, n) of this own right x
+    def report(self, part, trouble) -> None   # in the Worker's health report: trouble, or None
 def current() -> ActivationContext | None # None outside an activation
 
 class Worker:
     def on_activation(self, program, data: Payload) -> None   # before the first commit
     def on_activation_end(self) -> None                       # always, before release
+    def report(self, part: str, trouble: dict | None) -> None # in the Worker's process; overridable
+    stopped_by: StopWorker | None                             # what an activation stopped it with
 ```
+
+- **An activation reaches its Worker only through `current()`**, in both isolation modes. In a
+  process slot (§6.2) the program and these hooks run in a child, which has a copy of the `Worker`
+  object: a request through the copied Engine client would share the parent's connection, and a
+  change of the copy changes nothing. So `Worker.client`, `Worker.stop` and `Worker.report` raise
+  `ProgramError` there. Likewise, nothing that must not cross a `fork` (an open database, a connection
+  in use) may be opened in the Worker's process before `run()` and used by a program.
+- **`raise StopWorker(reason)`**, from a program or `on_activation`: this Worker must host nothing
+  more, for example because the system's data are of a format its code does not read. The right is
+  released with `unknown_type_retry_ms`, nothing more is acquired, the running activations finish,
+  and `run()` returns with `stopped_by` set. It is no failure of the executor (§6.4), and not
+  `WorkerFatal`: the host decides what to do, and starting the same Worker again would end the same way.
+- **`report(part, trouble)`**: `health()["reports"]` holds, for each part a program or hook named,
+  the trouble it last said, or `None`. The last report counts, whichever slot it came from.
 
 - `on_activation` raising is the activation's failure: nothing is committed, the right is released
   with the failure hint. Use it for per-right setup that must hold before any commit (for example
   binding an alias under the current right).
 - `on_activation_end` runs whatever happened (normal return, failure, lost right), with
   `current()` still set; for per-right cleanup.
-- An exposed executor (`StandardProgram.exposed(x)`) is never rested by the runtime (K4: an exposed
-  executor whose rest recorded its view is offered again only on a new input or after the idle
-  offer interval). A rest with a pending input it can decode is refused, as before.
+- An exposed executor that made the empty commit is offered again only on a new input or after the idle
+  offer interval (K4); a program that takes inputs makes none (§4.3).
 
-### 6.2 Dispatch and lifecycle
+### 6.2 Dispatch, lifecycle, isolation and reclaim
 
 - **Dispatch** by the type decoded from the data (K3 step 3). Unknown type or undecodable data →
   release with a `retry_after_ms` hint ([`worker.md`](worker.md) §4.6).
-- **Level 2** programs run one translated commit per call and repeat while they make progress; the
-  runtime releases when a commit would be neither a step nor a rest, with the `retry_after_ms`
-  hint `idle_retry_ms` (default 1 000) when the activation committed nothing at all
+- **Release.** A program that returns is released with hint 0: there may be more to do. The one exception is the
+  standard model (§4), which knows when there is nothing to do on this view (it committed nothing): it says so, and
+  that release has no hint. Either way, one that comes back at once on the same view having committed nothing gets
+  the hint `idle_retry_ms` (default 1 000), so that it does not spin; a pace, not a contract
   ([`worker.md`](worker.md) §4.6).
 - **Right lifecycle** ([`worker.md`](worker.md) §3, §4.6):
   - `lease_ms` must be a positive number, and `heartbeat_ms` shorter: the Worker never
     acquires unleased.
   - An activation is lost, and its `ended` becomes true, when a heartbeat reports its right ended,
     or when a renewal has failed and none has succeeded for a whole lease.
-  - Past `activation_limit_ms` without a commit, the right is also released.
-  - Nothing more is sent under a lost activation. A Level 2 activation stops between commits.
-- **Failure handling** is [`worker.md`](worker.md) §4: heartbeats every `lease_ms / 3`; lost
-  responses settled by `outcome`; resubmission of the same `(x, n)` only on `possible: true`;
-  backoff on unavailability; `outcome_unknown` settled before any retry; release with a
-  `retry_after_ms` hint on program errors. Every value (capacity, lease length, heartbeat period,
-  backoff, hints) is a `Worker` parameter with the defaults of [`worker.md`](worker.md).
+  - Past `stall_ms` without a commit (§6.3), the activation is reclaimed.
+  - Nothing more is sent under a lost activation.
+- **Failure handling** is [`worker.md`](worker.md) §4 and §6.4: heartbeats every `lease_ms / 3`;
+  lost responses settled by `outcome`; resubmission of the same `(x, n)` only on
+  `possible: true`; backoff on unavailability; `outcome_unknown` settled before any retry. Every
+  value (capacity, lease length, heartbeat period, backoff, hints) is a `Worker` parameter with the
+  defaults of [`worker.md`](worker.md).
 - **A lost answer of an applied commit** (worker.md §4.2): when the execution used canonical names
-  the activation continues at `n + 1` with the locally computed view (the program does not
-  notice); otherwise the runtime releases and raises `CommitApplied` (an `ActivationOver`) in the
+  and took no external input, the activation continues at `n + 1` with the locally computed view (the
+  program does not notice); otherwise the runtime releases and raises `CommitApplied` (an `ActivationOver`) in the
   program, which then derives what it still had to do (outputs) from its state in a later
   activation.
 - **Local checks** before sending: legality (`check`), canonical names when the builder chose
-  them, C9 structure for Level 2. A failed local check never reaches the Engine.
-- **Graceful stop:** no new acquires; running activations finish or release.
+  them, the per-commit budget (§6.3). A failed local check never reaches
+  the Engine.
+- **Graceful stop:** no new acquires; running activations finish or release. What still runs
+  `stop_grace_ms` after `stop()` is reclaimed.
 
-## 7. Program API — `entelia` [F, Core C9; I]
+**Isolation [I, decided 2026-12-16].** `isolation="process"` is the default, and the production
+mode: each slot is one long-lived child process (forked once, reused for up to
+`child_max_activations` activations, then replaced). It is forked from a copy of the Worker made
+before the Worker starts a thread, never from the running Worker: a lock that one of its threads held
+at that moment would stay locked in the child for ever. So a child sees what the process was when `run`
+began, not what changed in it since. If that copy is gone, the Worker gives up (`WorkerFatal`). The
+program runs in the child; the parent is
+the only party that talks to the Engine: it holds the right, sends the heartbeats, checks and sends
+each commit the child prepares (`RemoteActivation`, over a pipe), and supervises. The child is a
+process-group leader and dies with its parent (`PR_SET_PDEATHSIG` on Linux). The `entelia-worker`
+CLI and every supervised standalone Worker run in this mode.
 
-A program is declared once: its state class is the codec and the initial state, its decorators are
-the admission, the handlers, the transitions and the control graphs, and a transition's body
-builds the commit's operations and its successor state together. The class is compiled, when it is
-created, into a `StandardProgram` (§4): the commits are those of §4.3, so every check of §4.5 and
-every guarantee P-1–P-7 applies unchanged. Nothing here adds an execution rule.
+`isolation="thread"` runs each activation on a thread of the Worker process. It must be chosen
+explicitly and is for development, tests and embedded use (a Worker inside another program's
+process): **thread mode is not for production**. A thread cannot be stopped from outside; see the
+zombie cap below.
+
+**Process isolation is not a security sandbox.** The child has the parent's privileges, files,
+environment and network. It bounds what a hung or runaway program costs the Worker (a slot, until
+it is killed), nothing else. Programs that are not trusted need an operating-system sandbox, which
+the SDK does not provide.
+
+**Reclaim.** An activation is reclaimed when its right is lost, past its stall bound, past its
+hard deadline, and when it outlives the stop grace. A reclaim:
+
+1. fences the activation: nothing more is sent under its right (`ActivationOver` is raised at the
+   next SDK call). Code of a thread slot that calls no SDK function goes on (§6.5);
+2. classifies why (§6.4: a stall in program code is a defect, one waiting on the Engine is
+   transient) and releases the right with that hint, unless the right was lost;
+3. frees the slot. Process mode: SIGTERM to the child's process group, SIGKILL after
+   `kill_grace_ms`, and a fresh child for the slot's next activation. Thread mode: an asynchronous
+   `ActivationOver` is raised in the thread (best effort: a thread blocked in a C call or holding
+   the GIL in C code is not interrupted), and a replacement slot thread takes the slot; the old
+   thread is a **zombie** until it returns.
+
+**The zombie cap.** Past `max_zombies` (default `max_activations`) live zombies, a thread-mode
+Worker gives up: it stops acquiring, releases what it holds and reports `WorkerFatal`:
+- **supervised** (`supervised=True`, a standalone Worker under a supervisor, the CLI): it logs and
+  exits with status **75** (`EX_TEMPFAIL`) for its supervisor to restart it;
+- **embedded** (the default): it never exits the process. It calls `on_fatal(WorkerFatal)`, and
+  `run()` raises `WorkerFatal` (`start()` keeps it in `worker.fatal`). The host decides.
+Process mode has no zombies: a killed child is gone.
+
+### 6.3 Budgets [I, decided 2026-12-16]
 
 ```python
-from entelia import Endpoint, Message, Program, State, handle, on_input, transition, invariant
+@dataclass(frozen=True)
+class Budget:                    # every field optional: unset fields take the layer below
+    # per commit, checked before the commit is sent
+    steps: int = 10_000; messages: int = 1_000; bytes: int = 8 * 2**20
+    # per activation
+    commits: int = 64; activation_messages: int = 10_000; activation_bytes: int = 64 * 2**20
+    quantum_ms: int = 60_000               # yield at the next commit boundary past this
+    stall_ms: int | None = 600_000         # without a commit or progress: reclaimed
+    deadline_ms: int | None = None         # hard deadline of the activation: reclaimed
+    stop_grace_ms: int = 30_000; kill_grace_ms: int = 5_000
+DEFAULT_BUDGET: Budget                     # the values above
 
-class Phase(Enum): IDLE = "idle"; READY = "ready"
+class Executor:
+    budget: ClassVar[Budget | None]        # the program's own, over the defaults
 
-class Request(Message):               # tag "Request" under the key "type"
-    value: int
-
-class ProcessorState(State):
-    phase: Phase = Phase.IDLE
-    value: int = 0
-    caller: Endpoint | None = None
-
-class Processor(Program[ProcessorState]):
-    type = "example.processor"
-    control = "phase"                 # the control state S; the other fields are D
-
-    @handle(Request, source=Phase.IDLE, target=Phase.READY)
-    def receive(self, ctx, req):
-        ctx.state.value, ctx.state.caller = req.value, ctx.via
-
-    @transition(source=Phase.READY, target=Phase.IDLE)
-    def process(self, tx):
-        tx.send(tx.state.caller, Request(tx.state.value * 2))
-        tx.state.caller = None
-
-    @invariant
-    def valid(self, s):
-        return s.phase != Phase.READY or s.caller is not None
+class Worker:
+    def __init__(..., budget: Budget | None = None,              # the operator's ceiling
+                 budgets: Mapping[str, Budget] | None = None,    # the operator's, per type
+                 stall_ms=...)
 ```
 
-### 7.1 Correspondence with C9
+The effective budget of a type: `DEFAULT_BUDGET`, then the program's `budget` over it, capped
+field by field by the Worker's `budget` (a ceiling: the program cannot ask for more), then the
+operator's `budgets[type]` over all of it (the operator's override wins, both ways). Each is
+checked when given: positive integers, a commit's bounds within its activation's, and `bytes`
+under the server's request body limit (16 MiB).
 
-| C9 | Program API | Derived as |
+Three different times are kept apart:
+
+| Time | Field | What happens past it |
 |---|---|---|
-| `X = S × D` | the `State` class | its fields; `control = "<field>"` names `S` (absent: no control state, every edge state-preserving) |
-| `enc`, `dec` | — | from the annotations (§7.2) |
-| `Init` | `State` defaults, `@initial` predicates | `initial(**fields)` builds the state; every `@initial` predicate must hold |
-| typed input `In` | `@on_input(M)` | an input decodes if some input handler's message type decodes it |
-| `Admit` | `@handle(M, source=, when=)` | the event is one message occurrence that decodes as `M`, the control state is in `source`, `when(ctx, msg)` holds; the first handler in declaration order (a subclass's before its bases'; a name a subclass redefines is its rule, or no rule if undecorated) that matches takes it |
-| `H` | the handler body | `ctx.state` changed in place; nothing else is possible |
-| `R_h` | `source → target` of the handlers | every declared pair; no target: state-preserving |
-| `T` | `@transition(source=, when=)` and its body | the first transition in declaration order whose source holds and whose `when(g)` holds; its body builds `ô` and `x'` through a `Transaction` |
-| `R_t` | `source → target` of the transitions | as `R_h` |
-| `Rest` | `idle` | `Idle.REST` (default without input handlers) or `Idle.RELEASE` (default with them: never rests, K4); a class attribute or a method `idle(self, state)` |
-| `Inv` | `@invariant` predicates | all must hold |
-| `π`, `R_base` | `projection` | as §4.1, unchanged |
-| schedule | `schedule` | as §4.2, unchanged (default: every arrival, then the transition) |
+| The quantum between commits | `quantum_ms` | the activation **yields** at its next commit boundary: it releases with hint 0 and is offered again. Never kills anything: an LLM call longer than 60 s is not cut by the quantum. |
+| Hard deadline | `deadline_ms` | reclaimed whatever it does (defect if in program code) |
+| Stall | `stall_ms` | no commit for that long: reclaimed (a defect, external calls included: a program gives its requests a timeout well below it; transient while waiting on the Engine) |
 
-**Targets.** With one target the SDK sets the control field after the body; a body that sets
-another value is refused. With a set of targets the body chooses one (assigning the control
-field), and any other value is refused. Without a target the body may not change the control
-field. Each rule is checked against the control state before its own body ran (a handler works on
-a copy of the state), so a handler cannot take an edge that only another handler declares. `Program.graph()` lists the declared edges, for
-display; it is the program's declared graph, not a claim that any edge is reachable.
+**Bounded before the commit is sent.** An execution is measured as it is built. Handlers stop taking messages when a third
+of a per-commit bound is used. The bytes are those of the encoded body that is sent. A commit over a bound is never
+sent: `BudgetExceeded` goes to `@on_refusal` (§4.4), or is a refusal (§6.4). A commit already built is never dropped for
+an activation bound: the activation ends after it, and not after its first.
 
-**Guards, not returns.** A body returns nothing; whether a transition happens is its guard. An
-enabled transition is a step even if its body does nothing (C9.3: a transition may keep the
-state), so a guard must become false once its work is done, or the executor commits forever.
-Nothing rests because a body did nothing: a rest is decided by `idle` only when no handler admits
-an event and no transition is enabled.
+Activation bounds (`commits`, `activation_messages`, `activation_bytes`, `quantum_ms`) make the
+activation end at a commit (`ActivationContext.budget_left`). `stall_ms=None` at the Worker removes the stall bound.
 
-**Unhandled messages stay.** A message no handler admits is not read: it stays in the channel (C9
-P-3, deferred admission). Dropping a message is a handler that does nothing (`@handle(bytes)`
-matches any message, raw).
+### 6.4 Failures [I, decided 2026-12-16]
 
-### 7.2 Encoding derived from the state class [I]
+Every failure of an activation is classified once (`entelia.failures`), and its class decides what
+the Worker does:
 
-`State` and `Message` subclasses are dataclasses. A list, dict, set or record default is copied
-for each instance. Supported field types: `None`, `bool`, `int`, `str`, `bytes`, `list[T]`,
-`dict[str, T]`, `tuple[T, …]`, `tuple[A, B]`, `A | B` (encoded by the first alternative that
-accepts the value), `Enum` (its value), `Endpoint` (`Endpoint.to_json()`: a name, it transfers
-nothing), nested `State`/`Message` classes, and `Any` (a value of the codec's data model, §2).
-Anything else (a float, a set) is refused when first encoded.
-
-- A **state** encodes to the map of its fields and decodes strictly: exactly those fields, each of
-  its type. `dec(enc(x)) = x` holds by construction for these types; §4.5's boundary checks it on
-  every state written.
-- A **message** encodes to the map of its fields plus its tag: `class Call(Base, tag="call")`, the
-  key set once for a protocol (`class Base(Message, tag_key="p")`, default `"type"`; default tag:
-  the class name). Decoding needs the tag and every field without a default; unknown fields make it
-  another message. `message.payload()` is the payload of one message.
-- A program that needs another encoding writes `encode`/`decode` itself, or uses §4 directly.
-
-### 7.3 Handler context and transaction
-
-| | handler `ctx` | transition `tx` |
+| Class | Raised by | The Worker |
 |---|---|---|
-| state | `ctx.state`, changed in place | `tx.state`, changed in place |
-| view | `ctx.view` (before the event, C9.3 `Λ_{i−1}`), `ctx.owns(ep)` | `tx.view` (as built so far), `tx.owns(ep)` |
-| the event | `ctx.via` (the endpoint read through), `ctx.input_id` | — |
-| reading | done by the SDK, in the same commit | none (C9.2: reads are intake only) |
-| writing, spawn, dup, xfer, close, term | none (C9.2: handlers have no effects) | `send`, `spawn`, `dup`, `xfer`, `close`, `terminate` |
+| `retry_later` | `RetryLater(after_ms)`; `limit_exceeded` (`RepresentationLimit`, a limit of the implementation), `rights_exhausted`, `unauthorized` | releases with exactly `after_ms`, bounded by `max_error_retry_ms` (the longest hint for a limit of the implementation, with a warning naming it) |
+| `transient` | `Transient`; `unavailable`, `outcome_unknown`; backend failures (`httpx` transport errors, HTTP 408/425/429/5xx with `Retry-After`, `TimeoutError`, `ConnectionError`); a stall waiting on the Engine | releases with exponential backoff and jitter (`transient_retry_ms` doubling to `max_transient_retry_ms`, each hint uniformly in [½, 1] of its step); reports the executor **degraded**; logs at warning, rate-limited. **Never** becomes a refusal, however many times it repeats. |
+| `refusal` | `Refusal(reason)`; `ProgramError`, `IllegalStep` (local), `illegal_step`, `too_large`, `BudgetExceeded` | releases with `max_error_retry_ms` and reports the executor **stuck** at once |
+| `defect` | any other exception of the program; a stall or deadline in program code | releases with doubling hints (`error_retry_ms` to `max_error_retry_ms`); at `defect_attempts` (3) failures on the **same view** reports it **stuck**, with the longest hint |
+| `engine` | `realization_failed` (`EngineDefect`) | releases with doubling hints; logs at error |
+| `over` | `stale_right`, `not_live`, `right_held`, `not_executable`, `ActivationOver` (with `InputsIgnored`, worker.md §6: the commit is applied, the Worker reports it), `StopWorker` | nothing: the activation is over (`StopWorker`: and the Worker stops, §6.1) |
 
-- `tx.send(ep, m)`: one message (`Message`, `bytes`, a `Payload` or a data-model value), as
-  Compute and write.
-- `tx.spawn(P, state)`: the child's initial state, a typed initial state of `P` (C9.3 clause 4,
-  checked for hosted types). `state` may be a function of the child's own ends (`ends.spawn`,
-  `ends.links`) for a child whose state names them (SEL6 `InitLinked`); with `links=k`, `k` more
-  channels to the child are made right after it and returned with its end. The names are the
-  canonical ones of the commit: no program counts steps.
-- `tx.dup(via)`, `tx.xfer(ep, via)`, `tx.close(ep)`, `tx.terminate()`: one step each.
-- A transaction is one commit under construction, nothing more: the commit is sent only when built
-  and checked, and the Engine checks it again. A call to an external system in a body is not part of
-  it and is not undone if the commit is not applied (C3.7); external-effect contracts are the
-  program's (for the standard programs, SEL4's Tool record).
+A Worker subclass may classify its own exceptions first: `Worker.classify(exc) -> Failure | None`.
 
-### 7.4 Verification
+**Stuck** means: nothing was committed, the state is as it was, and the executor is offered again after the longest hint, or at once
+when its view changes. It is in the health report and logged once per view and code. The SDK never changes a state on its own.
 
-`tests/test_declarative.py`: each rule keeps to its own target (a handler borrowing another's
-edge is refused); for declared programs and hand-written C9 twins with the same encoding, `translate` gives the same commit step for step on the same views, refusals included
-(intake with deferred admission, control edges, guards, spawn naming its channels, dup, xfer,
-send, term, external input); the derived codec round-trips and decodes strictly; targets, graphs
-and invariants are enforced; declared programs run on a server, replayed on the oracle.
-The standard Agent System (`entelia-sel`) is written with the Program API, and its suite
-(end-to-end scenarios, contract checkers, oracle) is the larger check.
+**Failure counts are per Worker.** Defect attempts are counted in the Worker's memory, per
+executor and view: a new view (a new message, another commit) starts the count again, and so does
+a restart of the Worker. This is a per-Worker retry policy, not a property of the executor; another
+Worker counts on its own. There is no Engine hold: a stuck executor stays executable and is offered
+again after its hint. Failures stay traceable across restarts: `health()` (and `health_file`,
+written at every heartbeat) carries the stuck, degraded and uncertain executors, the counters, and
+`previous`, the report the former run left; a stuck executor keeps its first `since` and counts
+`restarts`. The logs carry the same.
 
-### 7.5 Construction: keyed machines, fragments, derived control [I]
+**Business deadlines and cancellation are the program's.** The SDK never turns a transient failure
+into a refusal on its own clock. A program that must give up keeps its deadline in its state and looks at it
+(`RetryLater` until then); a user cancels through an input or a message the program handles.
 
-Declarations for programs whose control is more than one field. Each compiles into the same C9
-program: the control `control(x)`, the graphs `R_h`, `R_t` and the checks of every rule's
-successor state. None adds an execution rule, a scheduler or a runtime.
+### 6.5 External calls [I, decided 2026-12-17]
 
-- **Keyed machines.** `keyed = (Keyed("steps", status="st"), …)`: one control state per entry of a
-  map field (or of a list field, entries identified by `key=`). An entry the field lacks has
-  status `ABSENT`. A rule declares the edges it may take, `moves={"steps": [("waiting", "sent"),
-  (ABSENT, "waiting")]}`. After the rule's body, every entry whose status changed, appeared or
-  disappeared must have taken one of those edges. A rule may move any number of entries (a Stop, a
-  failure cleanup). A rule that declares no moves changes no status. Statuses are hashable values.
-- **Fragments.** A `Fragment` is a group of rules and helpers with `writes`, the state fields its
-  rules may change, and `needs`, the program methods they call. A program lists its fragments,
-  `fragments = (Caller, Intake, …)`. Its rules are its own, then each fragment's, in that order
-  (`OWN` in the list places its own rules elsewhere, e.g. after a fragment that sends answers),
-  and the first enabled transition in this order is taken. A fragment cannot be a base class of a
-  program, so changing inheritance cannot add or reorder rules. A rule of a fragment that changes a
-  field outside `writes` is refused. A fragment's rules run with the program as `self`. Two rules
-  with one name are refused.
-- **Derived control.** `control = derived(f)`: the control state is `f(x)`, a projection. The SDK
-  cannot invert it, so it never sets it. With a `target`, the body's successor must project into
-  it. Without one, it must project onto the same control state. A field control (`control =
-  "phase"`) keeps its meaning: the SDK applies a single target. The two are separate mechanisms.
-- **Trace.** `translate(…, trace=True)` fills `Commit.rules`: the handler of each event taken,
-  then the transition (a fragment's rules as `Fragment.rule`). It records the one selection the
-  commit makes (`handle_traced`), never a second match: tracing cannot change an execution.
-- **Order of checks.** A rule's successor is final first (a field control's target applied), then
-  checked: control edge, write scope, keyed moves. A keyed field has unique keys and every entry its
-  status, a hashable value; otherwise the rule is refused.
-- **`Program.describe()`**: the control, the keyed machines with the edges their rules declare,
-  the fragments with their scopes, and the rules in their order. It is for review, not a claim that
-  any edge is taken.
+The SDK has no API for them. A program calls other systems like any Python program, and what the state
+must hold so that a repeated or unknown call is handled correctly is the program's (C3.7):
 
-Not provided: hierarchical states, a workflow engine, effects as `await`. A check over a view —
-for example, that the ends a state names are owned — is a condition on the observation a commit
-was built on and on the execution built from it. It says nothing about other executors' current
-states, messages that arrived after the observation, or external systems. It is added with the
-first program that needs it.
+- A commit is not a transaction over anything outside the Engine. A call is not undone when its commit is not applied.
+- A handler may run again for the same message, so it makes no external call; a state function that starts
+  again after a failure makes its calls again.
+- A call that must not be repeated needs its intent **committed before it** (`ctx.commit()`), and a
+  later activation that finds the intent must take the call as possibly made.
+- **Nothing here fences a call.** An activation may lose its right (lease expiry, revoke, restore) at any
+  moment, between any check and the call included. `current().check_live()` raises if the Worker already knows that the
+  activation is over, and `lease_left_ms` and `deadline_left_ms` say how long it may last. They make a late call unlikely, not
+  impossible. Only the other system can refuse it.
 
-`tests/test_construction.py`: entries admitted, reserved and moved together; undeclared moves
-(added, skipped, removed) refused; write scopes; fragments listed, not inherited; needs; rule order
-by the list; a derived control checked, never set; the trace; `describe`.
+### 6.6 Benchmarks [I]
 
-**Defaulted fields** (Python SDK; the TypeScript SDK follows). `State.omit_defaults` names
-fields encoded only when they differ from their default: absent, such a field decodes to its
-default; present with its default, the encoding is not canonical and is refused, so encoding
-stays a bijection (`enc(dec(b)) = b`). A library's bookkeeping fields (the SEL's `ctr`, `calls`,
-`work`, …) so stay out of every initial state and of every package's initialization descriptor:
-the library can change them without changing a package's descriptor. An observer that reads raw
-states fills them in from the type's `State` (or treats an absent one as its default).
+`sdk/python/bench/bench_sdk.py` measures the SDK's own costs on one workload (counters, one
+increment per commit) in five configurations: the HTTP client alone, and a `Worker` in thread and in process mode running
+a raw program and a `StandardExecutor`. It reports commits per second, the activation latency at p50 and
+p95, and the resident memory (with the children's for process slots), with the machine's load.
+This is a gate of the SDK, separate from the Engine's floors (`docs/measurements/`): a change that
+makes a configuration markedly slower than recorded in `docs/measurements/sdk-p0.md` needs a
+reason.
 
-**Invariant reads.** `@invariant(reads=(field, …))` declares the only fields an invariant reads.
-The SDK enforces it: the predicate sees a view of the state that refuses every other field
-(`ProgramError`). A creator may then rely on it: an invariant that reads no field a creator may
-set holds for every initial state built from parameters exactly when it holds for the default
-one, so the type can still ship an initialization descriptor (worker-package.md §5).
+## 7. For libraries and tools [I]
+
+What a library of programs (as the standard Agent System) and a tool that observes executors ask of a program; none of it
+can change a program or an execution.
+
+| Name | Gives |
+|---|---|
+| `Program.State`, `Program.control_field` | its state class; the field of its control state, the program's: two programs on one state class may have different ones |
+| `Program.initial(state)`, `Program.initial(**fields)` | the data of a new executor, if `check(None, state)` allows it |
+| `State.to_value()`, `State.from_value(v)` | a state's encoded value and back |
+| `State.field_schemas()` | each field with the schema of its encoded value |
+| `State.complete(value)` | a stored state with the fields `omit_defaults` left out of it, at their encoded defaults; for reading, it is not the state's encoding |
 
 ## 8. Testing programs — `entelia.testing`
 
 Programs are tested against a real server started by the test (`entelia-server serve` on a
-temporary file). There is no in-process imitation of the Engine: one implementation of the
-semantics.
+temporary file), and first without one:
+
+- `entelia.testing.system.System` runs executors in one process, on Formal's steps, for tests of a program's own logic. `crash_everywhere` runs a
+  scenario once for every commit in it, with the Worker lost right after that commit, and checks the end each time;
+  `same_view_again` finds a function that breaks the contract of §4.3. It does not stand for the Engine: leases, revokes, restores and
+  concurrency are tested on a server.
 
 `entelia.testing` is that harness as a pytest plugin (`pytest_plugins = ["entelia.testing"]`), for
 this repository's suites and for program repositories alike:
@@ -721,7 +651,8 @@ this repository's suites and for program repositories alike:
   from `m0` (api.md §6); its clients (`engine()`, `admin()`, `external(alias)`) go through the
   **recorder** (`entelia.testing.recorder`), a proxy process that logs every request and answer
   (verification.md §8); `restart()`, `stop(signal)` keep the recorded history whole.
-- At teardown the recorded history is checked on the oracle (`oracle-check`), every store must
+- At teardown the recorded history is checked on the oracle (`oracle-check`; a journal too long for
+  one snapshot is read in parts, the last after a `forget`: verification.md §8b), every store must
   still `verify`, and any failure in `HOOK_FAILURES` (also those Worker threads caught) fails the
   test.
 - `RESPONSE_HOOKS`: functions that see every response of the clients a `Server` makes. This

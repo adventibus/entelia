@@ -2,26 +2,67 @@
 //! `BEGIN … COMMIT`. A failed operation poisons the transaction: it and every later operation
 //! return the fault, and the store reports it whatever the transaction function returns.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 
+use entelia_engine::scheduler::OfferMeta;
 use entelia_engine::store::{
-    ChannelRow, CheckpointRow, ExecutorRow, Exposure, InputRow, Meta, NewInput, NewOutput, OutputRow, ReadTx,
-    Receipt, RecordRow, RightRow, StoreFault, WriteTx,
+    ChannelRow, CheckpointRow, CheckpointWrite, CredentialRow, ExecutorRow, Exposure, ExternalWrite,
+    InputRow, LogicalWrite, Meta, NewInput, NewOutput, OfferWrite, OutputRow, ReadTx, Receipt, RecordRow,
+    RightRow, StoreFault, WorkerWrite,
 };
 use entelia_engine::{ChannelName, Cre};
 use rusqlite::{Connection, ErrorCode, OptionalExtension, Row, params};
 
+use crate::access::{self, Digest, Member, Root, Set};
 use crate::segments::{self, Archived};
 use crate::{chunks, keys};
 
 pub struct SqliteTx<'c> {
     conn: &'c Connection,
     fault: RefCell<Option<StoreFault>>,
+    /// The `access` row (§4.9) once this transaction has read it, and whether it changed it since.
+    root: Cell<Option<(Root, bool)>>,
 }
 
 impl<'c> SqliteTx<'c> {
     pub(crate) fn new(conn: &'c Connection) -> Self {
-        Self { conn, fault: RefCell::new(None) }
+        Self { conn, fault: RefCell::new(None), root: Cell::new(None) }
+    }
+
+    /// The `access` row as of this transaction: read and checked once, then kept with its changes.
+    fn root(&self, c: &Connection) -> Result<Root, StoreFault> {
+        if let Some((root, _)) = self.root.get() {
+            return Ok(root);
+        }
+        let root = Root::read(c)?;
+        self.root.set(Some((root, false)));
+        Ok(root)
+    }
+
+    /// One row of `set` written: its digest before, if it was there, and after, if it is.
+    fn changed(
+        &self,
+        c: &Connection,
+        set: Set,
+        old: Option<&Digest>,
+        new: Option<&Digest>,
+    ) -> Result<(), StoreFault> {
+        let mut root = self.root(c)?;
+        root.change(set, old, new);
+        self.root.set(Some((root, true)));
+        Ok(())
+    }
+
+    /// Ends the transaction function: writes the `access` row if the transaction changed it.
+    pub(crate) fn finish(&self) {
+        // a failure is kept as the transaction's fault
+        let _ = self.op(|c| match self.root.get() {
+            Some((root, true)) => {
+                self.root.set(Some((root, false)));
+                root.write(c)
+            }
+            _ => Ok(()),
+        });
     }
 
     /// `(index, generation)` of up to `max` records from the first one still in `record`, none
@@ -96,7 +137,8 @@ impl<'c> SqliteTx<'c> {
         })
     }
 
-    /// Every receipt, input and output row, checked against its digest; the number of rows.
+    /// Every receipt, input and output row, and every row that decides access (§4.9), checked; the
+    /// number of rows.
     pub(crate) fn check_rows(&self) -> Result<u64, StoreFault> {
         self.op(check_rows)
     }
@@ -250,18 +292,42 @@ fn channel_row(
     })
 }
 
-const RIGHT: &str = r#"cre, worker, x, n, view, observed_at, lease_expires"#;
+/// The rights, each with its digest and the one its executor's row has for it (§4.9); followed by
+/// a `WHERE` or `ORDER BY` on `r`.
+const RIGHTS: &str = r#"SELECT r.cre, r.worker, r.x, r.n, r.view, r.observed_at, r.lease_expires, r.credential,
+  r.digest, e.right_digest FROM "right" r LEFT JOIN executor e ON e.cre = r.cre"#;
 
-type RawRight = (String, String, i64, i64, Vec<u8>, i64, Option<i64>);
+/// A `right` row's columns but its digest, as stored.
+pub(crate) type RightFields = (String, String, i64, i64, Vec<u8>, i64, Option<i64>, Option<String>);
+
+type RawRight = (RightFields, Vec<u8>, Option<Vec<u8>>);
 
 fn raw_right(row: &Row<'_>) -> Raw<RawRight> {
-    Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?, row.get(5)?, row.get(6)?))
+    let fields = (
+        row.get(0)?,
+        row.get(1)?,
+        row.get(2)?,
+        row.get(3)?,
+        row.get(4)?,
+        row.get(5)?,
+        row.get(6)?,
+        row.get(7)?,
+    );
+    Ok((fields, row.get(8)?, row.get(9)?))
 }
 
-fn right_row(
-    (cre, worker, x, n, view, observed_at, lease_expires): RawRight,
-) -> Result<RightRow, StoreFault> {
-    Ok(RightRow {
+/// A right, checked (§4.9): against its digest, then against the digest its executor's row has for
+/// it, which shows a row older than the last written.
+fn right_member((fields, stored, at_executor): RawRight) -> Result<(RightRow, Digest), StoreFault> {
+    let digest = right_digest(&fields);
+    let (cre, worker, x, n, view, observed_at, lease_expires, credential) = fields;
+    if digest.as_slice() != stored {
+        return Err(StoreFault::corrupt(format!("the right of {cre} differs from its digest")));
+    }
+    if at_executor.is_none_or(|d| d != digest) {
+        return Err(StoreFault::corrupt(format!("the right of {cre} is not the last written")));
+    }
+    let right = RightRow {
         cre: keys::parse_cre(&cre)?,
         worker,
         x: uint(x)?,
@@ -269,7 +335,76 @@ fn right_row(
         view,
         observed_at: uint(observed_at)?,
         lease_expires: opt_uint(lease_expires)?,
-    })
+        credential,
+    };
+    Ok((right, digest))
+}
+
+fn right_row(raw: RawRight) -> Result<RightRow, StoreFault> {
+    Ok(right_member(raw)?.0)
+}
+
+const CREDENTIAL: &str = "name, token_sha256, scoped, added, disabled, digest";
+
+type RawCredential = (String, Vec<u8>, i64, i64, Option<i64>, Vec<u8>);
+
+fn raw_credential(row: &Row<'_>) -> Raw<RawCredential> {
+    Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?, row.get(5)?))
+}
+
+/// A credential row with its classes (§4.8), sorted, checked against its digest, and the digest.
+fn credential_row(
+    conn: &Connection,
+    (name, token_sha256, scoped, added, disabled, stored): RawCredential,
+) -> Result<(CredentialRow, Digest), StoreFault> {
+    let query = "SELECT class FROM worker_credential_class WHERE name = ?1 ORDER BY class";
+    let classes = all(conn, query, [&name], |row| row.get::<_, String>(0), Ok)?;
+    let digest = credential_digest(&name, &token_sha256, scoped, added, disabled, &classes);
+    if digest.as_slice() != stored {
+        return Err(StoreFault::corrupt(format!("the credential {name:?} differs from its digest")));
+    }
+    let classes = flag(scoped)?.then_some(classes);
+    let (added, disabled) = (uint(added)?, opt_uint(disabled)?);
+    Ok((CredentialRow { name, token_sha256, classes, added, disabled }, digest))
+}
+
+const EXPOSURE: &str = "alias, cre, digest";
+
+fn raw_exposure(row: &Row<'_>) -> Raw<(String, String, Vec<u8>)> {
+    Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+}
+
+/// An exposure row, checked against its digest, and the digest.
+fn exposure_row((alias, cre, stored): (String, String, Vec<u8>)) -> Result<(Exposure, Digest), StoreFault> {
+    let digest = exposure_digest(&alias, &cre);
+    if digest.as_slice() != stored {
+        return Err(StoreFault::corrupt(format!("the exposure {alias:?} differs from its digest")));
+    }
+    Ok((Exposure { alias, cre: keys::parse_cre(&cre)? }, digest))
+}
+
+/// Every row of `set`, each checked against its digest.
+pub(crate) fn members(c: &Connection, set: Set) -> Result<Vec<Member>, StoreFault> {
+    match set {
+        Set::Credentials => {
+            let query = format!("SELECT {CREDENTIAL} FROM worker_credential");
+            all(c, &query, [], raw_credential, |raw| {
+                let (r, digest) = credential_row(c, raw)?;
+                Ok(Member { key: r.name, other: r.token_sha256, digest })
+            })
+        }
+        Set::Exposures => {
+            let query = format!("SELECT {EXPOSURE} FROM exposure");
+            all(c, &query, [], raw_exposure, |raw| {
+                let (r, digest) = exposure_row(raw)?;
+                Ok(Member { key: r.alias, other: keys::cre(&r.cre).into_bytes(), digest })
+            })
+        }
+        Set::Rights => all(c, RIGHTS, [], raw_right, |raw| {
+            let (r, digest) = right_member(raw)?;
+            Ok(Member { key: keys::cre(&r.cre), other: r.x.to_le_bytes().to_vec(), digest })
+        }),
+    }
 }
 
 /// A `record` row's columns, as [`RECORD`] lists them.
@@ -378,6 +513,15 @@ pub(crate) fn meta_row(c: &Connection) -> Result<Option<(Meta, Vec<u8>)>, StoreF
     })
 }
 
+/// The meta row, checked against its digest.
+pub(crate) fn checked_meta(c: &Connection) -> Result<Option<Meta>, StoreFault> {
+    let Some((meta, digest)) = meta_row(c)? else { return Ok(None) };
+    if meta_digest(&meta) != digest {
+        return Err(StoreFault::corrupt("the meta row differs from its digest"));
+    }
+    Ok(Some(meta))
+}
+
 const INPUT: &str = "id, alias, cre, body, submitted, taken_idx, taken_generation, fence, digest";
 
 /// Pending inputs of `?1` offered at generation `?2` (store-sqlite.md §4.5): the unfenced ones and
@@ -409,7 +553,7 @@ pub(crate) fn raw_input(row: &Row<'_>) -> Raw<RawInput> {
 
 fn input_row((fields, digest): RawInput) -> Result<InputRow, StoreFault> {
     let (id, alias, cre, body, submitted, idx, generation, fence) = &fields;
-    if input_digest((*id, alias, cre, body, *submitted, *idx, *generation, *fence)) != digest {
+    if input_digest((*id, alias, cre, body, *submitted, *idx, *generation, *fence)).as_slice() != digest {
         return Err(StoreFault::corrupt(format!("input {} differs from its digest", fields.0)));
     }
     let (id, alias, cre, body, submitted, idx, generation, fence) = fields;
@@ -436,12 +580,13 @@ enum Field<'a> {
     Int(i64),
     Opt(Option<i64>),
     Bytes(&'a [u8]),
+    OptBytes(Option<&'a [u8]>),
 }
 
 /// The SHA-256 of a row of `table` (§4.7): the table's name, then each field in order: an integer
-/// as 8 bytes little-endian; an optional one as a byte 0 if absent, else 1 and the integer; bytes
-/// and text after their length.
-fn row_digest(table: &str, fields: &[Field<'_>]) -> Vec<u8> {
+/// as 8 bytes little-endian; bytes and text after their length; an optional value as a byte 0 if
+/// absent, else 1 and the value.
+fn row_digest(table: &str, fields: &[Field<'_>]) -> Digest {
     use sha2::{Digest, Sha256};
     let mut h = Sha256::new();
     h.update((table.len() as u64).to_le_bytes());
@@ -458,13 +603,64 @@ fn row_digest(table: &str, fields: &[Field<'_>]) -> Vec<u8> {
                 h.update((b.len() as u64).to_le_bytes());
                 h.update(b);
             }
+            Field::OptBytes(None) => h.update([0]),
+            Field::OptBytes(Some(b)) => {
+                h.update([1]);
+                h.update((b.len() as u64).to_le_bytes());
+                h.update(b);
+            }
         }
     }
-    h.finalize().to_vec()
+    h.finalize().into()
+}
+
+/// A right row's digest: every column but the digest.
+pub(crate) fn right_digest(
+    (cre, worker, x, n, view, observed_at, lease_expires, credential): &RightFields,
+) -> Digest {
+    row_digest(
+        "right",
+        &[
+            Field::Bytes(cre.as_bytes()),
+            Field::Bytes(worker.as_bytes()),
+            Field::Int(*x),
+            Field::Int(*n),
+            Field::Bytes(view),
+            Field::Int(*observed_at),
+            Field::Opt(*lease_expires),
+            Field::OptBytes(credential.as_ref().map(|c| c.as_bytes())),
+        ],
+    )
+}
+
+/// A credential's digest: every column of its row but the digest, then its classes, ascending.
+fn credential_digest(
+    name: &str,
+    token_sha256: &[u8],
+    scoped: i64,
+    added: i64,
+    disabled: Option<i64>,
+    classes: &[String],
+) -> Digest {
+    let mut fields = vec![
+        Field::Bytes(name.as_bytes()),
+        Field::Bytes(token_sha256),
+        Field::Int(scoped),
+        Field::Int(added),
+        Field::Opt(disabled),
+        Field::Int(classes.len() as i64),
+    ];
+    fields.extend(classes.iter().map(|c| Field::Bytes(c.as_bytes())));
+    row_digest("worker_credential", &fields)
+}
+
+/// An exposure's digest: its alias and its executor.
+pub(crate) fn exposure_digest(alias: &str, cre: &str) -> Digest {
+    row_digest("exposure", &[Field::Bytes(alias.as_bytes()), Field::Bytes(cre.as_bytes())])
 }
 
 /// A receipt row's digest: `x`, `n`, `idx`, `generation`.
-pub(crate) fn receipt_digest(x: i64, n: i64, idx: i64, generation: i64) -> Vec<u8> {
+pub(crate) fn receipt_digest(x: i64, n: i64, idx: i64, generation: i64) -> Digest {
     row_digest("receipt", &[Field::Int(x), Field::Int(n), Field::Int(idx), Field::Int(generation)])
 }
 
@@ -475,7 +671,7 @@ pub(crate) type InputRef<'a> = (i64, &'a str, &'a str, &'a [u8], i64, Option<i64
 /// An input row's digest: every column, as [`INPUT`] lists them.
 pub(crate) fn input_digest(
     (id, alias, cre, body, submitted, idx, generation, fence): InputRef<'_>,
-) -> Vec<u8> {
+) -> Digest {
     row_digest(
         "input",
         &[
@@ -501,7 +697,7 @@ pub(crate) fn raw_output(row: &Row<'_>) -> Raw<(OutputFields, Vec<u8>)> {
 }
 
 /// An output row's digest: every column, as [`OUTPUT`] lists them.
-pub(crate) fn output_digest(seq: i64, cre: &str, key: &str, body: &[u8], posted: i64, acked: i64) -> Vec<u8> {
+pub(crate) fn output_digest(seq: i64, cre: &str, key: &str, body: &[u8], posted: i64, acked: i64) -> Digest {
     row_digest(
         "output",
         &[
@@ -518,7 +714,7 @@ pub(crate) fn output_digest(seq: i64, cre: &str, key: &str, body: &[u8], posted:
 /// An output row, checked against its digest.
 fn checked_output((fields, digest): (OutputFields, Vec<u8>)) -> Result<OutputFields, StoreFault> {
     let (seq, cre, key, body, posted, acked) = &fields;
-    if output_digest(*seq, cre, key, body, *posted, *acked) != digest {
+    if output_digest(*seq, cre, key, body, *posted, *acked).as_slice() != digest {
         return Err(StoreFault::corrupt(format!("output {} differs from its digest", fields.0)));
     }
     Ok(fields)
@@ -528,7 +724,7 @@ fn checked_output((fields, digest): (OutputFields, Vec<u8>)) -> Result<OutputFie
 fn checked_receipt(
     (x, n, idx, generation, digest): (i64, i64, i64, i64, Vec<u8>),
 ) -> Result<Receipt, StoreFault> {
-    if receipt_digest(x, n, idx, generation) != digest {
+    if receipt_digest(x, n, idx, generation).as_slice() != digest {
         return Err(StoreFault::corrupt(format!("the receipt of ({x}, {n}) differs from its digest")));
     }
     Ok(Receipt { x: uint(x)?, n: uint(n)?, index: uint(idx)?, generation: uint(generation)? })
@@ -541,8 +737,9 @@ pub(crate) fn raw_receipt(row: &Row<'_>) -> Raw<(i64, i64, i64, i64, Vec<u8>)> {
     Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?))
 }
 
-/// Reads every receipt, input and output row and checks it against its digest (§5.2); returns
-/// the number of rows checked.
+/// Reads every receipt, input and output row and checks it against its digest (§5.2), and every
+/// row that decides access, with each executor's record of its right (§4.9); returns the number of
+/// rows checked.
 fn check_rows(c: &Connection) -> Result<u64, StoreFault> {
     let mut checked = 0u64;
     let query = format!("SELECT {RECEIPT} FROM receipt");
@@ -551,6 +748,14 @@ fn check_rows(c: &Connection) -> Result<u64, StoreFault> {
     checked += all(c, &query, [], raw_input, input_row)?.len() as u64;
     let query = format!("SELECT {OUTPUT} FROM output");
     checked += all(c, &query, [], raw_output, checked_output)?.len() as u64;
+    checked += access::check(c)?;
+    // an executor whose row has a right that is not there, or has none of one that is
+    let query = r#"SELECT count(*) FROM executor e WHERE e.has_right <> (e.right_digest <> zeroblob(32))
+                     OR e.has_right <> EXISTS (SELECT 1 FROM "right" r WHERE r.cre = e.cre)"#;
+    let wrong: i64 = c.query_row(query, [], |r| r.get(0)).map_err(sql)?;
+    if wrong > 0 {
+        return Err(StoreFault::corrupt(format!("{wrong} executors disagree with the rights held")));
+    }
     Ok(checked)
 }
 
@@ -586,15 +791,31 @@ fn execute(conn: &Connection, query: &str, params: impl rusqlite::Params) -> Res
 /// The `meta` row's columns, in query order.
 type RawMeta = ((i64, i64, i64, i64, i64, Vec<u8>, String), (i64, Vec<u8>, i64, i64));
 
+/// The right of one executor.
+pub(crate) fn right_of() -> String {
+    format!("{RIGHTS} WHERE r.cre = ?1")
+}
+
+/// The channels one executor owns an endpoint of.
+pub(crate) fn channels_of() -> String {
+    format!(
+        "SELECT {CHANNEL} FROM channel WHERE plus_owner = ?1
+         UNION SELECT {CHANNEL} FROM channel WHERE minus_owner = ?1 ORDER BY name"
+    )
+}
+
+/// A page of the executors that may be offered and wait for no time.
+pub(crate) fn undelayed() -> String {
+    format!(
+        "SELECT {EXECUTOR} FROM executor INDEXED BY executor_offer
+         WHERE executable = 1 AND has_right = 0 AND not_before IS NULL
+         ORDER BY offer_key, cre LIMIT ?1"
+    )
+}
+
 impl ReadTx for SqliteTx<'_> {
     fn meta(&self) -> Result<Option<Meta>, StoreFault> {
-        self.op(|c| {
-            let Some((meta, digest)) = meta_row(c)? else { return Ok(None) };
-            if meta_digest(&meta) != digest {
-                return Err(StoreFault::corrupt("the meta row differs from its digest"));
-            }
-            Ok(Some(meta))
-        })
+        self.op(checked_meta)
     }
 
     fn executor(&self, cre: &Cre) -> Result<Option<ExecutorRow>, StoreFault> {
@@ -612,43 +833,95 @@ impl ReadTx for SqliteTx<'_> {
     }
 
     fn channels_of(&self, cre: &Cre) -> Result<Vec<ChannelRow>, StoreFault> {
-        self.op(|c| {
-            let query = format!(
-                "SELECT {CHANNEL} FROM channel WHERE plus_owner = ?1
-                 UNION SELECT {CHANNEL} FROM channel WHERE minus_owner = ?1 ORDER BY name"
-            );
-            all(c, &query, [keys::cre(cre)], raw_channel, channel_row)
-        })
+        self.op(|c| all(c, &channels_of(), [keys::cre(cre)], raw_channel, channel_row))
     }
 
     fn right(&self, cre: &Cre) -> Result<Option<RightRow>, StoreFault> {
         self.op(|c| {
-            let query = format!(r#"SELECT {RIGHT} FROM "right" WHERE cre = ?1"#);
-            one(c, &query, [keys::cre(cre)], raw_right, right_row)
+            let cre = keys::cre(cre);
+            if let Some(right) = one(c, &right_of(), [&cre], raw_right, right_row)? {
+                return Ok(Some(right));
+            }
+            // none: the executor's row has none either, or the right's row is missing (§4.9)
+            let query = "SELECT right_digest FROM executor WHERE cre = ?1";
+            match one(c, query, [&cre], |row| row.get::<_, Digest>(0), Ok)? {
+                Some(digest) if digest != access::NONE => {
+                    Err(StoreFault::corrupt(format!("the right of {cre} is missing")))
+                }
+                _ => Ok(None),
+            }
         })
     }
 
     fn right_by_x(&self, x: u64) -> Result<Option<RightRow>, StoreFault> {
         self.op(|c| {
             let Some(x) = lookup(x) else { return Ok(None) };
-            let query = format!(r#"SELECT {RIGHT} FROM "right" WHERE x = ?1"#);
+            let query = format!("{RIGHTS} WHERE r.x = ?1");
             one(c, &query, [x], raw_right, right_row)
         })
     }
 
     fn rights_of_worker(&self, worker: &str) -> Result<Vec<RightRow>, StoreFault> {
         self.op(|c| {
-            let query = format!(r#"SELECT {RIGHT} FROM "right" WHERE worker = ?1 ORDER BY cre"#);
+            let query = format!("{RIGHTS} WHERE r.worker = ?1 ORDER BY r.cre");
             all(c, &query, [worker], raw_right, right_row)
+        })
+    }
+
+    fn rights_of_credential(&self, name: &str) -> Result<Vec<RightRow>, StoreFault> {
+        self.op(|c| {
+            let query = format!("{RIGHTS} WHERE r.credential = ?1 ORDER BY r.cre");
+            all(c, &query, [name], raw_right, right_row)
+        })
+    }
+
+    fn credential(&self, name: &str) -> Result<Option<CredentialRow>, StoreFault> {
+        self.op(|c| {
+            let query = format!("SELECT {CREDENTIAL} FROM worker_credential WHERE name = ?1");
+            let found = one(c, &query, [name], raw_credential, |raw| credential_row(c, raw))?;
+            let known = access::known(c, Set::Credentials, &self.root(c)?)?;
+            known.expect(Set::Credentials, name, found.as_ref().map(|(_, digest)| digest))?;
+            Ok(found.map(|(row, _)| row))
+        })
+    }
+
+    fn credential_by_token(&self, token_sha256: &[u8]) -> Result<Option<CredentialRow>, StoreFault> {
+        self.op(|c| {
+            let query = format!("SELECT {CREDENTIAL} FROM worker_credential WHERE token_sha256 = ?1");
+            let found = one(c, &query, [token_sha256], raw_credential, |raw| credential_row(c, raw))?;
+            let known = access::known(c, Set::Credentials, &self.root(c)?)?;
+            let Some((row, digest)) = found else {
+                known.expect_none(Set::Credentials, token_sha256)?;
+                return Ok(None);
+            };
+            known.expect(Set::Credentials, &row.name, Some(&digest))?;
+            if row.token_sha256 != token_sha256 {
+                // a damaged index led to another credential's row
+                return Err(StoreFault::corrupt(format!("the credential {:?} has another token", row.name)));
+            }
+            Ok(Some(row))
+        })
+    }
+
+    fn credentials(&self) -> Result<Vec<CredentialRow>, StoreFault> {
+        self.op(|c| {
+            let query = format!("SELECT {CREDENTIAL} FROM worker_credential ORDER BY name");
+            let found = all(c, &query, [], raw_credential, |raw| credential_row(c, raw))?;
+            let known = access::known(c, Set::Credentials, &self.root(c)?)?;
+            for (row, digest) in &found {
+                known.expect(Set::Credentials, &row.name, Some(digest))?;
+            }
+            known.expect_count(Set::Credentials, found.len())?;
+            Ok(found.into_iter().map(|(row, _)| row).collect())
         })
     }
 
     fn expired_rights(&self, now: u64) -> Result<Vec<(Cre, u64)>, StoreFault> {
         self.op(|c| {
-            let query = r#"SELECT cre, x FROM "right" WHERE lease_expires IS NOT NULL AND lease_expires <= ?1
-                           ORDER BY cre"#;
-            let raw = |row: &Row<'_>| -> Raw<(String, i64)> { Ok((row.get(0)?, row.get(1)?)) };
-            all(c, query, [bound(now)], raw, |(cre, x)| Ok((keys::parse_cre(&cre)?, uint(x)?)))
+            let query = format!(
+                "{RIGHTS} WHERE r.lease_expires IS NOT NULL AND r.lease_expires <= ?1 ORDER BY r.cre"
+            );
+            all(c, &query, [bound(now)], raw_right, |raw| right_row(raw).map(|r| (r.cre, r.x)))
         })
     }
 
@@ -732,6 +1005,12 @@ impl ReadTx for SqliteTx<'_> {
         })
     }
 
+    fn last_checkpoint(&self) -> Result<Option<u64>, StoreFault> {
+        self.op(|c| {
+            one(c, "SELECT idx FROM checkpoint ORDER BY idx DESC LIMIT 1", [], |row| row.get(0), uint)
+        })
+    }
+
     fn offer_candidates(
         &self,
         now: u64,
@@ -748,12 +1027,7 @@ impl ReadTx for SqliteTx<'_> {
             );
             let mut rows = match classes {
                 None => {
-                    let undelayed = format!(
-                        "SELECT {EXECUTOR} FROM executor INDEXED BY executor_offer
-                         WHERE executable = 1 AND has_right = 0 AND not_before IS NULL
-                         ORDER BY offer_key, cre LIMIT ?1"
-                    );
-                    let mut rows = all(c, &undelayed, [i64::from(limit)], raw_executor, executor_row)?;
+                    let mut rows = all(c, &undelayed(), [i64::from(limit)], raw_executor, executor_row)?;
                     rows.extend(all(c, &due, [bound(now)], raw_executor, executor_row)?);
                     rows
                 }
@@ -811,34 +1085,46 @@ impl ReadTx for SqliteTx<'_> {
 
     fn all_rights(&self) -> Result<Vec<RightRow>, StoreFault> {
         self.op(|c| {
-            let query = format!(r#"SELECT {RIGHT} FROM "right" ORDER BY cre"#);
+            let query = format!("{RIGHTS} ORDER BY r.cre");
             all(c, &query, [], raw_right, right_row)
         })
     }
 
     fn exposure(&self, alias: &str) -> Result<Option<Exposure>, StoreFault> {
         self.op(|c| {
-            let query = "SELECT alias, cre FROM exposure WHERE alias = ?1";
-            let raw = |row: &Row<'_>| -> Raw<(String, String)> { Ok((row.get(0)?, row.get(1)?)) };
-            one(c, query, [alias], raw, |(alias, cre)| Ok(Exposure { alias, cre: keys::parse_cre(&cre)? }))
+            let query = format!("SELECT {EXPOSURE} FROM exposure WHERE alias = ?1");
+            let found = one(c, &query, [alias], raw_exposure, exposure_row)?;
+            let known = access::known(c, Set::Exposures, &self.root(c)?)?;
+            known.expect(Set::Exposures, alias, found.as_ref().map(|(_, digest)| digest))?;
+            Ok(found.map(|(row, _)| row))
         })
     }
 
     fn exposure_of(&self, cre: &Cre) -> Result<Option<Exposure>, StoreFault> {
         self.op(|c| {
-            let query = "SELECT alias, cre FROM exposure WHERE cre = ?1";
-            let raw = |row: &Row<'_>| -> Raw<(String, String)> { Ok((row.get(0)?, row.get(1)?)) };
-            one(c, query, [keys::cre(cre)], raw, |(alias, cre)| {
-                Ok(Exposure { alias, cre: keys::parse_cre(&cre)? })
-            })
+            let query = format!("SELECT {EXPOSURE} FROM exposure WHERE cre = ?1");
+            let cre = keys::cre(cre);
+            let found = one(c, &query, [&cre], raw_exposure, exposure_row)?;
+            let known = access::known(c, Set::Exposures, &self.root(c)?)?;
+            let Some((row, digest)) = found else {
+                known.expect_none(Set::Exposures, cre.as_bytes())?;
+                return Ok(None);
+            };
+            known.expect(Set::Exposures, &row.alias, Some(&digest))?;
+            Ok(Some(row))
         })
     }
 
     fn exposures(&self) -> Result<Vec<Exposure>, StoreFault> {
         self.op(|c| {
-            let query = "SELECT alias, cre FROM exposure ORDER BY alias";
-            let raw = |row: &Row<'_>| -> Raw<(String, String)> { Ok((row.get(0)?, row.get(1)?)) };
-            all(c, query, [], raw, |(alias, cre)| Ok(Exposure { alias, cre: keys::parse_cre(&cre)? }))
+            let query = format!("SELECT {EXPOSURE} FROM exposure ORDER BY alias");
+            let found = all(c, &query, [], raw_exposure, exposure_row)?;
+            let known = access::known(c, Set::Exposures, &self.root(c)?)?;
+            for (row, digest) in &found {
+                known.expect(Set::Exposures, &row.alias, Some(digest))?;
+            }
+            known.expect_count(Set::Exposures, found.len())?;
+            Ok(found.into_iter().map(|(row, _)| row).collect())
         })
     }
 
@@ -920,12 +1206,13 @@ impl ReadTx for SqliteTx<'_> {
     }
 }
 
-/// Inserts or updates an executor, every column but `has_right`, which mirrors the `right`
-/// table (store-sqlite.md §4): set from it on insert, untouched on update.
+/// Inserts or updates an executor, every column but `has_right` and `right_digest`, which
+/// mirror the `right` table (store-sqlite.md §4, §4.9): set from it on insert, untouched on update.
 fn put_executor(c: &Connection, e: &ExecutorRow) -> Result<(), StoreFault> {
     let query = format!(
-        r#"INSERT INTO executor ({EXECUTOR}, has_right)
-           VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, EXISTS (SELECT 1 FROM "right" WHERE cre = ?1))
+        r#"INSERT INTO executor ({EXECUTOR}, has_right, right_digest)
+           VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, EXISTS (SELECT 1 FROM "right" WHERE cre = ?1),
+             coalesce((SELECT digest FROM "right" WHERE cre = ?1), zeroblob(32)))
            ON CONFLICT (cre) DO UPDATE SET
              data = excluded.data, decl = excluded.decl, executable = excluded.executable,
              offer_key = excluded.offer_key, not_before = excluded.not_before,
@@ -976,13 +1263,28 @@ fn insert_channel(c: &Connection, ch: &ChannelRow, upsert: bool) -> Result<(), S
     Ok(())
 }
 
+fn stored_right_digest(c: &Connection, cre: &str) -> Result<Option<Digest>, StoreFault> {
+    one(c, r#"SELECT digest FROM "right" WHERE cre = ?1"#, [cre], |row| row.get(0), Ok)
+}
+
+fn stored_exposure_digest(c: &Connection, alias: &str) -> Result<Option<Digest>, StoreFault> {
+    one(c, "SELECT digest FROM exposure WHERE alias = ?1", [alias], |row| row.get(0), Ok)
+}
+
 fn misuse(message: impl Into<String>) -> StoreFault {
     StoreFault::corrupt(format!("contract violation: {}", message.into()))
 }
 
-impl WriteTx for SqliteTx<'_> {
+impl LogicalWrite for SqliteTx<'_> {
     fn put_meta(&mut self, m: &Meta) -> Result<(), StoreFault> {
         self.op(|c| {
+            // the `access` row moves with the meta row (§4.9)
+            let mut root = self.root(c)?;
+            let position = (int(m.generation)?, int(m.journal_length)?, int(m.next_right)?);
+            if root.position != position {
+                root.position = position;
+                self.root.set(Some((root, true)));
+            }
             let query = "INSERT INTO meta (id, format, generation, journal_length, next_right, next_seq, m0, classifier,
                            horizon, base_digest, x_floor, input_floor, digest)
                          VALUES (1, ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
@@ -1018,14 +1320,6 @@ impl WriteTx for SqliteTx<'_> {
         self.op(|c| execute(c, "DELETE FROM executor WHERE cre = ?1", [keys::cre(cre)]).map(drop))
     }
 
-    fn clear_due_delays(&mut self, now: u64) -> Result<(), StoreFault> {
-        self.op(|c| {
-            let query = "UPDATE executor INDEXED BY executor_delay SET not_before = NULL
-                         WHERE not_before IS NOT NULL AND not_before <= ?1";
-            execute(c, query, [bound(now)]).map(drop)
-        })
-    }
-
     fn put_channel(&mut self, ch: &ChannelRow) -> Result<(), StoreFault> {
         self.op(|c| insert_channel(c, ch, true))
     }
@@ -1034,40 +1328,84 @@ impl WriteTx for SqliteTx<'_> {
         self.op(|c| execute(c, "DELETE FROM channel WHERE name = ?1", [keys::channel(name)]).map(drop))
     }
 
+    fn replace_resources(
+        &mut self,
+        executors: &[ExecutorRow],
+        channels: &[ChannelRow],
+    ) -> Result<(), StoreFault> {
+        self.op(|c| {
+            execute(c, "DELETE FROM channel", [])?;
+            execute(c, "DELETE FROM executor", [])?;
+            for e in executors {
+                // Plain insert: a duplicate executor is a contract violation, like a duplicate channel.
+                let exists: bool = c
+                    .query_row(
+                        "SELECT EXISTS (SELECT 1 FROM executor WHERE cre = ?1)",
+                        [keys::cre(&e.cre)],
+                        |r| r.get(0),
+                    )
+                    .map_err(sql)?;
+                if exists {
+                    return Err(misuse(format!("replace_resources: executor {:?} given twice", e.cre)));
+                }
+                put_executor(c, e)?;
+            }
+            for ch in channels {
+                insert_channel(c, ch, false)?;
+            }
+            Ok(())
+        })
+    }
+
     fn put_right(&mut self, r: &RightRow) -> Result<(), StoreFault> {
         self.op(|c| {
-            let query = r#"INSERT INTO "right" (cre, worker, x, n, view, observed_at, lease_expires)
-                           VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+            let query = r#"INSERT INTO "right" (cre, worker, x, n, view, observed_at, lease_expires, credential, digest)
+                           VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
                            ON CONFLICT (cre) DO UPDATE SET worker = excluded.worker, x = excluded.x,
                              n = excluded.n, view = excluded.view, observed_at = excluded.observed_at,
-                             lease_expires = excluded.lease_expires"#;
-            let cre = keys::cre(&r.cre);
-            let values = params![
-                cre,
-                r.worker,
+                             lease_expires = excluded.lease_expires, credential = excluded.credential,
+                             digest = excluded.digest"#;
+            let fields = (
+                keys::cre(&r.cre),
+                r.worker.clone(),
                 int(r.x)?,
                 int(r.n)?,
-                r.view,
+                r.view.clone(),
                 int(r.observed_at)?,
-                opt_int(r.lease_expires)?
-            ];
+                opt_int(r.lease_expires)?,
+                r.credential.clone(),
+            );
+            let digest = right_digest(&fields);
+            let (cre, worker, x, n, view, observed_at, lease_expires, credential) = fields;
+            let old = stored_right_digest(c, &cre)?;
+            let values = params![cre, worker, x, n, view, observed_at, lease_expires, credential, digest];
             execute(c, query, values)?;
-            execute(c, "UPDATE executor SET has_right = 1 WHERE cre = ?1", [cre]).map(drop)
+            let query = "UPDATE executor SET has_right = 1, right_digest = ?2 WHERE cre = ?1";
+            execute(c, query, params![cre, digest])?;
+            self.changed(c, Set::Rights, old.as_ref(), Some(&digest))
         })
     }
 
     fn delete_right(&mut self, cre: &Cre) -> Result<(), StoreFault> {
         self.op(|c| {
             let cre = keys::cre(cre);
+            let Some(old) = stored_right_digest(c, &cre)? else { return Ok(()) };
             execute(c, r#"DELETE FROM "right" WHERE cre = ?1"#, [&cre])?;
-            execute(c, "UPDATE executor SET has_right = 0 WHERE cre = ?1", [&cre]).map(drop)
+            let query = "UPDATE executor SET has_right = 0, right_digest = zeroblob(32) WHERE cre = ?1";
+            execute(c, query, [&cre])?;
+            self.changed(c, Set::Rights, Some(&old), None)
         })
     }
 
     fn delete_all_rights(&mut self) -> Result<(), StoreFault> {
         self.op(|c| {
             execute(c, r#"DELETE FROM "right""#, [])?;
-            execute(c, "UPDATE executor SET has_right = 0 WHERE has_right = 1", []).map(drop)
+            let query = "UPDATE executor SET has_right = 0, right_digest = zeroblob(32) WHERE has_right = 1";
+            execute(c, query, [])?;
+            let mut root = self.root(c)?;
+            root.set(Set::Rights, access::Sum::default());
+            self.root.set(Some((root, true)));
+            Ok(())
         })
     }
 
@@ -1113,31 +1451,6 @@ impl WriteTx for SqliteTx<'_> {
         })
     }
 
-    fn put_receipt(&mut self, r: &Receipt) -> Result<(), StoreFault> {
-        self.op(|c| {
-            let query = "INSERT INTO receipt (x, n, idx, generation, digest) VALUES (?1, ?2, ?3, ?4, ?5)";
-            let (x, n, idx, generation) = (int(r.x)?, int(r.n)?, int(r.index)?, int(r.generation)?);
-            let digest = receipt_digest(x, n, idx, generation);
-            execute(c, query, params![x, n, idx, generation, digest]).map(drop)
-        })
-    }
-
-    fn put_checkpoint(&mut self, cp: &CheckpointRow) -> Result<(), StoreFault> {
-        self.op(|c| {
-            let query = "INSERT INTO checkpoint (idx, state) VALUES (?1, ?2)
-                         ON CONFLICT (idx) DO UPDATE SET state = excluded.state";
-            execute(c, query, params![int(cp.index)?, cp.state]).map(drop)
-        })
-    }
-
-    fn delete_checkpoints_after(&mut self, i: u64) -> Result<(), StoreFault> {
-        self.op(|c| execute(c, "DELETE FROM checkpoint WHERE idx > ?1", [bound(i)]).map(drop))
-    }
-
-    fn delete_checkpoints_before(&mut self, i: u64) -> Result<(), StoreFault> {
-        self.op(|c| execute(c, "DELETE FROM checkpoint WHERE idx < ?1", [bound(i)]).map(drop))
-    }
-
     fn forget_records(&mut self, h: u64) -> Result<(), StoreFault> {
         self.op(|c| {
             let h = bound(h);
@@ -1156,66 +1469,108 @@ impl WriteTx for SqliteTx<'_> {
         })
     }
 
+    fn put_receipt(&mut self, r: &Receipt) -> Result<(), StoreFault> {
+        self.op(|c| {
+            let query = "INSERT INTO receipt (x, n, idx, generation, digest) VALUES (?1, ?2, ?3, ?4, ?5)";
+            let (x, n, idx, generation) = (int(r.x)?, int(r.n)?, int(r.index)?, int(r.generation)?);
+            let digest = receipt_digest(x, n, idx, generation);
+            execute(c, query, params![x, n, idx, generation, digest]).map(drop)
+        })
+    }
+
     fn delete_receipts_below(&mut self, x: u64) -> Result<(), StoreFault> {
         self.op(|c| execute(c, "DELETE FROM receipt WHERE x < ?1", [bound(x)]).map(drop))
     }
+}
 
-    fn delete_inputs_taken_through(&mut self, h: u64) -> Result<(), StoreFault> {
-        self.op(|c| execute(c, "DELETE FROM input WHERE taken_idx <= ?1", [bound(h)]).map(drop))
-    }
-
-    fn ack_outputs_through(&mut self, cre: &Cre, through: u64) -> Result<u64, StoreFault> {
+impl OfferWrite for SqliteTx<'_> {
+    fn put_offer(&mut self, executor: &Cre, offer: &OfferMeta) -> Result<(), StoreFault> {
         self.op(|c| {
-            // each row is read and checked, then written acknowledged with its new digest
-            let query = format!("SELECT {OUTPUT} FROM output WHERE cre = ?1 AND seq <= ?2 AND acked = 0");
-            let rows = all(c, &query, params![keys::cre(cre), bound(through)], raw_output, checked_output)?;
-            for (seq, cre, key, _, posted, _) in &rows {
-                let query = "UPDATE output SET acked = 1, body = x'', digest = ?2 WHERE seq = ?1";
-                execute(c, query, params![seq, output_digest(*seq, cre, key, &[], *posted, 1)])?;
+            let query =
+                "UPDATE executor SET offer_key = ?2, not_before = ?3, sched_state = ?4 WHERE cre = ?1";
+            let values =
+                params![keys::cre(executor), int(offer.key)?, opt_int(offer.not_before)?, offer.state];
+            match execute(c, query, values)? {
+                1 => Ok(()),
+                _ => Err(misuse(format!("put_offer of {executor:?}, which is not live"))),
             }
-            Ok(rows.len() as u64)
         })
     }
 
-    fn replace_resources(
-        &mut self,
-        executors: &[ExecutorRow],
-        channels: &[ChannelRow],
-    ) -> Result<(), StoreFault> {
+    fn clear_due_delays(&mut self, now: u64) -> Result<(), StoreFault> {
         self.op(|c| {
-            execute(c, "DELETE FROM channel", [])?;
-            execute(c, "DELETE FROM executor", [])?;
-            for e in executors {
-                // Plain insert: a duplicate executor is a contract violation, like a duplicate channel.
-                let exists: bool = c
-                    .query_row(
-                        "SELECT EXISTS (SELECT 1 FROM executor WHERE cre = ?1)",
-                        [keys::cre(&e.cre)],
-                        |r| r.get(0),
-                    )
-                    .map_err(sql)?;
-                if exists {
-                    return Err(misuse(format!("replace_resources: executor {:?} given twice", e.cre)));
-                }
-                put_executor(c, e)?;
+            let query = "UPDATE executor INDEXED BY executor_delay SET not_before = NULL
+                         WHERE not_before IS NOT NULL AND not_before <= ?1";
+            execute(c, query, [bound(now)]).map(drop)
+        })
+    }
+}
+
+impl WorkerWrite for SqliteTx<'_> {
+    fn put_credential(&mut self, r: &CredentialRow) -> Result<(), StoreFault> {
+        self.op(|c| {
+            let query = "INSERT INTO worker_credential (name, token_sha256, scoped, added, disabled, digest)
+                         VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+                         ON CONFLICT (name) DO UPDATE SET token_sha256 = excluded.token_sha256,
+                           scoped = excluded.scoped, added = excluded.added, disabled = excluded.disabled,
+                           digest = excluded.digest";
+            let scoped = i64::from(r.classes.is_some());
+            let (added, disabled) = (int(r.added)?, opt_int(r.disabled)?);
+            let mut classes = r.classes.clone().unwrap_or_default();
+            classes.sort();
+            classes.dedup();
+            let digest = credential_digest(&r.name, &r.token_sha256, scoped, added, disabled, &classes);
+            let stored = "SELECT digest FROM worker_credential WHERE name = ?1";
+            let old = one(c, stored, [&r.name], |row| row.get::<_, Digest>(0), Ok)?;
+            execute(c, query, params![r.name, r.token_sha256, scoped, added, disabled, digest])?;
+            execute(c, "DELETE FROM worker_credential_class WHERE name = ?1", [&r.name])?;
+            for class in &classes {
+                let query = "INSERT INTO worker_credential_class (name, class) VALUES (?1, ?2)";
+                execute(c, query, params![r.name, class])?;
             }
-            for ch in channels {
-                insert_channel(c, ch, false)?;
-            }
-            Ok(())
+            self.changed(c, Set::Credentials, old.as_ref(), Some(&digest))
         })
     }
 
+    fn renew_lease(&mut self, executor: &Cre, x: u64, expires: u64) -> Result<(), StoreFault> {
+        self.op(|c| {
+            let cre = keys::cre(executor);
+            // the row is read and checked, then written with its new end and digest (§4.9)
+            let found = one(c, &format!("{RIGHTS} WHERE r.cre = ?1"), [&cre], raw_right, Ok)?;
+            let Some(raw) = found.filter(|(fields, ..)| u64::try_from(fields.2) == Ok(x)) else {
+                return Err(misuse(format!("renew_lease of the right {x} of {cre}, which is not held")));
+            };
+            let mut fields = raw.0.clone();
+            let (_, old) = right_member(raw)?;
+            fields.6 = Some(int(expires)?);
+            let digest = right_digest(&fields);
+            let query = r#"UPDATE "right" SET lease_expires = ?2, digest = ?3 WHERE cre = ?1"#;
+            execute(c, query, params![cre, fields.6, digest])?;
+            execute(c, "UPDATE executor SET right_digest = ?2 WHERE cre = ?1", params![cre, digest])?;
+            self.changed(c, Set::Rights, Some(&old), Some(&digest))
+        })
+    }
+}
+
+impl ExternalWrite for SqliteTx<'_> {
     fn put_exposure(&mut self, x: &Exposure) -> Result<(), StoreFault> {
         self.op(|c| {
-            let query = "INSERT INTO exposure (alias, cre) VALUES (?1, ?2)
-                         ON CONFLICT (alias) DO UPDATE SET cre = excluded.cre";
-            execute(c, query, params![x.alias, keys::cre(&x.cre)]).map(drop)
+            let query = "INSERT INTO exposure (alias, cre, digest) VALUES (?1, ?2, ?3)
+                         ON CONFLICT (alias) DO UPDATE SET cre = excluded.cre, digest = excluded.digest";
+            let cre = keys::cre(&x.cre);
+            let digest = exposure_digest(&x.alias, &cre);
+            let old = stored_exposure_digest(c, &x.alias)?;
+            execute(c, query, params![x.alias, cre, digest])?;
+            self.changed(c, Set::Exposures, old.as_ref(), Some(&digest))
         })
     }
 
     fn delete_exposure(&mut self, alias: &str) -> Result<(), StoreFault> {
-        self.op(|c| execute(c, "DELETE FROM exposure WHERE alias = ?1", [alias]).map(drop))
+        self.op(|c| {
+            let Some(old) = stored_exposure_digest(c, alias)? else { return Ok(()) };
+            execute(c, "DELETE FROM exposure WHERE alias = ?1", [alias])?;
+            self.changed(c, Set::Exposures, Some(&old), None)
+        })
     }
 
     fn insert_input(&mut self, i: &NewInput) -> Result<u64, StoreFault> {
@@ -1251,6 +1606,10 @@ impl WriteTx for SqliteTx<'_> {
         })
     }
 
+    fn delete_inputs_taken_through(&mut self, h: u64) -> Result<(), StoreFault> {
+        self.op(|c| execute(c, "DELETE FROM input WHERE taken_idx <= ?1", [bound(h)]).map(drop))
+    }
+
     fn insert_output_if_absent(&mut self, o: &NewOutput) -> Result<bool, StoreFault> {
         self.op(|c| {
             let query = "INSERT INTO output (cre, key, body, posted) VALUES (?1, ?2, ?3, ?4)
@@ -1265,5 +1624,36 @@ impl WriteTx for SqliteTx<'_> {
             execute(c, "UPDATE output SET digest = ?2 WHERE seq = ?1", params![seq, digest])?;
             Ok(true)
         })
+    }
+
+    fn ack_outputs_through(&mut self, cre: &Cre, through: u64) -> Result<u64, StoreFault> {
+        self.op(|c| {
+            // each row is read and checked, then written acknowledged with its new digest
+            let query = format!("SELECT {OUTPUT} FROM output WHERE cre = ?1 AND seq <= ?2 AND acked = 0");
+            let rows = all(c, &query, params![keys::cre(cre), bound(through)], raw_output, checked_output)?;
+            for (seq, cre, key, _, posted, _) in &rows {
+                let query = "UPDATE output SET acked = 1, body = x'', digest = ?2 WHERE seq = ?1";
+                execute(c, query, params![seq, output_digest(*seq, cre, key, &[], *posted, 1)])?;
+            }
+            Ok(rows.len() as u64)
+        })
+    }
+}
+
+impl CheckpointWrite for SqliteTx<'_> {
+    fn put_checkpoint(&mut self, cp: &CheckpointRow) -> Result<(), StoreFault> {
+        self.op(|c| {
+            let query = "INSERT INTO checkpoint (idx, state) VALUES (?1, ?2)
+                         ON CONFLICT (idx) DO UPDATE SET state = excluded.state";
+            execute(c, query, params![int(cp.index)?, cp.state]).map(drop)
+        })
+    }
+
+    fn delete_checkpoints_after(&mut self, i: u64) -> Result<(), StoreFault> {
+        self.op(|c| execute(c, "DELETE FROM checkpoint WHERE idx > ?1", [bound(i)]).map(drop))
+    }
+
+    fn delete_checkpoints_before(&mut self, i: u64) -> Result<(), StoreFault> {
+        self.op(|c| execute(c, "DELETE FROM checkpoint WHERE idx < ?1", [bound(i)]).map(drop))
     }
 }

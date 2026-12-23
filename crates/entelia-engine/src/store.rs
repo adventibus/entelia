@@ -5,6 +5,7 @@
 //! are typed values. Integer fields are below `2^63` (every counter is bounded there, engine.md
 //! §2), so any backend with signed 64-bit integers stores them exactly.
 
+use crate::scheduler::OfferMeta;
 use crate::value::{ChannelName, Cre};
 
 /// The format of the stored values this Engine reads and writes (engine.md §1.3).
@@ -74,6 +75,21 @@ pub struct RightRow {
     pub view: Vec<u8>,
     pub observed_at: u64,
     pub lease_expires: Option<u64>,
+    /// The Worker credential the right was acquired under (engine.md §18), `None` for the global
+    /// Worker token. Access control, outside the logical state.
+    pub credential: Option<String>,
+}
+
+/// A Worker credential (engine.md §18): access control on the API, outside the logical state, so
+/// a restore never changes it. `classes` is sorted and without repeats, `None` for every class.
+/// `disabled` is when it was disabled; it is never enabled again.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CredentialRow {
+    pub name: String,
+    pub token_sha256: Vec<u8>,
+    pub classes: Option<Vec<String>>,
+    pub added: u64,
+    pub disabled: Option<u64>,
 }
 
 /// A journal record at `index` (1-based).
@@ -206,6 +222,12 @@ pub trait ReadTx {
     fn right(&self, cre: &Cre) -> Result<Option<RightRow>, StoreFault>;
     fn right_by_x(&self, x: u64) -> Result<Option<RightRow>, StoreFault>;
     fn rights_of_worker(&self, worker: &str) -> Result<Vec<RightRow>, StoreFault>;
+    /// The rights acquired under the credential `name`, ascending by executor.
+    fn rights_of_credential(&self, name: &str) -> Result<Vec<RightRow>, StoreFault>;
+    fn credential(&self, name: &str) -> Result<Option<CredentialRow>, StoreFault>;
+    fn credential_by_token(&self, token_sha256: &[u8]) -> Result<Option<CredentialRow>, StoreFault>;
+    /// Every credential, ascending by name.
+    fn credentials(&self) -> Result<Vec<CredentialRow>, StoreFault>;
     /// `(cre, x)` of every right with `lease_expires ≤ now`.
     fn expired_rights(&self, now: u64) -> Result<Vec<(Cre, u64)>, StoreFault>;
     /// Records with `from ≤ index ≤ to`, ascending.
@@ -219,6 +241,8 @@ pub trait ReadTx {
     fn records_within(&self, from: u64, to: u64, budget: u64) -> Result<Vec<RecordRow>, StoreFault>;
     fn receipt(&self, x: u64, n: u64) -> Result<Option<Receipt>, StoreFault>;
     fn checkpoint_at_or_before(&self, index: u64) -> Result<Option<CheckpointRow>, StoreFault>;
+    /// The index of the last checkpoint. Reads no state.
+    fn last_checkpoint(&self) -> Result<Option<u64>, StoreFault>;
     /// Up to `limit` executors that are executable, hold no right, and have `not_before` absent
     /// or `≤ now`, ascending by `(offer_key, cre)`. With `classes`, only executors whose `class`
     /// is one of them (an executor without a class is then never listed).
@@ -251,16 +275,66 @@ pub trait ReadTx {
     fn last_input_id(&self) -> Result<u64, StoreFault>;
 }
 
-/// Operations of write transactions (`store.md` §2.2). Reads see earlier writes.
-pub trait WriteTx: ReadTx {
+// ---- writes (`store.md` §2.2): one trait for each duty. Reads see earlier writes. ----------------
+
+/// Writes of the logical state and its history (engine.md §2): executors, channels, rights, the
+/// journal and its receipts. Given to the kernel and to execution, to no other module.
+///
+/// A module is given only the trait of its duty, so one that tries to change the logical state does
+/// not compile:
+///
+/// ```compile_fail,E0599
+/// use entelia_engine::{Cre, store::*};
+/// fn external<W: ExternalWrite>(tx: &mut W, cre: &Cre) -> Result<(), StoreFault> {
+///     tx.delete_right(cre)
+/// }
+/// ```
+/// ```compile_fail,E0599
+/// use entelia_engine::store::*;
+/// fn workers<W: WorkerWrite>(tx: &mut W, right: &RightRow) -> Result<(), StoreFault> {
+///     tx.put_right(right)
+/// }
+/// ```
+/// ```compile_fail,E0599
+/// use entelia_engine::store::*;
+/// fn scheduler<W: OfferWrite>(tx: &mut W, row: &ExecutorRow) -> Result<(), StoreFault> {
+///     tx.put_executor(row)
+/// }
+/// ```
+/// ```compile_fail,E0599
+/// use entelia_engine::store::*;
+/// fn maintenance<W: CheckpointWrite>(tx: &mut W, meta: &Meta) -> Result<(), StoreFault> {
+///     tx.put_meta(meta)
+/// }
+/// ```
+///
+/// The same four calls compile with this trait, so it is the bound that refuses them:
+///
+/// ```
+/// use entelia_engine::{Cre, store::*};
+/// fn kernel<W: LogicalWrite>(
+///     tx: &mut W, cre: &Cre, right: &RightRow, row: &ExecutorRow, meta: &Meta,
+/// ) -> Result<(), StoreFault> {
+///     tx.delete_right(cre)?;
+///     tx.put_right(right)?;
+///     tx.put_executor(row)?;
+///     tx.put_meta(meta)
+/// }
+/// ```
+pub trait LogicalWrite: ReadTx {
     fn put_meta(&mut self, meta: &Meta) -> Result<(), StoreFault>;
     /// Upsert. A backend's own bookkeeping of which executors hold a right is kept.
     fn put_executor(&mut self, executor: &ExecutorRow) -> Result<(), StoreFault>;
     fn delete_executor(&mut self, cre: &Cre) -> Result<(), StoreFault>;
-    /// `not_before := none` for every executor with `not_before ≤ now`.
-    fn clear_due_delays(&mut self, now: u64) -> Result<(), StoreFault>;
     fn put_channel(&mut self, channel: &ChannelRow) -> Result<(), StoreFault>;
     fn delete_channel(&mut self, name: &ChannelName) -> Result<(), StoreFault>;
+    /// Deletes every executor and channel and inserts the given ones. Rights, records,
+    /// receipts, inputs, outputs, exposures and credentials are untouched.
+    fn replace_resources(
+        &mut self,
+        executors: &[ExecutorRow],
+        channels: &[ChannelRow],
+    ) -> Result<(), StoreFault>;
     /// Upsert by `cre`; fails if another executor's right has the same `x`.
     fn put_right(&mut self, right: &RightRow) -> Result<(), StoreFault>;
     fn delete_right(&mut self, cre: &Cre) -> Result<(), StoreFault>;
@@ -269,39 +343,65 @@ pub trait WriteTx: ReadTx {
     fn append_record(&mut self, record: &RecordRow) -> Result<(), StoreFault>;
     /// Deletes records with `index > i`.
     fn truncate_records(&mut self, i: u64) -> Result<(), StoreFault>;
-    /// Inserts; fails if `(x, n)` exists.
-    fn put_receipt(&mut self, receipt: &Receipt) -> Result<(), StoreFault>;
-    fn put_checkpoint(&mut self, checkpoint: &CheckpointRow) -> Result<(), StoreFault>;
-    fn delete_checkpoints_after(&mut self, i: u64) -> Result<(), StoreFault>;
-    /// Deletes checkpoints with `index < i`.
-    fn delete_checkpoints_before(&mut self, i: u64) -> Result<(), StoreFault>;
     /// Deletes records with `index ≤ h` (a forget, engine.md §3.7); appends continue at
     /// `journal_length + 1`.
     fn forget_records(&mut self, h: u64) -> Result<(), StoreFault>;
+    /// Inserts; fails if `(x, n)` exists.
+    fn put_receipt(&mut self, receipt: &Receipt) -> Result<(), StoreFault>;
     /// Deletes the receipts of rights `x' < x`.
     fn delete_receipts_below(&mut self, x: u64) -> Result<(), StoreFault>;
-    /// Deletes the inputs taken by a record with index `≤ h`.
-    fn delete_inputs_taken_through(&mut self, h: u64) -> Result<(), StoreFault>;
-    /// Acknowledges the outputs of `cre` with `seq ≤ through`: their bodies are deleted and
-    /// `outputs` lists them no more; their keys stay, so `insert_output_if_absent` still keeps the
-    /// first per key. Returns how many were newly acknowledged.
-    fn ack_outputs_through(&mut self, cre: &Cre, through: u64) -> Result<u64, StoreFault>;
-    /// Deletes every executor and channel and inserts the given ones. Rights, records,
-    /// receipts, inputs, outputs and exposures are untouched.
-    fn replace_resources(
-        &mut self,
-        executors: &[ExecutorRow],
-        channels: &[ChannelRow],
-    ) -> Result<(), StoreFault>;
+}
+
+/// Writes of the scheduling policy's metadata (engine.md §7): order, time and the policy's own state.
+/// Given to what calls the policy.
+pub trait OfferWrite: ReadTx {
+    /// Replaces the policy's metadata of a live executor and nothing else of its row; fails if the
+    /// executor is not live.
+    fn put_offer(&mut self, executor: &Cre, offer: &OfferMeta) -> Result<(), StoreFault>;
+    /// `not_before := none` for every executor with `not_before ≤ now`.
+    fn clear_due_delays(&mut self, now: u64) -> Result<(), StoreFault>;
+}
+
+/// Writes about Workers (engine.md §3.5, §18): their credentials, and the end of a right's lease,
+/// nothing else of the right.
+pub trait WorkerWrite: ReadTx {
+    /// Upsert by name; fails if another credential has the same `token_sha256`.
+    fn put_credential(&mut self, credential: &CredentialRow) -> Result<(), StoreFault>;
+    /// Sets when the lease of the executor's right `x` ends and nothing else of the right; fails if
+    /// the executor's right is not `x`.
+    fn renew_lease(&mut self, executor: &Cre, x: u64, expires: u64) -> Result<(), StoreFault>;
+}
+
+/// Writes of the external boundary (engine.md §13): exposures, inputs, outputs.
+pub trait ExternalWrite: ReadTx {
     /// Upsert by alias; fails if another alias already names the executor.
     fn put_exposure(&mut self, exposure: &Exposure) -> Result<(), StoreFault>;
     fn delete_exposure(&mut self, alias: &str) -> Result<(), StoreFault>;
     /// Inserts with a new id, greater than every id before, never reused; returns it.
     fn insert_input(&mut self, input: &NewInput) -> Result<u64, StoreFault>;
     fn put_input(&mut self, input: &InputRow) -> Result<(), StoreFault>;
+    /// Deletes the inputs taken by a record with index `≤ h`.
+    fn delete_inputs_taken_through(&mut self, h: u64) -> Result<(), StoreFault>;
     /// Inserts unless `(cre, key)` exists; returns whether it was inserted.
     fn insert_output_if_absent(&mut self, output: &NewOutput) -> Result<bool, StoreFault>;
+    /// Acknowledges the outputs of `cre` with `seq ≤ through`: their bodies are deleted and
+    /// `outputs` lists them no more; their keys stay, so `insert_output_if_absent` still keeps the
+    /// first per key. Returns how many were newly acknowledged.
+    fn ack_outputs_through(&mut self, cre: &Cre, through: u64) -> Result<u64, StoreFault>;
 }
+
+/// Writes of checkpoints (engine.md §9): derived data, used only to recover.
+pub trait CheckpointWrite: ReadTx {
+    fn put_checkpoint(&mut self, checkpoint: &CheckpointRow) -> Result<(), StoreFault>;
+    fn delete_checkpoints_after(&mut self, i: u64) -> Result<(), StoreFault>;
+    /// Deletes checkpoints with `index < i`.
+    fn delete_checkpoints_before(&mut self, i: u64) -> Result<(), StoreFault>;
+}
+
+/// A write transaction: every write, for the kernel, which passes each module only its own.
+pub trait WriteTx: LogicalWrite + OfferWrite + WorkerWrite + ExternalWrite + CheckpointWrite {}
+
+impl<T: LogicalWrite + OfferWrite + WorkerWrite + ExternalWrite + CheckpointWrite> WriteTx for T {}
 
 /// A storage backend (`store.md` §3).
 ///

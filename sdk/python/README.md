@@ -1,9 +1,6 @@
 # entelia — Python SDK
 
-The Python SDK of Entelia (`docs/spec/sdk.md`): wire values (`entelia.wire`), the program data
-codec (`entelia.codec`), API clients (`entelia.client`), local executions with local legality
-(`entelia.execution`), the Standard Program Model (`entelia.program`, Core C9) and the Worker
-runtime (`entelia.worker`).
+The Python SDK of Entelia (`docs/spec/sdk.md`).
 
 Everything the SDK does can be done with the HTTP API alone; the Engine checks everything again.
 
@@ -11,19 +8,17 @@ Everything the SDK does can be done with the HTTP API alone; the Engine checks e
 
 Two levels (`docs/spec/sdk.md`):
 
-- **Program API** — `from entelia import Program, State, Message, handle, on_input, transition,
-  invariant, Worker` (§7). A program is a `State` class and a `Program[State]` whose `@handle`
-  handlers change the state on messages, and whose `@transition` bodies build one commit through
-  a `Transaction` (`send`, `spawn`, `dup`, `xfer`, `close`, `terminate`). Run it with
-  `Worker(engine, [MyProgram], token=…).run()`. Start with the tutorial, `docs/tutorial.md`, and
-  its example `examples/python/orders.py`; more in `tests/test_declarative.py`; a whole system:
-  `adventibus/entelia-sel`. Programs ship as worker packages run by `entelia-worker` (sdk.md §9, worker-package.md);
-  tests use the harness `entelia.testing` (sdk.md §8).
-- **Raw API** — `entelia.wire`, `entelia.codec`, `entelia.client`, `entelia.execution`: the
-  Engine's semantics directly, for other runtimes and program models.
+- **Standard** — `from entelia import StandardExecutor, State, Message, Endpoint, handle, state, Worker` (§4). A
+  program is a `State` class and a `StandardExecutor[State]`: `@handle` methods change the state on messages, `@state`
+  methods send, spawn and commit. Run it with `Worker(engine, [MyProgram], token=…).run()`. Start with the
+  tutorial, `docs/tutorial.md`, and its example `examples/python/orders.py`; a whole system:
+  `adventibus/entelia-sel`. Programs ship as worker packages run by `entelia-worker` (§9); tests use
+  `entelia.testing` (§8).
+- **Raw** — `entelia.raw` (§3): an `Executor` is given an `Activation` and commits `Execution`s, the steps of
+  Formal, with nothing added. For other program models, and for tools with `entelia.wire`,
+  `entelia.codec` and `entelia.client`.
 
-`entelia.program` is the C9 layer the Program API compiles to (§4). Per-right setup and cleanup in
-a Worker: `on_activation` / `on_activation_end`, with `entelia.worker.current()` (§6.1).
+Per-right setup and cleanup in a Worker: `on_activation` / `on_activation_end`, with `entelia.current()` (§6.1).
 
 ## Tests
 

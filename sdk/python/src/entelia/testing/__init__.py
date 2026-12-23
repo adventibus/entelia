@@ -29,7 +29,9 @@ import httpx
 import pytest
 
 from entelia.client import AdminClient, EngineClient, ExternalClient
-from entelia.errors import EnteliaError
+from entelia.execution import check
+from entelia.wire import Alloc, Dup, Spawn, step_from_json
+from entelia.errors import BeyondRetention, EnteliaError, TooLarge
 
 ORACLE_TIMEOUT_S = 300  # the history check at teardown (a release build): seconds at most for the longest tests
 # The oracle runs with at most ORACLE_MEM_MB of memory, so a runaway check fails its test instead
@@ -131,6 +133,25 @@ def server_bin() -> Path:
     return _binary("ENTELIA_SERVER_BIN", "entelia-server", "entelia-server", release=False)
 
 
+def compares_views(client: EngineClient) -> EngineClient:
+    """After each commit of ``client``: the view in the Engine's answer has to be the one a Worker computes itself,
+    which it goes on with when that answer is lost (worker.md §4.2)."""
+    send = client.commit_body
+
+    def commit_body(right: Any, body: bytes) -> Any:
+        result = send(right, body)
+        steps = [step_from_json(s) for s in json.loads(body)["steps"]]
+        if all(s.chan == Alloc(right.x, right.n, i) for i, s in enumerate(steps, start=1) if isinstance(s, (Spawn, Dup))):
+            mine, theirs = check(right.view, right.n, steps) if steps else right.view, result.right and result.right.view
+            if mine != theirs:
+                os.write(2, f"VIEWS DIFFER {right.executor} ({right.x}, {right.n}): {mine} / {theirs}\n".encode())
+                raise AssertionError("the Engine's view after a commit is not the one the Worker computed")
+            setattr(client, "views_compared", getattr(client, "views_compared", 0) + 1)
+        return result
+    client.commit_body = commit_body  # type: ignore[method-assign]
+    return client
+
+
 def free_port() -> int:
     """A port free now, below the range the system takes the ports of outgoing connections from
     (32768 and up on Linux, 49152 elsewhere): from that range, a client's connection could take it
@@ -173,11 +194,14 @@ class Server:
     m0: dict[str, Any] = field(default_factory=dict)
     # With the oracle: every client goes through the recorder, which logs the whole history
     # (recorder.py), and ``oracle-check`` checks it when the test ends.
-    recorder: Recorded | None = None
+    recorder: Any = None  # ``Recorded``, once started
     recorder_port: int = 0
     recorder_control: int = 0
     recorder_process: subprocess.Popen[bytes] | None = None
     unleased_on_start: str = "revoke"
+    # For the oracle's scope check (engine.md §18): the offer classifier, and the initial credentials' classes.
+    classifier: str = "typed-state"
+    credentials_file: Path | None = None
     # More servers over the same store (engine.md §10), each from its own ``server-<k>.toml``; the
     # recorder sends requests to all of them in turn.
     peer_ports: list[int] = field(default_factory=list)
@@ -239,7 +263,8 @@ class Server:
         while True:
             try:
                 headers = {"Authorization": f"Bearer {self.token('admin.token')}"}
-                if httpx.get(f"http://127.0.0.1:{port}/v1/admin/snapshot", headers=headers, timeout=1).status_code == 200:
+                # (not the snapshot, which a long journal makes too large)
+                if httpx.get(f"http://127.0.0.1:{port}/v1/admin/rights", headers=headers, timeout=1).status_code == 200:
                     return process
             except (httpx.TransportError, FileNotFoundError):
                 pass
@@ -285,8 +310,8 @@ class Server:
         self.clients.append(c)
         return c
 
-    def admin(self) -> AdminClient:
-        c = AdminClient(self.url, self.token("admin.token"), hooks=self.hooks)
+    def admin(self, **kw: Any) -> AdminClient:
+        c = AdminClient(self.url, self.token("admin.token"), hooks=self.hooks, **kw)
         self.clients.append(c)
         return c
 
@@ -339,6 +364,9 @@ def start_server(server_bin: Path, oracle_bin: Path, tmp_path: Path, request: py
                        cwd=d, check=True, capture_output=True)
         server = Server(server_bin, d, port, m0=m0, recorder=Recorded(d / "recorded.jsonl") if oracle else None,
                         unleased_on_start=str(sections.get("lease", {}).get("unleased_on_start", "revoke")),
+                        classifier=str(sections.get("acquire", {}).get("classifier", "typed-state")),
+                        credentials_file=(d / str(sections["server"]["worker_credentials_file"])
+                                          if "worker_credentials_file" in sections["server"] else None),
                         peer_ports=peer_ports)
         servers.append(server)
         if oracle:
@@ -361,43 +389,114 @@ def start_server(server_bin: Path, oracle_bin: Path, tmp_path: Path, request: py
         finally:
             server.stop_recorder()
         # Every server this test started still verifies.
-        out = subprocess.run([str(server_bin), "verify", "--config", "server.toml"], cwd=server.dir,
-                             capture_output=True, text=True, check=False)
-        if out.returncode != 0:
-            failures.append(f"{server.dir.name}: verify: {out.stderr}")
+        if error := _verify(server):
+            failures.append(f"{server.dir.name}: verify: {error}")
     failures += HOOK_FAILURES
     assert not failures, failures
 
 
+def _verify(server: Server) -> str:
+    """``entelia-server verify`` on the server's store: the error, or ``""``."""
+    out = subprocess.run([str(server.bin), "verify", "--config", "server.toml"], cwd=server.dir,
+                         capture_output=True, text=True, check=False)
+    return out.stderr or f"exit {out.returncode}" if out.returncode != 0 else ""
+
+
+class _NotChecked(Exception):
+    """A part of the final state could not be obtained."""
+
+
+def _outcomes(server: Server) -> dict[str, Any]:
+    """The outcome of each commit whose answer was lost, asked of the server directly."""
+    headers = {"Authorization": f"Bearer {server.token('worker.token')}"}
+    outcomes = {}
+    for e in server.recorder.lost():
+        body = e["send"]["body"] or {}
+        if e["send"]["path"] == "/v1/engine/commit" and "right" in body and "n" in body:
+            key = f"{body['right']}/{body['n']}"
+            answer = httpx.get(f"{server.direct_url}/v1/engine/commits/{key}", headers=headers, timeout=10)
+            answer.raise_for_status()
+            outcomes[key] = answer.json()
+    return outcomes
+
+
+def _long_final_state(server: Server) -> tuple[dict[str, Any], dict[str, int]]:
+    """The final state of a history whose journal is too long for one snapshot, read through the
+    recorder in parts the oracle checks: every record, by pages; then a forget of exactly the
+    records read; then the snapshot, which carries everything else whole. Returns the outcomes
+    and how many operations of each kind the oracle must have checked.
+
+    What the forget deletes is used before it: the store is verified, and the outcomes are asked.
+    Records committed meanwhile stay in the snapshot. After a restore meanwhile the records read
+    are not the history any more: the forget refuses, and nothing is checked."""
+    admin = server.admin(timeout=ORACLE_TIMEOUT_S)  # a forget replays the whole journal
+    next_, pages, generation = 1, 0, None
+    while True:
+        pages += 1
+        try:
+            page = admin.journal(next_, 1000)
+        except BeyondRetention as e:  # the test itself forgot; the oracle checks the horizon
+            if pages > 1 or e.horizon is None:
+                raise
+            next_ = e.horizon + 1
+            continue
+        if generation not in (None, page["generation"]):
+            raise _NotChecked("the journal was restored while it was read")
+        generation = page["generation"]
+        indices = [record["index"] for record in page["records"]]
+        if indices != list(range(next_, next_ + len(indices))):
+            raise _NotChecked(f"the journal page from record {next_} has the records {indices}")
+        next_ += len(indices)
+        if next_ > page["journal_length"]:
+            break
+        if not indices:
+            raise _NotChecked(f"the journal page from record {next_} is empty")
+    outcomes = _outcomes(server)
+    if error := _verify(server):
+        raise _NotChecked(f"verify: {error}")
+    admin.forget(next_ - 1, generation)
+    admin.snapshot()
+    return outcomes, {"Journal": pages, "Forget": 1, "Snapshot": 1}
+
+
 def check_history(server: Server, oracle_bin: Path, max_history_mb: int = ORACLE_MAX_HISTORY_MB) -> list[str]:
     """``oracle-check`` on the recorded history (verification.md §8). The final snapshot is taken
-    through the recorder, so it is part of the history. Commits whose answer was lost are settled
-    by their outcome, asked of the server directly. A failure and an inconclusive check both fail
-    the test."""
+    through the recorder, so it is part of the history; of a journal too long for one snapshot it
+    is read in parts (``_long_final_state``). Commits whose answer was lost are settled by their
+    outcome, asked of the server directly. A failure and an inconclusive check both fail the test."""
     name = server.dir.name
     if server.process is None:
         return [f"{name}: oracle: the server is not running at the end of the test, so there is no final state"]
     try:
-        server.admin().snapshot()
-        headers = {"Authorization": f"Bearer {server.token('worker.token')}"}
-        outcomes = {}
-        for e in server.recorder.lost():
-            body = e["send"]["body"] or {}
-            if e["send"]["path"] == "/v1/engine/commit" and "right" in body and "n" in body:
-                key = f"{body['right']}/{body['n']}"
-                answer = httpx.get(f"{server.direct_url}/v1/engine/commits/{key}", headers=headers, timeout=10)
-                answer.raise_for_status()
-                outcomes[key] = answer.json()
+        try:
+            server.admin().snapshot()
+        except TooLarge:
+            outcomes, checked = _long_final_state(server)
+        else:
+            outcomes, checked = _outcomes(server), {"Snapshot": 1}
+    except _NotChecked as e:
+        return [f"{name}: oracle: not checked: {e}"]
     except (EnteliaError, httpx.HTTPError) as e:
         return [f"{name}: oracle: the final state could not be read: {e}"]
     server.stop_recorder()  # the log is complete: nothing is in flight or written any more
-    (server.dir / "facts.json").write_text(json.dumps({"outcomes": outcomes, "unleased_on_start": server.unleased_on_start}))
+    initial = json.loads(server.credentials_file.read_text())["credentials"] if server.credentials_file else []
+    (server.dir / "facts.json").write_text(json.dumps({
+        "outcomes": outcomes, "unleased_on_start": server.unleased_on_start, "classifier": server.classifier,
+        "credentials": [c["name"] for c in initial],
+        "credential_classes": {c["name"]: c.get("classes") for c in initial}}))
     (server.dir / "m0.check.json").write_text(json.dumps(server.m0))
     size_mb = Path(server.recorder.path).stat().st_size / 2**20
     if size_mb > max_history_mb:
         return [f"{name}: oracle: not checked: the history is {size_mb:.0f} MB, over {max_history_mb} MB "
                 f"(ORACLE_MAX_HISTORY_MB, or the test's oracle_history_mb); a test that records this much "
                 f"is probably looping"]
+    return _run_oracle(server, oracle_bin, checked)
+
+
+def _run_oracle(server: Server, oracle_bin: Path, checked: dict[str, int]) -> list[str]:
+    """The verdict on the recorded history. A pass counts only if the oracle checked at least
+    ``checked`` operations: an older ``oracle-check`` skips the kinds it does not know."""
+    name = server.dir.name
 
     def limit() -> None:  # in the child, before exec: its address space, the checker's stack included
         import resource
@@ -418,6 +517,9 @@ def check_history(server: Server, oracle_bin: Path, max_history_mb: int = ORACLE
         return [f"{name}: oracle: no report: {out.stderr[-4000:]}"]
     if report["verdict"] != "pass":
         return [f"{name}: oracle: {report['verdict']}: {report['detail'][-4000:]}"]
+    if missing := {k: n for k, n in checked.items() if report["operations"].get(k, 0) < n}:
+        return [f"{name}: oracle: not checked: {oracle_bin} did not check the final state whole: at least "
+                f"{missing} expected, it read {report['operations']}"]
     ORACLE_CHECKS.append(report)
     return []
 

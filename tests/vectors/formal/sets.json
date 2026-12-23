@@ -2,7 +2,7 @@
   "formal": {
     "repository": "adventibus/entelia-formal",
     "tag": "v0.1.2",
-    "commit": "1912d7b5092e3b8f1e1406d00a2583b0ee87205e",
+    "commit": "b43a0f2bc17a292a5d8635d4ca891767847dc864",
     "generator": "lean/Vectors.lean"
   },
   "reference": {

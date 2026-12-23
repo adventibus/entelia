@@ -9,7 +9,7 @@ interoperates with the Engine; nothing here depends on the Engine's language, th
 framework or the Store.
 
 Labels: **[F]** formal, **[I]** implementation decision. Formal baseline: `entelia-formal`
-`v0.1.2` (`1912d7b`); the interfaces are CEM K4's.
+`v0.1.2` (`b43a0f2`); the interfaces are CEM K4's.
 
 ## 1. Interfaces
 
@@ -46,13 +46,51 @@ long-lived special right (K4).
   credentials act as the same Worker); since a right is held by the Worker that acquired it,
   another credential's Workers cannot commit, release, renew or read inputs under it. With
   `classes`, an offer lists only executors of those classes (the request's `types` narrowed to
-  them) and a named acquire of another class is refused. Both refusals are `403 forbidden`, a
-  refused premise; nothing happened. The `worker_token_file` token stays a credential for every
-  Worker name and class. This is access control on the API, not a program contract: it limits
-  which Worker may realize which executors and adds no state, step or rule of the model
+  them) and a named acquire of another class is refused. The class is checked by the Engine in the
+  acquire's own transaction, on the executor's class at that point (a program may change its data, and so
+  its class, after any earlier look): `403 forbidden {reason: "out_of_scope"}`. Both refusals are
+  `403 forbidden`, a refused premise; nothing happened. This is access control on the API, not a program contract: it
+  limits which Worker may realize which executors and adds no state, step or rule of the model
   (`architecture.md` §3.11).
+- **Credentials held in the store [I] (E-10, [`engine.md`](engine.md) §18).** Credentials are
+  rows of the store, so every Engine on the store sees the same table and a restart keeps it. A
+  request's token is matched by its SHA-256 digest; the credential's state is checked again in the
+  transaction of every Worker operation (acquire, commit, release, renew, pending inputs, output,
+  rights, outcome): a disabled credential is refused with `403 forbidden {reason: "disabled",
+  credential}`, nothing happened. Every right records the credential it was acquired under (the
+  acquire answer's `credential`, absent for the unrestricted token); commit, release, renew,
+  pending inputs and output on a right are accepted only under that same credential, otherwise
+  `403 forbidden {reason: "other_credential"}`: no other credential, and not the unrestricted
+  token, can use an existing right. The credentials are added, disabled and listed through the
+  admin API (§5) or `entelia-server credentials`; `worker_credentials_file` is the initial set,
+  added at each start. A credential is never enabled again or reissued, and a name or token digest
+  is used once, ever.
+  - E10-01: a disable marks the credential disabled and revokes every right acquired under it in
+    one transaction. E10-02: a commit, acquire or renewal racing a disable lands before it (its
+    right is then revoked by the disable) or is refused; never after it and applied. E10-03: every
+    Engine on the store applies the same table. E10-04: a disabled credential stays disabled across
+    restarts. E10-05: a restore never changes the table and never revives a credential or a right.
+    E10-06: no credential, and not the unrestricted token, can use a right acquired under another.
+    E10-07: adding a credential whose name or `token_sha256` equals that of any existing credential,
+    enabled or disabled and whatever its name, is `409 exists`; the same request repeated answers
+    the existing one. E10-09: a store from before E-10 is upgraded with no credential and every
+    held right the unrestricted token's (`store-sqlite.md` §4.1). E10-10: after the store is
+    replaced by an older backup, the recovery step `POST /v1/admin/worker-credentials/disable-all`
+    disables every credential (old tokens, including any disabled after the backup, are refused
+    from then on); fresh credentials are then added under new names and tokens. E10-11: damage to a
+    stored row that decides access, a missing one, or an older one put back never authenticates or
+    authorizes: the request answers `503 outcome_unknown` and the server stops
+    (`store-sqlite.md` §4.9).
+  - **The unrestricted token (E10-08).** The `worker_token_file` token is accepted for every
+    Worker name and class, under no credential of the table, so no disable stops it. It is kept
+    for development and single-tenant deployments; a deployment that must be able to stop every
+    Worker sets `server.unrestricted_worker_token = false`, and the server then neither reads nor
+    creates the file. It is not a credential of the table: it cannot be added as one (`409
+    exists`), and the credential listing states whether this server accepts it
+    (`unrestricted_token`) and is `quiesced` only when every credential is disabled and it does
+    not.
 - **Errors:** status code plus a body `{"error": <code>, "message": <text>, ...details}`. The codes
-  are those of [`engine.md`](engine.md) §17 plus `malformed`, `unauthorized`, `forbidden`, `too_large`. Each
+  are those of [`engine.md`](engine.md) §17 (with `exists` and `unknown_credential`) plus `malformed`, `unauthorized`, `forbidden`, `too_large`. Each
   code has one class (engine.md §17): refused (`4xx` premises, `400 malformed`, `403 forbidden`, `401
   unauthorized`), invalid right (`409 stale_right`), representation limit (`422
   limit_exceeded`, `413 too_large`), resource exhausted (`503 rights_exhausted`), unavailable
@@ -80,6 +118,7 @@ long-lived special right (K4).
 | admin restore | send it with `expected_generation: g`, the generation read before, and repeat the same request until answered: `200` is this request applied; `409 generation_changed {generation}` means a restore since `g` was applied and this one did nothing. The generation does not tell which request applied it; with one operator, it was the earlier attempt. Without `expected_generation`, **never repeat blindly**: a restore still running when its answer was lost can apply after a repeat, adding a second generation |
 | admin forget | repeat the same request until answered: `200` is the horizon, applied once or more alike; `409 generation_changed` means a restore came since `expected_generation`: this request did nothing after it, but an earlier copy may have applied before (read `horizon` in the snapshot) |
 | admin exposure set / delete; exposure claim | repeat it (same result) |
+| admin credential add, disable, disable all | repeat it: an add repeated answers the existing credential; a disable repeated changes nothing |
 - **Limits [I]:** request body ≤ 16 MiB (`413 too_large`, configurable); `wait_ms ≤ 30000`;
   `1000 ≤ lease_ms ≤ 600000`.
 
@@ -148,7 +187,8 @@ Request `{worker, executor?, lease_ms?, wait_ms?, types?}`.
 - With `executor`: premises in order — live (`404 not_live`), no right held (`409 right_held`),
   executable (`409 not_executable`).
 
-`200 {executor, right, n: 0, view, observed_at, lease_expires_ms?}`. `observed_at` is the journal
+`200 {executor, right, n: 0, view, observed_at, lease_expires_ms?, credential?}` (`credential`:
+the Worker credential the right was acquired under, §2.1; absent for the unrestricted token). `observed_at` is the journal
 length at observation (D1 `j`). The right is fresh; identities are never reused, and when they are
 exhausted acquire fails with `503 rights_exhausted` and issues nothing. `lease_ms` absent: no lease —
 accepted only if the server allows unleased rights (otherwise `400 malformed`); such a right has no
@@ -254,7 +294,9 @@ Outputs are not state; a restore does not take them back.
 ## 4. External API [K4, SEM S6; I]
 
 The outside world owns no endpoint (K4); it addresses an executor the deployment exposes under an
-alias (`/v1/admin/exposure`, or `PUT /v1/exposure/{alias}` below).
+alias (`/v1/admin/exposure`, or `PUT /v1/exposure/{alias}` below). An alias's token is the deployment's
+credential for that alias, not a user's identity: whoever holds it reads all the exposed executor's data and submits
+any input. Users, sessions and per-user rights are a system's own (SEL's gateway and sessions, or an application's).
 
 - `PUT /v1/exposure/{alias}` `{executor, worker, right}` → `204`, with the exposure token
   (`exposure_token_file`, optional: for a gateway that exposes executors it does not administer): binds the alias to the executor only if
@@ -303,7 +345,11 @@ alias (`/v1/admin/exposure`, or `PUT /v1/exposure/{alias}` below).
 | `GET /v1/admin/exposure` → `{generation, exposure: [{alias, executor}…]}` | every bound alias, ascending by alias, read in one transaction; an alias stays bound to an executor that ended | K4 exposure (configuration) |
 | `GET /v1/admin/executable` | `Executable_DEM` and executors executable with a right held | E12.3, D12 |
 | `GET /v1/admin/journal?from=&limit=` | `from ≤ horizon` with `horizon > 0`: `422 beyond_retention {horizon}`; records: index, generation, actor, realized steps, declared context; at most `limit` records and at most 16 MiB of steps and declarations plus one record, so a page can be shorter than `limit`: read on from its last index plus one | E3 |
-| `GET /v1/admin/executors`, `/channels`, `/rights` | live executors (data, executable), channels (identity, owners, payloads), rights (all, or one worker's with `?worker=`), so an operator can find and revoke rights, unleased ones included | — |
+| `GET /v1/admin/executors`, `/channels`, `/rights` | live executors `{"executors": [{"executor", "data", "executable"}]}`, channels `{"channels": [{"name", "ref", "plus": {"owner", "h"}, "minus": {"owner", "h"}}]}` (the sides named as in `M0`, §6; the snapshot's are `+` and `-`), rights (all, or one worker's with `?worker=`), so an operator can find and revoke rights, unleased ones included | — |
+| `GET /v1/admin/worker-credentials` → `{unrestricted_token, quiesced, credentials: [{name, token_sha256, classes?, state, added_ms, disabled_ms?, rights}…]}` | every Worker credential, ascending by name, read in one transaction, with the rights held under it; `unrestricted_token`: this server accepts the `worker_token_file` token; `quiesced`: every credential disabled and no unrestricted token (§2.1) | — (access control) |
+| `POST /v1/admin/worker-credentials` `{name, token_sha256, classes?}` → `201` / `200` the credential | adds an enabled credential: `name` 1 to 64 characters without `/`, `token_sha256` the token's SHA-256 in hex, `classes` 1 to 64 texts of 1 to 256 bytes (refused with the classifier `none`). A name or digest of any existing credential, enabled or disabled, or the unrestricted token's digest: `409 exists`; the same request again: `200`, the existing credential, whatever its state. Repeat it after `outcome_unknown` | — |
+| `POST /v1/admin/worker-credentials/{name}/disable` → `200 {credential, revoked: [{executor, right}…]}` | disables it, permanently, and revokes every right acquired under it, in one transaction; a repeat changes nothing and revokes nothing; unknown name: `404 unknown_credential`. Repeat it after `outcome_unknown` | D6 revoke for each right |
+| `POST /v1/admin/worker-credentials/disable-all` → `200 {disabled: [name…], revoked}` | the recovery step after the store was replaced by a backup (engine.md §18): disables every enabled credential and revokes their rights, in one transaction. Repeat it after `outcome_unknown` | D6 revoke for each right |
 | `GET /v1/admin/snapshot` | the logical snapshot ([`engine.md`](engine.md) §14); `413 too_large` when its journal is over 64 MiB (read it by pages) | — |
 | `GET /v1/admin/snapshot?prefix=i` → `{generation, journal_length, prefix, executors, channels}` | the executors and channels of `Replay(M0, J≤i)`, as a restore to `i` would make them, written nowhere; the current generation and journal length; `horizon ≤ i ≤ |J|` (`422 bad_prefix`, `422 beyond_retention {horizon}`). No rights, leases, `issued` or `executable`: the journal does not determine them. Records: `/v1/admin/journal` | E5 |
 

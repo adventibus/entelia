@@ -1,6 +1,6 @@
 # Engine specification
 
-**Status:** approved (Phase 3, 2026-12-07). Implements `entelia-formal` `v0.1.2` (`1912d7b`)
+**Status:** approved (Phase 3, 2026-12-07). Implements `entelia-formal` `v0.1.2` (`b43a0f2`)
 in the crate `entelia-engine`. Decisions it applies: [`../architecture.md`](../architecture.md) §3.
 Store contract: [`store.md`](store.md). API binding: [`api.md`](api.md).
 
@@ -106,11 +106,12 @@ The Engine's view of it:
 | meta | generation `η`, `next_right`, `next_seq`, journal length, `M0`, format; horizon `H`, base digest, `x_floor`, `input_floor` | `η`, `M0`: EM state [F]; `next_right` realizes `Issued` [I]; `H` realizes the forgotten points `F = {f < H}` (D13, D-R5) [F, policy I]; the rest physical |
 | executors | per live executor: identity, data; `decl` (declared context or none), `executable`; offer metadata (Scheduler-owned key, `not_before`, policy state) and `touched`, `last_acquired` | data: EM state [F]; `decl`, `executable`: derived from the journal [F, E12.3]; offer fields: physical [I] |
 | channels | per live channel: name, identity, and for each end its owner and `h` | EM state [F] |
-| rights | per executor with a right: worker, `x`, `n`, view, `j`; lease expiry | DEM state [F]; lease: physical [I] |
+| rights | per executor with a right: worker, `x`, `n`, view, `j`; lease expiry; the Worker credential it was acquired under (§18) | DEM state [F]; lease, credential: physical [I] |
 | journal | records `H+1..|J|` (all of them while `H = 0`) | EM state [F]; records `≤ H` are not kept (§3.7, D-R6) |
 | receipts | `(x, n) → (record index, generation)` | physical [I] |
 | checkpoints | the resource state and `decl`s at a journal index; the one at `H` is the **base** | physical, derived [I]; the base is D-R6's base summary [F] |
 | exposure, inbox, outbox | External API bookkeeping (§13) | physical [I] |
+| Worker credentials | name, token digest, classes, added, disabled (§18) | access control, outside the logical state [I] |
 
 **`Issued` [I].** Right identities are issued in order `0, 1, 2, …`; `next_right` is the next one.
 Then `Issued = {0, …, next_right − 1}`, `x ∉ Issued ⇔ x ≥ next_right`. Reading `next_right`,
@@ -138,6 +139,23 @@ the Notifier (§15).
 
 Premises are checked in the order given; the first that fails decides the error, and nothing is
 written.
+
+**Where each part is** (`crates/entelia-engine/src`). The kernel runs the cycle; only it opens
+a write transaction. It calls the other modules, which are functions over that transaction, each
+given the write trait of its duty ([`store.md`](store.md) §2.2).
+
+| Module | What it decides | Writes |
+|---|---|---|
+| `kernel/dispatch`, `kernel/commit` | acquire (§3.1), commit (§3.2, §3.3) | all, through the others |
+| `kernel/rights` | when a right ends, and that its executor is then offered: one function for release, revoke, expiry and a disabled credential (§3.4, §3.5) | logical, offers |
+| `kernel/execution_state` | `Executable` (§6) | logical |
+| `kernel/history` | restore, forget, outcome, replay (§3.6, §3.7, §5.4, §8) | all but credentials |
+| `execution/` | legality, realization (§4, §5): what a commit means | logical |
+| `scheduler/` | the order and the time of offers (§7) | offers |
+| `workers/` | credentials (§18), leases (§3.5) | credentials, the lease's end |
+| `external/` | exposures, inputs, outputs (§13) | its own |
+| `maintenance/` | checkpoints (§9), `verify` (§11) | checkpoints |
+| `inspection` | reads (§14) | nothing |
 
 ### 3.1 Acquire — `acquire(worker, executor?, lease_ms?)`
 
@@ -175,13 +193,14 @@ Result: `(cre, x, n = 0, Λ, observed_at = j)`.
 `LExec_n(Λ, ŵ, Λ')`; 4 `Realize(k, a, cre, j, ŵ, w, ρ)`. Effect: the EM commit, then the right
 advances to `(w, x, n + 1, Λ'', j)` with `Upd^ρ(Λ', Λ'')`, or ends if `Λ' = ⊥`.
 
-1. **Expired lease [I].** If the executor's right is `(worker, x, n)` and its lease has
-   `lease_expires ≤ now`, the commit's transaction applies `expire(cre, x)`'s effect (§3.5) and
-   nothing else, and returns `stale_right`. The lease is never a premise of commit; it
-   only decides that the right ends before the commit is considered.
-2. **Right.** The executor has a right equal to `(worker, x, n)` — else `stale_right`. Premise 2
-   follows: a right exists only for a live executor (a `term` ends it). [F]
-3. **Empty commit.** If `steps = []`, continue with §3.3.
+1. **Right.** The request's credential is enabled (§18). The executor has a right
+   `(worker, x, n)` — else `stale_right`. Premise 2 follows: a right exists only for a live
+   executor (a `term` ends it). [F]
+2. **Expired lease [I].** If that right's lease has `lease_expires ≤ now`, the commit's
+   transaction applies `expire(cre, x)`'s effect (§3.5) and nothing else, and the result is
+   `stale_right`. The lease is never a premise of commit; it only decides that the right ends
+   before the commit is considered.
+3. **Empty commit.** If `steps = []`, §3.3 takes the place of 4–8.
 4. **Legality.** `LExec_n` on the right's view, by the algorithm of §4. It reads nothing from the
    Store. Failure → `illegal_step` with the step index and the failed premise. A legal execution
    that reaches a view with a count above `2^64 − 1` → `limit_exceeded` (§4). [F, D3]
@@ -193,9 +212,13 @@ advances to `(w, x, n + 1, Λ'', j)` with `Upd^ρ(Λ', Λ'')`, or ends if `Λ' =
 7. **Right.** If the execution ends with `term`: delete the right. Else write
    `(worker, x, n + 1, Λ'', j)` with `Λ'' = Upd^ρ(Λ')` (§5.3). The lease is unchanged. [F]
 8. **Executable** for the actor and the touched executors (§6.2). [F, E12.3]
-9. **Receipt** `(x, n) → (|J| + 1, η)`. [I, `architecture.md` §3.8]
-10. **Inputs.** Mark each listed input that is pending for this executor as taken by
+9. **Inputs.** Mark each listed input that is pending for this executor as taken by
     `(|J| + 1, η)`; return the others in `inputs_ignored` (§13). [I]
+10. **Offers.** The Scheduler is told of the children and the touched executors, in order (§7). [I]
+11. **Receipt** `(x, n) → (|J| + 1, η)`. [I, `architecture.md` §3.8]
+
+After the transaction: the answer, the notice (§15), and, if the journal has grown by the
+checkpoint interval, the notice that a checkpoint is due (§9). No answer waits for a checkpoint.
 
 Result: `(record index, generation, n + 1, Λ'')`, or `(record index, generation, ended)`, with
 `inputs_ignored`.
@@ -605,6 +628,10 @@ Events the Engine reports to the Scheduler, inside the transition's transaction:
 | release, revoke, lease expiry (§3.4, §3.5) | `Offerable { Released { hint } \| Revoked \| LeaseExpired }` if executable |
 | restore (§3.6) | `Offerable { Restored }` for every executable executor |
 | `submit_input` (§13) | `InputPending` |
+| `set_exposure`, `claim_exposure` (§13); opening a store (§11) | `Exposure` for each executor that is or is no longer exposed; on opening, for each exposed executor acquired before |
+
+With each event the Scheduler is given the facts about the executor after it: exposed, pending
+inputs, touched, last acquired. An event whose metadata come out unchanged writes none.
 
 An offered acquire lists at most `page_size` candidates with `Store::offer_candidates(now,
 page_size)` (executable, no right, `not_before` passed, ascending key) and acquires the one the
@@ -690,17 +717,22 @@ are retained. Since a restore keeps the prefix it restores to, a checkpoint at `
 0, where `M0` serves, and none where one exists). It reads the state in a read transaction, encodes
 it outside any transaction, and installs it in a short write transaction only if the generation is
 the one it read and the journal still reaches that index; otherwise (a restore came between) it
-writes nothing, which is not a failure. Commits never wait for the encoding. The
-Engine calls it after a commit when `|J|` has grown by `checkpoint_interval_records`
-(`EngineConfig`, §16; default 10 000, from the Phase 5 measurements) records since the last
-checkpoint at or before it; `0` means never, and
-restore and `verify` replay from `M0`. The commit is applied whatever happens to the checkpoint.
-A checkpoint that fails for want of the store (`store_unavailable`, `outcome_unknown`) is due
-again after the next commit; `checkpoint_failures()` counts the failures since the last checkpoint
-written, so operations can see a store that keeps refusing them. Any other failure (`Corrupt`)
-stops the Engine ([`store.md`](store.md) §3): the commit returns `Corrupt` naming the record it
-applied. The Engine keeps no stop flag of its own; stopping on `Corrupt` is its caller's duty
-(the server stops serving, §17). [Implemented in Phase 5, increment 8.]
+writes nothing, which is not a failure.
+
+One is due when `|J|` has grown by `checkpoint_interval_records` (`EngineConfig`, §16; default
+10 000, from the Phase 5 measurements) records since the last checkpoint; `0` means never, and
+restore and `verify` replay from `M0`. **A commit only reports it:** it reads the last
+checkpoint's index in its transaction and, if one is due, sends the notice `CheckpointDue` after
+its answer is decided. `checkpoint_if_due()` writes it, for any number of notices once. In the
+server one task calls it, at start and at each notice, so no request waits for a checkpoint and
+none runs twice at a time; several Engines may each try, and the second finds it written.
+
+A checkpoint that fails for want of the store (`store_unavailable`, `outcome_unknown`) stays due:
+`checkpoint_failures()` counts the failures since the last checkpoint written, the server logs each
+with that count and tries again after a second. `Corrupt` stops the Engine
+([`store.md`](store.md) §3): the server stops serving. The commits that made the checkpoint due
+are applied and answered whatever happens to it. The Engine keeps no stop flag of its own; stopping on `Corrupt` is its caller's duty
+(the server stops serving, §17).
 
 **Integrity (E-02).** A checkpoint is stored as `[c, content, sha256(c ‖ content)]`, `content` the
 encoded state and `decl`s. Every reader (restore, `state_at`, `verify`, forget) passes the index of
@@ -777,7 +809,9 @@ declared context of each live executor that has one, in identity order (§1.3).
 ## 11. Restart, recovery and verification [F, D7; I]
 
 - **Open.** `Engine::open` checks the format and that `M0` is present. Nothing else is rebuilt:
-  the materialized state, `decl`/`executable`, rights and offer fields are durable.
+  the materialized state, `decl`/`executable`, rights and offer fields are durable. The offer
+  classes are computed again under another classifier (§7.1), and the Scheduler is told of the
+  exposed executors that were acquired before, for another policy or interval (§7).
 - **Rights survive a restart** (D7: a Worker that fails keeps its right until released or
   revoked). [I] *Leased* rights keep their absolute expiry; those that expired while the Engine
   was down are revoked by the first reaper pass; there is no grace period. *Unleased* rights are,
@@ -826,7 +860,7 @@ transition premise reads it, and no definition of the model refers to it.
 | `set_exposure(alias, cre?)` | bind or unbind an alias; one alias per executor |
 | `submit_input(alias, bytes, γ?)` | new input id, `pending` for the exposed executor; notify (§15). With `γ` the input is *fenced* to generation `γ`: if `γ ≠ η` in the same write transaction, `generation_changed {η}` and nothing is stored |
 | `pending_inputs(cre, worker, x)` | the pending inputs, oldest first, except those fenced to a generation other than `η`; requires the right `(worker, x)` held (read transaction) |
-| commit with `inputs` | marks pending ids as taken by the new record `(r, η)`; others — taken already, another executor's, or fenced to a generation other than `η` — in `inputs_ignored` (§3.2 step 10) |
+| commit with `inputs` | marks pending ids as taken by the new record `(r, η)`; others — taken already, another executor's, or fenced to a generation other than `η` — in `inputs_ignored` (§3.2 step 9) |
 | `input_status(alias, id)` | `pending`; `fenced (γ)` if pending and fenced to `γ ≠ η`; `committed (r, g)` if the journal holds `(r, g)`; `rolled_back (r, g)` otherwise — the receipt rule of §8; `beyond_retention` if `r ≤ H`, or if the input was reclaimed by a forget (`id < input_floor`, no row) |
 | `post_output(cre, worker, x, key, bytes)` | one write transaction: checks the right `(worker, x)` held and records the output, keeping the first per `(cre, key)` |
 | `outputs(alias, after, limit)` | outputs of the exposed executor in posting order |
@@ -901,7 +935,7 @@ pub trait Clock: Send + Sync {
     fn now_ms(&self) -> u64;
 }
 
-pub enum Notice { Offerable, InputPending { executor: Cre } }
+pub enum Notice { Offerable, InputPending { executor: Cre }, CheckpointDue }
 
 pub trait Notifier: Send + Sync {
     /// Called after a transaction committed, never inside one (a transaction function may run
@@ -914,7 +948,8 @@ pub trait Notifier: Send + Sync {
 revoke, commit, restore, input submission for an exposed executor). **A lost notice never loses an
 execution opportunity:** opportunities are durable state (`executable`, rights, offer metadata),
 not notices; a waiting acquire re-runs the offer query every `acquire.recheck_ms` whether or not a
-notice arrived, so a lost notice costs at most that delay. The system clock and the
+notice arrived, so a lost notice costs at most that delay. `CheckpointDue` (§9) is sent by every commit until the
+checkpoint is written, so a lost one is followed by another. The system clock and the
 server's waiters implement them in production; tests use a manual clock and a recording notifier.
 Time affects only physical decisions (leases, `not_before`, idle offers); no semantic result
 depends on it.
@@ -948,12 +983,24 @@ impl<S: Store, C: Clock, N: Notifier, P: Scheduler> Engine<S, C, N, P> {
     pub fn expire_leases(&self) -> Result<Vec<Cre>, EngineError>;
     pub fn outcome(&self, x: u64, n: u64) -> Result<Outcome, EngineError>;
     pub fn checkpoint(&self) -> Result<(), EngineError>;
+    pub fn checkpoint_if_due(&self) -> Result<(), EngineError>;   // what CheckpointDue asks for
+    pub fn checkpoint_failures(&self) -> u64;
     pub fn set_exposure(&self, alias: &str, executor: Option<&Cre>) -> Result<(), EngineError>;
     pub fn submit_input(&self, alias: &str, input: &[u8]) -> Result<InputId, EngineError>;
     pub fn pending_inputs(&self, r: RightRef) -> Result<Vec<Input>, EngineError>;
     pub fn input_status(&self, alias: &str, id: InputId) -> Result<InputStatus, EngineError>;
     pub fn post_output(&self, r: OutputRequest) -> Result<bool, EngineError>; // stored
     pub fn outputs(&self, alias: &str, after: u64, limit: u32) -> Result<Vec<Output>, EngineError>;
+
+    // Worker credentials (§18): each Worker operation above also as `*_as(credential, …)`
+    // (acquire_as, commit_as, release_as, heartbeat_as, pending_inputs_as, post_output_as,
+    // rights_of_as, outcome_as); the plain form is the unrestricted token's (`None`)
+    pub fn add_credential(&self, name: &str, token_sha256: &[u8], classes: Option<&[String]>)
+        -> Result<CredentialAdded, EngineError>;
+    pub fn disable_credential(&self, name: &str) -> Result<CredentialDisabled, EngineError>;
+    pub fn disable_all_credentials(&self) -> Result<CredentialsDisabled, EngineError>;
+    pub fn credentials(&self) -> Result<Vec<Credential>, EngineError>;
+    pub fn credential_for_token(&self, token_sha256: &[u8]) -> Result<Option<CredentialRow>, EngineError>;
 
     // inspection (read transactions; never an observation for programs, D-O)
     pub fn snapshot(&self) -> Result<LogicalSnapshot, EngineError>;
@@ -1007,6 +1054,11 @@ Every error has one class; a caller acts on the class (`ErrorClass` in the code,
 | `store_unavailable` | unavailable | any | the Store did not commit; nothing happened; the call may be retried | D7 |
 | `outcome_unknown` | uncertain | any write | the Store's commit is indeterminate; settle with `outcome` (§8) before retrying | D7 |
 | `invalid_initial_config` | refused | init | §12 | K5 |
+| `forbidden {reason: disabled, credential}` | refused | every Worker operation | the request's Worker credential is disabled or unknown (§18); nothing happened | [I] access control |
+| `forbidden {reason: other_credential}` | refused | commit, release, renew, pending inputs, output | the right was acquired under another credential, or the unrestricted token (§18) | [I] access control |
+| `forbidden {reason: out_of_scope}` | refused | acquire | the executor's class, as it is in the acquire's transaction, is outside the credential's classes (§18) | [I] access control |
+| `exists` | refused | add a credential | the name, or the token digest, is used by another credential, enabled or disabled (§18) | [I] |
+| `unknown_credential` | refused | disable a credential | no credential of that name | [I] |
 | `Corrupt`, `VerifyFailed` (no API code) | defect | any | the store violates its format or a check of the Engine failed; a transition may have applied (§9); the server answers `outcome_unknown` and stops | — |
 
 **D-T at the DEM, as implemented.** A legal `LExec_n` under a held right is applied, unless one of
@@ -1032,7 +1084,82 @@ only `next_seq` can be caused by them; they can remove `limit_exceeded`.
 
 ---
 
-## 18. Correspondence
+## 18. Worker credentials [I] (E-10)
+
+Access control on the Engine API, outside the logical model (`architecture.md` §3.11): no state,
+step or rule of the DEM is added, and nothing here names a program, a package or a version. A
+**credential** is a name (1 to 64 characters, no `/`), the SHA-256 digest of its token, optional
+offer classes (§7.1; a set), the time it was added and, once disabled, the time it was disabled.
+Credentials are rows of the Store (`store.md` §2.1), so every Engine on the store reads the same
+table in the same transactions as its transitions, and a restart keeps it.
+
+- **Unrestricted token.** The server may also accept one *unrestricted* Worker token
+  (`server.unrestricted_worker_token`, `worker_token_file`): every Worker name and class, under no
+  credential of the table, so no disable stops it. A deployment that must be able to stop every
+  Worker runs without it (`unrestricted_worker_token = false`); the credential listing says
+  whether this server accepts it and whether it is **quiesced**: every credential disabled and no
+  unrestricted token. The setting is per server: every server on the store must be configured
+  alike for the listing of one to stand for all.
+- **Add** `{name, token_sha256, classes?}`: one write transaction. A name is used once, ever, and
+  so is a token digest: a name or a digest that any credential has, enabled or disabled, is
+  `exists`, and so is the unrestricted token's digest (checked by the server). The same request
+  again answers the existing credential, whatever its state: it never enables one.
+- **Disable** `name`: one write transaction marks it disabled (with the time) and revokes every
+  right acquired under it (each a D6 revoke, §3.5, the executor offered again). Permanent: there is
+  no enable and no reissue; re-hosting uses a new credential with a new token. A repeat changes
+  nothing; an unknown name is `unknown_credential`.
+  A disable holds once it has answered. To stop a Worker of a server that is under load, use **that
+  server's admin API**: the disable joins the batches its Workers' commits use and does not wait
+  behind them ([`store-sqlite.md`](store-sqlite.md) §3.2). `entelia-server credentials disable`, or
+  another server on the store, must first get the store's write lock, which is not fair: the
+  command may fail, with a non-zero exit, and says that nothing was disabled; repeat it, or use the
+  admin API.
+- **List**: every credential, ascending by name: name, digest, classes, `enabled` or `disabled`
+  (with the time), and the rights held under it.
+- **Check.** Every Worker operation (acquire, commit, release, renew, pending inputs, output, the
+  Worker's rights, outcome) takes the request's credential (`None` for the unrestricted token) and
+  checks first, in its own transaction, that it is enabled; otherwise `forbidden` (`reason:
+  disabled`), nothing happened. A disable and a commit (or an acquire, a renewal) are therefore
+  serialized: the commit lands before the disable, which then revokes its right, or after it and
+  is refused. Never after it and applied.
+- **Provenance.** Every right records the credential it was acquired under (`None`: the
+  unrestricted token). Commit, release, renew, pending inputs and output on a right are accepted
+  only under that same credential: no other credential, and not the unrestricted token, uses an
+  existing right (`forbidden`, `reason: other_credential`), and a credential's right is never used
+  by the unrestricted token.
+- **Restore.** A restore (§3.6) never changes the table: it ends every right, as always, and a
+  disabled credential stays disabled. It revives no credential and no right.
+- **Initial set.** The server's `worker_credentials_file` is added at each start as *add* does:
+  one already there alike is kept as it is (a disabled one stays disabled); a name or a token used
+  otherwise refuses the start.
+- **Recovery after a backup.** A store replaced by an older backup (disaster recovery) holds the
+  table as of the backup, so a credential disabled after the backup is enabled there. The recovery
+  step, before serving Workers: **disable all** (`entelia-server credentials disable-all`, or
+  `POST /v1/admin/worker-credentials/disable-all`) disables every credential and revokes their
+  rights in one write transaction; then fresh credentials are added, under new names and tokens
+  (the old ones are used once, ever, and stay refused). The unrestricted token, if configured, is
+  replaced in its file.
+
+- **Scope.** A credential with classes acquires only executors of those classes, decided in the
+  acquire's transaction on the executors as they are then (a program may change its data, and so
+  its class, after any earlier look). An offered acquire chooses only among them
+  (`credentials::offer_classes`: the request's classes narrowed to the credential's, or all of
+  them); a named acquire of another class is refused (`credentials::in_scope`): `OutOfScope`,
+  `403 forbidden {reason: "out_of_scope"}`, nothing happened. A credential without classes, and
+  the unrestricted token, acquire any class.
+
+- **Integrity.** Damage to what decides access never authenticates or authorizes anyone. The Store
+  detects a credential, right or exposure that is changed, missing or older than the last written
+  ([`store-sqlite.md`](store-sqlite.md) §4.9), and the Engine an executor whose stored class is not
+  its data's when a credential limited to classes acquires: `Corrupt`, nothing happened, the
+  server stops.
+
+The upgrade of a store from before E-10 adds the table empty and records every held right as
+acquired under the unrestricted token ([`store-sqlite.md`](store-sqlite.md) §4.8).
+
+---
+
+## 19. Correspondence
 
 | Engine | Formal | Lean |
 |---|---|---|

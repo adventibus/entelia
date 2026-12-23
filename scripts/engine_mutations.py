@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """Plants one defect at a time in a copy of the Engine and requires the replay of Formal's
-reference runs to fail (C-05; docs/spec/verification.md §3a).
+reference runs to fail (C-05; docs/spec/verification.md §3a). The credential scope (engine.md
+§18) is access control outside Formal: its mutants require the oracle to fail the recorded
+history of `test_client.py::test_the_oracle_checks_a_credentials_scope` instead.
 
     scripts/engine_mutations.py [--out DIR] [--only NAME]
 
@@ -19,19 +21,23 @@ import sys
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parent.parent
-ENGINE = "crates/entelia-engine/src/engine/mod.rs"
-REALIZE = "crates/entelia-engine/src/realization.rs"
+DISPATCH = "crates/entelia-engine/src/kernel/dispatch.rs"
+COMMIT = "crates/entelia-engine/src/kernel/commit.rs"
+HISTORY = "crates/entelia-engine/src/kernel/history.rs"
+REALIZE = "crates/entelia-engine/src/execution/realization.rs"
+CREDENTIALS = "crates/entelia-engine/src/workers/credentials.rs"
+HTTP = "crates/entelia-server/src/http.rs"
 
 # name → (file, text, replacement)
 MUTANTS = {
     "acquire: a held right is ignored": (
-        ENGINE, "if tx.right(&cre)?.is_some() {\n                return Err(EngineError::RightHeld);",
+        DISPATCH, "if tx.right(&cre)?.is_some() {\n                return Err(EngineError::RightHeld);",
         "if tx.right(&cre)?.is_some_and(|r| r.n > 0) {\n                return Err(EngineError::RightHeld);"),
     "acquire: the observation point is one late": (
-        ENGINE, "let observed_at = meta.journal_length;", "let observed_at = meta.journal_length + 1;"),
+        DISPATCH, "let observed_at = meta.journal_length;", "let observed_at = meta.journal_length + 1;"),
     "commit: an earlier count is accepted": (
-        ENGINE, "if right.n != r.n {\n                return Err(EngineError::StaleRight);",
-        "if right.n < r.n {\n                return Err(EngineError::StaleRight);"),
+        COMMIT, "if right.n != r.n {\n            return Err(EngineError::StaleRight);",
+        "if right.n < r.n {\n            return Err(EngineError::StaleRight);"),
     "commit: the view keeps the program's local names": (
         REALIZE, "(Endpoint::new(rho.get(&p.chan).copied().unwrap_or(p.chan), p.sign), incoming.clone())",
         "(Endpoint::new(p.chan, p.sign), incoming.clone())"),
@@ -56,22 +62,39 @@ MUTANTS = {
     "term: the executor stays": (
         REALIZE, "resources.delete_executor(a)?;", "let _ = a;"),
     "restore: a generation is skipped": (  # kept as it was, the API's own check refuses the answer first
-        ENGINE, "meta.generation += 1;\n            meta.journal_length = prefix;",
+        HISTORY, "meta.generation += 1;\n            meta.journal_length = prefix;",
         "meta.generation += 2;\n            meta.journal_length = prefix;"),
-    "restore: rights survive": (ENGINE, "            tx.delete_all_rights()?;\n", ""),
+    "restore: rights survive": (HISTORY, "            tx.delete_all_rights()?;\n", ""),
     "restore: the state of the last record": (
-        ENGINE, "let (state, decls) = rebuild(tx, &meta, prefix)?;",
+        HISTORY, "let (state, decls) = rebuild(tx, &meta, prefix)?;",
         "let (state, decls) = rebuild(tx, &meta, meta.journal_length)?;"),
     "restore: a forgotten point is restorable as the horizon": (
-        ENGINE, "    ) -> Result<RestoreResult, EngineError> {\n        let result = self.write(|tx| {\n            let now = self.clock.now_ms();\n            let mut meta = meta(tx)?;",
+        HISTORY, "    ) -> Result<RestoreResult, EngineError> {\n        let result = self.write(|tx| {\n            let now = self.clock.now_ms();\n            let mut meta = meta(tx)?;",
         "    ) -> Result<RestoreResult, EngineError> {\n        let result = self.write(|tx| {\n            let now = self.clock.now_ms();\n            let mut meta = meta(tx)?;\n            let prefix = prefix.max(meta.horizon);"),
     "restore: beyond the journal means its end": (
-        ENGINE, "if prefix > meta.journal_length {\n                return Err(EngineError::BadPrefix);\n            }\n            if prefix < meta.horizon {\n                // D13",
+        HISTORY, "if prefix > meta.journal_length {\n                return Err(EngineError::BadPrefix);\n            }\n            if prefix < meta.horizon {\n                // D13",
         "let prefix = prefix.min(meta.journal_length);\n            if prefix < meta.horizon {\n                // D13"),
     "forget: nothing is forgotten at the journal's end": (
-        ENGINE, "if before <= meta.horizon {\n                    return Ok(Err(result(&meta)));",
+        HISTORY, "if before <= meta.horizon {\n                    return Ok(Err(result(&meta)));",
         "if before <= meta.horizon || before == meta.journal_length {\n                    return Ok(Err(result(&meta)));"),
 }
+
+
+# The scope is defended twice: the server's quick check and the Engine's own in the acquire's
+# transaction. Each mutant removes both for one kind of acquire, so that an out-of-scope executor is
+# given and only the oracle can tell. name → [(file, text, replacement), …]
+SCOPE_MUTANTS = {
+    "scope: a named acquire of another class is given": [
+        (HTTP, "if !class.is_some_and(|c| allowed.contains(&c)) {", "if false && !class.is_some_and(|c| allowed.contains(&c)) {"),
+        (CREDENTIALS, "Some(classes) if !class.is_some_and(", "Some(classes) if false && !class.is_some_and("),
+    ],
+    "scope: an offer is not narrowed to the credential's classes": [
+        (HTTP, "(None, Some(a)) => Some(a.clone()),", "(None, Some(_)) => None,"),
+        (CREDENTIALS, "(Some(scope), None) => Some(scope),", "(Some(_), None) => None,"),
+        (CREDENTIALS, "Some(classes) if !class.is_some_and(", "Some(classes) if false && !class.is_some_and("),
+    ],
+}
+SCOPE_TEST = "tests/test_client.py::test_the_oracle_checks_a_credentials_scope"
 
 
 def fail(why: str) -> None:
@@ -89,13 +112,14 @@ def main() -> None:
     tree.mkdir(parents=True)
     archive = out / "tree.tar"
     subprocess.run(["git", "archive", "--format=tar", "-o", archive, "HEAD"], cwd=REPO, check=True)
-    subprocess.run(["tar", "xf", archive, "-C", tree], check=True)
+    # -m: files dated now, so a build left in --out by an earlier run's mutant is never taken as current
+    subprocess.run(["tar", "xmf", archive, "-C", tree], check=True)
     archive.unlink()
     env = {**os.environ, "CARGO_TARGET_DIR": str(out / "target")}
     subprocess.run(["cargo", "build", "-q", "--locked", "--release", "-p", "entelia-test-oracle", "--bin", "oracle-check"],
                    cwd=tree, env=env, check=True)
 
-    def replay(name: str) -> tuple[int, str]:
+    def replay(name: str, tests: list[str] | None = None) -> tuple[int, str]:
         built = subprocess.run(["cargo", "build", "-q", "--locked", "-p", "entelia-server"], cwd=tree, env=env,
                                capture_output=True, text=True)
         if built.returncode:
@@ -103,7 +127,7 @@ def main() -> None:
         sdk = tree / "sdk" / "python"
         done = subprocess.run(
             [sys.executable, "-m", "pytest", "-q", "--tb=line", "-p", "no:cacheprovider", f"--basetemp={out / 'tmp'}",
-             str(sdk / "tests" / "test_formal_vectors.py"), "-k", "test_the_engine_does_what_formal_computes"],
+             *(tests or [str(sdk / "tests" / "test_formal_vectors.py"), "-k", "test_the_engine_does_what_formal_computes"])],
             cwd=sdk, capture_output=True, text=True,
             env={**env, "PYTHONPATH": str(sdk / "src"), "ENTELIA_SERVER_BIN": str(out / "target/debug/entelia-server"),
                  "ENTELIA_ORACLE_BIN": str(out / "target/release/oracle-check")})
@@ -112,8 +136,32 @@ def main() -> None:
     code, text = replay("unchanged")
     if code:
         fail(f"the unchanged Engine does not pass\n{text[-3000:]}")
+    code, text = replay("unchanged", [SCOPE_TEST])
+    if code:
+        fail(f"the unchanged Engine does not pass the scope test\n{text[-3000:]}")
     print("unchanged: passes", flush=True)
     missed = []
+    for name, edits in SCOPE_MUTANTS.items():
+        if a.only and a.only != name:
+            continue
+        sources = {}
+        for file, old, new in edits:
+            path = tree / file
+            sources.setdefault(path, path.read_text())
+            source = path.read_text()
+            if source.count(old) != 1:
+                fail(f"{name}: its text occurs {source.count(old)} times in {file}")
+            path.write_text(source.replace(old, new))
+        try:
+            code, text = replay(name, [SCOPE_TEST])
+        finally:
+            for path, source in sources.items():
+                path.write_text(source)
+        caught = code != 0 and "acquired under the credential" in text
+        print(f"{'caught' if caught else 'MISSED'}: {name}: {'the oracle fails the history' if caught else 'no oracle failure'}", flush=True)
+        if not caught:
+            missed.append(name)
+            (out / f"missed-{len(missed)}.log").write_text(text)
     for name, (file, old, new) in MUTANTS.items():
         if a.only and a.only != name:
             continue

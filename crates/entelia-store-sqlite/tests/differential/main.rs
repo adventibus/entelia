@@ -27,7 +27,7 @@ use entelia_engine::engine::{
     ReleaseRequest,
 };
 use entelia_engine::legality::check;
-use entelia_engine::notify::RecordingNotifier;
+use entelia_engine::notify::{Notice, RecordingNotifier};
 use entelia_engine::scheduler::Fifo;
 use entelia_engine::store::Store;
 use entelia_engine::{ChannelName, Cre, Endpoint, LocalStep, Payload, RealizedStep, Sign, View};
@@ -393,6 +393,15 @@ impl<'a, S: Store> Run<'a, S> {
         (format!("w{w}"), if w == 1 { Some(LEASE_MS) } else { None })
     }
 
+    /// The notices since the last look that an offer may be there; besides them at most one that a
+    /// checkpoint is due.
+    fn notices(&self) -> Result<Vec<Notice>, TestCaseError> {
+        let (due, notices): (Vec<_>, Vec<_>) =
+            self.notifier.take().into_iter().partition(|n| *n == Notice::CheckpointDue);
+        ensure!(due.len() <= 1, "{} checkpoint notices for one transition", due.len());
+        Ok(notices)
+    }
+
     /// One transition on both sides, then the comparisons and properties.
     fn step(&mut self, act: &Act) -> Result<(), TestCaseError> {
         let before = self.snapshot.clone();
@@ -402,7 +411,7 @@ impl<'a, S: Store> Run<'a, S> {
         // Notifications are sent after commit, outside the transaction (store.md §3, engine.md
         // §15): at most one per transition, one per expired right; a Store that runs a
         // transaction function twice must not double them.
-        let notices = self.notifier.take();
+        let notices = self.notices()?;
         ensure!(
             notices.len() <= self.expired_now.max(1),
             "{} notices for one transition: {notices:?}",
@@ -492,6 +501,7 @@ impl<'a, S: Store> Run<'a, S> {
                     inputs: vec![],
                 };
                 let e = self.engine.commit(&request);
+                self.engine.checkpoint_if_due().unwrap();
                 let o = self.oracle.commit(&json::identity(&cre), &worker, x, n, &json::local_steps(&steps));
                 ensure!(
                     matches!(e, Err(EngineError::StaleRight)),
@@ -537,7 +547,7 @@ impl<'a, S: Store> Run<'a, S> {
                 let back = vec![LocalStep::Xfer { p: q.dual(), q: q.dual() }];
                 self.commit(b, &hb, hb.x, hb.n, back)?;
                 // Two commits in this step: the first one's notice is checked here.
-                let notices = self.notifier.take();
+                let notices = self.notices()?;
                 ensure!(notices.len() <= 1, "{} notices for one commit", notices.len());
                 let Some(ha) = self.held.get(&a).cloned() else { return Ok(()) };
                 let fresh = (0u64..)
@@ -585,6 +595,7 @@ impl<'a, S: Store> Run<'a, S> {
                     inputs: vec![],
                 };
                 let e = self.engine.commit(&request).map(|_| ()).map_err(|e| code(&e));
+                self.engine.checkpoint_if_due().unwrap();
                 check_eq!(e, Err::<(), _>(Rejection::StaleRight), "commit at the lease's end");
                 self.oracle.revoke(&json::identity(&cre));
                 let o = self.oracle.commit(
@@ -653,6 +664,7 @@ impl<'a, S: Store> Run<'a, S> {
                     inputs: vec![],
                 };
                 let e = self.engine.commit(&request).map(|_| ()).map_err(|e| code(&e));
+                self.engine.checkpoint_if_due().unwrap();
                 let o =
                     self.oracle.commit(&json::identity(&cre), &h.worker, h.x, h.n, &json::local_steps(&[]));
                 check_eq!(e, Err::<(), _>(Rejection::StaleRight), "a right ended by a restore commits");
@@ -772,6 +784,7 @@ impl<'a, S: Store> Run<'a, S> {
         };
         let pre = self.engine.snapshot().unwrap();
         let e = self.engine.commit(&request);
+        self.engine.checkpoint_if_due().unwrap();
         let o = self.oracle.commit(&json::identity(&cre), &h.worker, x, n, &json::local_steps(&steps));
         match (e, o) {
             (Ok(r), Ok(view)) => {

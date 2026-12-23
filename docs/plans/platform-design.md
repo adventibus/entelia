@@ -18,7 +18,7 @@ platform is built next to Entelia.
 | Component | Responsibility | Does not |
 |---|---|---|
 | **Engine** | the Formal execution model: executors, channels, rights, journal, restore | know packages, backends, tenants |
-| **SDK** | writing executors: Program API, Raw API, Worker runtime | know SEL or backends |
+| **SDK** | writing executors: `StandardExecutor`, `entelia.raw`, Worker runtime | know SEL or backends |
 | **SEL** (distribution) | the standard Agent System: protocol, contracts and the standard programs, as packages | assume a storage, sandbox, identity or model technology |
 | **Server** | running a system: the Engine process, the package store, Worker hosting, the gateway | edit the Engine's logical state |
 | **App** | user and administrator interface; on the desktop, also the process supervisor | implement Agent System functions |
@@ -137,8 +137,8 @@ expose: {sessions: sessions}
 
 ### 5.2 How it is carried out
 
-A definition is interpreted by an ordinary program, the **configurator**. It is a Program API
-workflow in the `core` package. The Admin User starts it and gives it a *delegated* management end:
+A definition is interpreted by an ordinary program, the **configurator**. It is a `StandardExecutor`
+in the `core` package. The Admin User starts it and gives it a *delegated* management end:
 the Admin User asks Root for a new admin end (`grantAdmin`, SEL5.2) and transfers that one. The
 bootstrap admin end stays with the Admin User (Core C11.1); it is never transferred. A
 configurator can also be given no admin end at all and send its requests through the Admin User. Each step is an ordinary call (`create`, `provision`, `register`, a
@@ -343,7 +343,7 @@ vendor:
 | agent | dynamic tool discovery, workspace work, subagent provisioning, user interaction |
 | session | create, authorize, end; persistent per-user workspaces |
 
-PR #47 (SEL programs) and PR #48 (Program API) are the foundation. Their programs move into
+PR #47 (SEL programs) and PR #48 (the first SDK interface, replaced by `StandardExecutor`) are the foundation. Their programs move into
 packages in M2-A without changing behaviour.
 
 Contract gaps kept for the phase that implements each (`entelia-sel` `milestone-2-status.md`; no separate audit):

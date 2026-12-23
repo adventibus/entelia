@@ -43,26 +43,30 @@ pub enum OfferEvent {
     Acquired,                         // left it by acquire
     Touched,                          // another executor's commit changed its context
     InputPending,                     // an external input was submitted for it
+    Exposure,                         // an alias names it, or none does any more; also when an
+                                      // Engine opens the store, for the exposed ones acquired before
 }
 pub enum OfferCause { Created, BecameExecutable, Released { retry_after_ms: Option<u64> },
                       Revoked, LeaseExpired, Restored }
 
-pub struct Candidate<'a> {
-    pub executor: &'a Cre,
-    pub meta: &'a OfferMeta,
+/// What a policy may know of the executor, as it is after the event.
+pub struct OfferFacts {
     pub exposed: bool,
-    pub pending_inputs: u32,
+    pub pending_inputs: u32,      // the inputs offered at the current generation (engine.md §13);
+                                  // counted only while exposed, else 0
     pub touched: bool,            // since its last acquire
     pub last_acquired: Option<u64>,
 }
 
+pub struct Candidate<'a> { pub executor: &'a Cre, pub meta: &'a OfferMeta }
+
 pub trait Scheduler: Send + Sync {
     /// Update the metadata for an event. Pure: no I/O, no clock other than `now`.
-    fn on_event(&self, event: &OfferEvent, meta: &mut OfferMeta, now: u64, seq: u64);
+    fn on_event(&self, event: &OfferEvent, facts: &OfferFacts, meta: &mut OfferMeta, now: u64, seq: u64);
     /// Choose one of the listed candidates (in ascending key, not_before passed), or none.
     fn select(&self, candidates: &[Candidate<'_>], now: u64) -> Option<usize>;
     /// How many candidates `select` needs to see; the Engine lists at most this many.
-    fn page_size(&self, exposed_count: u32) -> u32;
+    fn page_size(&self) -> u32;
 }
 ```
 
@@ -79,7 +83,8 @@ pub trait Scheduler: Send + Sync {
    a policy can order by arrival without a clock.
 4. The Engine lists candidates with `Store::offer_candidates(now, page_size)`: executable, no right,
    `not_before` absent or passed, ascending `key`. Selection therefore never scans all executable
-   executors; a policy expresses its order through `key` and its delays through `not_before`.
+   executors; a policy expresses its order through `key` and everything that depends on time
+   through `not_before`, worked out at the events that can change it.
 5. The selected candidate is acquired by the Engine's acquire transition in the same transaction
    ([`engine.md`](engine.md) §3.1), premises re-checked.
 6. If `select` returns none, or an index outside the listed candidates, the acquire returns none; the server's long-poll waits and tries again
@@ -92,20 +97,44 @@ compiled into the server.
 
 ## 3. The default policy `fair` (Milestone 1)
 
+`fair` offers in order of arrival into `Executable_DEM`, each executor from the time `not_before`
+on. How its last right ended decides that time:
+
+| The last `Offerable` was | The executor is offered |
+|---|---|
+| `Released { None }`: its Worker had nothing more to do | if exposed, with no pending input and not touched since its last acquire: from `last_acquired + idle_offer_interval_ms` on; else at once |
+| `Released { Some(h) }`: its Worker asked for a time, `0` to go on at once | from `now + min(h, max_retry_delay_ms)` on. Nothing but the next `Offerable` ends this: not an input, not a touch |
+| `LeaseExpired`, `Revoked`, `Restored`: the right ended, the Worker said nothing | at once: committed work may be unfinished, and the Engine cannot know |
+| `Created`, `BecameExecutable` | at once |
+
 | Event | Effect on `OfferMeta` |
 |---|---|
-| `Offerable { Created \| BecameExecutable \| Revoked \| LeaseExpired \| Restored }` | `key := seq`; `not_before := none` |
-| `Offerable { Released { retry_after_ms: h } }` | `key := seq`; `not_before := now + min(h, max_retry_delay_ms)` if `h` given, else none |
-| `Acquired` | none (the Engine records `last_acquired` and passes it) |
-| `Touched`, `InputPending` | none (the Engine passes `touched`, `pending_inputs`: the inputs offered at the current generation, so an input a restore fenced out is not counted, engine.md §13) |
+| `Offerable { … }` | `key := seq`; the time, by the table above |
+| `Touched`, `InputPending`, `Exposure` | after `Released { None }` the time is worked out again; otherwise it stays |
+| `Acquired` | none: the executor is held, and the next `Offerable` decides everything |
 
-`select`: the first candidate that is **not exposed**, or that is exposed and **eligible**:
-`pending_inputs > 0`, or `touched`, or `now ≥ last_acquired + idle_offer_interval_ms` (or never
-acquired). `page_size = exposed_count + 1`, so a non-exposed candidate, if any is listed, is always
-within the page.
+A time that has passed is dropped. `state` is `[1]` after `Released { None }` and empty otherwise. A
+store of an earlier Engine has no such mark: there its idle exposed executors are offered once at once.
 
-Exposed executors never declare `[]` (K4) and so are always executable; eligibility keeps Workers
-from spinning on them while keeping them offered at least every `idle_offer_interval_ms`.
+(Changed 2026-12-18. Before, the interval held for every exposed executor with nothing new, however
+its right had ended, so work interrupted between two commits could wait for a whole interval.)
+
+`select`: the first candidate. `page_size = 1`: the Store lists only executors whose time has
+come, so an offered acquire reads a fixed number of rows whatever the number of exposed executors.
+
+A time that comes makes no notice: a waiting acquire finds it at its next re-check
+(`acquire.recheck_ms`). The inputs of an executor not held are never fewer than at its last event
+(only a commit under a right takes one), and a restore gives every executor new metadata, so a time
+is never later than the rule. An Engine that opens a store works the times of the exposed executors
+out again, for its own `idle_offer_interval_ms`. Engines that run over one store at the same time
+should have the same scheduler settings: a time is the one of the Engine that ran the event.
+
+Exposed executors never declare `[]` (K4) and so are always executable; the interval keeps
+Workers from spinning on them while keeping them offered at least every `idle_offer_interval_ms`. It
+is for a release without a hint, so a Worker gives none only when the program says that there is nothing more to do
+now (the standard model can; a raw program's return does not say it).
+An executor whose Workers keep failing is paced by what ends the right: the hints of their releases,
+or its lease.
 
 **Configuration** (`[scheduler]` in the server configuration, `architecture.md` §6):
 
@@ -128,27 +157,31 @@ hint can delay an executor but never exclude it indefinitely.
 
 ## 5. Properties of `fair`
 
-Under the assumption that Workers keep acquiring (an acquire is attempted whenever some executor is
-selectable):
-
 - **Selection** (any policy): only members of `Executable_DEM` are acquired.
-- **No starvation:** an executor that stays in `Executable_DEM` is acquired after finitely many
-  acquires: its `key` is fixed while it waits, except that a restore gives every executable
-  executor a new key in the order of the old ones ([`engine.md`](engine.md) §3.6), which keeps the
-  argument; every executor acquired before it gets a larger key
-  when it returns; `not_before` is at most `max_retry_delay_ms` away; an exposed executor becomes
-  eligible within `idle_offer_interval_ms`.
-- **No busy loop on idle exposed executors:** without inputs or touches, an exposed executor is
-  acquired at most once per `idle_offer_interval_ms`.
+- **Eligible:** an executor of `Executable_DEM` whose `not_before` is absent or passed.
+- **No busy loop on idle exposed executors:** without inputs or touches, an exposed executor that is
+  released without a hint is acquired by offer at most once per `idle_offer_interval_ms`.
+- **No wait for unfinished work:** an executor whose right ended by expiry, revoke or restore, or by
+  a release with hint `0`, is eligible at once, exposed or not.
+- **No starvation, under assumptions.** An eligible executor is acquired after finitely many
+  acquires, **provided that** Workers whose classes include its own (or that name no classes) keep
+  acquiring, their acquires succeed, the clock advances, and it stays eligible. Nothing is claimed
+  without them: an executor of a class no Worker asks for waits for ever, and so does everything
+  while the store refuses writes.
 
-**The page never hides a candidate indefinitely.** Delayed executors are filtered by the query
-(`not_before`), so they never occupy the page. The page holds the first `E + 1` listed candidates
-(`E` = number of exposed executors). A delay that has passed is cleared at the next offered
-acquire, so the executor is listed by its key again. Take any listed candidate `X`. Every candidate before `X` is
-either selectable — and then selected before `X`, and it returns behind `X` with a larger key — or
-an ineligible exposed executor, of which there are at most `E − 1` besides `X` if `X` is exposed, or
-at most `E` if not. So when everything selectable ahead of `X` has been taken, `X` is within the
-first `E + 1` and is selected. New executors enter behind `X` and do not change this.
+**Why.** `key` is fixed while an executor waits, except that a restore gives every executable
+executor a new key in the order of the old ones ([`engine.md`](engine.md) §3.6), which keeps the
+argument. An acquire takes the eligible executor of its classes with the least key. One acquired
+before `X` gets a larger key when it returns, and new executors enter behind `X`. So the executors
+ahead of `X` only become fewer, except for those whose `not_before` passes while `X` waits; each
+of those has a key below `X`'s already, and there are finitely many. With the clock advancing, an
+executor that is not eligible becomes so: a retry is at most `max_retry_delay_ms` away, an idle
+interval at most `idle_offer_interval_ms`.
+
+**Classes do not hide each other.** An acquire with classes lists through an index by class, so
+eligible executors of one class do not stand before those of another. One acquire clears every
+passed delay, of all classes; with 10,000 of them at once that acquire takes about
+13 ms ([`measurements/engine-kernel.md`](../measurements/engine-kernel.md)).
 
 These are E12.5's opportunity fairness for this policy, not guarantees of every policy; another
 Scheduler may trade fairness for something else, and safety is unaffected.
@@ -157,12 +190,13 @@ Scheduler may trade fairness for something else, and safety is unaffected.
 
 | Test | What it shows |
 |---|---|
-| **Policy independence** | the differential and property suites ([`verification.md`](verification.md) §4–5) run with `fair` and with two test schedulers — `random` (uniform among listed candidates, may return none) and `adversarial` (always the last listed, ignores hints, sets huge `not_before`) — and every transition's legality, every result and every safety property is identical in kind: only which executor is acquired differs |
+| **Policy independence** | the differential and property suites ([`verification.md`](verification.md) §4–5) run with `fair` and with two test schedulers — `random` (uniform among 8 listed candidates, may return none) and `adversarial` (always the last of 16 listed, ignores hints, sets huge `not_before`) — and every transition's legality, every result and every safety property is identical in kind: only which executor is acquired differs |
 | **Through the server** | the system tests ([`verification.md`](verification.md) §9) run once more with `policy = "random"` (CI; locally `ENTELIA_SCHEDULER=random:<seed>`): the same Core checks and the same history check pass under a different admissible policy, the witnesses unchanged. They check results, not pacing: `random` ignores release hints and the idle interval, so the tests of those (`fair` retry, `fair` idle) stay with `fair` |
 | **No logical effect** | for the same sequence of named acquires, commits, releases with and without hints, and restores, the logical snapshots are equal whatever the policy |
 | `fair` order | FIFO by entry into `Executable_DEM`; returns go to the back |
 | `fair` starvation, small | with continuous acquires, an executor that stays offerable is acquired within the bound of §5 |
 | `fair` starvation, at scale (`fair_starves_no_executor_at_scale`) | 10 000 executors, 100 of them exposed, new executors and new messages arriving continuously, 16 concurrent acquirers: the largest number of acquires any offerable executor waits stays below the number of offerable executors ahead of it at entry, plus `E`, plus the delays of hints and idle intervals; no executor waits unboundedly |
+| `fair` by its rule (`entelia-store-sqlite/tests/eligibility.rs`) | the rule asked of every executor at every acquire (no retry delay running; and not exposed, or with an input, or touched, or its right not ended by a release without a hint, or idle for the interval) and `not_before` give the same eligible executors at every time and the same choice, in random histories with classes, inputs, exposure changes, restores and several Engines on one store; also 10,000 due at once, work that never stops, an input during a retry delay, unfinished work after an expiry, a revoke, a restore and a release with a hint, and a store written with another interval |
 | `fair` retry | a hint delays the next offer by `min(h, max_retry_delay_ms)` and never longer |
 | `fair` idle | an idle exposed executor is offered at most once per interval and at least once per interval while Workers ask |
 | Lost notifications | with a Notifier that drops every notice, Workers still acquire within the long-poll recheck interval |

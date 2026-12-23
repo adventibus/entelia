@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use entelia_engine::clock::SystemClock;
 use entelia_engine::engine::{Engine, EngineConfig};
-use entelia_engine::scheduler::{Candidate, Fair, OfferEvent, OfferMeta, Random, Scheduler};
+use entelia_engine::scheduler::{Candidate, Fair, OfferEvent, OfferFacts, OfferMeta, Random, Scheduler};
 use entelia_store_sqlite::SqliteStore;
 use tokio::sync::Notify;
 
@@ -25,10 +25,10 @@ pub enum Policy {
 }
 
 impl Scheduler for Policy {
-    fn on_event(&self, event: &OfferEvent, meta: &mut OfferMeta, now: u64, seq: u64) {
+    fn on_event(&self, event: &OfferEvent, facts: &OfferFacts, meta: &mut OfferMeta, now: u64, seq: u64) {
         match self {
-            Policy::Fair(p) => p.on_event(event, meta, now, seq),
-            Policy::Random(p) => p.on_event(event, meta, now, seq),
+            Policy::Fair(p) => p.on_event(event, facts, meta, now, seq),
+            Policy::Random(p) => p.on_event(event, facts, meta, now, seq),
         }
     }
 
@@ -39,10 +39,10 @@ impl Scheduler for Policy {
         }
     }
 
-    fn page_size(&self, exposed_count: u32) -> u32 {
+    fn page_size(&self) -> u32 {
         match self {
-            Policy::Fair(p) => p.page_size(exposed_count),
-            Policy::Random(p) => p.page_size(exposed_count),
+            Policy::Fair(p) => p.page_size(),
+            Policy::Random(p) => p.page_size(),
         }
     }
 }
@@ -110,12 +110,12 @@ fn write_private(path: &Path, text: &str) -> std::io::Result<()> {
     options.open(path)?.write_all(text.as_bytes())
 }
 
-/// The scoped Worker credentials of `path` (api.md §2.1): names distinct, without `/` (so no
-/// credential's Workers are another's), each token from its own file; classes need a classifier.
-fn worker_credentials(
-    path: &std::path::Path,
-    classifier: &str,
-) -> Result<Vec<crate::http::WorkerCredential>, String> {
+/// The initial Worker credentials of `path` (api.md §2.1): names of 1 to 64 characters without `/`
+/// (so no credential's Workers are another's), distinct, each token from its own file; classes
+/// need a classifier. Returns `(name, token, classes)`.
+type Initial = (String, String, Option<Vec<String>>);
+
+fn worker_credentials(path: &std::path::Path, classifier: &str) -> Result<Vec<Initial>, String> {
     #[derive(serde::Deserialize)]
     #[serde(deny_unknown_fields)]
     struct File {
@@ -156,28 +156,58 @@ fn worker_credentials(
         } else {
             c.token_file
         };
-        out.push(crate::http::WorkerCredential {
-            name: Some(c.name),
-            token: token(&token_file)?,
-            classes: c.classes,
-        });
+        out.push((c.name, token(&token_file)?, c.classes));
     }
     Ok(out)
 }
 
-/// Builds the application: opens the Engine, reads the tokens, applies the start rule for
-/// unleased rights (`engine.md` §11), before any request is accepted.
-pub fn build(config: Config) -> Result<Arc<App>, String> {
-    let mut workers = vec![crate::http::WorkerCredential {
-        name: None,
-        token: token(&config.server.worker_token_file)?,
-        classes: None,
-    }];
-    if let Some(path) = &config.server.worker_credentials_file {
-        workers.extend(worker_credentials(path, &config.acquire.classifier)?);
+/// Adds the initial credentials to the store's (engine.md §18), each as an admin add would: one
+/// already there alike is kept as it is; a name or a token used otherwise refuses the start.
+fn load_credentials(
+    engine: &ServerEngine,
+    initial: Vec<Initial>,
+    unrestricted: Option<&str>,
+) -> Result<(), String> {
+    for (name, token, classes) in initial {
+        let digest = crate::http::sha256(&token);
+        if unrestricted.is_some_and(|t| crate::http::sha256(t) == digest) {
+            return Err(format!("credential {name:?}: its token is the unrestricted Worker token"));
+        }
+        match engine.add_credential(&name, &digest, classes.as_deref()) {
+            Ok(added) if added.created => {
+                tracing::info!(credential = %name, "added an initial Worker credential")
+            }
+            Ok(added) if added.credential.disabled.is_some() => {
+                tracing::warn!(credential = %name, "an initial Worker credential is disabled; it stays disabled")
+            }
+            Ok(_) => {}
+            Err(entelia_engine::engine::EngineError::CredentialExists) => {
+                return Err(format!(
+                    "credential {name:?}: the store has a credential of this name, or of this token, \
+                     that differs (a name and a token are used once, ever)"
+                ));
+            }
+            Err(e) => return Err(format!("credential {name:?}: {e:?}")),
+        }
     }
+    Ok(())
+}
+
+/// Builds the application: opens the Engine, reads the tokens, adds the initial credentials,
+/// applies the start rule for unleased rights (`engine.md` §11), before any request is accepted.
+pub fn build(config: Config) -> Result<Arc<App>, String> {
+    let worker_token = config
+        .server
+        .unrestricted_worker_token
+        .then(|| token(&config.server.worker_token_file))
+        .transpose()?;
+    let initial = match &config.server.worker_credentials_file {
+        Some(path) => worker_credentials(path, &config.acquire.classifier)?,
+        None => Vec::new(),
+    };
     let waiters = Waiters::default();
     let engine = open_engine(&config, waiters.clone())?;
+    load_credentials(&engine, initial, worker_token.as_deref())?;
     let admin_token = token(&config.server.admin_token_file)?;
     let exposure_token = config.server.exposure_token_file.as_deref().map(token).transpose()?;
     start_rule(&engine, config.lease.unleased_on_start)?;
@@ -189,7 +219,8 @@ pub fn build(config: Config) -> Result<Arc<App>, String> {
         external_token_dir: config.server.external_token_dir.clone(),
         config,
         waiters,
-        workers,
+        worker_token,
+        credential_cache: std::sync::Mutex::new(std::collections::HashMap::new()),
         admin_token,
         exposure_token,
         stopped: AtomicBool::new(false),
@@ -226,6 +257,23 @@ pub async fn reaper(app: Arc<App>) {
     }
 }
 
+/// How long after a checkpoint that failed the next one is tried.
+const CHECKPOINT_RETRY: Duration = Duration::from_secs(1);
+
+/// Writes the checkpoints commits report as due (`engine.md` §9), one at a time, so no answer waits
+/// for one; first whatever was due when the server stopped. A failure is logged with the count
+/// and tried again; `Corrupt` stops the server.
+pub async fn checkpointer(app: Arc<App>) {
+    loop {
+        while let Err(e) = app.call(|e| e.checkpoint_if_due()).await {
+            let failures = app.engine.checkpoint_failures();
+            tracing::warn!(code = e.code, message = %e.message, failures, "checkpoint");
+            tokio::time::sleep(CHECKPOINT_RETRY).await;
+        }
+        app.waiters.checkpoints().notified().await;
+    }
+}
+
 /// The archiver (`store-sqlite.md` §4.3): every `archive.interval_ms`, moves the records at or
 /// below the latest checkpoint into segment files, `archive.segment_records` at most each. It
 /// never stops the server: a failure is logged and tried again at the next interval.
@@ -239,10 +287,7 @@ pub async fn archiver(app: Arc<App>) {
         let done = tokio::task::spawn_blocking(move || -> Result<(u64, u64), String> {
             use entelia_engine::store::{ReadTx, Store};
             let store = engine.store();
-            let sealed = store
-                .read(|tx| tx.checkpoint_at_or_before(u64::MAX))
-                .map_err(|e| format!("{e:?}"))?
-                .map_or(0, |c| c.index);
+            let sealed = store.read(|tx| tx.last_checkpoint()).map_err(|e| format!("{e:?}"))?.unwrap_or(0);
             let (mut segments, mut last) = (0, 0);
             while let Some((_, hi)) = store.archive(sealed, each).map_err(|e| e.0)? {
                 (segments, last) = (segments + 1, hi);
@@ -264,6 +309,7 @@ pub async fn archiver(app: Arc<App>) {
 /// exits with a failure status.
 pub async fn serve(app: Arc<App>, listener: tokio::net::TcpListener) -> std::io::Result<()> {
     let reaper = tokio::spawn(reaper(Arc::clone(&app)));
+    let checkpointer = tokio::spawn(checkpointer(Arc::clone(&app)));
     let archiver = (app.config.archive.segment_records > 0).then(|| tokio::spawn(archiver(Arc::clone(&app))));
     let stopping = Arc::clone(&app);
     let shutdown = async move {
@@ -275,6 +321,7 @@ pub async fn serve(app: Arc<App>, listener: tokio::net::TcpListener) -> std::io:
     };
     let result = axum::serve(listener, router(Arc::clone(&app))).with_graceful_shutdown(shutdown).await;
     reaper.abort();
+    checkpointer.abort();
     if let Some(archiver) = archiver {
         archiver.abort();
     }

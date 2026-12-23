@@ -1,29 +1,30 @@
-"""A counter that rests (Level 1, sdk.md §3).
+"""A counter: one activation, several commits, then a rest (Level 1, sdk.md §3).
 
-Each commit writes the next count; at ``limit`` the counter commits ``[]`` (a rest, E12.3): it is
-no longer executable until something changes its context, and nothing does.
+Each commit computes the next count. The local view advances only by the counter's own commits,
+so the loop reads its own last state from it. At ``limit`` it commits the empty execution, a rest
+(E12.3): it is no longer executable until something changes its context, and nothing does.
+Returning without that commit would only release the right: the counter would be offered again.
 """
 
 from __future__ import annotations
 
-from entelia import codec
-from entelia.worker import Activation
+from entelia import codec, raw
 
 TYPE = "ex.counter"
 
 
-class Counter:
+class Counter(raw.Executor):
     type = TYPE
 
-    def run(self, act: Activation) -> None:
-        while not act.ended and not act.stopping:
-            _, x = act.state
+    def execute(self, activation: raw.Activation) -> None:
+        while True:  # each commit returns once applied; the activation ends by raising
+            _, x = codec.decode_typed(activation.view.data)
+            execution = raw.Execution(activation)
             if x["count"] >= x["limit"]:
-                act.rest()
+                activation.commit(execution)  # the empty execution: a rest
                 return
-            ex = act.execution()
-            ex.comp(codec.typed(TYPE, {**x, "count": x["count"] + 1}))
-            act.commit(ex)
+            execution.compute(codec.typed(TYPE, {**x, "count": x["count"] + 1}))
+            activation.commit(execution)
 
 
 PROGRAMS = [Counter]

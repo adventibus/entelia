@@ -9,6 +9,7 @@ use std::time::{Duration, Instant};
 
 use axum::http::{Method, StatusCode};
 use common::{ADMIN_TOKEN, Server, WORKER_TOKEN, payload, ring};
+use entelia_engine::store::{ReadTx, Store};
 use entelia_server::config::UnleasedOnStart;
 use serde_json::{Value, json};
 
@@ -332,4 +333,46 @@ async fn a_shutdown_ends_waiting_acquires() {
         s.engine_post("acquire", &json!({"worker": "x", "lease_ms": 60_000, "wait_ms": 30_000})).await;
     assert_eq!(status, StatusCode::NO_CONTENT);
     assert!(start.elapsed() < Duration::from_secs(2));
+}
+
+/// Checkpoints are written by the server's own task (engine.md §9): commits that make one due are
+/// answered, and it appears; one due when the server starts is written without a commit. A
+/// `Corrupt` state, which only a checkpoint reads here, stops the server after the commit that made
+/// it due was answered as applied.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_server_writes_the_checkpoints_commits_make_due() {
+    async fn until(what: &str, f: impl Fn() -> bool) {
+        for _ in 0..1_000 {
+            if f() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("{what}");
+    }
+    fn last(s: &Server) -> Option<u64> {
+        s.app.engine.store().read(|tx| tx.last_checkpoint()).unwrap()
+    }
+    let s = Server::start(&ring(2, 0), |c| c.checkpoint.interval_records = 3);
+    let (_, a) = s.acquire("w", Some("gen:0"), Some(60_000)).await;
+    for n in 0..4 {
+        assert_eq!(s.commit(&a, "w", n, comp("x")).await.0, StatusCode::OK);
+    }
+    assert_eq!(last(&s), None, "no task runs");
+    let task = tokio::spawn(entelia_server::serve::checkpointer(Arc::clone(&s.app)));
+    until("the one due at start", || last(&s) == Some(4)).await;
+    for n in 4..7 {
+        assert_eq!(s.commit(&a, "w", n, comp("x")).await.0, StatusCode::OK);
+    }
+    until("the one the commits made due", || last(&s) == Some(7)).await;
+
+    let raw = rusqlite::Connection::open(&s.config.store.path).unwrap();
+    let damage = "UPDATE executor SET data = x'ff' WHERE cre LIKE '0:%1'";
+    assert_eq!(raw.execute(damage, []).unwrap(), 1);
+    for n in 7..10 {
+        assert_eq!(s.commit(&a, "w", n, comp("x")).await.0, StatusCode::OK, "applied and answered");
+    }
+    until("stopped", || s.app.stopped.load(std::sync::atomic::Ordering::SeqCst)).await;
+    assert_eq!((last(&s), s.app.engine.checkpoint_failures()), (Some(7), 1));
+    task.abort();
 }

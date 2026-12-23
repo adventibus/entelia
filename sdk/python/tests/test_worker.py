@@ -18,11 +18,12 @@ import httpx
 import pytest
 
 from entelia import codec
-from entelia.worker import Backoff, Worker
+from entelia.testing import compares_views
+from entelia.worker import Activation, Backoff, Worker
 
-from .programs import Counter, Echo, Faulty, Flood, PingPong, Sleeper, m0
+from .programs import TEST_ISOLATION, Counter, Echo, Faulty, Flood, OnTheWorker, PingPong, Sleeper, m0
 
-FAST = {"wait_ms": 500, "backoff": Backoff(0.02, 0.2)}
+FAST = {"wait_ms": 500, "backoff": Backoff(0.02, 0.2), "isolation": TEST_ISOLATION}
 
 
 def until(condition, timeout: float = 30.0, what: str = "") -> None:
@@ -58,7 +59,7 @@ def commits_per_actor(admin) -> Tally:
 def worker(server, programs, **kw) -> Worker:
     transport = kw.pop("transport", None)
     hooks = kw.pop("hooks", [])
-    client = server.engine(transport=transport)
+    client = compares_views(server.engine(transport=transport))
     client.http._client.event_hooks["response"].extend(hooks)
     return Worker(server.url, programs, client=client, **{**FAST, **kw})
 
@@ -223,22 +224,28 @@ def test_program_failures_release_with_doubling_hints(start_server):
     counts = lambda: [sum(b["executor"] == e for b in list(bodies)) for e in ("gen:0", "gen:1", "gen:2")]
     until(lambda: (lambda c: c[0] >= 4 and c[1] >= 2 and c[2] >= 1)(counts()), what="repeated failures")
     # Releases before the stop only: a right acquired while stopping is released untouched, with
-    # no hint (sdk.md §6, graceful stop).
+    # hint 0 (sdk.md §6, graceful stop).
     before = list(bodies)
     w.stop()
     joined(t)
     hints = {e: [b.get("retry_after_ms") for b in before if b["executor"] == e and b["path"].endswith("release")]
              for e in ("gen:0", "gen:1", "gen:2")}
+    # A defect (sdk.md §6.4): the doubling hint, then at the third attempt on the
+    # same view: the longest hint, and it is stuck.
     assert hints["gen:0"][:4] == [50, 100, 200, 200], hints
-    assert hints["gen:1"][:2] == [50, 100], hints
+    # A step refused locally depends only on the view and the state: stuck at once.
+    assert hints["gen:1"][:2] == [200, 200], hints
     assert set(hints["gen:2"]) == {777}, hints
+    assert {s["executor"]: s["code"] for s in w.health()["stuck"]} == {"gen:0": "RuntimeError",
+                                                                      "gen:1": "program_error"}
     # The illegal step was refused locally: no commit reached the Engine.
     assert not [b for b in bodies if b["path"].endswith("commit")]
 
 
 def test_a_representation_limit_is_not_a_program_failure(start_server, caplog):
-    """A legal commit beyond the count range (``limit_exceeded``, engine.md §4) is released with a
-    growing hint and logged as a limit of the implementation, not as a failed program."""
+    """A legal commit beyond the count range (``limit_exceeded``, engine.md §4) is retried later
+    with the longest hint (sdk.md §6.4: it can clear when other executors move), never counted,
+    never refused, and logged as a limit of the implementation, not as a failed program."""
     server = start_server(m0([("test.flood", {}), ("test.unknown", {})], [(0, 1)]))
     releases: list[dict] = []
 
@@ -250,27 +257,16 @@ def test_a_representation_limit_is_not_a_program_failure(start_server, caplog):
     caplog.set_level("WARNING", logger="entelia.worker")
     t = w.start()
     until(lambda: len([r for r in list(releases) if r["executor"] == "gen:0"]) >= 3, what="two refused floods")
-    before = list(releases)  # a right acquired while stopping is released with no hint
+    before = list(releases)  # a right acquired while stopping is released with hint 0
     w.stop()
     joined(t)
     hints = [r.get("retry_after_ms") for r in before if r["executor"] == "gen:0"]
-    assert hints[:3] == [None, 50, 100], hints  # the first flood is applied, the next ones refused
+    assert hints[:3] == [0, 200, 200], hints  # the first flood is applied, the next ones refused
+    assert w.health()["stuck"] == [] and w.health()["counters"]["defects"] == 0
     messages = [r.getMessage() for r in caplog.records]
     assert any("a limit of the implementation" in m and "step 2: the count limit" in m for m in messages), messages
     assert not any("failed" in m for m in messages), messages
     assert server.engine().outcome(0, 0).status == "applied"  # the first flood
-
-
-def test_without_local_checks_the_engine_refuses(start_server):
-    server = start_server(m0([("test.faulty", {"mode": "illegal"})]))
-    statuses: list[int] = []
-    w = worker(server, [Faulty()], checks=False, max_activations=1,
-               hooks=[lambda r: r.request.url.path.endswith("commit") and statuses.append(r.status_code)])
-    t = w.start()
-    until(lambda: statuses, what="a commit")
-    w.stop()
-    joined(t)
-    assert set(statuses) == {422}
 
 
 def test_capacity_bounds_concurrent_activations(start_server):
@@ -357,17 +353,21 @@ def test_stop_finishes_running_activations(start_server):
 
 def test_a_right_acquired_while_stopping_is_released_untouched(start_server):
     # The Worker stops during a long-poll; an input then makes the exposed executor offerable, and
-    # the acquire returns a right the stopping Worker must not run.
-    server = start_server(m0([("test.echo", {"seen": []})], exposure={"echo": 0}))
+    # the acquire returns a right the stopping Worker must not run. The executor is a standard program,
+    # which says that it has nothing to do until an input comes (a raw program's return says nothing).
+    from .standard_programs import Relay
+    from .standard_programs import m0 as typed_m0
+
+    server = start_server(typed_m0([("sp.relay", {"got": [], "sent": 0, "exposed": True})], exposure={"echo": 0}))
     admin, ext = server.admin(), server.external("echo")
     acquired: list[int] = []
     record = lambda r: r.request.url.path.endswith("acquire") and r.status_code == 200 and acquired.append(1)
-    w = worker(server, [Echo()], wait_ms=5_000, max_activations=1, hooks=[record])
+    w = worker(server, [Relay], wait_ms=5_000, max_activations=1, hooks=[record])
     t = w.start()
     until(lambda: acquired and not admin.rights(), what="the first, idle activation released")
     time.sleep(0.2)
     w.stop()
-    id = ext.submit("echo", b"late")
+    id = ext.submit("echo", b"v:late")
     t.join(15)
     assert len(acquired) == 2, "the long-poll returned a right after stop()"
     assert admin.rights() == [], "released"
@@ -403,19 +403,31 @@ def test_concurrent_lost_acquires_are_settled_without_a_deadlock(start_server):
     assert admin.rights() == []
 
 
-def test_a_lost_commit_answer_of_an_exposed_executor_keeps_its_outputs(start_server):
-    """An applied commit whose answer was lost: with canonical names the activation continues
-    (worker.md §4.2), so the outputs after it are still posted."""
+@pytest.mark.parametrize("cut", ["lost answer", "stopped before the output"])
+def test_an_activation_that_ends_after_taking_inputs_keeps_its_outputs(start_server, monkeypatch, cut):
+    """The commit that took the inputs is applied and the activation ends (worker.md §4.2: its answer was
+    lost, or the program stopped): the next activation posts the outputs, from the committed state. It starts at
+    once, not after the idle interval (a minute here): the Worker did not say that there was nothing to do."""
     server = start_server(m0([("test.echo", {"seen": []})], exposure={"echo": 0}))
     ext = server.external("echo")
     ids = [ext.submit("echo", f"m{k}".encode()) for k in range(3)]
-    lossy = Lossy(first(1, "/v1/engine/commit", "after"))
+    path = "/v1/engine/commit" if cut == "lost answer" else "/v1/engine/outputs"
+    lossy = Lossy(first(1, path, "after")) if cut == "lost answer" else None
+    if not lossy:
+        post, stops = Activation.output, [1]
+
+        def output(self, *args):
+            if stops:
+                stops.pop()
+                raise RuntimeError("stopped")
+            return post(self, *args)
+        monkeypatch.setattr(Activation, "output", output)
     w = worker(server, [Echo()], transport=lossy)
     t = w.start()
     until(lambda: len(ext.outputs("echo")) == 3, what="three outputs")
     w.stop()
     joined(t)
-    assert lossy.lost["after /v1/engine/commit"] == 1
+    assert lossy.lost[f"after {path}"] == 1 if lossy else not stops
     assert {o["key"] for o in ext.outputs("echo")} == {f"echo-{i}" for i in ids}
 
 
@@ -608,12 +620,12 @@ def test_a_garbled_acquire_answer_does_not_stall_settling(start_server):
 
 
 def test_a_hung_program_is_given_up_and_the_executor_continues(start_server):
-    """B′3: a program that commits nothing for ``activation_limit_ms`` loses its right, though
+    """B′3: a program that commits nothing for ``stall_ms`` loses its right, though
     heartbeats would renew it; another Worker continues; the hung program sends nothing later."""
     server = start_server(m0([("test.sleeper", {"count": 0})]))
     admin = server.admin()
     sent: list[str] = []
-    hung = worker(server, [Sleeper(5.0)], lease_ms=60_000, heartbeat_ms=200, activation_limit_ms=1_000,
+    hung = worker(server, [Sleeper(5.0)], lease_ms=60_000, heartbeat_ms=200, stall_ms=1_000,
                   max_activations=1, hooks=[lambda r: sent.append(r.request.url.path)])
     t = hung.start()
     until(lambda: admin.rights(), what="the hung activation")
@@ -769,6 +781,63 @@ def test_a_long_polled_right_is_not_assumed_lost(start_server):
 
 def test_lifecycle_settings_are_checked():
     for kw in [{"lease_ms": 0}, {"lease_ms": True}, {"lease_ms": 1_000, "heartbeat_ms": 1_000},
-               {"activation_limit_ms": 0}, {"heartbeat_ms": -1}]:
+               {"stall_ms": 0}, {"heartbeat_ms": -1}]:
         with pytest.raises(ValueError):
             Worker("http://127.0.0.1:1", [Counter()], **kw)
+
+
+class Returns(OnTheWorker):
+    """An exposed program that returns once without committing, then commits: returning gives the right back,
+    and says nothing about whether there is more to do."""
+
+    type = "test.returns"
+
+    def __init__(self) -> None:
+        self.activations: list[float] = []
+
+    def run(self, act: Activation) -> None:
+        self.activations.append(time.monotonic())
+        if len(self.activations) == 1:
+            return
+        ex = act.execution()
+        ex.compute(codec.typed(self.type, {"done": True}))
+        act.commit(ex)
+
+
+def test_a_program_that_returns_without_committing_is_offered_again_not_left_idle(start_server):
+    """The Worker does not read a raw program's return as "nothing to do": the executor is not left for the
+    Engine's idle interval (a minute here), it is offered again as the scheduler's policy says."""
+    server = start_server(m0([("test.returns", {"done": False})], exposure={"returns": 0}))
+    admin = server.admin()
+    program = Returns()
+    w = worker(server, [program])
+    t = w.start()
+    until(lambda: states(admin)["gen:0"] == {"done": True}, what="the second activation committed", timeout=20)
+    w.stop()
+    joined(t)
+    assert program.activations[1] - program.activations[0] < 10
+
+
+def test_a_worker_whose_credential_is_disabled_gives_up(start_server):
+    """A disabled credential is never enabled again (E10-04): its Worker stops instead of asking forever. This is
+    how a package host fences off the Workers of a host that died (worker.md §4.4, worker-package.md §11)."""
+    import hashlib
+
+    from entelia.client import EngineClient
+    from entelia.worker import WorkerFatal
+
+    server = start_server(m0([("test.counter", {"count": 0})]))
+    admin = server.admin()
+    admin.add_worker_credential("w", hashlib.sha256(b"w-token").hexdigest(), classes=None)
+    client = EngineClient(server.url, "w-token", hooks=server.hooks)
+    server.clients.append(client)
+    w = Worker(server.url, [Counter(10**9, pause=0.01)], client=client, worker_id="w/1", **FAST)
+    t = w.start()
+    until(lambda: states(admin)["gen:0"]["count"] > 3, what="the Worker counts")
+    admin.disable_worker_credential("w")
+    t.join(30)
+    assert not t.is_alive(), "the Worker went on asking under a disabled credential"
+    assert isinstance(w.fatal, WorkerFatal) and "disabled" in str(w.fatal)
+    count = states(admin)["gen:0"]["count"]
+    time.sleep(1)
+    assert states(admin)["gen:0"]["count"] == count      # nothing commits under the disabled credential

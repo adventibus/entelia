@@ -11,10 +11,11 @@ import textwrap
 
 import pytest
 
-from entelia import Endpoint, Program, State, initial, initialization, invariant, packages, transition
+from entelia import Endpoint, StandardExecutor, State, initialization, packages, state
 from entelia.initialization import InitError
-from entelia.program import translate
-from entelia.wire import Alloc, Init, Payload, View
+from entelia.wire import Alloc, Init, Payload, Spawn, View
+
+from .standard_programs import first_commit
 
 SERVICE = Endpoint(Init(9), "+")
 
@@ -26,16 +27,11 @@ class ChildState(State):
     count: int = 0
 
 
-class Child(Program[ChildState]):
+class Child(StandardExecutor[ChildState]):
     type = "init.child"
 
-    @initial
-    def fresh(self, s):
-        return s.count == 0 and len(s.label) <= 8
-
-    @invariant
-    def nonnegative(self, s):
-        return s.count >= 0
+    def check(self, before, after):
+        return after.count >= 0 and (before is not None or after.count == 0 and len(after.label) <= 8)
 
 
 PARAMS = {"parent": {"type": "endpoint"}, "service": {"type": "endpoint"}, "label": {"type": "string", "maxLength": 8}}
@@ -43,23 +39,22 @@ PARAMS = {"parent": {"type": "endpoint"}, "service": {"type": "endpoint"}, "labe
 
 class ProvState(State):
     service: Endpoint | None = None
-    want: int = 0
     by_name: bool = True
+    child: Endpoint | None = None
 
 
-class Prov(Program[ProvState]):
+class Prov(StandardExecutor[ProvState]):
     type = "init.prov"
 
-    @transition(when=lambda g: g.state.want > 0)
-    def provision(self, tx):
-        if tx.state.by_name:  # the child's code is not needed: its descriptor
-            child, (link,) = tx.spawn("init.child", lambda ends: {
-                "parent": ends.spawn.to_json(), "service": ends.links[0].to_json(), "label": "x"}, links=1)
+    @state
+    def provision(self, ctx):
+        if ctx.state.child is not None:
+            return
+        if ctx.state.by_name:  # the child's code is not needed: its descriptor
+            ctx.state.child = ctx.spawn("init.child", lambda mine: {"parent": mine.to_json(), "label": "x"})
         else:
-            child, (link,) = tx.spawn(Child, lambda ends: ChildState(parent=ends.spawn, service=ends.links[0],
-                                                                     label="x"), links=1)
-        tx.xfer(tx.dup(tx.state.service), child)
-        tx.state.want -= 1
+            ctx.state.child = ctx.spawn(Child, lambda mine: ChildState(parent=mine, label="x"))
+        ctx.transfer(ctx.duplicate(ctx.state.service), ctx.state.child)
 
 
 @pytest.fixture
@@ -87,15 +82,12 @@ def test_a_type_known_by_its_metadata_only_is_spawned_from_its_descriptor(catalo
     assert not packages.installed()["test/init-child"].code
     with pytest.raises(packages.PackageError, match="only the metadata"):
         packages.program("init.child")
-    view = lambda p, x: View(p.typed_state(x), {SERVICE: Payload.zero})  # noqa: E731
-    named = translate(Prov(), view(Prov(), ProvState(service=SERVICE, want=1)), x=3, n=1)
-    classed = translate(Prov(), view(Prov(), ProvState(service=SERVICE, want=1, by_name=False)), x=3, n=1,
-                        hosted={"init.child": Child()})
-    assert [type(s).__name__ for s in named.steps] == [type(s).__name__ for s in classed.steps]
-    spawn = next(s for s in named.steps if type(s).__name__ == "Spawn")
-    assert spawn == next(s for s in classed.steps if type(s).__name__ == "Spawn")  # the same typed state
-    assert Child().state_of(spawn.init) == ChildState(  # InitLinked: the ends allocated in that commit
-        parent=Endpoint(Alloc(3, 1, 2), "-"), service=Endpoint(Alloc(3, 1, 3), "-"), label="x")
+    named, classed = (first_commit(Prov, View(Prov.initial(service=SERVICE, by_name=b), {SERVICE: Payload.zero}), 3)[0]
+                      for b in (True, False))
+    assert [type(s) for s in named] == [type(s) for s in classed]
+    spawn, = (s for s in named if isinstance(s, Spawn))
+    assert spawn in classed  # the same typed state
+    assert spawn.init == Child.initial(parent=Endpoint(Alloc(3, 0, 2), "-"), label="x")  # its end, allocated in that commit
 
 
 def test_parameters_are_checked_and_only_parameters_are_given(catalog):
@@ -187,24 +179,20 @@ def test_a_rule_across_fields_refuses_a_disallowed_combination(catalog):
 class TargetState(State):
     target: str
     model: str
-    label: str = ""
 
 
-class Target(Program[TargetState]):
-    """No default state: a target and a model are required; the label is derived."""
+class Target(StandardExecutor[TargetState]):
+    """No default state: a target and a model are required."""
     type = "init.target"
 
-    def initial(self, **params):
-        if params.get("target") not in ("local", "cloud"):
-            raise InitError("target is local or cloud")
-        return TargetState(target=params["target"], model=params["model"],
-                           label=f"{params['target']}/{params['model']}")
+    def check(self, before, after):
+        return after.target in ("local", "cloud")
 
 
-def test_a_program_without_a_default_state_is_made_by_its_constructor():
+def test_a_program_without_a_default_state_is_made_from_its_parameters():
     payload = initialization.programmatic(Target, {"target": "local", "model": "qwen"})
-    assert Target().state_of(payload) == TargetState(target="local", model="qwen", label="local/qwen")
-    with pytest.raises(InitError, match="local or cloud"):
+    assert payload == Target.initial(target="local", model="qwen")
+    with pytest.raises(InitError, match="not an initial state"):
         initialization.programmatic(Target, {"target": "elsewhere", "model": "qwen"})
     with pytest.raises(InitError):
         initialization.programmatic(Target, {"target": "local"})  # a required input is missing
@@ -217,16 +205,37 @@ def test_a_nondeterministic_constructor_is_refused():
     class Drifting(Target):
         type = "init.drifting"
 
-        def initial(self, **params):
-            return TargetState(target="local", model="m", label=str(next(counter)))
+        @classmethod
+        def initial(cls, state=None, **params):
+            return super().initial(TargetState(target="local", model=str(next(counter))))
 
     with pytest.raises(InitError, match="not deterministic"):
-        initialization.programmatic(Drifting, {})
+        initialization.programmatic(Drifting, {"target": "local", "model": "m"})
 
 
 def test_typed_parameters_are_decoded_for_the_constructor():
     payload = initialization.programmatic(Child, {"parent": SERVICE.to_json(), "label": "ok"})
-    assert Child().state_of(payload).parent == SERVICE
+    assert payload == Child.initial(parent=SERVICE, label="ok")
+
+
+def test_a_standard_executor_is_described_and_made_from_its_fields():
+    class SeatState(State):
+        held_by: Endpoint | None = None
+        label: str = ""
+        taken: int = 0
+
+    class Seat(StandardExecutor[SeatState]):
+        type = "init.seat"
+
+        def check(self, before, after):
+            return before is not None or after.taken == 0
+
+    d = initialization.describe(Seat, {k: v for k, v in SeatState.field_schemas().items() if k != "taken"})
+    initialization.verify(Seat, d, [{"label": "a"}, {"held_by": SERVICE.to_json()}])
+    assert initialization.programmatic(Seat, {"held_by": SERVICE.to_json()}) == Seat.initial(held_by=SERVICE)
+    for bad in ({"taken": 1}, {"label": 3}, {"colour": "red"}):
+        with pytest.raises(InitError):
+            initialization.programmatic(Seat, bad)
 
 
 # ---- metadata compatibility is not execution compatibility --------------------------------------

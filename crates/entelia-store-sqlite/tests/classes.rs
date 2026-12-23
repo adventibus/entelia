@@ -147,6 +147,7 @@ fn a_version_1_store_is_upgraded_and_classified() {
     drop(store);
     // The schema of version 1: no classifier, no class, no class index.
     let raw = rusqlite::Connection::open(&path).unwrap();
+    raw.execute_batch(include_str!("fixtures/to-version-8.sql")).unwrap();
     raw.execute_batch(
         "ALTER TABLE record DROP COLUMN digest; ALTER TABLE meta DROP COLUMN digest; ALTER TABLE receipt DROP COLUMN digest; ALTER TABLE input DROP COLUMN digest; ALTER TABLE output DROP COLUMN digest; DROP INDEX input_offer; ALTER TABLE input DROP COLUMN fence; DROP INDEX input_taken; DROP INDEX receipt_idx; ALTER TABLE output DROP COLUMN acked; ALTER TABLE meta DROP COLUMN horizon; ALTER TABLE meta DROP COLUMN base_digest; ALTER TABLE meta DROP COLUMN x_floor; ALTER TABLE meta DROP COLUMN input_floor; 
          DROP TABLE segment;
@@ -166,7 +167,7 @@ fn a_version_1_store_is_upgraded_and_classified() {
     drop(engine);
     let raw = rusqlite::Connection::open(&path).unwrap();
     let version: i64 = raw.query_row("PRAGMA user_version", [], |row| row.get(0)).unwrap();
-    assert_eq!(version, 8);
+    assert_eq!(version, 9);
     // The copy taken before the upgrade is still version 1, and a version-1 build could open it.
     let copies: Vec<_> = std::fs::read_dir(dir.path())
         .unwrap()
@@ -212,4 +213,56 @@ fn a_restore_classifies_the_restored_executors() {
     assert_eq!(class_of(engine.store(), g(0)), Some("agent".into()));
     assert_eq!(engine.acquire(&acquire(None, Some(&["agent2"]))).unwrap(), None);
     assert_eq!(engine.acquire(&acquire(None, Some(&["agent"]))).unwrap().map(|a| a.executor), Some(g(0)));
+}
+
+#[test]
+fn a_scoped_credential_is_checked_on_the_executor_as_it_is_at_the_acquire() {
+    // engine.md §18: the scope is checked in the acquire's own transaction, on the executor's class then. A program
+    // may change its data, and so its class, after any earlier look (the server's quick check of a named acquire).
+    use entelia_engine::engine::EngineError;
+    let (clock, notifier) = (ManualClock::new(0), RecordingNotifier::default());
+    let store = SqliteStore::memory().unwrap();
+    Engine::<_, _, &RecordingNotifier, _>::init(&store, &Fifo, &&clock, &m0(&["a", "a"])).unwrap();
+    let engine = Engine::open_with(store, &clock, &notifier, Fifo, config(TEXT)).unwrap();
+    engine.add_credential("tools", &[7; 32], Some(&["a".to_string()])).unwrap();
+    engine.add_credential("all", &[8; 32], None).unwrap();
+    // gen:0 was of class a; its program makes it b
+    let a = engine.acquire(&acquire(Some(g(0)), None)).unwrap().unwrap();
+    let steps = vec![LocalStep::Comp { data: Payload::single(b"b".to_vec()) }];
+    engine
+        .commit(&CommitRequest { executor: g(0), worker: "w".into(), x: a.x, n: 0, steps, inputs: vec![] })
+        .unwrap();
+    engine
+        .release(&ReleaseRequest { executor: g(0), worker: "w".into(), x: a.x, retry_after_ms: None })
+        .unwrap();
+    let length = engine.position().unwrap().1;
+    let named = |k| AcquireRequest {
+        worker: "w".into(),
+        executor: Some(g(k)),
+        lease_ms: Some(60_000),
+        classes: None,
+    };
+    assert_eq!(engine.acquire_as(Some("tools"), &named(0)).unwrap_err(), EngineError::OutOfScope);
+    assert_eq!(engine.position().unwrap().1, length, "nothing happened");
+    assert_eq!(engine.acquire_as(Some("tools"), &named(1)).unwrap().map(|a| a.executor), Some(g(1)));
+    // a credential without classes, and the unrestricted token, acquire any class
+    assert_eq!(engine.acquire_as(Some("all"), &named(0)).unwrap().map(|a| a.executor), Some(g(0)));
+}
+
+#[test]
+fn a_scoped_credential_is_offered_only_its_classes() {
+    // engine.md §18: an offered acquire under a credential with classes chooses only among them, whatever the
+    // request asks: none asked is all of them, others asked are narrowed to them, and none left offers nothing.
+    let (clock, notifier) = (ManualClock::new(0), RecordingNotifier::default());
+    let store = SqliteStore::memory().unwrap();
+    Engine::<_, _, &RecordingNotifier, _>::init(&store, &Fifo, &&clock, &m0(&["b", "a", "b"])).unwrap();
+    let engine = Engine::open_with(store, &clock, &notifier, Fifo, config(TEXT)).unwrap();
+    engine.add_credential("tools", &[7; 32], Some(&["a".to_string()])).unwrap();
+    let offered = |classes: Option<&[&str]>| {
+        engine.acquire_as(Some("tools"), &acquire(None, classes)).unwrap().map(|a| a.executor)
+    };
+    assert_eq!(offered(Some(&["b"])), None, "b is outside its classes");
+    assert_eq!(offered(None), Some(g(1)), "none asked: its own classes");
+    assert_eq!(offered(Some(&["b", "a"])), None, "the only a holds a right; b is never offered to it");
+    assert_eq!(engine.acquire(&acquire(None, None)).unwrap().map(|a| a.executor), Some(g(0)));
 }

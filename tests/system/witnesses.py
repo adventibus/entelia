@@ -2,7 +2,7 @@
 realize Core's roles (Entelia-Core C4–C7, C11.1) on the real infrastructure. Their message
 contract is §4's; it is non-normative and fixes no production protocol.
 
-Every witness is a Standard Program (sdk.md §4) with the C9 runtime checks on. Its state is a map;
+Every witness is a Standard Program (C9) written as functions on the raw level (``functional.py``). Its state is a map;
 endpoint references in it and in messages are ``Endpoint.to_json()`` values, actual names under
 CanonicalNames (K3.2). A RegistryRef (C6.0) is ``["self"]``, ``["endpoint", ref]``,
 ``["pending", ref]``, or ``None`` before the creating commit sets it.
@@ -35,12 +35,13 @@ import copy
 import time
 from typing import Any
 
-from entelia import codec
+from entelia import codec, raw
 from entelia.errors import ProgramError
 from entelia.execution import Execution
-from entelia.program import NOT_DECODED, ChannelEvent, ExternalEvent, StandardProgram, StateAfter, Transition, translate
 from entelia.wire import Alloc, Endpoint, Init, Payload, View
-from entelia.worker import Activation
+from entelia.worker import current
+
+from functional import NOT_DECODED, ChannelEvent, ExternalEvent, Functional, Transition, build
 
 USER, REGISTRY, PROVIDER, REQUESTER, LEAF = "w.user", "w.registry", "w.provider", "w.requester", "w.leaf"
 E0_PLUS, E0_MINUS = Endpoint(Init(0), "+"), Endpoint(Init(0), "-")
@@ -98,7 +99,7 @@ def owned(view: View, r: Any) -> bool:
 # ---- the base: environment, plan, answers ----------------------------------------------------------
 
 
-class Witness(StandardProgram[dict]):
+class Witness(Functional):
     """A witness's common part. State keys: ``env`` (RegistryRef), ``slots`` (name → ref),
     ``plan`` (actions left; the head is the current one), ``wait`` (``[request, ref]``: the
     answer awaited through ``ref``), ``log`` (answers and notable events), ``out`` (service
@@ -108,7 +109,6 @@ class Witness(StandardProgram[dict]):
     serves = False
     # control: the RegistryRef's kind; only the acceptance handler changes it (C6.1).
     handler_graph = {("pending", "endpoint")}
-    transition_graph: frozenset = frozenset()
 
     @classmethod
     def base(cls, plan: list | None = None, env: Any = None, slots: dict | None = None) -> dict:
@@ -261,7 +261,7 @@ class Witness(StandardProgram[dict]):
             if e is None or over is None or not owned(view, e) or not owned(view, over):
                 return None
             slots = {k: v for k, v in x["slots"].items() if k != a[1]}
-            return Transition({**x, "plan": rest, "slots": slots}, lambda ex: ex.xfer(ep(e), ep(over)))
+            return Transition({**x, "plan": rest, "slots": slots}, lambda ex: ex.transfer(ep(e), ep(over)))
         if kind == "share":  # ["share", slot, over slot, name]: xfer it and name it, one commit (C3.3)
             e, over = self.endpoint_of(x, a[1]), self.endpoint_of(x, a[2])
             if e is None or over is None or not owned(view, e) or not owned(view, over):
@@ -269,7 +269,7 @@ class Witness(StandardProgram[dict]):
             slots = {k: v for k, v in x["slots"].items() if k != a[1]}
 
             def share(ex):
-                ex.xfer(ep(e), ep(over))
+                ex.transfer(ep(e), ep(over))
                 ex.send(ep(over), msg(["slot", a[3], e]))
 
             return Transition({**x, "plan": rest, "slots": slots, "log": [*x["log"], ["shared", e]]}, share)
@@ -279,8 +279,8 @@ class Witness(StandardProgram[dict]):
                 return None
 
             def introduce(ex):  # dup across the target (it gets one end), the other end to the peer
-                e = ex.dup(ep(target))
-                ex.xfer(e, ep(to))
+                e = ex.duplicate(ep(target))
+                ex.transfer(e, ep(to))
                 ex.send(ep(to), msg(["slot", a[3], ref(e)]))
 
             return Transition({**x, "plan": rest}, introduce)
@@ -293,13 +293,13 @@ class Witness(StandardProgram[dict]):
             if e is None or not owned(view, e):
                 return None
             slots = {k: v for k, v in x["slots"].items() if k != a[1]}
-            return Transition({**x, "plan": rest, "slots": slots}, lambda ex: ex.xfer(ep(e), ep(e)))
+            return Transition({**x, "plan": rest, "slots": slots}, lambda ex: ex.transfer(ep(e), ep(e)))
         if kind == "return_all":  # every endpoint whose dual it does not hold, in one commit
             mine = [e for e in view.endpoints if e.dual not in view.endpoints]
 
             def give_back(ex):
                 for e in mine:
-                    ex.xfer(e, e)
+                    ex.transfer(e, e)
 
             return Transition({**x, "plan": rest, "slots": {}}, give_back)
         if kind == "close":  # ["close", slot]: both ends held and drained
@@ -316,7 +316,7 @@ class Witness(StandardProgram[dict]):
         if kind == "drop":  # ["drop"]: a registry drops its entries and Res (before giving them away)
             return Transition({**x, "plan": rest, "D": [], "res": []})
         if kind == "term":  # from a closed view owning nothing, at an activation's first commit (K7, D-I)
-            return Transition(x, lambda ex: ex.term()) if not view.endpoints else None
+            return Transition(x, lambda ex: ex.terminate()) if not view.endpoints else None
         raise ProgramError(f"{self.type}: unknown plan action {a!r}")
 
     def regvia(self, x, rest, r: Endpoint, n: str, s: Endpoint) -> Transition:
@@ -325,12 +325,12 @@ class Witness(StandardProgram[dict]):
         made: dict = {}
 
         def fragment(ex):
-            g = ex.dup(s)
-            ex.xfer(g, r)
+            g = ex.duplicate(s)
+            ex.transfer(g, r)
             made["req"] = ["register", n, ref(g)]
             ex.send(r, msg(made["req"]))
 
-        return Transition(StateAfter(lambda ex: {**x, "wait": [made["req"], ref(r)]}), fragment)
+        return Transition(lambda ex: {**x, "wait": [made["req"], ref(r)]}, fragment)
 
     def deliver(self, x, rest, g: Endpoint, row: str, r: Endpoint | None, gs: str = "") -> Transition:
         """One delivery commit (C6.1): inheritance and substitution ``dup`` across ``r``, ``xfer``
@@ -340,10 +340,10 @@ class Witness(StandardProgram[dict]):
 
         def fragment(ex):
             if row in ("inherit", "subst"):
-                d = ex.dup(r)
-                ex.xfer(d, g)
+                d = ex.duplicate(r)
+                ex.transfer(d, g)
             elif row in ("self", "frame"):
-                d = ex.dup(g).dual  # the far end, which the child receives
+                d = ex.duplicate(g).dual  # the far end, which the child receives
             else:
                 raise ProgramError(f"{self.type}: unknown delivery row {row!r}")
             made["d"] = ref(d)
@@ -355,7 +355,7 @@ class Witness(StandardProgram[dict]):
                 slots[f"d:{gs}"] = ref(ep(made["d"]).dual)
             return {**x, "plan": rest, "slots": slots, "log": [*x["log"], ["delivered", row, ref(g), made["d"]]]}
 
-        return Transition(StateAfter(state), fragment)
+        return Transition(state, fragment)
 
 
 # ---- provisioning (C4.1), shared by the Registry and the Provider -----------------------------------
@@ -405,19 +405,19 @@ class Provisioner(Witness):
             grants = [at(ex, spawn_at + 1 + 2 * j) for j in range(len(grants_from))]
             h = at(ex, spawn_at + 1 + 2 * len(grants_from), "-") if rho is not None and keep_as is None else None
             s0 = self.child_state(spec, q.dual, grants, h)
-            ex.spawn_typed(child, s0, "+", q.chan)
+            ex.spawn_data(child.initial_data(s0), "+", q.chan)
             for k, f in zip(grants_from, grants):
-                assert ex.dup(k) == f
-                ex.xfer(f, q)
+                assert ex.duplicate(k) == f
+                ex.transfer(f, q)
             made["q"] = ref(q)
             if rho is None:
                 return
             if keep_as is not None:
                 ex.send(rho, msg(["ok", m, []]))
                 return
-            g = ex.dup(q)
+            g = ex.duplicate(q)
             assert g.dual == h
-            ex.xfer(g, rho)
+            ex.transfer(g, rho)
             ex.send(rho, msg(["ok", m, [ref(g)]]))
 
         def state(ex):
@@ -426,7 +426,7 @@ class Provisioner(Witness):
                 y["D"] = [*after["D"], [keep_as, made["q"]]]
             return y
 
-        return Transition(StateAfter(state), fragment)
+        return Transition(state, fragment)
 
     def refuse(self, x, after: dict, m: Any, rho: Endpoint) -> Transition:
         """Refusal: read, compute, write ``refused``; nothing is transferred (C4.1)."""
@@ -510,7 +510,7 @@ class Registry(Provisioner):
                 return Transition({**x, "fwd_out": rest})
 
             def forward(ex):
-                ex.xfer(ep(g), ep(requester))
+                ex.transfer(ep(g), ep(requester))
                 ex.send(ep(requester), msg(["forward", n, g]))
 
             return Transition({**x, "fwd_out": rest}, forward)
@@ -550,8 +550,8 @@ class Registry(Provisioner):
                 return self.refuse(x, after, m, rho)
 
             def fragment(ex):  # fresh binding: dup across q, xfer the new end over ρ (C5.2(3))
-                g = ex.dup(ep(q))
-                ex.xfer(g, rho)
+                g = ex.duplicate(ep(q))
+                ex.transfer(g, rho)
                 ex.send(rho, msg(["ok", m, [ref(g)]]))
 
             return Transition(after, fragment)
@@ -635,7 +635,7 @@ class Leaf(Witness):
 # ---- the User (C11.1) -----------------------------------------------------------------------------
 
 
-class User(StandardProgram[dict]):
+class User(Functional):
     """C11.1: items accepted from external input, sent one per transition on ``e₀⁺``; channel
     events read and the state unchanged. Never rests (K4)."""
 
@@ -676,32 +676,35 @@ class User(StandardProgram[dict]):
             return Transition(rest)  # no endpoint to register: the item is dropped
 
         def fragment(ex):  # the register path: dup across p, xfer the other end to Root, register
-            g = ex.dup(ep(p))
-            ex.xfer(g, E0_PLUS)
+            g = ex.duplicate(ep(p))
+            ex.transfer(g, E0_PLUS)
             ex.send(E0_PLUS, msg(["register", n, ref(g)]))
 
         return Transition(rest, fragment)
 
 
-class UserProgram:
+class UserProgram(raw.Executor):
     """The User's Level 1 wrapper: translated commits (C9.3), then each channel message they read
     posted as an External API output, keyed by the commit (K4: only after it was applied)."""
 
     type = USER
     program = User()
 
-    def run(self, act: Activation) -> None:
-        while not act.ended and not act.stopping:
-            inputs = [(i.id, i.body) for i in act.inputs()]
-            c = translate(self.program, act.view, act.right.x, act.right.n, inputs)
+    def execute(self, activation: raw.Activation) -> None:
+        while not current().stopping:
+            inputs = [(i.id, i.body) for i in activation.inputs]
+            x, n = activation.right_id, activation.commit_count
+            c = build(self.program, activation.view, x, n, inputs)
             if c.kind != "step":  # never a rest (K4); with nothing to do, wait a little, release
                 time.sleep(0.1)
                 return
-            x, n = act.right.x, act.right.n
-            act.commit(c.steps, c.inputs)
+            execution = raw.Execution(activation)
+            for step in c.steps:
+                execution.add(step)
+            activation.commit(execution, c.inputs)
             for i, e in enumerate(e for e in c.events if isinstance(e, ChannelEvent)):
                 for m in e.value:
-                    act.output(f"{x}.{n}.{i}", m)
+                    activation.output(f"{x}.{n}.{i}", m)
 
 
 TYPES = {p.type: p for p in (Registry(), Provider(), Requester(), Leaf(), User())}

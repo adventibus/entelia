@@ -12,7 +12,7 @@ executors and their ends exist only by commits of the logical system (worker-pac
 - **Hosted** packages are those a Worker runs (``entelia-worker --packages``): only their code is
   loaded at start, and the Worker names their types in acquire.
 - **Initialization** of another type: from its descriptor, a data file of its package, without
-  its code (``initial_payload``, ``Transaction.spawn(type_name, …)``); a type without one is made
+  its code (``initial_payload``, ``TransitionContext.spawn(type_name, …)``); a type without one is made
   only where its code is installed (``program(type)``).
 - ``compatibility`` (``api``, ``sdk``) is checked; ``provides``/``requires`` (per package or per
   type) are logical: ``unmet(types)`` is a diagnostic, never a refusal.
@@ -41,12 +41,15 @@ import os
 from dataclasses import dataclass
 from importlib.metadata import entry_points
 from pathlib import Path
-from typing import Any, Callable
+from typing import TYPE_CHECKING, Any, Callable
 
 import yaml
 
 from . import initialization
 from .initialization import InitError
+
+if TYPE_CHECKING:
+    from .raw import Executor
 
 GROUP = "entelia.programs"
 API_VERSION = "entelia.adventibus.com/v1"
@@ -136,6 +139,14 @@ def _package(m: dict[str, Any], module: str, root: Path, code: bool) -> Package:
         raise PackageError(f"{name}: runtime.worker is \"module:function\"")
     return Package(name, meta["version"], module, {sp.type: sp.entrypoint for sp in specs}, provides, requires,
                    worker, m, root, code, tuple(specs))
+
+
+def validate(m: Any, module: str, where: str) -> Package:
+    """A manifest read from somewhere else than an installed package (an artifact, ``where``), checked as a
+    Worker checks it, its metadata only; ``PackageError`` if it is not one."""
+    if not isinstance(m, dict) or m.get("apiVersion") != API_VERSION or m.get("kind") != KIND:
+        raise PackageError(f"{where}: not a {KIND} manifest ({API_VERSION})")
+    return _package(m, module, Path(where), code=False)
 
 
 def _version(v: str) -> tuple[int, ...]:
@@ -266,10 +277,10 @@ def load(value: str) -> Any:
     return obj
 
 
-_classes: dict[str, type] = {}
+_classes: dict[str, type[Executor]] = {}
 
 
-def program(type_: str) -> type:
+def program(type_: str) -> type[Executor]:
     """The program class of an installed type (loaded once)."""
     if type_ not in _classes:
         p, sp = spec(type_)
@@ -283,7 +294,7 @@ def program(type_: str) -> type:
     return _classes[type_]
 
 
-def installed_type(type_: Any) -> type | None:
+def installed_type(type_: Any) -> type[Executor] | None:
     """The program class of an installed type, or ``None``."""
     try:
         return program(type_) if isinstance(type_, str) else None

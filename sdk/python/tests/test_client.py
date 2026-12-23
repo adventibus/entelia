@@ -3,12 +3,14 @@ after the API codes; every response checked against the API document (conftest).
 
 from __future__ import annotations
 
+import contextlib
+import hashlib
 import signal
 
 import httpx
 import pytest
 
-from entelia import errors
+from entelia import codec, errors
 from entelia.client import EngineClient
 from entelia.execution import Execution
 from entelia.wire import Comp, Init, Payload, Write, minus, plus
@@ -79,7 +81,7 @@ def test_external_and_outputs(start_server):
     [pending] = engine.pending_inputs(right)
     assert (pending.id, pending.body) == (id, b"hello")
     ex = Execution(right.view, right.x, right.n)
-    ex.comp(right.view.data + Payload([pending.body]))
+    ex.compute(right.view.data + Payload([pending.body]))
     result = engine.commit(right, ex.steps, inputs=[id, 99])
     assert result.inputs_ignored == (99,)
     assert x0.status("x0", id)["status"] == "committed"
@@ -102,7 +104,7 @@ def test_a_fenced_input_is_refused_or_never_taken_after_a_restore(start_server):
     engine, admin, x0 = server.engine(), server.admin(), server.external("x0")
     right = engine.acquire("w", executor="gen:0", lease_ms=60_000)
     ex = Execution(right.view, right.x, right.n)
-    ex.comp(right.view.data + Payload([b"one"]))
+    ex.compute(right.view.data + Payload([b"one"]))
     engine.commit(right, ex.steps)
     old = x0.submit("x0", b"old", expected_generation=0)
     open_ = x0.submit("x0", b"open")
@@ -114,7 +116,7 @@ def test_a_fenced_input_is_refused_or_never_taken_after_a_restore(start_server):
     right = engine.acquire("w", executor="gen:0", lease_ms=60_000)
     assert [i.id for i in engine.pending_inputs(right)] == [open_]
     ex = Execution(right.view, right.x, right.n)
-    ex.comp(right.view.data + Payload([b"open"]))
+    ex.compute(right.view.data + Payload([b"open"]))
     assert engine.commit(right, ex.steps, inputs=[old, open_]).inputs_ignored == (old,)
     assert x0.status("x0", old)["status"] == "fenced"
 
@@ -141,6 +143,52 @@ def test_admin_operations(start_server):
     assert admin.restore(0) == (1, 0)
     assert engine.outcome(right.x, 0).status == "rolled_back"
     assert admin.snapshot()["generation"] == 1
+
+
+def test_worker_credentials_through_the_admin_client(start_server):
+    """E-10 (engine.md §18): a credential added, used, disabled with its right revoked, and refused;
+    the recorded history, disable included, is checked by the oracle when the test ends."""
+
+    server = start_server(ring(3))
+    admin = server.admin()
+    digest = hashlib.sha256(b"a-token").hexdigest()
+    added = admin.add_worker_credential("a", digest, classes=None)
+    assert (added["name"], added["state"]) == ("a", "enabled")
+    assert admin.add_worker_credential("a", digest) == added
+    engine = EngineClient(server.url, "a-token", hooks=server.hooks)
+    server.clients.append(engine)
+    right = engine.acquire("a/1", executor="gen:0", lease_ms=60_000)
+    result = engine.commit(right, [Comp(Payload.of("x"))])
+    listed = admin.worker_credentials()
+    assert listed["unrestricted_token"] is True and listed["quiesced"] is False
+    assert listed["credentials"][0]["rights"][0]["right"] == right.x
+    done = admin.disable_worker_credential("a")
+    assert done["credential"]["state"] == "disabled"
+    assert done["revoked"] == [{"executor": "gen:0", "right": right.x}]
+    with pytest.raises(errors.EnteliaError) as e:
+        engine.commit(result.right, [Comp(Payload.of("y"))])
+    assert (e.value.status, e.value.details.get("reason")) == (403, "disabled")
+    with pytest.raises(errors.EnteliaError) as e:
+        admin.add_worker_credential("b", digest)
+    assert e.value.status == 409
+    assert admin.disable_all_worker_credentials() == {"disabled": [], "revoked": []}
+
+
+def test_the_oracle_checks_a_credentials_scope(start_server):
+    """A credential with classes asks for an executor of another class by name, then for offers. Nothing here
+    asserts the answers: the oracle checks the recorded history, and fails it if any executor outside the
+    credential's classes was given (engine.md §18). scripts/engine_mutations.py runs this test against servers
+    that give one (its scope mutants) and requires that failure; the Engine's own tests assert the answers."""
+    tool, agent = (next(iter(dict(codec.typed(t, 0).items()))) for t in ("a.tool", "b.agent"))
+    server = start_server(ring(3, data=[agent, tool, agent]))
+    server.admin().add_worker_credential("tools", hashlib.sha256(b"tools-token").hexdigest(), classes=["a.tool"])
+    engine = EngineClient(server.url, "tools-token", hooks=server.hooks)
+    server.clients.append(engine)
+    with contextlib.suppress(errors.EnteliaError):
+        engine.acquire("tools/1", executor="gen:0", lease_ms=60_000)       # b.agent, by name
+    for k in range(3):                                                    # offers: gen:1 is its only a.tool
+        with contextlib.suppress(errors.EnteliaError):
+            engine.acquire(f"tools/{k + 2}", lease_ms=60_000)
 
 
 def test_admin_exposure_and_snapshot_at_a_prefix(start_server):

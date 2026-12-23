@@ -1,34 +1,28 @@
-# Tutorial: a program with the Program API
+# Tutorial: a first program
 
-This tutorial builds a small program with the Python SDK's Program API (`docs/spec/sdk.md` §7)
-and runs it on a server. The whole program is
-[`examples/python/orders.py`](../examples/python/orders.py); this page explains it part by part.
+This tutorial builds a small program with the Python SDK (`docs/spec/sdk.md` §4) and runs it on a server. The
+whole program is [`examples/python/orders.py`](../examples/python/orders.py); this page explains it part by part.
 
 What you need: the server built (`cargo build -p entelia-server`) and the SDK installed
 (`pip install -e sdk/python`).
 
 ## 1. What a program is
 
-An Entelia program is code that the Engine runs one **commit** at a time. A commit reads messages,
-changes the program's state, and may send messages, create child programs or move channel ends.
-The Engine applies a commit whole or not at all, and it checks every commit. The program's whole
-state is in its committed data: a Worker process that dies loses nothing that was committed.
+An Entelia program runs one **commit** at a time. A commit reads messages, changes the program's state, and may
+send messages, create child programs or hand over channel ends. The Engine applies a commit whole or not at all,
+and it checks every commit. The program's whole state is in its committed data: a Worker process that dies loses
+nothing that was committed.
 
-With the Program API you write:
+You write:
 
 - a **`State` class**: the program's data, with defaults (its initial state);
-- **handlers** (`@handle`): what an incoming message changes in the state. A handler only
-  changes the state. It sends nothing.
-- **transitions** (`@transition`): the commits that act. A transition sends messages, spawns
-  children and changes the state. Each runs only when its guard holds.
-
-The SDK turns this into the Standard Program Model of the formal specification (Core C9). You don't
-need to know that model to write a program; §7.1 of `sdk.md` lists the correspondence.
+- **handlers** (`@handle`): what an incoming message changes in the state. A handler sends nothing;
+- **state functions** (`@state`): what the program does in each control state. They send, spawn and commit.
 
 ## 2. The example: a dispatcher of orders
 
-The dispatcher reads orders from a channel. For each order it starts a **job**: a child program
-that does the work and reports back. The dispatcher records every report.
+The dispatcher reads orders from a channel. For each order it starts a **job**: a child program that does the
+work and reports back. The dispatcher records every report.
 
 ### Messages
 
@@ -40,8 +34,7 @@ class Done(Message, tag="done"):
     name: str
 ```
 
-A `Message` is encoded as a map of its fields plus its tag (`{"type": "order", "name": "a"}`). A
-message that doesn't decode as the declared class doesn't match its handler.
+A `Message` is encoded as a map of its fields plus its tag (`{"type": "order", "name": "a"}`).
 
 ### State
 
@@ -58,76 +51,78 @@ class DispatcherState(State):
     received: int = 0
 ```
 
-The field types are the encoding: nothing else to write. A state decodes only if every field has
-its declared type. The defaults are the initial state.
+The field types are the encoding: nothing else to write. The defaults are the initial state.
 
 ### Handlers
 
 ```python
-class Dispatcher(Program[DispatcherState]):
+class Dispatcher(StandardExecutor[DispatcherState]):
     type = "ex.orders"
-    control = "phase"
+    control_field = "phase"
 
-    @handle(Order, target=Phase.BUSY)
+    @handle(Order)
     def take_order(self, ctx, order):
         ctx.state.queue.append(order.name)
         ctx.state.received += 1
 
-    @handle(Done, source=Phase.BUSY, target={Phase.BUSY, Phase.IDLE},
-            when=lambda ctx, done: done.name in ctx.state.running)
+    @handle(Done)
     def record_done(self, ctx, done):
+        ctx.state.running.remove(done.name)
+        ctx.state.done.append(done.name)
+```
+
+- `type` names the program; it is stored with the state.
+- `control_field` names the **control state**: the field that decides which state function runs.
+- A handler only changes `ctx.state`. The message is read in the same commit, so it is never read without its
+  effect, nor the other way round.
+
+A message that no handler takes **stays on its channel**. It isn't lost. A handler can also leave one for later
+with `ctx.defer()`.
+
+### State functions
+
+```python
+    @state(Phase.IDLE)
+    def idle(self, ctx):
+        if ctx.state.queue:
+            ctx.enter(Phase.BUSY)
+
+    @state(Phase.BUSY)
+    def busy(self, ctx):
         s = ctx.state
-        s.running.remove(done.name)
-        s.done.append(done.name)
-        s.phase = Phase.BUSY if s.queue or s.running else Phase.IDLE
+        while s.queue:
+            name = s.queue.pop(0)
+            s.running.append(name)
+            ctx.spawn(Job, lambda mine: JobState(order=name, dispatcher=mine))
+            ctx.commit()
+            s = ctx.state
+        if not s.running:
+            ctx.enter(Phase.IDLE)
 ```
 
-- `type` names the program; the Engine stores it with the state.
-- `control = "phase"` names the **control state**: the field that `source` and `target` refer to.
-  `Program.graph()` lists the declared edges.
-- `take_order` takes any `Order`. Its single target means the SDK sets `phase` to `BUSY` after
-  it runs.
-- `record_done` has two targets, so the body must choose one. It also has a guard (`when`): a
-  `Done` for an order that isn't running isn't taken.
-- A handler only changes `ctx.state`. Reading the message is done by the SDK, in the same commit.
+After the handlers, the function of the present control state runs once. `busy` takes the oldest order, records
+it as running, spawns a job, and commits these together. Then it goes on with the next. If the Worker dies in
+between, another one starts `busy` from the last commit, so **each state you commit must be one you can go on from**.
 
-A message that no handler takes **stays on its channel**. It isn't read and isn't lost, and it may
-be taken later, when the state allows it. To drop messages, declare a handler that does nothing,
-for example `@handle(bytes)`.
+`ctx.spawn(Job, …)` creates a child in its initial state and returns this program's end of a new channel to it.
+The child's state can name the child's own end (`mine`), so the job knows where to report.
 
-### A transition
+`ctx.enter(S)` ends the function: what was done is committed, and the control state is `S`. What a function leaves
+uncommitted when it returns is committed too. A function that returns having changed nothing says that there is
+nothing to do until something changes: the program then rests, and uses no Worker, until a message arrives.
+
+`ctx` can also `send`, `duplicate` (a new channel to whoever is at the other end), `transfer` (hand an end over a
+channel), `close` and `terminate`.
+
+### A check
 
 ```python
-    @transition(source=Phase.BUSY, when=lambda g: bool(g.state.queue))
-    def start_job(self, tx):
-        name = tx.state.queue.pop(0)
-        tx.state.running.append(name)
-        tx.spawn(Job, lambda ends: JobState(order=name, dispatcher=ends.spawn))
+    def check(self, before, after):
+        orders = after.queue + after.running + after.done
+        return len(orders) == after.received and len(set(orders)) == len(orders)
 ```
 
-A transition body gets a **`Transaction`**: one commit under construction. Here it takes the
-oldest order, records it as running and spawns a job. The body returns nothing. Whether it runs is
-decided by its guard, so the guard must become false once the work is done (here, when the queue
-is empty). Otherwise the program would commit forever.
-
-`tx.spawn(Job, state)` creates a child in its initial state and returns this program's end of the
-new channel. The child's state may name the child's own end (`ends.spawn`), so the job knows where
-to report. The SDK works out the channel names; no program counts steps.
-
-`tx` can also `send`, `dup` (a new channel across one you hold), `xfer` (hand an end over a
-channel), `close` and `terminate`. They all go into the one commit.
-
-### An invariant
-
-```python
-    @invariant
-    def each_order_once(self, s):
-        orders = s.queue + s.running + s.done
-        return len(orders) == s.received and len(set(orders)) == len(orders)
-```
-
-The SDK checks invariants on every state a commit produces. A commit that breaks one is refused
-before it is sent.
+`check` is asked about every change of the state. One it does not allow is never sent.
 
 ### The job
 
@@ -137,19 +132,30 @@ class JobState(State):
     dispatcher: Endpoint | None = None
     reported: bool = False
 
-class Job(Program[JobState]):
+class Job(StandardExecutor[JobState]):
     type = "ex.order_job"
 
-    @transition(when=lambda g: not g.state.reported)
-    def report(self, tx):
-        tx.state.reported = True
-        tx.send(tx.state.dispatcher, Done(tx.state.order))
+    @state
+    def report(self, ctx):
+        s = ctx.state
+        if s.dispatcher is not None and not s.reported:
+            s.reported = True
+            ctx.send(s.dispatcher, Done(s.order))
+            ctx.transfer(s.dispatcher, s.dispatcher)  # its end back to the dispatcher, with the report
+            s.dispatcher = None
+            ctx.commit()
+            return  # a terminate is taken only by an activation's first commit
+        if s.reported and not ctx.view.endpoints:
+            ctx.terminate()
 ```
 
-Once it has reported, the job has nothing to do. A program with nothing to do **rests**: it
-commits nothing more until a message arrives for it. Programs that take external input
-(`@on_input`) instead stay available for input (`idle = Idle.RELEASE`); `sdk.md` §7.1 explains
-both.
+Without a control field there is one state function, written `@state`.
+
+A job's life is part of the model, so it is written out. It reports, and in the same commit gives its end of
+the channel back (`transfer(e, e)` hands `e` to the owner of the other end). The dispatcher now owns both ends;
+once the report is read, its state function closes the empty channel (`close_finished`). The job owns nothing
+any more; in its next activation its view is closed, and `terminate` ends it. An executor ends only by its own
+`terminate`, and only at the first commit of an activation, from a view with no channel to anyone else.
 
 ## 3. Running it
 
@@ -174,26 +180,38 @@ Worker("http://127.0.0.1:7400", [Dispatcher, Job, Source], token=token).run()
 
 ## 4. Testing it
 
-`examples/python/test_examples.py::test_orders_declared_with_the_program_api` runs the example on
-a real server and checks the final states. Each history the tests record is replayed on the
-independent oracle, which checks that every commit followed the Engine's rules.
+Without a server, `entelia.testing.system` runs programs in one process:
 
-For unit tests without a server, `entelia.program.translate(program, view, …)` builds the commit a
-program would propose for a given state and view (`sdk/python/tests/test_declarative.py` has
-examples).
+```python
+def build():
+    system = System([Dispatcher, Job])
+    mine, theirs = system.channel()
+    system.add("d", Dispatcher, DispatcherState(), [mine])
+    system.outside("orders", [theirs]).send(theirs, Order("a"))
+    return system
+
+def holds(system):
+    assert system.state("d").done == ["a"]
+
+crash_everywhere(build, System.run, holds)
+```
+
+`crash_everywhere` runs the scenario again for every commit in it, with the Worker lost right after that commit.
+
+`examples/python/test_examples.py::test_orders_start_a_job_each` runs the example on a real server and checks the
+final states. Each history the tests record is replayed on the independent oracle, which checks that every
+commit followed the Engine's rules.
 
 ## 5. What a commit does not do
 
-A commit is atomic inside the Engine: its reads, writes, spawns and new state are applied together
-or not at all. A call to an outside system (an HTTP request, a file write) made inside a body is
-**not** part of the commit. It is not undone if the commit is refused, and it may run again when
-the program retries. Programs that act on the outside world record what they did and treat an
-unknown outcome as uncertain. The standard Agent System (`adventibus/entelia-sel`,
-`docs/spec/programs.md` there) shows how.
+A commit is atomic inside the Engine. A call to an outside system (an HTTP request, a file write) is **not** part
+of it. It is not undone if the commit is refused, and it runs again when the function starts again. A program that
+must not repeat a call commits first that it is going to make it, and treats a call it finds so recorded as
+possibly made (`sdk.md` §6.5). The standard Agent System (`adventibus/entelia-sel`, `docs/spec/programs.md` there)
+shows how.
 
 ## Where next
 
-- `docs/spec/sdk.md` §7: the full Program API.
+- `docs/spec/sdk.md` §4: the standard level in full; §3: the raw level.
 - `docs/spec/sdk.md` §9: distributing programs as worker packages, run by `entelia-worker` (contract: `docs/spec/worker-package.md`).
-- `adventibus/entelia-sel`: the standard Agent System, all written with the Program API.
-- `docs/spec/sdk.md` §1–§5: the Raw API, for other runtimes and program models.
+- `adventibus/entelia-sel`: the standard Agent System, all written this way.

@@ -12,27 +12,26 @@ from __future__ import annotations
 import os
 from pathlib import Path
 
-from entelia import codec
-from entelia.worker import Activation
+from entelia import codec, raw
 
 TYPE = "ex.crashy"
 
 
-class Crashy:
+class Crashy(raw.Executor):
     type = TYPE
     marker: Path | None = None  # set by whoever runs the crashing Worker
 
-    def run(self, act: Activation) -> None:
-        _, x = act.state
+    def execute(self, activation: raw.Activation) -> None:
+        _, x = codec.decode_typed(activation.view.data)
         if x["steps"] >= x["limit"]:
-            act.rest()
+            activation.commit(raw.Execution(activation))  # a rest
             return
-        ex = act.execution()
-        ex.comp(codec.typed(TYPE, {**x, "steps": x["steps"] + 1}))
+        ex = raw.Execution(activation)
+        ex.compute(codec.typed(TYPE, {**x, "steps": x["steps"] + 1}))
         if self.marker is not None and x["steps"] == x["crash_at"] and not self.marker.exists():
-            self.marker.write_text(f"crashed holding right {act.right.x}\n")
+            self.marker.write_text(f"crashed holding right {activation.right_id}\n")
             os._exit(17)  # no release, no heartbeat, nothing flushed: as a crash
-        act.commit(ex)
+        activation.commit(ex)
 
 
 PROGRAMS = [Crashy]

@@ -1,6 +1,5 @@
 """The runtime surface programs and Worker extensions use (sdk.md §4.4, §6.1): the read-only
-activation context and the lifecycle hooks, the exposed-executor rest rule, ``spawn_typed`` naming
-the new channel in the child's state, and the G1/G2 clients."""
+activation context and the lifecycle hooks, the exposed-executor rest rule, and the G1/G2 clients."""
 
 from __future__ import annotations
 
@@ -8,16 +7,16 @@ import time
 
 import pytest
 
-from entelia import codec, errors
+from entelia import StandardExecutor, State, codec, errors, on_input, state
 from entelia.client import ExposureClient, ExternalClient
-from entelia.execution import Execution
-from entelia.program import StandardProgram, Transition
-from entelia.wire import Alloc, Endpoint, Payload, View
+from entelia.wire import Payload
 from entelia.worker import Backoff, Worker, current
 
+from .programs import TEST_ISOLATION
 from .standard_programs import m0
 
-FAST = {"wait_ms": 500, "backoff": Backoff(0.02, 0.2), "error_retry_ms": 100, "max_error_retry_ms": 200}
+FAST = {"wait_ms": 500, "backoff": Backoff(0.02, 0.2), "error_retry_ms": 100, "max_error_retry_ms": 200,
+        "isolation": TEST_ISOLATION}
 
 
 def until(condition, timeout: float = 30.0, what: str = "") -> None:
@@ -27,29 +26,35 @@ def until(condition, timeout: float = 30.0, what: str = "") -> None:
         time.sleep(0.05)
 
 
-class Count(StandardProgram[dict]):
+class Counted(State):
+    n: int = 0
+    inputs: int = 0
+    exposed: bool = False
+
+
+class Count(StandardExecutor[Counted]):
     """Counts to 3, recording the activation it ran in; may rest; exposed when its state says so;
     takes inputs ``go`` (a no-op event)."""
 
     type = "rt.count"
     seen: list = []
 
-    def decode_input(self, body):
-        return "go" if body == b"go" else super().decode_input(body)
+    def accepts_input(self, state):
+        return state.exposed
 
-    def handle(self, view, x, event):
-        return {**x, "inputs": x["inputs"] + 1}
+    @on_input()
+    def go(self, ctx, body):
+        ctx.state.inputs += 1
 
-    def transition(self, view, x):
-        ctx = current()
-        Count.seen.append((ctx.executor, ctx.right, ctx.n))
-        return Transition({**x, "n": x["n"] + 1}) if x["n"] < 3 else None
-
-    def rest(self, view, x):
-        return True
-
-    def exposed(self, x):
-        return x["exposed"]
+    @state
+    def count(self, ctx):
+        while True:
+            at = current()
+            Count.seen.append((at.executor, at.right, at.n))
+            if ctx.state.n == 3:
+                return
+            ctx.state.n += 1
+            ctx.commit()
 
 
 def data(admin, executor):
@@ -99,16 +104,6 @@ def test_context_hooks_and_exposed_rest(start_server):
     # the context the program saw is its own activation's
     assert {(ex, x) for ex, x, _ in Count.seen} <= set(starts)
     assert current() is None
-
-
-def test_spawn_typed_names_the_new_channel():
-    ex = Execution(View(Payload.zero), x=7, n=2)
-    end = ex.spawn_typed(Count, lambda e: {"n": 0, "inputs": 0, "exposed": False, "parent": e.dual.to_json()})
-    assert end == Endpoint(Alloc(7, 2, 2), "+")  # comp at 1, spawn at 2
-    spawned = ex.steps[1]
-    _, child = codec.decode_typed(spawned.init)
-    assert child["parent"] == end.dual.to_json()
-    assert ex.next_name(after=2) == Alloc(7, 2, 5)
 
 
 def test_data_and_exposure_clients(start_server):

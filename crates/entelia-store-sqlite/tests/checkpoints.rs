@@ -6,12 +6,15 @@ use entelia_engine::engine::{
     AcquireRequest, CommitRequest, Engine, EngineConfig, EngineError, InitialChannel, InitialConfig,
     ReleaseRequest,
 };
-use entelia_engine::notify::RecordingNotifier;
+use entelia_engine::notify::{Notice, RecordingNotifier};
 use entelia_engine::scheduler::Fifo;
-use entelia_engine::store::{CheckpointRow, ReadTx, Store, StoreFault, TxError, WriteTx};
+use entelia_engine::store::{
+    CheckpointRow, CheckpointWrite, LogicalWrite, ReadTx, Store, StoreFault, TxError,
+};
 use entelia_engine::{ChannelName, Endpoint, Identity, LocalStep, Payload, Sign};
-use std::sync::Mutex;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+
+use std::sync::{Barrier, Mutex};
 
 use entelia_store_sqlite::{SqliteStore, SqliteTx};
 
@@ -86,6 +89,7 @@ fn history(engine: &TestEngine<'_>, records: u64) {
         engine
             .commit(&CommitRequest { executor: cre, worker: "w".into(), x: a.x, n: 0, steps, inputs: vec![] })
             .unwrap();
+        engine.checkpoint_if_due().unwrap();
         engine
             .release(&ReleaseRequest { executor: cre, worker: "w".into(), x: a.x, retry_after_ms: None })
             .unwrap();
@@ -341,10 +345,9 @@ impl Store for Failing {
     }
 }
 
-/// A checkpoint that fails for want of the store does not fail the commit that made it due; the
-/// failure is counted, and the checkpoint is written after a later commit. A `Corrupt` failure is
-/// reported with the record the commit applied (`Corrupt` stops the Engine, store.md §3), and the
-/// commit stays applied.
+/// A checkpoint that fails for want of the store is counted, and written after a later commit. A
+/// `Corrupt` failure is reported to whoever writes checkpoints (`Corrupt` stops the Engine,
+/// store.md §3). The commit that made it due was answered before, and stays applied.
 #[test]
 fn a_failed_checkpoint_is_counted_and_corrupt_is_reported() {
     let clock = ManualClock::new(0);
@@ -384,25 +387,28 @@ fn a_failed_checkpoint_is_counted_and_corrupt_is_reported() {
             steps,
             inputs: vec![],
         });
+        let checkpoint = engine.checkpoint_if_due();
         assert!(engine.store().plan.lock().unwrap().is_none(), "the fault was injected");
         engine
             .release(&ReleaseRequest { executor: cre, worker: "w".into(), x: a.x, retry_after_ms: None })
             .unwrap();
-        result
+        (result.unwrap(), checkpoint)
     };
 
-    commit(None).unwrap();
+    commit(None).1.unwrap();
     assert_eq!(checkpoints(&engine), [1]);
-    let r = commit(Some(TxError::Unavailable("injected".into()))).unwrap();
+    let (r, failed) = commit(Some(TxError::Unavailable("injected".into())));
+    assert!(matches!(failed, Err(EngineError::StoreUnavailable(_))), "{failed:?}");
     assert_eq!((r.record, engine.checkpoint_failures()), (2, 1));
-    let r = commit(Some(TxError::Indeterminate("injected".into()))).unwrap();
+    let (r, failed) = commit(Some(TxError::Indeterminate("injected".into())));
+    assert!(matches!(failed, Err(EngineError::OutcomeUnknown(_))), "{failed:?}");
     assert_eq!((r.record, engine.checkpoint_failures()), (3, 2));
     assert_eq!(checkpoints(&engine), [1]);
-    commit(None).unwrap();
+    commit(None).1.unwrap();
     assert_eq!(checkpoints(&engine), [1, 4], "written again after a later commit");
     assert_eq!(engine.checkpoint_failures(), 0);
     match commit(Some(TxError::Corrupt("injected".into()))) {
-        Err(EngineError::Corrupt(m)) => assert!(m.contains("record 5 applied"), "{m}"),
+        (r, Err(EngineError::Corrupt(m))) => assert_eq!((r.record, m.as_str()), (5, "injected")),
         other => panic!("{other:?}"),
     }
     assert_eq!(engine.snapshot().unwrap().journal.len(), 5, "the commit stays applied");
@@ -541,6 +547,7 @@ fn a_checkpoint_read_before_a_restore_is_never_installed() {
         engine
             .commit(&CommitRequest { executor: cre, worker: "w".into(), x: a.x, n: 0, steps, inputs: vec![] })
             .unwrap();
+        engine.checkpoint_if_due().unwrap();
         engine
             .release(&ReleaseRequest { executor: cre, worker: "w".into(), x: a.x, retry_after_ms: None })
             .unwrap();
@@ -550,4 +557,173 @@ fn a_checkpoint_read_before_a_restore_is_never_installed() {
     assert!(checkpoints(&engine).is_empty(), "the checkpoint at 6 was read from a history restored to 3");
     engine.checkpoint().unwrap();
     assert_eq!(checkpoints(&engine), [3]);
+}
+
+/// A store whose reads stop at their end, inside the transaction, in the thread named `held`:
+/// [`Holding::held`] tells when, and the test's permit lets it go on.
+struct Holding {
+    inner: SqliteStore,
+    held: Barrier,
+    go: Barrier,
+}
+
+impl Store for Holding {
+    type Read<'a> = SqliteTx<'a>;
+    type Write<'a> = SqliteTx<'a>;
+
+    fn read<T, E: From<StoreFault>>(
+        &self,
+        mut f: impl FnMut(&Self::Read<'_>) -> Result<T, E>,
+    ) -> Result<T, TxError<E>> {
+        self.inner.read(|tx| {
+            let read = f(tx);
+            if std::thread::current().name() == Some("held") {
+                self.held.wait();
+                self.go.wait();
+            }
+            read
+        })
+    }
+
+    fn write<T, E: From<StoreFault>>(
+        &self,
+        f: impl FnMut(&mut Self::Write<'_>) -> Result<T, E>,
+    ) -> Result<T, TxError<E>> {
+        self.inner.write(f)
+    }
+}
+
+fn round<S: Store>(engine: &Engine<S, &ManualClock, &RecordingNotifier, Fifo>) -> Result<u64, EngineError> {
+    let worker = || "w".to_owned();
+    let cre = Identity::Gen(0);
+    let a = engine
+        .acquire(&AcquireRequest { classes: None, worker: worker(), executor: Some(cre), lease_ms: None })?
+        .unwrap();
+    let steps = vec![LocalStep::Comp { data: a.view.data }];
+    let commit = CommitRequest { executor: cre, worker: worker(), x: a.x, n: 0, steps, inputs: vec![] };
+    let record = engine.commit(&commit)?.record;
+    engine.release(&ReleaseRequest { executor: cre, worker: worker(), x: a.x, retry_after_ms: None })?;
+    Ok(record)
+}
+
+/// No commit waits for a checkpoint: while one is held in the middle of its reads, commits go on
+/// being applied and answered; each says that one is due. Let go, it is installed where it was
+/// read, and the next, for all those notices, at the journal's end.
+#[test]
+fn a_checkpoint_held_back_delays_no_commit() {
+    let (clock, notifier) = (ManualClock::new(0), RecordingNotifier::default());
+    let dir = tempfile::tempdir().unwrap();
+    let inner = SqliteStore::create(&dir.path().join("h.db")).unwrap();
+    TestEngine::init(&inner, &Fifo, &&clock, &m0()).unwrap();
+    let store = Holding { inner, held: Barrier::new(2), go: Barrier::new(2) };
+    let config = EngineConfig { checkpoint_interval_records: 3, ..EngineConfig::default() };
+    let engine = Engine::open_with(store, &clock, &notifier, Fifo, config).unwrap();
+    let due = || notifier.take().iter().filter(|n| matches!(n, Notice::CheckpointDue)).count();
+    for record in 1..=3 {
+        assert_eq!(due(), 0);
+        assert_eq!(round(&engine), Ok(record));
+    }
+    assert_eq!(due(), 1);
+    std::thread::scope(|scope| {
+        let checkpoint = || engine.checkpoint_if_due().unwrap();
+        let writing =
+            std::thread::Builder::new().name("held".into()).spawn_scoped(scope, checkpoint).unwrap();
+        // its two reads: whether one is due, and the state
+        for record in [4, 14] {
+            engine.store().held.wait();
+            for record in record..record + 10 {
+                assert_eq!(round(&engine), Ok(record));
+            }
+            assert_eq!(due(), 10);
+            assert!(checkpoints(&engine).is_empty());
+            engine.store().go.wait();
+        }
+        writing.join().unwrap();
+    });
+    assert_eq!(checkpoints(&engine), [13], "as read, before the last ten");
+    engine.checkpoint_if_due().unwrap();
+    engine.checkpoint_if_due().unwrap();
+    assert_eq!(checkpoints(&engine), [13, 23]);
+    assert_eq!(round(&engine), Ok(24));
+    assert_eq!(due(), 0);
+    engine.verify().unwrap();
+}
+
+/// Commits, revokes, restores, forgets and checkpoints at once: whatever came between a checkpoint's
+/// read and its install, every checkpoint left is the replay at its index, none is beyond the
+/// journal or below the horizon (`verify`), and nothing failed. The commits go on until each of the
+/// others has come often enough among them, however fast the store is.
+#[test]
+fn checkpoints_among_restores_forgets_and_revokes() {
+    const COMMITS: u64 = 600;
+    const EACH: u64 = 10;
+    let (clock, notifier) = (ManualClock::new(0), RecordingNotifier::default());
+    let dir = tempfile::tempdir().unwrap();
+    let store = SqliteStore::create(&dir.path().join("c.db")).unwrap();
+    TestEngine::init(&store, &Fifo, &&clock, &m0()).unwrap();
+    let config = EngineConfig { checkpoint_interval_records: 2, ..EngineConfig::default() };
+    let engine = Engine::open_with(store, &clock, &notifier, Fifo, config).unwrap();
+    let done = AtomicBool::new(false);
+    let (written, applied) = (AtomicU64::new(0), AtomicU64::new(0));
+    let running = || !done.load(Ordering::SeqCst);
+    let (restored, forgot) = (AtomicU64::new(0), AtomicU64::new(0));
+    let count = |n: &AtomicU64| n.load(Ordering::SeqCst);
+    let enough = || [&applied, &restored, &forgot, &written].iter().all(|n| count(n) > EACH);
+    let start = std::time::Instant::now();
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            for turn in 0u64.. {
+                if turn >= COMMITS && (enough() || start.elapsed().as_secs() > 60) {
+                    break;
+                }
+                match round(&engine) {
+                    Ok(_) => drop(applied.fetch_add(1, Ordering::SeqCst)),
+                    Err(EngineError::StaleRight) => {}
+                    Err(e) => panic!("{e:?}"),
+                }
+            }
+            done.store(true, Ordering::SeqCst);
+        });
+        for _ in 0..2 {
+            scope.spawn(|| {
+                let mut last = None;
+                while running() {
+                    engine.checkpoint_if_due().unwrap();
+                    let now = engine.store().read(|tx| tx.last_checkpoint()).unwrap();
+                    written.fetch_add(u64::from(now != last), Ordering::SeqCst);
+                    last = now;
+                }
+            });
+        }
+        scope.spawn(|| {
+            while running() {
+                engine.revoke(&Identity::Gen(0)).unwrap();
+                std::thread::sleep(std::time::Duration::from_millis(7));
+            }
+        });
+        // a forget, two restores, and again; each waits for the journal to be long enough, however slow the disk
+        let mut turn = 0u64;
+        while running() {
+            let (generation, length) = engine.position().unwrap();
+            let horizon = engine.store().read(|tx| tx.meta()).unwrap().unwrap().horizon;
+            if turn % 3 == 0 {
+                if length > horizon + 6 {
+                    // a restore of this thread only: the generation holds, the length may have grown
+                    engine.forget(length - 5, generation).unwrap();
+                    forgot.fetch_add(1, Ordering::SeqCst);
+                    turn += 1;
+                }
+            } else if length > horizon + 2 {
+                engine.restore(length - 2).unwrap();
+                restored.fetch_add(1, Ordering::SeqCst);
+                turn += 1;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(4));
+        }
+    });
+    engine.verify().unwrap();
+    let counts = [&applied, &restored, &forgot, &written].map(count);
+    eprintln!("applied, restored, forgot, checkpoints seen: {counts:?}");
+    assert!(counts.iter().all(|n| *n > EACH), "{counts:?}");
+    assert_eq!(engine.checkpoint_failures(), 0);
 }

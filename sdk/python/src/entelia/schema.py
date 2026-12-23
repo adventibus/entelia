@@ -1,22 +1,32 @@
-"""Program API, internal: ``State`` and ``Message``, records whose encoding is derived from their
-annotations (sdk.md §7.2). Exported by ``entelia``; see ``entelia.declarative``."""
+"""``State`` and ``Message``: records whose encoding is derived from their annotations (sdk.md §4.1)."""
 
 from __future__ import annotations
 
 import copy
+import json
 import dataclasses
 import enum
 import functools
 import types
 import typing
-from typing import Any, ClassVar
+from typing import Any, ClassVar, cast
 
 from . import codec
 from .errors import ProgramError
-from .program import NOT_DECODED
 from .wire import Endpoint, Payload
 
-__all__ = ["Message", "State", "field", "to_payload"]
+__all__ = ["NOT_DECODED", "Message", "State", "field", "to_payload"]
+
+
+class NotDecoded(enum.Enum):
+    NOT_DECODED = "NOT_DECODED"
+
+    def __repr__(self) -> str:
+        return "NOT_DECODED"
+
+
+NOT_DECODED = NotDecoded.NOT_DECODED
+"""What decoding returns for a value of another type. Out of band: ``None`` is a value like any other."""
 
 field = dataclasses.field
 
@@ -112,6 +122,82 @@ class _Dict(_Codec):
         return {k: self.value.decode(i) for k, i in v.items()}
 
 
+class _IntKeys(_Codec):
+    """``dict[int, V]``: a map whose keys are the integers in decimal, in their one usual form."""
+
+    def __init__(self, value: _Codec) -> None:
+        self.value = value
+
+    def encode(self, v: Any) -> codec.Value:
+        if not isinstance(v, dict) or not all(type(k) is int for k in v):
+            raise _Bad(f"{v!r} is not a dict with int keys")
+        return {str(k): self.value.encode(i) for k, i in v.items()}
+
+    def decode(self, v: codec.Value) -> Any:
+        if not isinstance(v, dict):
+            raise _Bad("not a map")
+        out = {}
+        for k, i in v.items():
+            try:
+                n = int(k)
+            except ValueError:
+                raise _Bad(f"{k!r} is not an integer") from None
+            if str(n) != k:
+                raise _Bad(f"{k!r} is not the usual form of an integer")
+            out[n] = self.value.decode(i)
+        return dict(sorted(out.items()))
+
+
+class _EndpointKeys(_Codec):
+    """``dict[Endpoint, V]``: each key is the endpoint's JSON, keys sorted and without spaces."""
+
+    @staticmethod
+    def text(e: Endpoint) -> str:
+        return json.dumps(e.to_json(), sort_keys=True, separators=(",", ":"))
+
+    def __init__(self, value: _Codec) -> None:
+        self.value = value
+
+    def encode(self, v: Any) -> codec.Value:
+        if not isinstance(v, dict) or not all(isinstance(k, Endpoint) for k in v):
+            raise _Bad(f"{v!r} is not a dict with Endpoint keys")
+        return {self.text(k): self.value.encode(i) for k, i in v.items()}
+
+    def decode(self, v: codec.Value) -> Any:
+        if not isinstance(v, dict):
+            raise _Bad("not a map")
+        out = {}
+        for k, i in v.items():
+            try:
+                e = _Endpoint().decode(json.loads(k))
+            except ValueError:
+                raise _Bad(f"{k!r} is not an endpoint") from None
+            if self.text(e) != k:
+                raise _Bad(f"{k!r} is not the one encoding of an endpoint")
+            out[e] = self.value.decode(i)
+        return dict(sorted(out.items(), key=lambda kv: kv[0].sort_key()))
+
+
+class _Set(_Codec):
+    """``set[T]``: the list of its items, in the order of their encodings."""
+
+    def __init__(self, item: _Codec) -> None:
+        self.item = item
+
+    def encode(self, v: Any) -> codec.Value:
+        if not isinstance(v, set):
+            raise _Bad(f"{v!r} is not a set")
+        return sorted((self.item.encode(i) for i in v), key=codec.encode)
+
+    def decode(self, v: codec.Value) -> Any:
+        if not isinstance(v, list):
+            raise _Bad("not a list")
+        out = {self.item.decode(i) for i in v}
+        if self.encode(out) != v:
+            raise _Bad("not the one encoding of a set")
+        return out
+
+
 class _Union(_Codec):
     """``A | B | …``: encoded by the first alternative that accepts the value; decoded by the first
     alternative that accepts the encoding and gives the same encoding back."""
@@ -175,7 +261,7 @@ class _Endpoint(_Codec):
 class _Record(_Codec):
     """A ``State`` or ``Message``: a map of its fields (and, for a message, its tag)."""
 
-    def __init__(self, cls: type) -> None:
+    def __init__(self, cls: Any) -> None:
         self.cls = cls
 
     def fields(self) -> dict[str, _Codec]:
@@ -236,9 +322,15 @@ def _codec_for(tp: Any) -> _Codec:
     origin, args = typing.get_origin(tp), typing.get_args(tp)
     if origin is list:
         return _List(_codec_for(args[0]))
+    if origin is set:
+        return _Set(_codec_for(args[0]))
     if origin is dict:
+        if args[0] is int:
+            return _IntKeys(_codec_for(args[1]))
+        if args[0] is Endpoint:
+            return _EndpointKeys(_codec_for(args[1]))
         if args[0] is not str:
-            raise TypeError(f"a dict state field needs text keys, not {args[0]!r}")
+            raise TypeError(f"a dict state field needs text, int or Endpoint keys, not {args[0]!r}")
         return _Dict(_codec_for(args[1]))
     if origin is tuple:
         if len(args) == 2 and args[1] is Ellipsis:
@@ -268,14 +360,17 @@ def value_schema(tp: Any) -> dict:
         return {"type": "endpoint"}
     if isinstance(tp, type) and issubclass(tp, _Record_Base):
         props = tp.field_schemas()
-        required = [f.name for f in dataclasses.fields(tp)
-                    if f.default is dataclasses.MISSING and f.default_factory is dataclasses.MISSING]
+        required = [f.name for f in dataclasses.fields(tp) if f.name not in tp._omitted()] if not tp._lenient else \
+            [f.name for f in dataclasses.fields(tp)
+             if f.default is dataclasses.MISSING and f.default_factory is dataclasses.MISSING]
         tag = tp._tag_entry()
         if tag is not None:
             props = {**props, tag[0]: {"enum": [tag[1]]}}
             required = [*required, tag[0]]
         return {"type": "object", "properties": props, "required": required, "additionalProperties": False}
     origin, args = typing.get_origin(tp), typing.get_args(tp)
+    if origin is set:
+        return {"type": "array", "items": value_schema(args[0]), "uniqueItems": True}
     if origin is list or (origin is tuple and len(args) == 2 and args[1] is Ellipsis):
         return {"type": "array", "items": value_schema(args[0])}
     if origin is tuple:
@@ -295,9 +390,12 @@ def _wrap_mutable_defaults(cls: type) -> None:
             setattr(cls, name, dataclasses.field(default_factory=functools.partial(copy.deepcopy, default)))
 
 
+@typing.dataclass_transform()  # so type checkers know the constructor of every subclass
 class _Record_Base:
     """Common base of ``State`` and ``Message``."""
 
+    if typing.TYPE_CHECKING:
+        __dataclass_fields__: ClassVar[dict[str, Any]]
     _lenient: ClassVar[bool] = False
 
     def __init_subclass__(cls, **kw: Any) -> None:
@@ -330,7 +428,7 @@ class _Record_Base:
             unknown = [n for n in names if n not in fs]
             if unknown:
                 raise TypeError(f"{cls.__name__}.omit_defaults names no field: {unknown}")
-            cached = {n: fs[n].default if fs[n].default is not dataclasses.MISSING else fs[n].default_factory()
+            cached = {n: fs[n].default if fs[n].default is not dataclasses.MISSING else cast(Any, fs[n]).default_factory()
                       for n in names}
             setattr(cls, "_omitted_defaults", cached)
         return cached
@@ -340,6 +438,17 @@ class _Record_Base:
         """Each field's ``value_schema``: what its encoded value may be."""
         hints = typing.get_type_hints(cls)
         return {f.name: value_schema(hints[f.name]) for f in dataclasses.fields(cls)}
+
+    @classmethod
+    def decode_fields(cls, values: dict[str, codec.Value]) -> dict[str, Any]:
+        """Some of the fields, each decoded from its encoded value."""
+        codecs = cls._field_codecs()
+        if unknown := sorted(set(values) - set(codecs)):
+            raise ProgramError(f"{cls.__name__}: not fields of it: {unknown}")
+        try:
+            return {k: codecs[k].decode(v) for k, v in values.items()}
+        except _Bad as e:
+            raise ProgramError(f"{cls.__name__}: {e}") from None
 
     def to_value(self) -> codec.Value:
         """The value of the codec's data model this record encodes to."""
@@ -364,9 +473,27 @@ class State(_Record_Base):
     ``omit_defaults`` names fields encoded only when they differ from their default (each needs
     one): absent, a field decodes to its default; present with its default, the encoding is not
     canonical and is refused. A library's bookkeeping fields so stay out of the encoding of every
-    initial state, and so out of a package's initialization descriptor (worker-package.md §5)."""
+    initial state, and so out of a package's initialization descriptor (worker-package.md §5).
+    ``complete`` fills them in for an observer."""
 
     omit_defaults: ClassVar[tuple[str, ...]] = ()
+    def __setattr__(self, name: str, value: Any) -> None:
+        """A field that is not declared is not encoded, so it would be lost: an error. In an activation the
+        state is bound to its program's control field (``_control_field``, set by the SDK on the instance:
+        which field it is belongs to the program, not to this class), and only ``ctx.enter`` changes that."""
+        if name not in self.__dataclass_fields__ and name != "_control_open" and not hasattr(type(self), name):
+            raise AttributeError(f"{type(self).__name__} has no field {name!r}")
+        if name == self.__dict__.get("_control_field") and "_control_open" not in self.__dict__:
+            raise AttributeError(f"{name!r} is the control state: ctx.enter(...) changes it")
+        super().__setattr__(name, value)
+
+    @classmethod
+    def complete(cls, value: dict[str, codec.Value]) -> dict[str, codec.Value]:
+        """``value``, an encoded state as it is stored, with every field ``omit_defaults`` left out of
+        it at its encoded default. For reading only: the result is not the state's encoding. The other
+        fields are taken as they are, not checked."""
+        codecs = cls._field_codecs()
+        return {**{n: codecs[n].encode(copy.deepcopy(d)) for n, d in cls._omitted().items()}, **value}
 
 
 class Message(_Record_Base):
@@ -404,7 +531,7 @@ class Message(_Record_Base):
 
 
 def to_payload(value: Any) -> Payload:
-    """What ``Transaction.send`` writes: a ``Message``, a ``Payload``, raw ``bytes`` (one message),
+    """What ``TransitionContext.send`` writes: a ``Message``, a ``Payload``, raw ``bytes`` (one message),
     or a value of the codec's data model (one message, its encoding)."""
     if isinstance(value, Message):
         return value.payload()

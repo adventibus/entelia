@@ -312,7 +312,7 @@ def child_typed(h: History, child: str, spec: dict) -> Any:
     t, s0 = codec.decode_typed(h.creation(child).steps[h.created[child][1] - 1].init)
     assert t == spec["type"]
     program = w.TYPES[t]
-    program.check_initial(s0)
+    program.initial_data(s0)
     assert {k: v for k, v in s0.items() if k not in ("env", "res", "D")} == \
         {k: v for k, v in spec["init"].items() if k not in ("env", "res", "D")}, "s₀ is the policy's"
     return s0

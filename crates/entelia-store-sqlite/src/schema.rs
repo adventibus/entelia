@@ -1,4 +1,4 @@
-//! Connection settings (`store-sqlite.md` §2), schema version 8 (§4) and the upgrades from 1–7.
+//! Connection settings (`store-sqlite.md` §2), schema version 9 (§4) and the upgrades from 1–8.
 
 use std::path::Path;
 
@@ -7,7 +7,7 @@ use rusqlite::{Connection, OpenFlags};
 use crate::OpenError;
 
 /// `PRAGMA user_version` of this schema.
-pub const VERSION: i64 = 8;
+pub const VERSION: i64 = 9;
 
 /// Opens a connection to a file store with the settings of §2.
 pub fn connect(path: &Path, flags: OpenFlags) -> Result<Connection, OpenError> {
@@ -23,6 +23,25 @@ pub fn connect(path: &Path, flags: OpenFlags) -> Result<Connection, OpenError> {
     Ok(conn)
 }
 
+/// Refuses a file whose schema version this build does not know, newer or none at all, before
+/// anything is written to it (SQ-3): not the journal mode, and not the pending frames of its WAL,
+/// which closing the last connection would otherwise move into the file.
+pub fn check_known(path: &Path) -> Result<(), OpenError> {
+    let mut wal = path.as_os_str().to_owned();
+    wal.push("-wal");
+    let pending = std::fs::metadata(wal).is_ok_and(|m| m.len() > 0);
+    let flags = OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+    let conn = Connection::open_with_flags(path, flags)?;
+    conn.busy_timeout(std::time::Duration::from_millis(5000))?;
+    conn.set_db_config(rusqlite::config::DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, pending)?;
+    match version(&conn)? {
+        1..=VERSION => Ok(()),
+        other => Err(OpenError(format!(
+            "schema version {other}: this build reads versions 1 to {VERSION}; the store is left unchanged"
+        ))),
+    }
+}
+
 /// The per-connection settings of §2 other than the journal mode.
 pub fn configure(conn: &Connection) -> Result<(), OpenError> {
     conn.execute_batch(
@@ -31,6 +50,14 @@ pub fn configure(conn: &Connection) -> Result<(), OpenError> {
          PRAGMA trusted_schema = OFF;",
     )?;
     conn.busy_timeout(std::time::Duration::from_millis(5000))?;
+    // More than the statements this crate has: one commit uses about twenty in turn, and a cache
+    // that holds fewer than a commit uses prepares each of them again every time.
+    conn.set_prepared_statement_cache_capacity(128);
+    // Without this, SQLite compiles some kept statements again for every new bound value, in case
+    // another plan suits it better: the right of an executor, its channels, the offered page. That was
+    // a third of the Engine's CPU time, most of it under the write lock. No query here needs a bound
+    // value to choose its index: each names the condition of the partial index it is for.
+    conn.set_db_config(rusqlite::config::DbConfig::SQLITE_DBCONFIG_ENABLE_QPSG, true)?;
     Ok(())
 }
 
@@ -74,7 +101,94 @@ pub fn upgrade(conn: &Connection) -> Result<(), OpenError> {
     if version(conn)? == 7 {
         upgrade_7(conn)?;
     }
+    if version(conn)? == 8 {
+        upgrade_8(conn)?;
+    }
     Ok(())
+}
+
+/// §4.8, §4.9: Worker credentials, none yet, and every held right was acquired under the
+/// unrestricted token (`credential` NULL); every right and exposure row carries a digest, and the
+/// `access` row says which rows there are. The upgrade computes them from the rows as they are. It
+/// is refused, and nothing is changed, if the meta row differs from its digest or the rights do not
+/// agree with it and with their executors: those rows cannot be what the old build wrote.
+fn upgrade_8(conn: &Connection) -> Result<(), OpenError> {
+    conn.execute_batch("BEGIN IMMEDIATE;")?;
+    let added = (|| -> Result<(), OpenError> {
+        // Another process may have upgraded the store since its version was read (§3.2).
+        if version(conn)? != 8 {
+            return Ok(());
+        }
+        conn.execute_batch(CREDENTIALS)?;
+        conn.execute_batch(ACCESS)?;
+        seal_access(conn).map_err(|e| {
+            OpenError(format!(
+                "upgrade to schema 9 refused: {}; the store stays at version 8, unchanged",
+                e.message
+            ))
+        })?;
+        conn.execute_batch("PRAGMA user_version = 9;")?;
+        Ok(())
+    })();
+    match added {
+        Ok(()) => conn.execute_batch("COMMIT;")?,
+        // As in `upgrade_7`.
+        Err(_) => drop(conn.execute_batch("ROLLBACK;")),
+    }
+    added
+}
+
+/// Writes the digest of every right and exposure row, each executor's record of its right, and the
+/// `access` row (§4.9).
+fn seal_access(conn: &Connection) -> Result<(), entelia_engine::store::StoreFault> {
+    use crate::access::{Root, Set, position};
+    use crate::tx::{RightFields, exposure_digest, right_digest, sql};
+    use entelia_engine::store::StoreFault;
+    crate::tx::checked_meta(conn)?;
+    let mut root = Root { position: position(conn)?, ..Root::default() };
+    let query = r#"SELECT count(*) FROM executor e
+                   WHERE has_right <> EXISTS (SELECT 1 FROM "right" r WHERE r.cre = e.cre)"#;
+    let wrong: i64 = conn.query_row(query, [], |r| r.get(0)).map_err(sql)?;
+    if wrong > 0 {
+        return Err(StoreFault::corrupt(format!("{wrong} executors disagree with the rights held")));
+    }
+    let rights: Vec<RightFields> = conn
+        .prepare(r#"SELECT cre, worker, x, n, view, observed_at, lease_expires FROM "right""#)
+        .map_err(sql)?
+        .query_map([], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, None))
+        })
+        .map_err(sql)?
+        .collect::<Result<_, _>>()
+        .map_err(sql)?;
+    for right in rights {
+        let (cre, x, next_right) = (&right.0, right.2, root.position.2);
+        if x >= next_right {
+            return Err(StoreFault::corrupt(format!(
+                "the right {x} of {cre} was never issued (next: {next_right})"
+            )));
+        }
+        let digest = right_digest(&right);
+        conn.execute(r#"UPDATE "right" SET digest = ?2 WHERE cre = ?1"#, rusqlite::params![cre, digest])
+            .map_err(sql)?;
+        conn.execute("UPDATE executor SET right_digest = ?2 WHERE cre = ?1", rusqlite::params![cre, digest])
+            .map_err(sql)?;
+        root.change(Set::Rights, None, Some(&digest));
+    }
+    let exposures: Vec<(String, String)> = conn
+        .prepare("SELECT alias, cre FROM exposure")
+        .map_err(sql)?
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+        .map_err(sql)?
+        .collect::<Result<_, _>>()
+        .map_err(sql)?;
+    for (alias, cre) in exposures {
+        let digest = exposure_digest(&alias, &cre);
+        conn.execute("UPDATE exposure SET digest = ?2 WHERE alias = ?1", rusqlite::params![alias, digest])
+            .map_err(sql)?;
+        root.change(Set::Exposures, None, Some(&digest));
+    }
+    root.write(conn)
 }
 
 /// §4.7: every record row, the meta row, and every receipt, input and output row carry a digest,
@@ -240,13 +354,57 @@ pub fn check_version(conn: &Connection) -> Result<(), OpenError> {
     Ok(())
 }
 
-/// Creates schema version 8 in one transaction.
+/// Creates schema version 9 in one transaction.
 pub fn create(conn: &Connection) -> Result<(), OpenError> {
     conn.execute_batch(&format!(
-        "BEGIN IMMEDIATE; {SCHEMA} {CHUNK} {SEGMENT} {HORIZON} {FENCE} {DIGEST} PRAGMA user_version = {VERSION}; COMMIT;"
+        "BEGIN IMMEDIATE; {SCHEMA} {CHUNK} {SEGMENT} {HORIZON} {FENCE} {DIGEST} {CREDENTIALS} {ACCESS}"
     ))?;
+    crate::access::Root::default().write(conn).map_err(|e| OpenError(e.message))?;
+    conn.execute_batch(&format!("PRAGMA user_version = {VERSION}; COMMIT;"))?;
     Ok(())
 }
+
+/// Worker credentials (§4.8, engine.md §18): access control, outside the logical state. A row is
+/// never deleted: a name and a token digest are used once, ever. `disabled` is when it was disabled
+/// (`NULL`: enabled). The classes of a scoped credential are rows of `worker_credential_class`;
+/// `scoped = 0`: every class. Each right records the credential it was acquired under (`NULL`: the
+/// unrestricted token).
+const CREDENTIALS: &str = r#"CREATE TABLE worker_credential (
+  name         TEXT    PRIMARY KEY,
+  token_sha256 BLOB    NOT NULL UNIQUE CHECK (length(token_sha256) = 32),
+  scoped       INTEGER NOT NULL CHECK (scoped IN (0, 1)),
+  added        INTEGER NOT NULL,
+  disabled     INTEGER,
+  digest       BLOB    NOT NULL
+) STRICT;
+CREATE TABLE worker_credential_class (
+  name  TEXT NOT NULL REFERENCES worker_credential (name),
+  class TEXT NOT NULL,
+  PRIMARY KEY (name, class)
+) STRICT, WITHOUT ROWID;
+ALTER TABLE "right" ADD COLUMN credential TEXT;
+CREATE INDEX right_credential ON "right" (credential) WHERE credential IS NOT NULL;"#;
+
+/// The integrity of the rows that decide access (§4.9): digests of the right and exposure rows
+/// (a credential's is in its table), each executor's record of its right's digest (32 zeros: no
+/// right), and the one `access` row.
+const ACCESS: &str = r#"ALTER TABLE "right" ADD COLUMN digest BLOB NOT NULL DEFAULT x'';
+ALTER TABLE exposure ADD COLUMN digest BLOB NOT NULL DEFAULT x'';
+ALTER TABLE executor ADD COLUMN right_digest BLOB NOT NULL
+  DEFAULT x'0000000000000000000000000000000000000000000000000000000000000000';
+CREATE TABLE access (
+  id             INTEGER PRIMARY KEY CHECK (id = 1),
+  generation     INTEGER NOT NULL,
+  journal_length INTEGER NOT NULL,
+  next_right     INTEGER NOT NULL,
+  credentials    INTEGER NOT NULL,
+  credential_sum BLOB    NOT NULL,
+  exposures      INTEGER NOT NULL,
+  exposure_sum   BLOB    NOT NULL,
+  rights         INTEGER NOT NULL,
+  right_sum      BLOB    NOT NULL,
+  digest         BLOB    NOT NULL
+) STRICT;"#;
 
 /// Chunks of stored steps (§4.2), shared by every record that refers to them.
 const CHUNK: &str = "CREATE TABLE chunk (
@@ -398,3 +556,34 @@ CREATE TABLE output (
 ) STRICT;
 CREATE INDEX output_by_executor ON output (cre, seq);
 "#;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Two processes read an old version, and both upgrade: the second, which gets the write lock
+    /// once the first has committed, finds the version changed and changes nothing (§3.2).
+    /// The order is arranged here; `tests/upgrade_9.rs` leaves it to several processes.
+    #[test]
+    fn an_upgrade_that_comes_second_changes_nothing() {
+        type Step = fn(&Connection) -> Result<(), OpenError>;
+        for (fixture, step) in [("develop-v7.db", upgrade_7 as Step), ("develop-v8.db", upgrade_8 as Step)] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("state.db");
+            std::fs::copy(format!("{}/tests/fixtures/{fixture}", env!("CARGO_MANIFEST_DIR")), &path).unwrap();
+            let open = || connect(&path, OpenFlags::SQLITE_OPEN_READ_WRITE).unwrap();
+            let (first, second) = (open(), open());
+            let old = version(&second).unwrap();
+            step(&first).unwrap();
+            let changes = || -> (i64, i64) {
+                let pragma = |p: &str| second.query_row(p, [], |r| r.get(0)).unwrap();
+                (pragma("PRAGMA user_version"), pragma("PRAGMA schema_version"))
+            };
+            let upgraded = changes();
+            assert_eq!(upgraded.0, old + 1);
+            step(&second).unwrap();
+            assert_eq!(changes(), upgraded, "{fixture}: the second upgrade changed the store");
+            assert_eq!(second.total_changes(), 0, "{fixture}: the second upgrade wrote rows");
+        }
+    }
+}

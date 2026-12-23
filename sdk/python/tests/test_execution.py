@@ -5,6 +5,7 @@ accepted or refused, the failing step's index and premise, and the view after an
 from __future__ import annotations
 
 import base64
+import json
 import random
 from collections import Counter
 
@@ -133,7 +134,7 @@ def build(right, steps: list) -> tuple[tuple[int, str] | None, Execution]:
             view = ex.view
             match step:
                 case Comp(data):
-                    ex.comp(data)
+                    ex.compute(data)
                 case Write(p, rest, value) if view is not None and value <= view.data and rest == view.data - value:
                     ex.write(p, value)
                 case Read(p, rest, value) if view is not None and p in view.endpoints and value <= view.endpoints[p] \
@@ -142,13 +143,13 @@ def build(right, steps: list) -> tuple[tuple[int, str] | None, Execution]:
                 case Spawn(init, chan, sign):
                     ex.spawn(init, sign, None if chan == ex.next_name() else chan)
                 case Dup(via, chan, sign):
-                    ex.dup(via, sign, None if chan == ex.next_name() else chan)
+                    ex.duplicate(via, sign, None if chan == ex.next_name() else chan)
                 case Xfer(p, via):
-                    ex.xfer(p, via)
+                    ex.transfer(p, via)
                 case Close(chan):
                     ex.close(chan)
                 case Term():
-                    ex.term()
+                    ex.terminate()
                 case _:
                     ex.add(step)
     except IllegalStep as e:
@@ -184,7 +185,7 @@ def test_check_agrees_with_the_engine(start_server):
             local = None
         built, ex = build(right, steps)
         assert built == expected, f"t={t}: builder {built}, check {expected}: {steps}"
-        assert built is not None or (ex.steps == steps and ex.view == local)
+        assert built is not None or (list(ex.steps) == steps and ex.view == local)
         seen["built"] += 1
         try:
             result = engine.commit(right, steps)
@@ -232,12 +233,12 @@ def test_builder_steps_and_names():
     assert ex.view.data == Payload.of("d", "in")
     child = ex.spawn(Payload.of("d"))
     assert child == plus(Alloc(4, 2, 3)) and ex.view.data == Payload.of("d", "in")
-    f = ex.dup(plus(E), sign="-")  # q̄ = init(0)− is owned: both new ends stay
+    f = ex.duplicate(plus(E), sign="-")  # q̄ = init(0)− is owned: both new ends stay
     assert f == minus(Alloc(4, 2, 4)) and f.dual in ex.view.endpoints
-    ex.xfer(plus(Init(1)), plus(E))  # q̄ owned: p stays
+    ex.transfer(plus(Init(1)), plus(E))  # q̄ owned: p stays
     assert plus(Init(1)) in ex.view.endpoints
     ex.send(plus(Init(1)), Payload.of("m"))
-    assert ex.steps[-2:] == [Comp(Payload.of("d", "in", "m")), Write(plus(Init(1)), Payload.of("d", "in"), Payload.of("m"))]
+    assert ex.steps[-2:] == (Comp(Payload.of("d", "in", "m")), Write(plus(Init(1)), Payload.of("d", "in"), Payload.of("m")))
     assert check(VIEW, 2, ex.steps) == ex.view
 
 
@@ -337,16 +338,91 @@ def test_builder_premise_order_and_atomic_helpers():
     with pytest.raises(IllegalStep) as e:
         ex.send(plus(Init(9)), Payload.of("m"))
     assert (e.value.index, e.value.premise) == (2, "endpoint_not_owned")
-    assert ex.steps == [] and ex.view == VIEW and ex.next_name() == Alloc(4, 0, 1)  # neither step kept
+    assert ex.steps == () and ex.view == VIEW and ex.next_name() == Alloc(4, 0, 1)  # neither step kept
     closed = View(Payload.zero, {plus(E): Payload.zero, minus(E): Payload.zero})
     ex = Execution(closed, x=1, n=1)
     ex.close(E)
     with pytest.raises(IllegalStep) as e:
-        ex.term()
+        ex.terminate()
     assert e.value.premise == "term_not_first_commit"
     ex = Execution(closed, x=1, n=0)
     ex.close(E)
-    ex.term()
+    ex.terminate()
     with pytest.raises(IllegalStep) as e:
-        ex.comp(Payload.zero)
+        ex.compute(Payload.zero)
     assert (e.value.index, e.value.premise) == (3, "step_after_term")
+
+
+# ---- what is committed is what was built -----------------------------------------------------------------
+
+
+def _act(n: int):
+    from types import SimpleNamespace
+
+    return SimpleNamespace(view=VIEW, right=SimpleNamespace(x=4, n=n), budget=None)
+
+
+def test_the_steps_of_an_execution_are_its_own():
+    """The steps checked, sent, sent again and used for the view after a lost answer are those that were
+    built: no one changes them from outside, and what is sent is encoded from them when the commit is taken,
+    whatever the meter kept to measure them."""
+    from entelia.budget import Meter
+    from entelia.worker import prepare_commit
+
+    ex = Execution(VIEW, x=4, n=0, meter=Meter())
+    ex.compute(Payload.of("d", "a"))
+    with pytest.raises(TypeError):
+        ex.steps[0] = Comp(Payload.of("d", "b"))
+    with pytest.raises(AttributeError):
+        ex.steps.append(Comp(Payload.of("d", "b")))
+    assert ex.meter is not None
+    ex.meter.encoded[0] = json.dumps(Comp(Payload.of("d", "b")).to_json(), separators=(",", ":"))  # same length
+    steps, encoded = prepare_commit(_act(0), ex)
+    assert steps == (Comp(Payload.of("d", "a")),)
+    assert list(encoded) == [json.dumps(s.to_json(), separators=(",", ":")) for s in steps]
+    with pytest.raises(AttributeError):
+        ex.x = 5  # type: ignore[misc]
+    with pytest.raises(AttributeError):
+        ex.n = 1  # type: ignore[misc]
+
+
+def test_an_execution_is_committed_only_under_the_commit_it_was_built_for():
+    from entelia.worker import ProgramError, prepare_commit
+
+    ex = Execution(VIEW, x=4, n=0)
+    ex.compute(Payload.of("d", "a"))
+    with pytest.raises(ProgramError, match=r"built for commit \(4, 0\)"):
+        prepare_commit(_act(1), ex)
+    other = Execution(VIEW, x=5, n=1)
+    other.compute(Payload.of("d", "a"))
+    with pytest.raises(ProgramError, match=r"built for commit \(5, 1\)"):
+        prepare_commit(_act(1), other)
+
+
+@pytest.mark.parametrize("helper", ["send", "spawn_data"])
+def test_a_helper_refused_by_the_budget_leaves_neither_step(helper):
+    """A helper is its listed steps or none: a budget that refuses the second leaves the builder and its meter as
+    they were, and the builder goes on as if the helper had never been asked (C-05 of the pre-merge review)."""
+    from entelia.budget import Budget, Meter
+
+    ex = Execution(VIEW, x=4, n=2, meter=Meter(Budget(steps=2)))
+    ex.compute(Payload.of("d", "v", "x"))                # one step taken: room for one more
+    before = (ex.steps, ex.view, ex.meter.steps, ex.meter.bytes, list(ex.meter.encoded))
+    with pytest.raises(errors.BudgetExceeded):
+        if helper == "send":
+            ex.send(plus(E), Payload.of("m"))
+        else:
+            ex.spawn_data(Payload.of("child"))
+    assert (ex.steps, ex.view, ex.meter.steps, ex.meter.bytes, list(ex.meter.encoded)) == before
+    ex.compute(Payload.of("d", "v"))                     # the room left is still one step
+    assert len(ex.steps) == 2 and ex.meter.steps == 2
+
+
+def test_a_step_over_the_budget_is_not_counted():
+    from entelia.budget import Budget, Meter
+
+    ex = Execution(VIEW, x=4, n=2, meter=Meter(Budget(steps=1)))
+    ex.compute(Payload.of("d"))
+    with pytest.raises(errors.BudgetExceeded):
+        ex.compute(Payload.of("d", "v"))
+    assert len(ex.steps) == 1 and ex.meter.steps == 1 and len(ex.meter.encoded) == 1

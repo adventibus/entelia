@@ -1,6 +1,6 @@
 //! The Store conformance suite (`store.md` §4), feature `store-conformance`. A backend's test
 //! crate implements [`Harness`] and expands [`store_conformance_tests!`](crate::store_conformance_tests),
-//! which generates one test per item SC-1 … SC-16.
+//! which generates one test per item SC-1 … SC-17.
 //!
 //! The suite checks the contract's observable behaviour only; costs (`store.md` §2.3) are
 //! measured by benchmarks, not here.
@@ -9,9 +9,11 @@ use std::collections::BTreeSet;
 use std::sync::Barrier;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
+use crate::scheduler::OfferMeta;
 use crate::store::{
-    ChannelRow, CheckpointRow, ExecutorRow, Exposure, InputRow, Meta, NewInput, NewOutput, OutputRow, ReadTx,
-    Receipt, RecordRow, RightRow, Store, StoreFault, TxError, WriteTx,
+    ChannelRow, CheckpointRow, CheckpointWrite, CredentialRow, ExecutorRow, Exposure, ExternalWrite,
+    InputRow, LogicalWrite, Meta, NewInput, NewOutput, OfferWrite, OutputRow, ReadTx, Receipt, RecordRow,
+    RightRow, Store, StoreFault, TxError, WorkerWrite, WriteTx,
 };
 use crate::value::{ChannelName, Cre, Identity};
 
@@ -143,7 +145,26 @@ fn channel(name: ChannelName, plus: Cre, minus: Cre) -> ChannelRow {
 }
 
 fn right(cre: Cre, x: u64, worker: &str, lease_expires: Option<u64>) -> RightRow {
-    RightRow { cre, worker: worker.into(), x, n: 2, view: bytes(7, 10), observed_at: 4, lease_expires }
+    RightRow {
+        cre,
+        worker: worker.into(),
+        x,
+        n: 2,
+        view: bytes(7, 10),
+        observed_at: 4,
+        lease_expires,
+        credential: None,
+    }
+}
+
+fn credential(name: &str, seed: u8, classes: Option<&[&str]>) -> CredentialRow {
+    CredentialRow {
+        name: name.into(),
+        token_sha256: bytes(seed, 32),
+        classes: classes.map(|c| c.iter().map(|s| s.to_string()).collect()),
+        added: 5,
+        disabled: None,
+    }
 }
 
 fn record(index: u64) -> RecordRow {
@@ -156,6 +177,10 @@ fn new_input(cre: Cre) -> NewInput {
 
 fn new_output(cre: Cre, key: &str) -> NewOutput {
     NewOutput { cre, key: key.into(), body: bytes(9, 4), posted: 10 }
+}
+
+fn offer(key: u64, not_before: Option<u64>, state: &[u8]) -> OfferMeta {
+    OfferMeta { key, not_before, state: state.to_vec() }
 }
 
 /// Everything the suite's writes can touch, read in one transaction.
@@ -175,6 +200,7 @@ struct Snapshot {
     outputs: Vec<OutputRow>,
     offers: Vec<ExecutorRow>,
     executable: Vec<Cre>,
+    credentials: Vec<CredentialRow>,
 }
 
 const CRES: [Cre; 4] = [
@@ -208,12 +234,13 @@ fn snapshot<S: Store>(store: &S) -> Snapshot {
             outputs,
             offers: tx.offer_candidates(u64::MAX >> 1, 100, None)?,
             executable: tx.executable_executors()?,
+            credentials: tx.credentials()?,
         })
     })
 }
 
-/// A populated store: meta, four executors, two channels, a right, three records, receipts,
-/// checkpoints, an exposure, inputs and outputs.
+/// A populated store: meta, four executors, two channels, a credential and a right acquired under
+/// it, three records, receipts, checkpoints, an exposure, inputs and outputs.
 fn populate<S: Store>(store: &S) {
     write(store, |tx| {
         tx.put_meta(&meta(0))?;
@@ -222,7 +249,8 @@ fn populate<S: Store>(store: &S) {
         }
         tx.put_channel(&channel(ChannelName::Init(0), g(0), g(1)))?;
         tx.put_channel(&channel(ChannelName::Alloc { x: 1, n: 0, i: 1 }, g(2), g(2)))?;
-        tx.put_right(&right(g(1), 1, "w", Some(50)))?;
+        tx.put_credential(&credential("c", 20, Some(&["t"])))?;
+        tx.put_right(&RightRow { credential: Some("c".into()), ..right(g(1), 1, "w", Some(50)) })?;
         for i in 1..=3 {
             tx.append_record(&record(i))?;
         }
@@ -245,6 +273,8 @@ fn every_write() -> Vec<WriteOp> {
         Box::new(|tx| tx.put_executor(&executor(g(0), None))),
         Box::new(|tx| tx.delete_executor(&g(2))),
         Box::new(|tx| tx.clear_due_delays(100)),
+        Box::new(|tx| tx.put_offer(&g(0), &offer(8, Some(9), &[7]))),
+        Box::new(|tx| tx.renew_lease(&g(1), 1, 77)),
         Box::new(|tx| tx.put_channel(&channel(ChannelName::Init(7), g(0), g(0)))),
         Box::new(|tx| tx.delete_channel(&ChannelName::Init(0))),
         Box::new(|tx| tx.put_right(&right(g(0), 9, "v", None))),
@@ -267,6 +297,10 @@ fn every_write() -> Vec<WriteOp> {
             tx.put_input(&input)
         }),
         Box::new(|tx| tx.insert_output_if_absent(&new_output(g(1), "k")).map(drop)),
+        Box::new(|tx| tx.put_credential(&credential("d", 21, None))),
+        Box::new(|tx| {
+            tx.put_credential(&CredentialRow { disabled: Some(9), ..credential("c", 20, Some(&["t"])) })
+        }),
     ]
 }
 
@@ -282,7 +316,11 @@ pub fn sc01_round_trip<H: Harness>(h: &H) {
         minus_h: bytes(0, 1 << 20),
         ..channel(ChannelName::Alloc { x: 1 << 62, n: 0, i: 1 }, big.cre, small.cre)
     };
-    let r = RightRow { view: Vec::new(), ..right(big.cre, (1 << 63) - 1, "worker é", Some(0)) };
+    let r = RightRow {
+        view: Vec::new(),
+        credential: Some("credential é".into()),
+        ..right(big.cre, (1 << 63) - 1, "worker é", Some(0))
+    };
     let rec = RecordRow { decl: Some(bytes(1, 1 << 20)), steps: Vec::new(), ..record(1) };
     let receipt = Receipt { x: (1 << 63) - 1, n: 5, index: 1, generation: 2 };
     let cp = CheckpointRow { index: 1, state: bytes(2, 1 << 20) };
@@ -696,7 +734,8 @@ pub fn sc09_journal<H: Harness>(h: &H) {
     write(&store, |tx| tx.append_record(&record(1)));
 }
 
-/// SC-10: `checkpoint_at_or_before` picks the greatest index `≤ i`; `delete_checkpoints_after`.
+/// SC-10: `checkpoint_at_or_before` picks the greatest index `≤ i`, `last_checkpoint` the greatest;
+/// `delete_checkpoints_after`.
 pub fn sc10_checkpoints<H: Harness>(h: &H) {
     let store = h.fresh();
     write(&store, |tx| {
@@ -706,6 +745,8 @@ pub fn sc10_checkpoints<H: Harness>(h: &H) {
         Ok(())
     });
     let picked = |i| read(&store, |tx| tx.checkpoint_at_or_before(i)).map(|c| c.index);
+    let last = || read(&store, |tx| tx.last_checkpoint());
+    assert_eq!(last(), Some(9));
     assert_eq!(
         [0, 2, 3, 5, 6, 8, 9, 100, u64::MAX].map(picked),
         [None, None, Some(3), Some(3), Some(6), Some(6), Some(9), Some(9), Some(9)]
@@ -713,8 +754,10 @@ pub fn sc10_checkpoints<H: Harness>(h: &H) {
     assert_eq!(read(&store, |tx| tx.checkpoint_at_or_before(7)).map(|c| c.state), Some(bytes(6, 3)));
     write(&store, |tx| tx.delete_checkpoints_after(6));
     assert_eq!([5, 6, 100].map(picked), [Some(3), Some(6), Some(6)]);
+    assert_eq!(last(), Some(6));
     write(&store, |tx| tx.delete_checkpoints_after(0));
     assert_eq!(picked(100), None);
+    assert_eq!(last(), None);
 }
 
 /// SC-11: offer candidates: only executable executors without a right whose `not_before` is
@@ -1148,7 +1191,104 @@ macro_rules! store_conformance_tests {
         fn sc16_forgetting() {
             $crate::store_conformance::sc16_forgetting(&$harness)
         }
+        #[test]
+        fn sc17_credentials() {
+            $crate::store_conformance::sc17_credentials(&$harness)
+        }
+        #[test]
+        fn sc18_narrow_writes() {
+            $crate::store_conformance::sc18_narrow_writes(&$harness)
+        }
     };
+}
+
+/// SC-17: Worker credentials round-trip; they are found by name and by token digest, listed by
+/// name, updated in place (disabled), and kept across a reopen; a second credential with the same
+/// token digest fails; the rights of a credential are those acquired under it; restoring the
+/// resources or ending every right leaves the credentials as they were.
+pub fn sc17_credentials<H: Harness>(h: &H) {
+    let store = h.fresh();
+    populate(&store);
+    let b = credential("b é", 22, Some(&["t1", "t2"]));
+    write(&store, |tx| {
+        tx.put_credential(&b)?;
+        tx.put_right(&RightRow { credential: Some("b é".into()), ..right(g(2), 2, "b é/1", None) })?;
+        tx.put_right(&right(g(0), 3, "w", None))
+    });
+    read(&store, |tx| {
+        assert_eq!(tx.credential("b é")?, Some(b.clone()));
+        assert_eq!(tx.credential("x")?, None);
+        assert_eq!(tx.credential_by_token(&bytes(22, 32))?, Some(b.clone()));
+        assert_eq!(tx.credential_by_token(&bytes(99, 32))?, None);
+        let names: Vec<String> = tx.credentials()?.into_iter().map(|c| c.name).collect();
+        assert_eq!(names, ["b é", "c"]);
+        let of = |name: &str| -> Result<Vec<u64>, StoreFault> {
+            Ok(tx.rights_of_credential(name)?.into_iter().map(|r| r.x).collect())
+        };
+        assert_eq!((of("c")?, of("b é")?, of("x")?), (vec![1], vec![2], vec![]));
+        assert_eq!(tx.right(&g(0))?.and_then(|r| r.credential), None);
+        Ok(())
+    });
+    // a second credential with the same token digest fails, and changes nothing
+    let before = snapshot(&store);
+    let outcome: Outcome<()> = store.write(|tx| Ok(tx.put_credential(&credential("e", 22, None))?));
+    assert!(is_corrupt(&outcome), "{outcome:?}");
+    assert_eq!(snapshot(&store), before);
+    // disabled in place; resources replaced and rights ended leave the credentials
+    let disabled = CredentialRow { disabled: Some(77), ..b.clone() };
+    write(&store, |tx| {
+        tx.put_credential(&disabled)?;
+        tx.replace_resources(&[executor(g(9), Some(1))], &[])?;
+        tx.delete_all_rights()
+    });
+    let store = h.reopen(store);
+    read(&store, |tx| {
+        assert_eq!(tx.credential("b é")?, Some(disabled.clone()));
+        assert_eq!(tx.credential("c")?, Some(credential("c", 20, Some(&["t"]))));
+        assert!(tx.rights_of_credential("c")?.is_empty());
+        Ok(())
+    });
+}
+
+/// SC-18: `put_offer` replaces the policy's metadata of a live executor and `renew_lease` the end
+/// of one right's lease; each changes nothing else, whatever the row holds, and refuses what does
+/// not exist.
+pub fn sc18_narrow_writes<H: Harness>(h: &H) {
+    let store = h.fresh();
+    populate(&store);
+    write(&store, |tx| tx.put_executor(&ExecutorRow { touched: true, ..full_executor(g(5)) }));
+    write(&store, |tx| tx.put_right(&RightRow { lease_expires: None, ..right(g(5), 4, "v", None) }));
+    let mut expected = snapshot(&store);
+
+    for (cre, meta) in
+        [(g(5), offer(8, Some(9), &[7, 0, 7])), (g(5), offer(0, None, &[])), (g(1), offer(3, None, &[1]))]
+    {
+        write(&store, |tx| tx.put_offer(&cre, &meta));
+        let row = expected.executors.iter_mut().find(|e| e.cre == cre).expect("live");
+        (row.offer_key, row.not_before, row.sched_state) = (Some(meta.key), meta.not_before, meta.state);
+        assert_eq!(snapshot(&store), expected, "put_offer of {cre:?}");
+    }
+    for (cre, x, expires) in [(g(1), 1, 77), (g(1), 1, 3), (g(5), 4, 9)] {
+        write(&store, |tx| {
+            tx.renew_lease(&cre, x, expires)?;
+            assert_eq!(tx.right(&cre)?.and_then(|r| r.lease_expires), Some(expires));
+            Ok(())
+        });
+        let row = expected.rights.iter_mut().find(|r| r.cre == cre).expect("held");
+        row.lease_expires = Some(expires);
+        assert_eq!(snapshot(&store), expected, "renew_lease of {cre:?}");
+    }
+    assert_eq!(read(&store, |tx| tx.expired_rights(9)), vec![(g(1), 1), (g(5), 4)]);
+
+    // not live; not held; held under another number
+    let fails = |f: &dyn Fn(&mut dyn WriteTx) -> Result<(), StoreFault>| {
+        let outcome: Outcome<()> = store.write(|tx| Ok(f(tx)?));
+        assert!(is_corrupt(&outcome), "{outcome:?}");
+        assert_eq!(snapshot(&store), expected);
+    };
+    fails(&|tx| tx.put_offer(&g(40), &offer(1, None, &[])));
+    fails(&|tx| tx.renew_lease(&g(0), 1, 80));
+    fails(&|tx| tx.renew_lease(&g(1), 2, 80));
 }
 
 fn offers_all<S: Store>(store: &S) -> Vec<Cre> {

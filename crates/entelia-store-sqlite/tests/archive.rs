@@ -79,6 +79,7 @@ fn history(engine: &TestEngine<'_>, count: u64, tag: &str) -> Vec<(u64, u64)> {
         engine
             .commit(&CommitRequest { executor: cre, worker: "w".into(), x: a.x, n: 0, steps, inputs: vec![] })
             .unwrap();
+        engine.checkpoint_if_due().unwrap();
         engine
             .release(&ReleaseRequest { executor: cre, worker: "w".into(), x: a.x, retry_after_ms: None })
             .unwrap();

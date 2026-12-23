@@ -11,7 +11,7 @@ from __future__ import annotations
 from collections.abc import Sequence
 from typing import Any
 
-from .errors import RepresentationLimit
+from .errors import RepresentationLimit, _Portable
 from .wire import (
     Alloc,
     ChannelName,
@@ -33,8 +33,10 @@ from .wire import (
 )
 
 
-class IllegalStep(Exception):
+class IllegalStep(_Portable, Exception):
     """A local step whose premise fails: ``index`` is 1-based, ``premise`` one of engine.md §4."""
+
+    code = "illegal_step"
 
     def __init__(self, index: int, premise: str, detail: str = "") -> None:
         super().__init__(f"step {index}: {premise}" + (f" ({detail})" if detail else ""))
@@ -147,56 +149,86 @@ def _fits(view: View) -> bool:
 class Execution:
     """A local execution under the right ``(x, n)`` on ``view``, built step by step.
 
-    ``view`` is the view reached so far (``None`` after ``term``), ``steps`` the steps. Each method
-    checks its premise on the current view (raising ``IllegalStep`` with the position the step
-    would take) and appends the step.
+    ``view`` is the view reached so far (``None`` after ``term``), ``steps`` the steps, which only
+    its methods change: what is committed is what was built and checked. Each method checks its
+    premise on the current view (raising ``IllegalStep`` with the position the step would take) and
+    appends the step.
     """
 
-    def __init__(self, view: View, x: int, n: int) -> None:
+    def __init__(self, view: View, x: int, n: int, meter: Any = None) -> None:
         self.observed = view
         self.view: View | None = view
-        self.x = x
-        self.n = n
-        self.steps: list[Step] = []
+        self._x, self._n = x, n
+        self._steps: list[Step] = []
+        self._read: tuple[Step, ...] | None = ()  # ``steps`` as last given out; None once they changed
+        # ``budget.Meter``: measures each step as it is added; with a budget, the first step over a
+        # per-commit bound raises ``BudgetExceeded``. It measures only: a commit is encoded from its steps.
+        self.meter = meter
+
+    @property
+    def x(self) -> int:
+        """The right this execution is built under: it is committed only under it."""
+        return self._x
+
+    @property
+    def n(self) -> int:
+        """The commit this execution is built as: it is committed only as it."""
+        return self._n
 
     def next_name(self, after: int = 0) -> Alloc:
         """``alloc(x, n, i)`` for the position ``i`` of the next step, or of the step ``after``
         steps later: the name the Engine gives the channel a spawn or dup there allocates (K3.2)."""
-        return Alloc(self.x, self.n, len(self.steps) + 1 + after)
+        return Alloc(self.x, self.n, len(self._steps) + 1 + after)
+
+    @property
+    def steps(self) -> tuple[Step, ...]:
+        if self._read is None:
+            self._read = tuple(self._steps)
+        return self._read
 
     def add(self, step: Step) -> None:
         """Appends any step after checking it on the current view (the premises of ``check``)."""
-        self.view = _step(self.observed, self.n, self.view, step, len(self.steps) + 1)
-        self.steps.append(step)
+        view = _step(self.observed, self.n, self.view, step, len(self._steps) + 1)
+        if self.meter is not None:
+            self.meter.add(step)
+        self.view = view
+        self._steps.append(step)
+        self._read = None
+
+    def undo(self, count: int, view: View | None) -> None:
+        """Back to the first ``count`` steps and ``view`` (a helper's steps, undone together)."""
+        self.view, self._steps[count:], self._read = view, [], None
+        if self.meter is not None:
+            self.meter.truncate(count)
 
     def _current(self) -> View:
         if self.view is None:
-            raise IllegalStep(len(self.steps) + 1, "step_after_term")
+            raise IllegalStep(len(self._steps) + 1, "step_after_term")
         return self.view
 
     # ---- one method per local step (D3) ----------------------------------------------------------
 
-    def comp(self, data: Payload) -> None:
+    def compute(self, data: Payload) -> None:
         self.add(Comp(data))
 
     def write(self, ep: Endpoint, value: Payload) -> None:
         """``write(p, d − value, value)``: the only decomposition the premise allows."""
         view = self._current()
         if ep not in view.endpoints:
-            raise IllegalStep(len(self.steps) + 1, "endpoint_not_owned")
+            raise IllegalStep(len(self._steps) + 1, "endpoint_not_owned")
         data = view.data
         if not value <= data:
-            raise IllegalStep(len(self.steps) + 1, "data_mismatch", "the value is not part of the data")
+            raise IllegalStep(len(self._steps) + 1, "data_mismatch", "the value is not part of the data")
         self.add(Write(ep, data - value, value))
 
     def read(self, ep: Endpoint, value: Payload) -> None:
         """``read(p, h(p) − value, value)``."""
         view = self._current()
         if ep not in view.endpoints:
-            raise IllegalStep(len(self.steps) + 1, "endpoint_not_owned")
+            raise IllegalStep(len(self._steps) + 1, "endpoint_not_owned")
         incoming = view.endpoints[ep]
         if not value <= incoming:
-            raise IllegalStep(len(self.steps) + 1, "payload_mismatch", "the value has not arrived")
+            raise IllegalStep(len(self._steps) + 1, "payload_mismatch", "the value has not arrived")
         self.add(Read(ep, incoming - value, value))
 
     def spawn(self, init: Payload, sign: Sign = "+", chan: ChannelName | None = None) -> Endpoint:
@@ -206,55 +238,43 @@ class Execution:
         self.add(Spawn(init, chan, sign))
         return Endpoint(chan, sign)
 
-    def dup(self, via: Endpoint, sign: Sign = "+", chan: ChannelName | None = None) -> Endpoint:
+    def duplicate(self, via: Endpoint, sign: Sign = "+", chan: ChannelName | None = None) -> Endpoint:
         chan = self.next_name() if chan is None else chan
         self.add(Dup(via, chan, sign))
         return Endpoint(chan, sign)
 
-    def xfer(self, ep: Endpoint, via: Endpoint) -> None:
+    def transfer(self, ep: Endpoint, via: Endpoint) -> None:
         self.add(Xfer(ep, via))
 
     def close(self, chan: ChannelName) -> None:
         self.add(Close(chan))
 
-    def term(self) -> None:
+    def terminate(self) -> None:
         self.add(Term())
-
-    def spawn_typed(self, program: Any, state: Any, sign: Sign = "+", chan: ChannelName | None = None) -> Endpoint:
-        """A child of the Standard Program ``program`` (an instance or the class) in ``state``,
-        which must be initial (sdk.md §4.4): exactly ``comp(d + v); spawn(v, chan, sign)`` with
-        ``v`` the typed state; both steps or, when either fails, neither. ``state`` may be a
-        function of the parent's end of the new channel (its dual is the child's end), for a
-        child whose state names that channel; the name is the spawn's canonical one."""
-        program = program() if isinstance(program, type) else program
-        if chan is None:
-            chan = self.next_name(after=1)  # the spawn follows the comp
-        if callable(state):
-            state = state(Endpoint(chan, sign))
-        return self.spawn_data(program.initial_state(state)[1], sign, chan)
 
     def spawn_data(self, v: Payload, sign: Sign = "+", chan: ChannelName | None = None) -> Endpoint:
         """``comp(d + v); spawn(v, chan, sign)`` for a typed initial state ``v`` built elsewhere (an
-        initialization descriptor, worker-package.md §5): both steps or neither. The fragment's
-        spawn check (§4.4) applies as to any spawn."""
+        initialization descriptor, worker-package.md §5): both steps or neither. That ``v`` is an
+        initial state is for its maker to see to (``StandardExecutor.initial``, a descriptor)."""
         if chan is None:
             chan = self.next_name(after=1)
-        view, count = self.view, len(self.steps)
+        view, count = self.view, len(self._steps)
         try:
-            self.comp(self._current().data + v)
+            self.compute(self._current().data + v)
             return self.spawn(v, sign, chan)
-        except IllegalStep:
-            self.view, self.steps[count:] = view, []
+        except BaseException:  # an illegal step, a budget, anything: neither step stays
+            self.undo(count, view)
             raise
 
     # ---- helpers, each exactly the listed steps --------------------------------------------------
 
     def send(self, ep: Endpoint, value: Payload) -> None:
-        """``comp(d + value); write(ep, value)``: both steps or, when either fails, neither."""
-        view, count = self.view, len(self.steps)
+        """``comp(d + value); write(ep, value)``: both steps or, when either fails (an illegal step, a budget),
+        neither."""
+        view, count = self.view, len(self._steps)
         try:
-            self.comp(self._current().data + value)
+            self.compute(self._current().data + value)
             self.write(ep, value)
-        except IllegalStep:
-            self.view, self.steps[count:] = view, []
+        except BaseException:
+            self.undo(count, view)
             raise

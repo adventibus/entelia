@@ -18,6 +18,7 @@ pub struct Waiters {
 #[derive(Default)]
 struct Inner {
     offers: Notify,
+    checkpoints: Notify,
 }
 
 impl Waiters {
@@ -25,13 +26,19 @@ impl Waiters {
     pub fn offers(&self) -> &Notify {
         &self.inner.offers
     }
+
+    /// The one task that writes checkpoints: notices while it writes are one permit.
+    pub fn checkpoints(&self) -> &Notify {
+        &self.inner.checkpoints
+    }
 }
 
 impl Notifier for Waiters {
     fn notify(&self, notice: Notice) {
-        // Both kinds may add an offer: an input makes an exposed executor eligible.
         match notice {
+            // Both may add an offer: an input makes an exposed executor eligible.
             Notice::Offerable | Notice::InputPending { .. } => self.inner.offers.notify_one(),
+            Notice::CheckpointDue => self.inner.checkpoints.notify_one(),
         }
     }
 }

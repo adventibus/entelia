@@ -1,23 +1,42 @@
 """The Worker runtime (sdk.md §6): the K3 loop over the Engine API, as worker.md specifies it.
 
-A ``Worker`` runs up to ``max_activations`` activations at once, one thread each. Each slot asks
-for work with a long-poll acquire, decodes the executor's type from its data, runs the program for
+A ``Worker`` runs up to ``max_activations`` activations at once, one slot each. Each slot asks for
+work with a long-poll acquire, decodes the executor's type from its data, runs the program for
 that type on an ``Activation`` and releases. A heartbeat thread renews the leases of every running
-activation every ``lease_ms / 3``; an activation whose leases could not be renewed for ``lease_ms``,
-or that commits nothing for ``activation_limit_ms``, is abandoned and its right given up (worker.md
-§3, §4.6). Failures are handled as worker.md §4 says: a lost or uncertain
-commit response is settled by the outcome query before anything is resent; unavailability is
-retried with backoff; a program that fails is released with a ``retry_after_ms`` hint; an
-uncertain acquire is settled by releasing every right the Worker does not know of; a right it
+activation every ``lease_ms / 3`` and supervises them.
+
+**Isolation** (sdk.md §6.2). ``isolation="process"`` (the default, for production) runs each
+slot's programs in a long-lived child process (``entelia.isolation``): a hung or runaway activation
+is stopped by killing the child's process group, and the slot gets a new child. Only the parent
+talks to the Engine. ``isolation="thread"`` runs programs on the slot threads: for executor
+development, tests and embedded use, an explicit choice. A thread cannot be stopped, so a
+reclaimed thread is detached as a fenced **zombie** and its slot gets a new thread; past
+``max_zombies`` the Worker gives up (sdk.md §6.2). Neither mode is a security sandbox.
+
+**Budgets** (sdk.md §6.3): per commit, a commit over its bound is never sent (a refusal); per
+activation, the activation yields between commits; time without a commit, a hard deadline and the
+stop grace reclaim it.
+
+**Failures** (sdk.md §6.4, ``entelia.failures``): retry-later, transient, refusal, defect; a
+refusal, or a defect repeated on the same view, leaves the executor as it is and reports it ``stuck``.
+The Worker never changes a state on its own.
+
+Failures of the Engine are handled as worker.md §4 says: a lost or uncertain commit response is
+settled by the outcome query before anything is resent; unavailability is retried with backoff;
+an uncertain acquire is settled by releasing every right the Worker does not know of; a right it
 never learns of is never renewed, so it ends by its lease (the Worker always acquires with one).
 
 Nothing a Worker keeps between activations is program state: every activation starts from the
-view the Engine gives it (P-7).
+view the Engine gives it (P-7). Failure counts are a per-Worker retry policy, not a global limit.
 """
 
 from __future__ import annotations
 
 import contextvars
+import ctypes
+import dataclasses
+import hashlib
+import json
 import logging
 import os
 import random
@@ -25,39 +44,45 @@ import signal
 import socket
 import threading
 import time
-from collections.abc import Callable, Sequence
+import warnings
+from collections import OrderedDict
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
-from typing import Any, Protocol
+from pathlib import Path
+from typing import Any
 
-from . import codec, errors
+from . import codec, errors, raw, wire
+from .budget import UNSET, Budget, Meter, effective
 from .client import EngineClient
-from .errors import EngineDefect, ProgramError, RepresentationLimit
+from .errors import (  # noqa: F401 — ActivationOver, CommitApplied and BudgetSpent are part of this module's API
+    ActivationOver,
+    BudgetSpent,
+    CommitApplied,
+    EngineDefect,
+    ProgramError,
+    RepresentationLimit,
+    StopWorker,
+)
 from .execution import Execution, IllegalStep, check
-from .program import StandardProgram, run_standard
-from .wire import Alloc, Dup, Input, Payload, Right, Spawn, Step, View
+from .failures import DEFECT, ENGINE, LONGEST, OVER, REFUSAL, RETRY_LATER, TRANSIENT, Failure, classify, default_classify
+from .wire import Alloc, Dup, Input, Payload, Read, Right, Spawn, Step, View, Write
 
 log = logging.getLogger("entelia.worker")
 
 
-class ActivationOver(Exception):
-    """The activation cannot continue: its right ended (revoked, expired, restored, or ended by
-    ``term``), a commit's outcome made continuing unsafe, or the Worker is stopping. The runtime
-    stops the program and releases the right if it is still held."""
+class Reclaimed(ActivationOver):
+    """Raised, best effort, in a thread-mode program whose activation was reclaimed."""
 
 
-class CommitApplied(ActivationOver):
-    """A commit whose answer was lost was applied (worker.md §4.2), but the Worker cannot continue
-    the activation: the execution used names other than the canonical ones, so its view after the
-    commit is not known. The runtime has released the right. A program that must act after its
-    commits (outputs, K4) derives those actions from its state in a later activation."""
+class WorkerFatal(Exception):
+    """The Worker cannot go on (``max_zombies`` reached, or its credential disabled). A supervised Worker exits with
+    status 75 (``EX_TEMPFAIL``) so that its supervisor restarts it (under a credential that is enabled); an embedded
+    one reports this to its host (``on_fatal``, and ``run`` raises it), never exiting the host process."""
 
 
-class Program(Protocol):
-    """A Level 1 program: ``run`` commits zero or more times on the activation and returns."""
-
-    type: str
-
-    def run(self, act: Activation) -> None: ...
+def disabled(e: Exception) -> bool:
+    """A refusal because the Worker's credential is disabled (``403 forbidden {reason: "disabled"}``)."""
+    return isinstance(e, errors.EnteliaError) and e.status == 403 and (e.details or {}).get("reason") == "disabled"
 
 
 @dataclass
@@ -75,10 +100,13 @@ class Backoff:
 
 
 class ActivationContext:
-    """The running activation, read-only (sdk.md §6.1): what the Worker already knows about it.
-    Programs and hooks read it through ``current()``; nothing here can change the activation."""
+    """The running activation (sdk.md §6.1): what the Worker knows about it, and what it asks or is
+    told for it. Programs and hooks use it through ``current()``; nothing here can change the
+    activation. It is the same in a thread and in a process slot: code running in an activation
+    reaches the Engine and the Worker only through it, never through the ``Worker`` object, of
+    which a process slot has a copy."""
 
-    def __init__(self, act: Activation) -> None:
+    def __init__(self, act: Any) -> None:
         self._act = act
 
     @property
@@ -110,7 +138,7 @@ class ActivationContext:
     @property
     def lease_ms(self) -> int:
         """The lease the Worker acquires and renews with."""
-        return self._act._worker.lease_ms
+        return self._act.lease_ms
 
     @property
     def lease_left_ms(self) -> float:
@@ -119,31 +147,130 @@ class ActivationContext:
         host's monotonic clock. The Engine's lease ends no earlier, up to the two clocks' rates.
         Negative once that bound has passed."""
         a = self._act
-        return a._worker.lease_ms - (time.monotonic() - a.renewed) * 1000
+        return a.lease_ms - (time.monotonic() - a.renewed) * 1000
+
+    @property
+    def budget(self) -> Budget:
+        """The activation's effective budget (sdk.md §6.3)."""
+        return self._act.budget
+
+    @property
+    def budget_left(self) -> dict[str, Any]:
+        """What is left of each activation bound: ``commits``, ``activation_messages``,
+        ``activation_bytes``, ``quantum_ms``."""
+        return self._act.budget_left
+
+    @property
+    def should_yield(self) -> bool:
+        """The activation has used up its budget: commit nothing more and return (it yields)."""
+        return self._act.should_yield
+
+    @property
+    def deadline_left_ms(self) -> float | None:
+        """The time left before the activation is reclaimed for its stall or hard deadline
+        (``None``: no such bound): a bound for the timeout of an external request."""
+        return self._act.deadline_left_ms
+
+    def check_live(self) -> None:
+        """Raises ``ActivationOver`` if the activation can no longer act (its right is lost, it was
+        reclaimed, or the Worker is stopping): a backend calls it before starting an external call."""
+        self._act.check_live()
+
+    def outcome(self, x: int, n: int) -> wire.Outcome:
+        """What the Engine knows of the commit ``(x, n)`` **of this activation's own right**: for a library that
+        records under which commit it did something outside (a restore may have removed it). Not an observation
+        of the system: another right is refused with ``ProgramError``. Raises the client's errors."""
+        if x != self._act.right.x:
+            raise ProgramError(f"outcome of a commit under right {x}, which is not this activation's")
+        return self._act.outcome(x, n)
+
+    def report(self, part: str, trouble: dict[str, Any] | None) -> None:
+        """Says in the Worker's health report that ``part`` has this ``trouble``, or (``None``) none
+        (``Worker.report``)."""
+        self._act.report(part, trouble)
 
 
 _current: contextvars.ContextVar[ActivationContext | None] = contextvars.ContextVar("entelia_activation", default=None)
 
 
 def current() -> ActivationContext | None:
-    """The activation the calling code runs in (a program's callbacks, ``on_activation``,
-    ``on_activation_end``), else ``None``."""
+    """The activation the calling code runs in, else ``None``. Never ``None`` in a program's code and its
+    callbacks, ``on_activation`` and ``on_activation_end``: ``None`` says that the caller, a library used both
+    in and out of Workers say, runs outside any activation."""
     return _current.get()
+
+
+def _running() -> Any:
+    """The internal activation (``Activation`` or a process slot's proxy) of the calling code."""
+    ctx = _current.get()
+    return ctx._act if ctx is not None else None
+
+
+def _messages(steps: Sequence[Step]) -> int:
+    return sum(isinstance(s, (Read, Write)) for s in steps)
+
+
+def prepare_commit(act: Any, steps: Sequence[Step] | Execution) -> tuple[tuple[Step, ...], tuple[str, ...]]:
+    """The commit as it is taken, once: its steps and their encoding, after the local checks (legality,
+    ``check``, and the per-commit ``steps`` and ``messages`` bounds). The check, the request, every resend
+    and the view after a lost answer use this one snapshot. An ``Execution`` is committed only as the
+    commit it was built for, ``(x, n)`` of the right now held."""
+    if isinstance(steps, Execution):
+        ex, right = steps, act.right
+        if (ex.x, ex.n) != (right.x, right.n):
+            raise ProgramError(f"an execution built for commit ({ex.x}, {ex.n}) is committed as ({right.x}, {right.n})")
+        steps = ex.steps
+    taken = tuple(steps)
+    if taken:
+        try:
+            check(act.view, act.right.n, taken)
+        except IllegalStep as e:
+            raise ProgramError(f"refused locally: {e}") from None
+    b = act.budget
+    if b is not None:
+        if isinstance(b.steps, int) and len(taken) > b.steps:
+            raise errors.BudgetExceeded("steps", len(taken), b.steps)
+        m = _messages(taken)
+        if isinstance(b.messages, int) and m > b.messages:
+            raise errors.BudgetExceeded("messages", m, b.messages)
+    return taken, tuple(json.dumps(s.to_json(), separators=(",", ":")) for s in taken)  # from the steps taken, only
 
 
 class Activation:
     """One right, as a program sees it (sdk.md §6)."""
 
-    def __init__(self, worker: Worker, right: Right, since: float) -> None:
+    def __init__(self, worker: Worker, right: Right, since: float, budget: Budget | None = None) -> None:
         self._worker = worker
         self.right = right
+        self.budget = budget if budget is not None else effective(None, None, None)
         self._ended = False
         # Set when the right is lost: reported ended by a heartbeat, not renewed for a whole lease,
-        # or given up after the activation's time limit. Nothing is sent under it afterwards.
+        # or reclaimed. Nothing is sent under it afterwards.
         self.lost = threading.Event()
         self.renewed = since  # monotonic send time of the last acquire or renewal that succeeded
         self.unrenewed = False  # a renewal including this activation has failed since ``renewed``
-        self.progress = since  # monotonic time of the activation's start or its last commit
+        now = time.monotonic()
+        self.started = now  # the right was granted
+        self.progress = now  # the activation's start or its last commit (stall_ms)
+        self.commits = self.messages = self.bytes = 0
+        self.spent = False  # an activation bound was used up at the last commit: yield
+        self.yielded = False
+        # Set by the standard model only (``StandardExecutor``): nothing to do on this view. A hint for the
+        # release, never read from a raw program's return, which only gives the right back.
+        self.idle = False
+        self.reclaimed: str | None = None  # why, once reclaimed
+        self.waiting_engine = False  # a commit waits for the Engine (unavailable): not a program stall
+        self.thread: threading.Thread | None = None
+        self.program_type: str | None = None
+        self.lost_at = 0.0
+
+    def lose(self) -> None:
+        """The right is lost (reported ended, or perhaps expired): nothing more is sent under it."""
+        if not self.lost.is_set():
+            self.lost_at = time.monotonic()
+            self.lost.set()
+
+    # ---- what a program reads ----------------------------------------------------------------------
 
     @property
     def ended(self) -> bool:
@@ -168,26 +295,83 @@ class Activation:
     def state(self) -> tuple[str, codec.Value] | None:
         return codec.decode_typed(self.view.data)
 
-    def execution(self) -> Execution:
-        """A builder on the current view under ``(x, n)``."""
-        return Execution(self.view, self.right.x, self.right.n)
+    @property
+    def lease_ms(self) -> int:
+        return self._worker.lease_ms
 
-    def commit(self, steps: Sequence[Step] | Execution, inputs: Sequence[int] = ()) -> None:
-        """Commits a local execution (or ``[]``, the rest). Checked locally first; a refused one
-        raises ``ProgramError``; a legal one beyond the representation raises
-        ``RepresentationLimit`` (not a ``ProgramError``); a lost right or an unsettled outcome
-        raises ``ActivationOver``."""
-        if isinstance(steps, Execution):
-            steps = steps.steps
-        steps = list(steps)
+    @property
+    def budget_left(self) -> dict[str, Any]:
+        b = self.budget
+        q = None if b.quantum_ms is None else b.quantum_ms - (time.monotonic() - self.started) * 1000
+        return {"commits": b.commits - self.commits, "activation_messages": b.activation_messages - self.messages,
+                "activation_bytes": b.activation_bytes - self.bytes, "quantum_ms": q}
+
+    @property
+    def should_yield(self) -> bool:
+        """An activation bound is used up: commit nothing more (sdk.md §6.3). Checked before
+        building a commit; a commit built before it became true is still sent."""
+        b = self.budget
+        return self.spent or (b.quantum_ms is not None and (time.monotonic() - self.started) * 1000 >= b.quantum_ms)
+
+    def _deadline_at(self) -> tuple[float | None, float | None]:
+        b = self.budget
+        stall = None if b.stall_ms is None else self.progress + b.stall_ms / 1000
+        hard = None if b.deadline_ms is None else self.started + b.deadline_ms / 1000
+        return stall, hard
+
+    @property
+    def deadline_left_ms(self) -> float | None:
+        ats = [a for a in self._deadline_at() if a is not None]
+        return (min(ats) - time.monotonic()) * 1000 if ats else None
+
+    def check_live(self) -> None:
+        if self.reclaimed is not None:
+            raise ActivationOver(f"reclaimed ({self.reclaimed})")
         if self.ended:
             raise ActivationOver("the right has ended")
-        if steps and self._worker.checks:
-            try:
-                check(self.view, self.right.n, steps)
-            except IllegalStep as e:
-                raise ProgramError(f"refused locally: {e}") from None
-        self._worker._commit(self, steps, list(inputs))
+        if self.stopping:
+            raise ActivationOver("the Worker is stopping")
+
+    def outcome(self, x: int, n: int) -> wire.Outcome:
+        return self._worker.client.outcome(x, n)
+
+    def report(self, part: str, trouble: dict[str, Any] | None) -> None:
+        self._worker.report(part, trouble)
+
+    def snapshot(self) -> dict[str, Any]:
+        """What a process slot's proxy reads without a round trip (sdk.md §6.2)."""
+        stall, hard = self._deadline_at()
+        b = self.budget
+        return {"ended": self.ended, "stopping": self.stopping, "spent": self.spent, "lease_ms": self.lease_ms,
+                "renewed": self.renewed, "stall_at": stall, "deadline_at": hard,
+                "quantum_at": None if b.quantum_ms is None else self.started + b.quantum_ms / 1000,
+                "budget_left": self.budget_left}
+
+    def execution(self) -> Execution:
+        """A builder on the current view under ``(x, n)``, measured against the commit's budget."""
+        return Execution(self.view, self.right.x, self.right.n, Meter(self.budget))
+
+    # ---- what a program does -----------------------------------------------------------------------
+
+    def commit(self, steps: Sequence[Step] | Execution, inputs: Sequence[int] = (), *, refusal: bool = False) -> None:
+        """Commits a local execution (or ``[]``, the rest). Checked locally first: a refused one
+        raises ``ProgramError``; a legal one beyond the representation raises
+        ``RepresentationLimit`` (not a ``ProgramError``); one over the commit's budget raises
+        ``BudgetExceeded`` and is never sent; a lost right or an unsettled outcome raises
+        ``ActivationOver``; a spent activation budget raises ``BudgetSpent``."""
+        self._commit_taken(*prepare_commit(self, steps), list(inputs), refusal)
+
+    def _commit_taken(self, steps: tuple[Step, ...], encoded: tuple[str, ...], inputs: list[int], refusal: bool) -> None:
+        """Sends a commit taken by ``prepare_commit`` (here, or in a process slot's child)."""
+        if self.ended:
+            raise ActivationOver("the right has ended")
+        if self.spent and not refusal:
+            raise BudgetSpent("the activation's budget is spent: it yields")
+        body = EngineClient.encode_commit(self.right, list(encoded), inputs)
+        bound = self.budget.bytes
+        if isinstance(bound, int) and len(body) > bound:
+            raise errors.BudgetExceeded("bytes", len(body), bound)
+        self._worker._commit(self, steps, inputs, body)
 
     def rest(self) -> None:
         """The empty commit: nothing to do on this view (E12.3). Never for an exposed executor that
@@ -216,6 +400,87 @@ class Activation:
             self.ended = True
             raise ActivationOver("stale right") from None
 
+    # ---- the runtime's side ------------------------------------------------------------------------
+
+    def _applied(self, messages: int, nbytes: int) -> None:
+        """A commit of this activation was applied: progress and budgets."""
+        now = time.monotonic()
+        self.progress = now
+        self.commits += 1
+        self.messages += messages
+        self.bytes += nbytes
+        b = self.budget
+        self.spent = (self.commits >= b.commits or b.activation_messages - self.messages < b.messages
+                      or b.activation_bytes - self.bytes < b.bytes
+                      or (b.quantum_ms is not None and (now - self.started) * 1000 >= b.quantum_ms))
+
+@dataclass
+class Outcome:
+    """How an activation's program ended (``_execute``): ``done``, ``idle`` (nothing to do),
+    ``yield``, ``over``, ``failed`` (with ``hint``), ``stuck`` (trying again would not help) or
+    ``stopped`` (``StopWorker``). ``notes`` are log lines for the parent."""
+
+    kind: str = "done"
+    hint: int | None = None
+    failure: Failure | None = None
+    notes: list[tuple[int, str]] = dataclasses.field(default_factory=list)
+    failure_exc: BaseException | None = None  # a failure found by the parent (a child that exited)
+    stop: StopWorker | None = None  # the Worker must host nothing more
+
+
+def view_digest(view: View) -> str:
+    """A short, stable digest of a view: failures are counted per view, and logged with it, so a
+    repeated failure is traceable across Workers and restarts."""
+    text = json.dumps(view.to_json(), sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(text.encode()).hexdigest()[:16]
+
+
+def _execute(host: Any, program: Any, act: Any, decide: Callable[[Failure, str], tuple[str, int | None]]) -> Outcome:
+    """Runs one activation's program with its hooks (on the slot thread, or in a process slot's
+    child) and classifies how it ended. A failure is decided by ``decide`` (the Worker's counts)."""
+    out = Outcome()
+    executor = act.right.executor
+    token = _current.set(ActivationContext(act))
+    try:
+        try:
+            host.on_activation(program, act.view.data)
+            program._run(act)
+            if act.idle and not act.ended:  # the standard model said so: nothing to do on this view
+                out.kind = "idle"
+            if act.yielded or (not act.ended and act.spent):
+                out.kind = "yield"
+        except StopWorker as e:
+            out.kind, out.stop = "stopped", e
+        except Exception as e:  # noqa: BLE001 — every failure is classified
+            f = classify(e, host.classify)
+            if isinstance(e, BudgetSpent):
+                out.kind = "yield"
+            elif f.kind == OVER:
+                out.kind = "over"
+                out.notes.append((logging.INFO, f"activation of {executor} over: {e}"))
+            else:
+                out.failure = f
+                out.kind, out.hint = decide(f, view_digest(act.view))
+    finally:
+        try:
+            host.on_activation_end()
+        except Exception as e:  # noqa: BLE001 — cleanup never keeps the right
+            out.notes.append((logging.WARNING, f"on_activation_end for {executor} failed: {e!r}"))
+        _current.reset(token)
+    return out
+
+
+@dataclass
+class _Record:
+    """What a Worker remembers of one executor's failures (in memory: a per-Worker retry policy)."""
+
+    digest: str | None = None
+    defects: int = 0  # consecutive defects on ``digest``
+    transients: int = 0
+    engine: int = 0
+    logged: set = dataclasses.field(default_factory=set)  # (digest, code) refusals already logged
+    last_warned: float = 0.0
+
 
 class Worker:
     """Runs programs on the executors the Engine offers (sdk.md §6, worker.md)."""
@@ -234,21 +499,31 @@ class Worker:
         error_retry_ms: int = 5_000,
         idle_retry_ms: int = 1_000,
         max_error_retry_ms: int = 300_000,
+        transient_retry_ms: int = 1_000,
+        max_transient_retry_ms: int = 60_000,
+        defect_attempts: int = 3,
         backoff: Backoff | None = None,
-        checks: bool = True,
         heartbeat_ms: int | None = None,
-        activation_limit_ms: int | None = 600_000,
+        isolation: str = "process",
+        supervised: bool = False,
+        budget: Budget | None = None,
+        budgets: Mapping[str, Budget] | None = None,
+        stall_ms: Any = UNSET,
+        max_zombies: int | None = None,
+        child_max_activations: int = 1_000,
+        health_file: str | os.PathLike | None = None,
+        on_fatal: Callable[[WorkerFatal], None] | None = None,
         client: EngineClient | None = None,
         offer_types: bool = True,
     ) -> None:
         self.programs: dict[str, Any] = {}
         for p in programs:
             program = p() if isinstance(p, type) else p
+            if not isinstance(program, raw.Executor):
+                raise TypeError(f"{program!r} is not an entelia.raw.Executor: a Worker hosts only executors (sdk.md §3)")
             if program.type in self.programs:
                 raise ValueError(f"two programs for the type {program.type!r}")
             self.programs[program.type] = program
-        # The Standard Programs this Worker hosts: their spawns are checked to copy initial states.
-        self.hosted = {t: p for t, p in self.programs.items() if isinstance(p, StandardProgram)}
         # Offers of these types only (api.md §3.1): a Worker is not offered executors it cannot run.
         self.offer_types = sorted(self.programs) if offer_types and self.programs else None
         self.worker_id = worker_id or f"{socket.gethostname()}/{os.getpid()}/{random.getrandbits(32):08x}"
@@ -256,21 +531,45 @@ class Worker:
         self.max_activations = max_activations
         if type(lease_ms) is not int or lease_ms <= 0:
             raise ValueError("lease_ms: the Worker always acquires with a finite lease (worker.md §3)")
-        if activation_limit_ms is not None and activation_limit_ms <= 0:
-            raise ValueError("activation_limit_ms: a positive time, or None for no limit")
+        if isolation not in ("process", "thread"):
+            raise ValueError(f"isolation: 'process' or 'thread', not {isolation!r}")
+        if isolation == "process" and not hasattr(os, "fork"):
+            raise ValueError("isolation='process' needs fork(); use isolation='thread' here")
+        if stall_ms is not UNSET and stall_ms is not None and (type(stall_ms) is not int or stall_ms <= 0):
+            raise ValueError("stall_ms: a positive time, or None for no limit")
+        ceiling = budget or Budget()
+        if stall_ms is not UNSET:
+            ceiling = dataclasses.replace(ceiling, stall_ms=stall_ms)
+        self.ceiling = ceiling.check("Worker budget")
+        # stall_ms=None at the Worker: no stall bound at all
+        self._no_stall = stall_ms is None
+        self.overrides = {t: b.check(f"budgets[{t!r}]") for t, b in (budgets or {}).items()}
+        self.budgets: dict[str, Budget] = {t: self._effective(t) for t in self.programs}
+        self.default_budget = self._effective(None)
+        self.stall_ms = self.default_budget.stall_ms
         self.lease_ms = lease_ms
-        self.activation_limit_ms = activation_limit_ms
         self.wait_ms = wait_ms
         self.unknown_type_retry_ms = unknown_type_retry_ms
         self.error_retry_ms = error_retry_ms
         self.idle_retry_ms = idle_retry_ms
         self.max_error_retry_ms = max_error_retry_ms
+        self.transient_retry_ms = transient_retry_ms
+        self.max_transient_retry_ms = max_transient_retry_ms
+        if type(defect_attempts) is not int or defect_attempts < 1:
+            raise ValueError("defect_attempts: a positive integer")
+        self.defect_attempts = defect_attempts
         self.backoff = backoff or Backoff()
-        self.checks = checks
         self.heartbeat_ms = heartbeat_ms or max(1, lease_ms // 3)
         if self.heartbeat_ms <= 0 or self.heartbeat_ms >= lease_ms:
             raise ValueError("heartbeat_ms must be shorter than lease_ms (worker.md §3: every lease_ms / 3)")
+        self.isolation = isolation
+        self.supervised = supervised
+        self.max_zombies = max_activations if max_zombies is None else max_zombies
+        self.child_max_activations = child_max_activations
+        self.health_file = Path(health_file) if health_file is not None else None
+        self.on_fatal = on_fatal
         self._stopping = threading.Event()
+        self._stop_time: float | None = None
         self._done = threading.Event()  # every slot has returned
         self._lock = threading.Condition()
         self._active: dict[int, Activation] = {}  # x -> running activation
@@ -278,52 +577,182 @@ class Worker:
         self._settlers = 0  # uncertain acquires being settled: no new acquires meanwhile
         self._known: set[int] = set()
         self._slot_state = threading.local()  # rights this Worker holds and knows of (worker.md §4.2a)
-        self._failures: dict[str, int] = {}  # executor -> consecutive program failures
+        # executors with nothing to do, the longest ago first -> their view, and when they were free again
+        self._idled: OrderedDict[str, tuple[str, float]] = OrderedDict()
+        self._records: dict[str, _Record] = {}  # executor -> its failures, in this Worker's memory
+        self._slots: list[threading.Thread] = []
+        self._zombies: list[threading.Thread] = []
+        self.fatal: WorkerFatal | None = None
+        self.stopped_by: StopWorker | None = None  # what an activation stopped this Worker with
+        self.reports: dict[str, dict[str, Any] | None] = {}  # part -> its trouble, or None (``report``)
+        self.stuck: dict[str, dict[str, Any]] = {}
+        self.degraded: dict[str, dict[str, Any]] = {}
+        self.counters = {k: 0 for k in ("activations", "commits", "yields", "reclaims", "stuck",
+                                        "defects", "transient", "retry_later", "engine", "inputs_ignored",
+                                        "zombies")}
+        self.previous = self._previous_health()
+        self._giving_up: list[threading.Thread] = []  # releases of reclaimed activations
         self.running = 0  # activations running now (for observation)
         self.peak = 0
+
+    def _effective(self, type_: str | None) -> Budget:
+        program = self.programs.get(type_) if type_ is not None else None
+        b = effective(getattr(program, "budget", None), self.ceiling, self.overrides.get(type_) if type_ else None,
+                      f"budget of {type_ or 'the Worker'}")
+        if self._no_stall:
+            b = dataclasses.replace(b, stall_ms=None)
+        return b
 
     # ---- lifecycle ------------------------------------------------------------------------------
 
     def run(self) -> None:
-        """Runs until ``stop()`` (or SIGINT/SIGTERM when called from the main thread)."""
+        """Runs until ``stop()`` (or SIGINT/SIGTERM when called from the main thread). Raises
+        ``WorkerFatal`` if the Worker gave up (an embedded Worker); a supervised one exits with
+        status 75 instead."""
         if threading.current_thread() is threading.main_thread():
             for sig in (signal.SIGINT, signal.SIGTERM):
                 signal.signal(sig, lambda *_: self.stop())
-        slots = [threading.Thread(target=self._slot, name=f"slot-{i}", daemon=True) for i in range(self.max_activations)]
+        if self.isolation == "process":
+            from .isolation import Template  # noqa: PLC0415
+
+            self._template = Template(self)  # before any thread of this Worker
         beat = threading.Thread(target=self._heartbeats, name="heartbeat", daemon=True)
-        for t in [*slots, beat]:
-            t.start()
-        for t in slots:
-            while t.is_alive():
+        with self._lock:
+            for i in range(self.max_activations):
+                self._start_slot(i)
+        beat.start()
+        while True:
+            with self._lock:
+                alive = [t for t in self._slots if t.is_alive() and t not in self._zombies]
+            if not alive:
+                break
+            for t in alive:
                 t.join(0.2)
         self._done.set()
         beat.join()
+        for t in self._giving_up:  # each within its request's time limit; else its executor waits for the lease
+            t.join()
+        if self.isolation == "process":
+            self._template.close()
+        self._write_health()
+        if self.fatal is not None:
+            if self.supervised:
+                log.critical("worker %s gives up: %s; exiting with status 75 for its supervisor", self.worker_id,
+                             self.fatal)
+                logging.shutdown()
+                os._exit(75)
+            if self.on_fatal is not None:
+                try:
+                    self.on_fatal(self.fatal)
+                except Exception as e:  # noqa: BLE001 — the host's callback
+                    log.error("on_fatal: %r", e)
+            raise self.fatal
 
     def stop(self) -> None:
-        """No new acquires; running activations finish (or release), then ``run`` returns."""
+        """No new acquires; running activations finish (or release) within ``stop_grace_ms``, then
+        ``run`` returns."""
+        self._stop_acquiring()
+
+    def _stop_acquiring(self) -> None:
+        if self._stop_time is None:
+            self._stop_time = time.monotonic()
         self._stopping.set()
 
     def start(self) -> threading.Thread:
-        """Runs in a background thread (for tests and embedding)."""
-        t = threading.Thread(target=self.run, name=f"worker-{self.worker_id}", daemon=True)
+        """Runs in a background thread (for tests and embedding). A fatal error is kept in
+        ``fatal`` and given to ``on_fatal``."""
+        def run() -> None:
+            try:
+                self.run()
+            except WorkerFatal:
+                pass
+
+        t = threading.Thread(target=run, name=f"worker-{self.worker_id}", daemon=True)
         t.start()
         return t
 
+    def _start_slot(self, index: int) -> threading.Thread:
+        t = threading.Thread(target=self._slot, args=(index,), name=f"slot-{index}", daemon=True)
+        self._slots.append(t)
+        t.start()
+        return t
+
+    # ---- health (sdk.md §6.4) -----------------------------------------------------------------
+
+    def health(self) -> dict[str, Any]:
+        """The Worker's report: its slots, zombies, the executors it found ``stuck`` (trying
+        again would not help), ``degraded`` (transient failures in a row); counters; and ``previous``, the report a former run of this
+        Worker left in ``health_file`` (failure counts reset on restart; this keeps them traceable)."""
+        with self._lock:
+            zombies = sum(t.is_alive() for t in self._zombies)
+            return {
+                "worker": self.worker_id, "isolation": self.isolation, "supervised": self.supervised,
+                "time": time.time(), "running": self.running, "slots": self.max_activations, "zombies": zombies,
+                "stopping": self._stopping.is_set(), "fatal": str(self.fatal) if self.fatal else None,
+                "stopped_by": str(self.stopped_by) if self.stopped_by else None, "reports": dict(self.reports),
+                "stuck": sorted(self.stuck.values(), key=lambda s: s["executor"]),
+                "degraded": sorted(self.degraded.values(), key=lambda s: s["executor"]),
+                "counters": dict(self.counters),
+                "previous": self.previous,
+            }
+
+    def report(self, part: str, trouble: dict[str, Any] | None) -> None:
+        """Records in ``health()["reports"]`` that ``part`` (something the Worker's programs depend
+        on: a backend, a file) has this ``trouble``, a JSON map, or (``None``) none. Programs and
+        hooks call ``current().report``; it runs here, in the Worker's own process, whatever the
+        isolation. A subclass may override it to tell someone else as well."""
+        with self._lock:
+            changed = part not in self.reports or self.reports[part] != trouble
+            self.reports[part] = trouble
+        if changed and trouble is not None:
+            log.error("worker %s: %s: %s", self.worker_id, part, trouble)
+
+    def _previous_health(self) -> dict[str, Any] | None:
+        if self.health_file is None or not self.health_file.exists():
+            return None
+        try:
+            old = json.loads(self.health_file.read_text())
+        except (OSError, ValueError):
+            return None
+        return {k: old.get(k) for k in ("worker", "time", "stuck", "degraded", "counters")}
+
+    def _write_health(self) -> None:
+        if self.health_file is None:
+            return
+        try:
+            tmp = self.health_file.with_name(self.health_file.name + ".tmp")
+            tmp.write_text(json.dumps(self.health(), default=str))
+            tmp.replace(self.health_file)
+        except OSError as e:
+            log.warning("health file %s: %s", self.health_file, e)
+
     # ---- the K3 loop ----------------------------------------------------------------------------
 
-    def _slot(self) -> None:
+    def _slot(self, index: int) -> None:
+        me = threading.current_thread()
+        slot = None
+        if self.isolation == "process":
+            from .isolation import ProcessSlot  # noqa: PLC0415
+
+            slot = ProcessSlot(self, index, self._template)
         delays = self.backoff.delays()
-        while not self._stopping.is_set():
-            right = self._acquire(delays)
-            if self._answered:
-                delays = self.backoff.delays()  # an answer (a right or 204): the backoff starts again
-            if right is None:
-                continue
-            if self._stopping.is_set():
-                self._release(right)
-                self._forget(right.x)
-                continue
-            self._activate(right)
+        try:
+            while not self._stopping.is_set():
+                right = self._acquire(delays)
+                if self._answered:
+                    delays = self.backoff.delays()  # an answer (a right or 204): the backoff starts again
+                if right is None:
+                    continue
+                if self._stopping.is_set():
+                    self._release(right)
+                    self._forget(right.x)
+                    continue
+                self._activate(right, slot)
+                if me in self._zombies:
+                    return  # reclaimed in thread mode: a replacement slot runs on
+        finally:
+            if slot is not None:
+                slot.close()
 
     def _acquire(self, delays) -> Right | None:
         with self._lock:
@@ -361,6 +790,9 @@ class Worker:
             return None
         except Exception as e:  # noqa: BLE001 — a refusal (token, request) or a garbled answer: keep trying, loudly
             self._left()
+            if disabled(e):  # never enabled again (api.md §2, E10-04): nothing to wait for
+                self._give_up_worker(WorkerFatal(f"its credential is disabled: {e}"))
+                return None
             log.error("acquire failed: %r", e)
             self._sleep(next(delays))
             return None
@@ -411,66 +843,185 @@ class Worker:
     def on_activation(self, program: Any, data: Payload) -> None:
         """Called before ``program`` runs under a new right, with the acquired view's data. An
         exception is the activation's failure: the program does not run, and the right is released
-        with the growing failure hint, like a failing program."""
+        as for a failing program. In a process slot it runs in the child, like the program."""
 
     def on_activation_end(self) -> None:
         """Called once every activation is over (whatever its outcome), before its right is
         released; for cleaning up what was kept for that right. Exceptions are logged."""
 
-    def _activate(self, right: Right) -> None:
-        act = Activation(self, right, getattr(self._slot_state, "sent", time.monotonic()))
+    def classify(self, exc: BaseException) -> Failure | None:
+        """The class of an exception the SDK does not know (a backend's): ``Failure`` or ``None``
+        (a defect). Default: ``failures.default_classify`` (network failures are transient)."""
+        return default_classify(exc)
+
+    def _activate(self, right: Right, slot: Any = None) -> None:
+        decoded = codec.decode_typed(right.view.data)
+        program = self.programs.get(decoded[0]) if decoded else None
+        budget = self.budgets.get(decoded[0]) if decoded and program is not None else self.default_budget
+        act = Activation(self, right, getattr(self._slot_state, "sent", time.monotonic()), budget)
+        act.thread = threading.current_thread()
+        act.program_type = decoded[0] if decoded else None
         with self._lock:
             self._active[right.x] = act
             self.running += 1
             self.peak = max(self.peak, self.running)
-        hint: int | None = None
-        token = _current.set(ActivationContext(act))
+            self.counters["activations"] += 1
+        out: Outcome | None = None
         try:
-            decoded = codec.decode_typed(right.view.data)
-            program = self.programs.get(decoded[0]) if decoded else None
             if program is None:
                 log.info("no program for %s (type %r)", right.executor, decoded and decoded[0])
-                hint = self.unknown_type_retry_ms
+                out = Outcome("over", hint=self.unknown_type_retry_ms)
+            elif slot is not None:
+                out = slot.run(act, program.type)
+                if out is not None and out.failure_exc is not None:
+                    f = classify(out.failure_exc, None)
+                    out.failure = f
+                    out.kind, out.hint = self._decide(act, f, view_digest(act.view))
             else:
-                try:
-                    self.on_activation(program, right.view.data)
-                    if isinstance(program, StandardProgram):
-                        if run_standard(program, act, self.hosted, checks=self.checks):
-                            hint = self.idle_retry_ms  # nothing to do: a waiting executor
-                    else:
-                        program.run(act)
-                    if not act.lost.is_set():  # a given-up activation keeps its failure count
-                        with self._lock:
-                            self._failures.pop(right.executor, None)
-                except ActivationOver as e:  # whoever raised it marked the right ended if it is
-                    log.info("activation of %s over: %s", right.executor, e)
-                except Exception as e:  # noqa: BLE001 — every failure releases with a growing hint
-                    with self._lock:
-                        failures = self._failures.get(right.executor, 0) + 1
-                        self._failures[right.executor] = failures
-                    hint = min(self.error_retry_ms * 2 ** (failures - 1), self.max_error_retry_ms)
-                    if isinstance(e, RepresentationLimit | errors.RightsExhausted):
-                        # The program is right; the implementation cannot hold the result (or has
-                        # used up a resource). Retrying later helps only if the state changes.
-                        log.warning("%s on %s: a limit of the implementation: %s", program.type, right.executor, e)
-                    elif isinstance(e, EngineDefect):
-                        log.error("%s on %s: an Engine defect: %s", program.type, right.executor, e)
-                    else:
-                        log.warning("program %s failed on %s: %s", program.type, right.executor, e)
+                out = _execute(self, program, act, lambda f, d: self._decide(act, f, d))
         finally:
-            try:
-                self.on_activation_end()
-            except Exception as e:  # noqa: BLE001 — cleanup never keeps the right
-                log.warning("on_activation_end for %s failed: %r", right.executor, e)
-            _current.reset(token)
-            with self._lock:
-                self._active.pop(right.x, None)
-                self.running -= 1
-            if not act.ended:
-                self._release(act.right, hint)
+            if act.reclaimed is None:  # a reclaimed activation was concluded when it was reclaimed
+                with self._lock:
+                    self._active.pop(right.x, None)
+                    self.running -= 1
+                self._conclude(act, out)
             self._forget(right.x)
 
-    def _release(self, right: Right, hint: int | None = None) -> None:
+    def _conclude(self, act: Activation, out: Outcome | None) -> None:
+        """Logs, counts and releases an activation that ended (not reclaimed)."""
+        executor = act.right.executor
+        out = out or Outcome("failed", hint=self._hint_defect(1))
+        for level, message in out.notes:
+            log.log(level, "%s", message)
+        hint: int | None = out.hint or 0  # 0: there may be more to do, so at once
+        if out.stop is not None:
+            hint = self.unknown_type_retry_ms  # for a Worker that can host it
+            with self._lock:
+                first, self.stopped_by = self.stopped_by is None, self.stopped_by or out.stop
+            if first:
+                log.error("worker %s stops, asked by an activation of %s: %s", self.worker_id, executor, out.stop)
+            self._stop_acquiring()
+        if out.kind == "idle":
+            hint = self._idle_hint(act)
+        elif out.kind == "done" and act.right.n == 0 and not act.ended:  # returned with nothing committed
+            hint = self._idle_hint(act) or 0  # at once, but not again at once on the same view: no spinning
+        elif out.kind == "yield":
+            self._count("yields")
+        if out.kind in ("done", "idle", "yield") or (
+                out.kind == "over" and not act.lost.is_set() and act.program_type in self.programs):
+            with self._lock:  # progress: the failures of this executor are over
+                self._records.pop(executor, None)
+                self.degraded.pop(executor, None)
+                self.stuck.pop(executor, None)
+        if out.kind == "stuck":
+            self._stuck(act, out.failure)
+        if not act.ended:
+            self._release(act.right, hint)
+
+    def _idle_hint(self, act: Activation) -> int | None:
+        """The release of an activation that committed nothing. Back at once on the same view: ``idle_retry_ms``,
+        so that it does not spin (a pace, not a contract: the Engine's policy may bound it). Otherwise no hint:
+        for one the standard model said has nothing to do, the Engine's policy decides when to offer it again,
+        an exposed executor with nothing new after its idle interval; a raw program's return is released with
+        0 instead (``_conclude``), since it says nothing about what is left to do."""
+        executor, digest, pace = act.right.executor, view_digest(act.view), self.idle_retry_ms / 1000
+        now = time.monotonic()
+        with self._lock:
+            while self._idled and now - next(iter(self._idled.values()))[1] >= pace:
+                self._idled.popitem(last=False)
+            back = self._idled.pop(executor, (None, 0))[0] == digest
+            self._idled[executor] = digest, now + pace if back else now
+        return self.idle_retry_ms if back else None
+
+    def _count(self, name: str, k: int = 1) -> None:
+        with self._lock:
+            self.counters[name] += k
+
+    def _stuck(self, act: Activation, f: Failure | None) -> None:
+        executor = act.right.executor
+        self._count("stuck")
+        with self._lock:
+            entry = self.stuck.get(executor)
+            if entry is None:
+                prev = next((s for s in (self.previous or {}).get("stuck") or [] if s.get("executor") == executor), None)
+                entry = {"executor": executor, "type": act.program_type, "since": prev["since"] if prev else time.time(),
+                         "restarts": (prev.get("restarts", 0) + 1) if prev else 0, "attempts": 0}
+                self.stuck[executor] = entry
+            entry.update({"class": f.kind if f else DEFECT, "code": f.code if f else "unknown",
+                          "message": (f.message if f else "")[:300], "view": view_digest(act.view),
+                          "attempts": entry["attempts"] + 1, "last": time.time()})
+
+    def _hint_defect(self, k: int) -> int:
+        return min(self.error_retry_ms * 2 ** (k - 1), self.max_error_retry_ms)
+
+    def _decide(self, act: Activation, f: Failure, digest: str) -> tuple[str, int | None]:
+        """What a failure of ``act`` leads to (sdk.md §6.4): ``failed``, to be tried
+        again after the hint, or ``stuck``. Logs it as what it is."""
+        executor, ptype = act.right.executor, act.program_type
+        where = f"{ptype} on {executor} (view {digest}, worker {self.worker_id})"
+        with self._lock:
+            rec = self._records.setdefault(executor, _Record())
+        if f.kind == RETRY_LATER:
+            self._count("retry_later")
+            hint = self.max_error_retry_ms if f.after_ms in (None, LONGEST) else min(f.after_ms, self.max_error_retry_ms)
+            if f.code == "limit_exceeded" or f.code == "rights_exhausted":
+                log.warning("%s: a limit of the implementation: %s", where, f.message)
+            else:
+                log.info("%s: retry later in %d ms: %s", where, hint, f.message)
+            return "failed", hint
+        if f.kind == TRANSIENT:
+            self._count("transient")
+            with self._lock:
+                rec.transients += 1
+                k = rec.transients
+            if f.after_ms is not None:
+                hint = min(f.after_ms, self.max_error_retry_ms)
+            else:
+                base = min(self.transient_retry_ms * 2 ** min(k - 1, 30), self.max_transient_retry_ms)
+                hint = int(base * random.uniform(0.5, 1.0))
+            now = time.time()
+            with self._lock:
+                d = self.degraded.setdefault(executor, {"executor": executor, "type": ptype, "since": now})
+                d.update({"code": f.code, "message": f.message[:300], "in_a_row": k, "next_ms": hint, "last": now})
+                warn = k == 1 or (k & (k - 1)) == 0 or now - rec.last_warned >= 60
+                if warn:
+                    rec.last_warned = now
+            if warn:  # rate-limited: the first, then at powers of two or once a minute
+                log.warning("%s: transient (%s, %d in a row), retried in %d ms: %s", where, f.code, k, hint, f.message)
+            return "failed", hint
+        if f.kind == ENGINE:
+            self._count("engine")
+            with self._lock:
+                rec.engine += 1
+                k = rec.engine
+            log.error("%s: an Engine defect: %s", where, f.message)
+            return "failed", self._hint_defect(k)
+        if f.kind == REFUSAL:
+            with self._lock:
+                first = (digest, f.code) not in rec.logged
+                rec.logged.add((digest, f.code))
+            if first:
+                log.error("%s: refused (%s): %s; stuck", where, f.code, f.message)
+            return "stuck", self.max_error_retry_ms
+        # a defect: counted on its view
+        self._count("defects")
+        with self._lock:
+            if rec.digest == digest:
+                rec.defects += 1
+            else:
+                rec.digest, rec.defects = digest, 1
+            k = rec.defects
+        if k >= self.defect_attempts:
+            log.error("program %s failed on %s %d times on view %s (worker %s): %s; stuck", ptype, executor,
+                      k, digest, self.worker_id, f.message)
+            return "stuck", self.max_error_retry_ms
+        log.warning("program %s failed on %s (attempt %d on view %s, worker %s): %s", ptype, executor, k, digest,
+                    self.worker_id, f.message)
+        return "failed", self._hint_defect(k)
+
+    def _release(self, right: Right, hint: int | None = 0) -> None:
+        """Gives the right back. ``hint``: when to offer the executor again, at once unless the caller knows
+        better; ``None`` says that there is nothing to do (``_idle_hint``)."""
         def release() -> None:
             try:
                 self.client.release(right, retry_after_ms=hint)
@@ -484,53 +1035,71 @@ class Worker:
 
     # ---- commits and their failures (worker.md §4.1, §4.2) ----------------------------------------
 
-    def _commit(self, act: Activation, steps: list[Step], inputs: list[int]) -> None:
+    def _commit(self, act: Activation, steps: tuple[Step, ...], inputs: list[int], body: bytes) -> None:
         right = act.right
         delays = self.backoff.delays()
         uncertain = False  # an earlier attempt of this (right, n) may have been applied
-        while True:
-            if act.lost.is_set():
-                raise ActivationOver("the right ended while committing")
-            try:
-                result = self.client.commit(right, steps, inputs)
-            except errors.Unavailable:
-                if self._sleep(next(delays)):
-                    raise ActivationOver("stopping") from None  # not applied: still held, released
-                continue
-            except errors.StaleRight:
-                if uncertain:  # worker.md §4.1: perhaps our own earlier attempt; settle it
-                    self._settled(act, steps, self._settle_commit(right))
-                    return
-                act.ended = True
-                raise ActivationOver("stale right") from None
-            except errors.IllegalStepError as e:
-                raise ProgramError(f"the Engine refused step {e.index}: {e.premise}") from None
-            except errors.LimitExceeded as e:
-                raise RepresentationLimit(e.index, e.limit) from None
-            except (errors.OutcomeUnknown, errors.RealizationFailed) as e:  # unknown: §4.2
-                uncertain = True
-                if isinstance(e, errors.RealizationFailed):  # logged whatever the outcome says
-                    log.error("the Engine reported a defect on %s: %s", right.executor, e)
-                outcome = self._settle_commit(right)
-                if outcome == "resend":
-                    if isinstance(e, errors.RealizationFailed):  # an Engine fault; it would repeat
-                        raise EngineDefect(f"the Engine could not realize the commit: {e}") from None
+        messages = _messages(steps)
+        try:
+            while True:
+                if act.lost.is_set():
+                    raise ActivationOver("the right ended while committing")
+                try:
+                    result = self.client.commit_body(right, body)
+                except errors.Unavailable:
+                    act.waiting_engine = True
                     if self._sleep(next(delays)):
                         raise ActivationOver("stopping") from None  # not applied: still held, released
                     continue
-                self._settled(act, steps, outcome)
+                except errors.StaleRight:
+                    if uncertain:  # worker.md §4.1: perhaps our own earlier attempt; settle it
+                        self._settled(act, steps, inputs, self._settle_commit(right), messages, len(body))
+                        return
+                    act.ended = True
+                    raise ActivationOver("stale right") from None
+                except (errors.IllegalStepError, errors.TooLarge, errors.LimitExceeded) as e:
+                    if uncertain:  # an earlier attempt may still be applied: no other commit under this (right, n)
+                        raise ActivationOver(f"{e.code} after a lost answer") from None
+                    if isinstance(e, errors.TooLarge):
+                        raise
+                    if isinstance(e, errors.LimitExceeded):
+                        raise RepresentationLimit(e.index, e.limit) from None
+                    raise ProgramError(f"the Engine refused step {e.index}: {e.premise}") from None
+                except (errors.OutcomeUnknown, errors.RealizationFailed) as e:  # unknown: §4.2
+                    uncertain = True
+                    if isinstance(e, errors.RealizationFailed):  # logged whatever the outcome says
+                        log.error("the Engine reported a defect on %s: %s", right.executor, e)
+                    act.waiting_engine = True
+                    outcome = self._settle_commit(right)
+                    if outcome == "resend":
+                        if isinstance(e, errors.RealizationFailed):  # an Engine fault; it would repeat
+                            raise EngineDefect(f"the Engine could not realize the commit: {e}") from None
+                        if self._sleep(next(delays)):
+                            raise ActivationOver("stopping") from None  # not applied: still held, released
+                        continue
+                    self._settled(act, steps, inputs, outcome, messages, len(body))
+                    return
+                if result.ended or result.right is None:
+                    act.ended = True
+                else:
+                    act.right = result.right
+                act._applied(messages, len(body))
+                self._count("commits")
+                if result.inputs_ignored:  # applied all the same (worker.md §6)
+                    self._count("inputs_ignored")
+                    log.error("%s: record %s is applied, but its external inputs %s were not taken: a broken protocol",
+                              right.executor, result.record, list(result.inputs_ignored))
+                    raise errors.InputsIgnored(result.record, result.inputs_ignored)
                 return
-            act.progress = time.monotonic()
-            if result.ended:
-                act.ended = True
-            else:
-                act.right = result.right
-            return
+        finally:
+            act.waiting_engine = False
 
-    def _settled(self, act: Activation, steps: list[Step], outcome: str) -> None:
-        """The outcome of a commit whose answer was lost (worker.md §4.2). Applied: with canonical
-        names the view is the locally computed one, and the activation continues at ``n + 1``;
-        otherwise the right is released and ``CommitApplied`` raised. Anything else ends it."""
+    def _settled(self, act: Activation, steps: tuple[Step, ...], inputs: list[int], outcome: str, messages: int, nbytes: int) -> None:
+        """The outcome of a commit whose answer was lost (worker.md §4.2). Every applied commit is a
+        valid start of a new activation, so ending this one is always right, and is what happens
+        unless all that the answer said is known: the commit is applied, its names are canonical (the
+        view is then the locally computed one), and it took no external input (which ones the Engine
+        took is in its answer only). Then, and only to save a new activation, this one goes on."""
         right = act.right
         if outcome == "resend":  # a 409 after a lost answer, yet not applied: give the right back
             raise ActivationOver("commit refused after a lost answer, not applied")
@@ -541,17 +1110,19 @@ class Worker:
             raise ActivationOver(f"commit outcome: {outcome}")
         canonical = all(s.chan == Alloc(right.x, right.n, i)
                         for i, s in enumerate(steps, start=1) if isinstance(s, (Spawn, Dup)))
-        if canonical:
+        if canonical and not inputs:
             after = check(right.view, right.n, steps) if steps else right.view
-            act.progress = time.monotonic()
             if after is None:
                 act.ended = True  # the commit ended the executor
             else:
                 act.right = replace(right, n=right.n + 1, view=after)
+            act._applied(messages, nbytes)
+            self._count("commits")
             return
         act.ended = True
+        self._count("commits")
         self._release(right)
-        raise CommitApplied("the commit was applied; its view is not known")
+        raise CommitApplied("the commit was applied; not all of its answer is known")
 
     def _settle_commit(self, right: Right) -> str:
         """Asks the outcome of ``(x, n)`` until it is known: ``applied``, ``rolled_back``, ``over``
@@ -581,20 +1152,18 @@ class Worker:
                     raise
         raise AssertionError("unreachable")
 
-    # ---- leases (worker.md §3) --------------------------------------------------------------------
+    # ---- leases and supervision (worker.md §3, §4.6; sdk.md §6.2) -----------------------------------
 
     def _heartbeats(self) -> None:
         """Renews every running activation's lease each ``heartbeat_ms``; a failed renewal is
-        tried again sooner, and no renewal waits longer than one period. An activation is lost
-        (worker.md §3, §4.6) when the Engine reports its right ended; when its lease may have run
-        out, no renewal having succeeded for ``lease_ms`` (a partition); or when it has committed
-        nothing for ``activation_limit_ms`` (a hung program: its right is released, and the
-        program, which cannot be stopped, can send nothing more)."""
+        tried again sooner, and no renewal waits longer than one period. Supervises the
+        activations (``_supervise``) and writes the health file."""
         period = self.heartbeat_ms / 1000
         wait = period
         while not self._done.wait(wait):
             wait = period
             self._supervise()
+            self._write_health()
             with self._lock:
                 acts = [a for a in self._active.values() if not a.lost.is_set()]
             if not acts:
@@ -613,37 +1182,108 @@ class Worker:
             for a in acts:
                 if a.right.x in gone:
                     log.info("right %s of %s ended", a.right.x, a.right.executor)
-                    a.lost.set()
+                    a.lose()
                 else:
                     a.renewed = max(a.renewed, sent)
                     a.unrenewed = False
 
     def _supervise(self) -> None:
-        """Gives up the activations whose right may have expired or whose program makes no progress.
-        A right counts as possibly expired only once a renewal including it has failed: a right
-        from a long-poll acquire is judged after its first renewal is tried, never before."""
+        """Reclaims the activations that must stop (sdk.md §6.2): a right that may have expired (a
+        renewal including it failed, none succeeded for a whole lease); no commit for ``stall_ms``;
+        an age past ``deadline_ms``; the Worker stopping for ``stop_grace_ms``."""
         now = time.monotonic()
         with self._lock:
-            acts = [a for a in self._active.values() if not a.lost.is_set()]
+            acts = [a for a in self._active.values() if a.reclaimed is None]
         for a in acts:
-            if a.unrenewed and now - a.renewed >= self.lease_ms / 1000:
+            b = a.budget
+            if a.lost.is_set():
+                # Its program learns it at its next SDK call; one that does not return within the
+                # kill grace is reclaimed (its slot freed, its computation stopped).
+                if now - a.lost_at >= b.kill_grace_ms / 1000:
+                    self._reclaim(a, "lost")
+            elif a.unrenewed and now - a.renewed >= self.lease_ms / 1000:
                 log.warning("right %s of %s not renewed for a whole lease: assumed lost", a.right.x, a.right.executor)
-                a.lost.set()
-            elif self.activation_limit_ms is not None and now - a.progress >= self.activation_limit_ms / 1000:
-                with self._lock:
-                    failures = self._failures.get(a.right.executor, 0) + 1
-                    self._failures[a.right.executor] = failures
-                hint = min(self.error_retry_ms * 2 ** (failures - 1), self.max_error_retry_ms)
-                log.warning("activation of %s committed nothing for %d ms: right released", a.right.executor,
-                            self.activation_limit_ms)
-                a.lost.set()
-                # Once, from its own thread: the renewals of the others must not wait for it; if it
-                # fails, the right, no longer renewed, ends by its lease.
-                threading.Thread(target=self._give_up, args=(a.right, hint), daemon=True).start()
+                a.lose()
+            elif self._stop_time is not None and now - self._stop_time >= b.stop_grace_ms / 1000:
+                log.warning("activation of %s still running %d ms after stop: reclaimed", a.right.executor,
+                            b.stop_grace_ms)
+                self._reclaim(a, "stopping")
+            elif b.stall_ms is not None and now - a.progress >= b.stall_ms / 1000:
+                if a.waiting_engine:
+                    f = Failure(TRANSIENT, "engine_unavailable", f"the Engine unavailable for {b.stall_ms} ms")
+                else:
+                    f = Failure(DEFECT, "stall", f"committed nothing for {b.stall_ms} ms")
+                log.warning("activation of %s committed nothing for %d ms: reclaimed", a.right.executor, b.stall_ms)
+                self._reclaim(a, "stall", f)
+            elif b.deadline_ms is not None and now - a.started >= b.deadline_ms / 1000:
+                log.warning("activation of %s past its deadline of %d ms: reclaimed", a.right.executor, b.deadline_ms)
+                self._reclaim(a, "deadline", Failure(DEFECT, "deadline", f"running past {b.deadline_ms} ms"))
 
-    def _give_up(self, right: Right, hint: int) -> None:
+    def _reclaim(self, act: Activation, reason: str, failure: Failure | None = None) -> None:
+        """sdk.md §6.2: (1) nothing more is sent under the right; (2) it is released with the hint
+        of its class, from a side thread (if that fails, its lease ends it); (3) the slot is freed;
+        (4) the computation is stopped: the process slot's child is killed, or the thread is left
+        as a fenced zombie."""
+        with self._lock:
+            if act.reclaimed is not None or self._active.get(act.right.x) is not act:
+                act.lost.set()
+                return
+            act.reclaimed = reason
+            act.lost.set()  # (1)
+            self._active.pop(act.right.x, None)
+            self.running -= 1
+            self.counters["reclaims"] += 1
+        hint: int | None = 0  # cut off: there may be more to do, so at once, on another Worker if this one stops
+        if failure is not None:
+            kind, hint = self._decide(act, failure, view_digest(act.view))
+            if kind == "stuck":
+                self._stuck(act, failure)
+        if reason != "lost" and not act._ended:  # (2)
+            t = threading.Thread(target=self._give_up, args=(act.right, hint), daemon=True)
+            self._giving_up = [*(x for x in self._giving_up if x.is_alive()), t]
+            t.start()
+        if self.isolation == "thread":  # (3), (4); in process mode the slot thread kills its child
+            self._zombify(act)
+
+    def _zombify(self, act: Activation) -> None:
+        t = act.thread
+        if t is None or t is threading.current_thread() or not t.is_alive():
+            return
+        with self._lock:
+            self._zombies.append(t)
+            self.counters["zombies"] += 1
+            stopping = self._stopping.is_set()
+            if not stopping:
+                index = int(t.name.rsplit("-", 1)[-1]) if t.name.startswith("slot-") else len(self._slots)
+                self._start_slot(index)
+        try:  # best effort: stops a busy loop, never a thread blocked in a C call
+            ctypes.pythonapi.PyThreadState_SetAsyncExc(ctypes.c_ulong(t.ident or 0), ctypes.py_object(Reclaimed))
+        except Exception:  # noqa: BLE001
+            pass
+        alive = sum(z.is_alive() for z in self._zombies)
+        log.warning("activation of %s reclaimed; its thread is a zombie (%d of at most %d)", act.right.executor,
+                    alive, self.max_zombies)
+        if alive > self.max_zombies:
+            self._give_up_worker(WorkerFatal(f"{alive} zombie threads, above max_zombies={self.max_zombies}"))
+
+    def _give_up_worker(self, error: WorkerFatal) -> None:
+        """Past the zombie cap: no new acquires, every held right released, then ``run`` ends
+        (status 75 when supervised; ``WorkerFatal`` to an embedded host)."""
+        with self._lock:
+            if self.fatal is not None:
+                return
+            self.fatal = error
+            acts = list(self._active.values())
+        log.error("worker %s: %s", self.worker_id, error)
+        self._stop_acquiring()
+        for a in acts:
+            self._reclaim(a, "stopping")
+
+    def _give_up(self, right: Right, hint: int | None) -> None:
         try:
             self.client.release(right, retry_after_ms=hint, timeout=self.heartbeat_ms / 1000)
+        except errors.StaleRight:
+            pass
         except errors.EnteliaError as e:
             log.info("release of %s: %s; it ends by its lease", right.executor, e)
 

@@ -6,17 +6,20 @@ not product programs: their message formats belong to no protocol.
 
 | Example | Level | What it shows |
 |---|---|---|
-| [`counter.py`](counter.py) | 1 | one commit per step; a rest (`[]`) when done, then not executable (E12.3) |
-| [`ping_pong.py`](ping_pong.py) | 1 | two executors on one channel; a write toward a resting executor wakes it |
-| [`spawner.py`](spawner.py) | 1 | `spawn`, `dup` and `xfer` in one commit; canonical names `alloc(x, n, i)` known before committing (K3.2) |
-| [`router.py`](router.py) | 1 | a router hands each client a fresh channel to a service (`dup` across, `xfer` over); the two then talk directly |
-| [`dispatcher.py`](dispatcher.py) | 2 | a Standard Program (C9): handlers, deferred work, transitions, graphs, an invariant, typed spawn of child programs |
-| [`orders.py`](orders.py) | Program API | the dispatcher declared with the Program API (`sdk.md` §7): `State`, `Message`, `@handle`, `@transition`, `@invariant`, `tx.spawn`; walked through in [`docs/tutorial.md`](../../docs/tutorial.md) |
-| [`ender.py`](ender.py) | 1 | ending: return the endpoint (`xfer e e`), then `term` at `n = 0` from a closed view; the keeper closes the channel |
-| [`echo.py`](echo.py) | 1 | an exposed executor: External API inputs taken in by a commit, outputs posted after it (K4) |
-| [`recoverable.py`](recoverable.py) | 2 | state only in the executor's data: a killed Worker and a restore lose nothing committed (P-7, D7) |
-| [`nonconforming.py`](nonconforming.py) | 0 | illegal and stale commits sent past the SDK's checks: the Engine refuses them and applies nothing |
-| [`crasher.py`](crasher.py) | 1 | a Worker process dying in an activation: the lease ends the right, another Worker continues |
+| [`counter.py`](counter.py) | raw | one activation, several commits; a rest (the empty execution) when done, then not executable (E12.3) |
+| [`ping_pong.py`](ping_pong.py) | raw | two executors on one channel; a write toward a resting executor wakes it |
+| [`router.py`](router.py) | raw | the local view, `read`, `write` and dynamic destinations: a router hands each client a fresh channel to a service (`duplicate` across, `transfer` over); the two then talk directly |
+| [`spawner.py`](spawner.py) | raw | delegation: `spawn`, `duplicate` and `transfer` in one commit; canonical names `alloc(x, n, i)` known before committing (K3.2) |
+| [`ender.py`](ender.py) | raw | ending: return the endpoint (`transfer(e, e)`), then `terminate` at `n = 0` from a closed view; the keeper closes the channel |
+| [`echo.py`](echo.py) | raw | an exposed executor: External API inputs taken in by a commit, outputs posted after it (`activation.output`, K4) |
+| [`crasher.py`](crasher.py) | raw | a Worker process dying in an activation: the lease ends the right, another Worker continues |
+| [`request_reply.py`](request_reply.py) | standard | a request and the new control state in one atomic commit; the reply taken in by a handler in a later activation |
+| [`orders.py`](orders.py) | standard | a job's whole life: spawned, run on its own, reports and gives its end back, its channel closed, then terminated; walked through in [`docs/tutorial.md`](../../docs/tutorial.md) |
+| [`recoverable.py`](recoverable.py) | standard | recovery after a commit: state only in the executor's data, so a killed Worker and a restore lose nothing committed (P-7, D7) |
+| [`nonconforming.py`](nonconforming.py) | client | illegal and stale commits sent past the SDK's checks: the Engine refuses them and applies nothing |
+
+Every program is an `entelia.raw.Executor` (`execute(activation)`) or an `entelia.StandardExecutor`: the SDK's
+two levels. A Worker hosts nothing else.
 
 ## Running one
 
