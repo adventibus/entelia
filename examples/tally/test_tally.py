@@ -242,11 +242,13 @@ def alive(pid: int) -> bool:
     return Path(f"/proc/{pid}/stat").exists() and Path(f"/proc/{pid}/stat").read_text().split()[2] != "Z"
 
 
-def test_a_host_that_dies_leaves_no_worker_running_beside_the_next(start_server, wheels, tmp_path):
+@pytest.mark.parametrize("first", ["supervise", "start"])
+def test_a_host_that_dies_leaves_no_worker_running_beside_the_next(start_server, wheels, tmp_path, first):
     """The host process is killed (SIGKILL); its Workers, in sessions of their own, live on. A new host on the same
     home fences them off (their credential disabled, their rights revoked) before its own start, and they exit by
     themselves; the work goes on from the committed state, nothing lost or counted twice. A credential the dead host
-    made but had not recorded (only its token file is there) is disabled too."""
+    made but had not recorded (only its token file is there) is disabled too. Whichever call of the new host comes
+    first (``first``), everything is fenced off before it runs a Worker."""
     server = start_server(m0())
     server.external("tally")
     client = Tally(server.url, "tally-token", hooks=server.hooks)
@@ -290,6 +292,12 @@ def test_a_host_that_dies_leaves_no_worker_running_beside_the_next(start_server,
 
     host = Host(home, server.url, server.token("admin.token"), sdk=wheels.sdk)
     try:
+        if first == "start":
+            host.start(NAME, workers=2)
+        else:
+            host.supervise()
+        states = {c["name"]: c["state"] for c in host.admin.worker_credentials()["credentials"]}
+        assert states[old] == states[stray] == "disabled"     # fenced by the first call, before anything else
         until("answers under the new host", answered, host)
         new = host.catalog()[NAME]["credential"]
         assert new != old

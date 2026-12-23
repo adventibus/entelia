@@ -31,9 +31,9 @@ states are never rewritten; a type whose states change meaning is a new type.
 
 **One host per home, and a host that dies.** A host holds ``host.lock`` while it lives; a second one on the same
 home is refused, and a dead one's lock is free at once. A host's Workers run in sessions of their own, so they may
-outlive it. A new host therefore never adopts them: its first ``supervise`` disables every credential an earlier host
-made, recorded or not (a token file without a record: made, then the host died), and runs the packages under new
-ones. That revokes every right held under the old credentials, and a Worker whose credential is disabled stops
+outlive it. A new host therefore never adopts them: before it first runs, retires or makes a credential (its first
+``start``, ``supervise``, ``update`` or ``uninstall``), it disables every credential an earlier host made, recorded
+or not (a token file without a record: made, then the host died), and runs the packages under new ones. That revokes every right held under the old credentials, and a Worker whose credential is disabled stops
 (worker.md: it is never enabled again). So the Workers of a dead host can neither hold nor get an executor, and they
 exit by themselves.
 
@@ -232,6 +232,7 @@ class Host:
 
     def _retire(self, name: str) -> None:
         """Its Workers stop and its credential is disabled (the rights held under it revoked); its status stays."""
+        self._fenced()
         self._halt(name)
         c = self.catalog()
         if cred := c[name]["credential"]:
@@ -266,15 +267,18 @@ class Host:
             token.unlink()
         self._reconciled = True
 
+    def _fenced(self) -> None:
+        """Before this host first runs, retires or makes a credential (``start``, ``supervise``, ``update``,
+        ``uninstall``, whichever comes first): everything an earlier host left is fenced off (``_reconcile``)."""
+        if not self._reconciled:
+            self._reconcile()
+
     def _credential(self, name: str) -> str:
+        self._fenced()
         c = self.catalog()
         p = c[name]
-        if p["credential"] in self._mine:
+        if p["credential"]:     # this host's own: _fenced cleared every earlier host's
             return str(p["credential"])
-        if p["credential"]:     # an earlier host's: its Workers may still live; fenced off before any of ours starts
-            self.admin.disable_worker_credential(p["credential"])
-            p["credential"] = None
-            self._save(c)
         e = p["current"]
         cred = f"{PREFIX}{slug(name)}@{e['version']}@{e['digest'][:8]}@{secrets.token_hex(3)}"
         if len(cred) > 64:
@@ -318,10 +322,7 @@ class Host:
         return list(self._procs.get(name, []))
 
     def supervise(self) -> dict[str, int]:
-        """Starts again every Worker of a running package that has exited; how many, by package. A host's first
-        call also fences off what an earlier host left (``_reconcile``)."""
-        if not self._reconciled:
-            self._reconcile()
+        """Starts again every Worker of a running package that has exited; how many, by package."""
         restarted: dict[str, int] = {}
         c = self.catalog()
         for name, p in c.items():
