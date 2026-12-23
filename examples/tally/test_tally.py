@@ -21,6 +21,7 @@ import pytest
 from entelia import codec
 from entelia.client import AdminClient
 from entelia.host import Host, HostError
+from entelia.wire import Payload
 
 from client import Tally
 
@@ -160,6 +161,38 @@ def test_a_package_hosted_without_sel(start_server, wheels, tmp_path):
         assert client.totals() == expected
         assert host.restore_problems(["tally.desk", "tally.counter"]) == []
         assert [h["version"] for h in host.catalog()[NAME]["history"]] == ["1.0.0", "2.0.0", "2.0.0"]
+    finally:
+        host.close()
+
+
+def test_the_desk_keeps_a_counters_latest_total_whatever_order_its_replies_are_read_in(start_server, wheels, tmp_path):
+    """A payload is a multiset, so the desk reads its counters' replies in no particular order. Here a counter
+    answered ``z1`` (total 1) and then ``a2`` (total 2), and both replies (written on the counter's side, so the desk
+    reads them) are waiting when the desk first runs:
+    sorted by their bytes, ``a2`` comes first. The desk must record 2, the counter's latest total."""
+    from base64 import b64encode
+
+    def payload(p) -> list[dict]:
+        return [{"msg": b64encode(m).decode(), "count": c} for m, c in p.items()]
+
+    def reply(key: str, total: int) -> bytes:
+        return json.dumps({"counter": "c", "key": key, "total": total}, sort_keys=True, separators=(",", ":")).encode()
+    desk = {"counters": {"c": {"chan": {"init": 0}, "sign": "+"}}, "totals": {}, "waiting": ["z1", "a2"], "owed": []}
+    replies = Payload([reply("z1", 1), reply("a2", 2)])
+    server = start_server({
+        "executors": [{"id": 0, "data": payload(codec.typed("tally.desk", desk))},
+                      {"id": 1, "data": payload(codec.typed("tally.counter", {"count": 2}))}],
+        "channels": [{"id": 0, "plus": {"owner": 0, "payload": []}, "minus": {"owner": 1, "payload": payload(replies)}}],
+        "exposure": {"tally": 0}})
+    server.external("tally")
+    client = Tally(server.url, "tally-token", hooks=server.hooks)
+    host = Host(tmp_path / "host", server.url, server.token("admin.token"), sdk=wheels.sdk)
+    try:
+        host.install(wheels.v1)
+        host.start(NAME, workers=1, config={"lease_ms": 2000, "max_activations": 4})
+        until("both replies posted", lambda: {"z1", "a2"} <= set(client.answers()), host)
+        assert client.totals() == {"c": 2}
+        assert {k: a["total"] for k, a in client.answers().items()} == {"z1": 1, "a2": 2}
     finally:
         host.close()
 

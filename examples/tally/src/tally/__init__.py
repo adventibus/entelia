@@ -3,7 +3,8 @@
 ``tally.desk`` is exposed (K4). A client submits inputs ``{"key", "counter", "n"}`` through the External API. In
 one commit the desk takes them in, spawns a ``tally.counter`` for each counter name it has not seen, and writes
 ``{"key", "counter", "n"}`` to that counter. A counter reads what it is sent, adds it, and replies
-``{"key", "counter", "total"}``. The desk reads the reply, records the total, and owes the client an output keyed
+``{"key", "counter", "total"}``. The desk reads the reply, records the counter's largest total (replies arrive as a
+multiset, in no order; a count only grows), and owes the client an output keyed
 by the request's key; once that commit is applied it posts the output (outside the model: posting again is
 harmless) and drops it from what it owes. The totals are in the desk's committed data, which the client can also
 observe (``GET /v1/external/{alias}/data``).
@@ -58,7 +59,9 @@ class Desk(raw.Executor):
             ex.read(ep, incoming)                       # the counters' replies
             for m in _each(incoming):
                 r = json.loads(m)
-                totals[r["counter"]] = r["total"]
+                # A payload is a multiset: the replies' order is lost. A count only grows (every n >= 0), so its
+                # latest total is the largest one, whatever order the replies are read in.
+                totals[r["counter"]] = max(totals.get(r["counter"], 0), r["total"])
                 waiting = [w for w in waiting if w != r["key"]]
                 owed.append({"key": r["key"], "counter": r["counter"], "total": r["total"], "by": __version__})
         inputs = activation.inputs
