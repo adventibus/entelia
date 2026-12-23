@@ -112,7 +112,8 @@ def main() -> None:
     tree.mkdir(parents=True)
     archive = out / "tree.tar"
     subprocess.run(["git", "archive", "--format=tar", "-o", archive, "HEAD"], cwd=REPO, check=True)
-    subprocess.run(["tar", "xf", archive, "-C", tree], check=True)
+    # -m: files dated now, so a build left in --out by an earlier run's mutant is never taken as current
+    subprocess.run(["tar", "xmf", archive, "-C", tree], check=True)
     archive.unlink()
     env = {**os.environ, "CARGO_TARGET_DIR": str(out / "target")}
     subprocess.run(["cargo", "build", "-q", "--locked", "--release", "-p", "entelia-test-oracle", "--bin", "oracle-check"],
