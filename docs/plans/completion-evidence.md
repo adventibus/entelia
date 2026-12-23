@@ -1,7 +1,99 @@
-# Completion evidence: Engine, SDK, SEL (2026-12-18, review fixes 2026-12-20 and 2026-12-21, SDK draft and packages 2026-12-22, pre-merge review fixes 2026-12-23)
+# Completion evidence: Engine, SDK, SEL (2026-12-18, review fixes 2026-12-20 and 2026-12-21, SDK draft and packages 2026-12-22, pre-merge review fixes and final proof 2026-12-23)
 
 What was checked against [`completion-goal.md`](completion-goal.md), on which commits, with what result, and what is open. Nothing is
 merged. The owner decides after reading this.
+
+## Final proof after the fourth review (2026-12-23)
+
+The fourth review (of entelia `a0700f5`, SEL `fe900d9`) found one Host defect and asked for proof, not new features:
+a custom Agent through SEL's whole package lifecycle, the whole SEL suite in one process, the 200-turn conversation and
+the credential check's cost on the final commits, Graph Engineering public and reproducible, and an independent review.
+
+| Repository | Final commit | Since the third review |
+|---|---|---|
+| `entelia` | `43bb313` | `9786e7e` Host; `8dee09f` scope measurement; `43bb313` Host (independent review) |
+| `entelia-sel` | `abee372` | `98ac7f7`, `17533ba` restore check; `33e8944` test memory; `2dbd3d8` independent review; `abee372` retained histories in the new formats |
+| [`entelia-graph-engineering`](https://github.com/adventibus/entelia-graph-engineering) (public, `develop`) | `524ceae` | the custom-Agent lifecycle tests, a reproducible platform, its own review fixes |
+
+**Fixes.**
+- **Host (`9786e7e`).** `supervise` reached the fence only through a running package, so a host that died
+  uninstalling its last package left its credential enabled under the next host. `supervise` now fences first. The
+  crash test had its own bug: it reused the parameter name `first` for the dead host's process, so its `start` case
+  ran the `supervise` path since `207dfc9`; renamed, it now calls `start` first. New case `uninstalling`: fails on the
+  old `supervise` (`'enabled' == 'disabled'`), passes now.
+- **SEL restore check (`98ac7f7`), found by the custom-Agent verification.** It guessed a package's wheel from the
+  package's name (`ge/graph` → `ge_graph-*.whl`); an outside package built as `graph_engineering-*.whl` was refused by
+  `check-lock`, `switch`, `restore-reconcile`, `recover` and `resume` whenever artifacts were checked (`acme-pdf`
+  passed only because its names agree). A wheel is now found by the manifest it carries.
+- **SEL restore check (`17533ba`), found the same way.** A wheel whose file differs from its RECORD made the check
+  raise (a traceback) instead of report it; reported now, and the platform tool refuses such a wheel given to
+  `switch --wheel`.
+- **SEL test memory (`33e8944`).** The whole suite in one process was killed at 4 GB and 6 GB caps. Measured per
+  file: `test_commit_bounds.py` took the test process from 274 MB to 4.9 GB with no more live objects (421 064 →
+  421 654): freed memory the allocator kept. A module fixture collects and trims after each file (test process only).
+- **Docs**, from the verification's gaps: `building-on-sel.md` "Your package in SEL's package lifecycle" (artifacts,
+  a supervised system, switch, withdraw and uninstall, the `in_plan` refusal for the sessions' target package, tests
+  with the unrestricted token off), the gateway's `502` until the alias `sessions` is bound; what `unhostable` lists.
+
+**Custom Agent through SEL's package lifecycle.** Built by a separate agent in Graph Engineering, with no change to
+SEL or Entelia, through the platform tool (artifact checks on), the Configurator and the User API, on real Engines with
+every Worker under a scoped credential (`tests/test_sel_lifecycle.py`):
+
+| Point | Result |
+|---|---|
+| installed without changing SEL (`artifacts.py add`) | passed |
+| installed and activated by the Configurator (`switch`; a task sent before it waited, then was answered) | passed |
+| conversations with its own Agent type (`ge.agent`, the sessions' target) | passed |
+| upgraded with a conversation open (old credential disabled, old Worker gave up with 75) | passed |
+| the conversation's state kept and resumed (same executor, same revisions and digest) | passed |
+| an incompatible version refused (lock, generation, credential, running Worker unchanged) | passed |
+| Workers SIGKILLed four times during an analysis (results equal the domain's, each written once) | passed |
+| uninstalled and installed again (the waiting call answered by the same executor) | passed on a system whose plan does not name the package: a package the plan names, the sessions' target among them, is refused `in_plan` by design (stated in building-on-sel.md) |
+| every history checked by the oracle | 7 histories conform (19 351 operations), in the public run below |
+
+**Results on the final commits.**
+
+| Check | Commit | Result |
+|---|---|---|
+| Whole SEL suite **in one process** (6 GB cap) | SEL `33e8944`, SDK `8dee09f` | 1 063 passed, 0 failed, 13 skipped as usual; 100 histories conform (130 487 operations); 1 h 04 min; peak 5.5 GB with Engines and Workers |
+| the same | SEL `abee372`, SDK `43bb313` | 1 064 passed, 0 failed, 13 skipped as usual; 100 histories conform (129 656 operations); 1 h 04 min; peak 5.7 GB with Engines and Workers, test process 5.0 GB; no OOM. (The run on `2dbd3d8` before the histories were recorded anew: 92 contract-mutation cases failed, all on the old-format histories.) |
+| Python SDK; examples; tally; system | `60d311f` (= `8dee09f` but the measurement's own fix) | 507; 11; 8; 15 passed; 246, 11, 5, 13 histories conform |
+| Cargo | `92dc663` (Engine crates unchanged since) | 428 passed, 0 failed |
+| 200-turn conversation, release server (Engine code unchanged since it was built) | SEL `abee372`, SDK `43bb313` | passed; 14 849 operations conform; Agent state 10.5 to 30.3 KB (compaction keeps it bounded), session 3.1 KB, no growth |
+| `perf-check.sh` | `60d311f` | no regression (1/4/16/16×3: minimum 273/857/1701/986 activations/s, p95 4.15/5.04/9.31/5.63 ms) |
+| Credential scope cost (`measure -- scope`, 128 executors, 4 000 activations × 3) | `8dee09f` | global token 307/307/275 act/s, acquire p50 1.03 ms; credential without classes 304/276/306, 1.04 ms; of one class 278/308/306, 1.03 ms: no measurable cost |
+| Graph Engineering from a fresh clone of its public repository, platform built by its `scripts/snapshot.sh` from the public repositories | app `6c0273f`, entelia `43bb313`, SEL `2dbd3d8` (`abee372` changes only recorded test histories) | 22 passed, 0 failed; 7 histories conform (19 351 operations) |
+| Formal replay; Engine mutants | `2b86971` | as below; the Engine's code is unchanged since, so the results stand (the review accepts this) |
+| mypy | SDK `9786e7e`; SEL `2dbd3d8` | no errors (21 files; 93 files) |
+
+**Independent review of the final changes** (a fresh reviewer given the code, not these conclusions; entelia
+`2b86971..8dee09f`, SEL `251bfe2..17533ba`, Graph Engineering). No blocking bug in the Engine or the oracle. Found and
+fixed, each with a test that fails on the old code:
+
+| Finding | Fix |
+|---|---|
+| a new host's first `stop` left a dead host's Workers running | `stop` fences first (entelia `43bb313`) |
+| a credential the Engine does not know (store restored from an older backup) made every host operation fail | passed over: it holds no right (`43bb313`) |
+| `too_many_started` could last the rest of a conversation (runs that ended stay entries until stopped) | the Model's own stop call, answered `ok`, makes an entry done; nothing is dropped (SEL `2dbd3d8`) |
+| `session_fields` changed a committed target's meaning with no new state format | `std.session` format 6, `std.sessions` format 4; older states refused, never converted (`2dbd3d8`); the retained test histories recorded anew (`abee372`) |
+| the restore check still raised on a truncated wheel or a manifest that is no YAML | reported; the platform tool refuses such a wheel (`2dbd3d8`) |
+| Graph Engineering's snapshot pinned review-branch heads, unreachable after a merge | `snapshot.sh` fetches pull-request heads |
+
+Graph Engineering was then reviewed on its own (a second fresh reviewer) and fixed by a separate agent, not this
+platform session: an iterative cycle walk (a 2 000-node cycle raised `RecursionError` and the shared Tool retried
+forever), unreadable revision files refused, SEL artifacts kept per snapshot, kill checks that count only kills that
+landed while work was pending, inspection that fails on undecodable data, cleanup; README corrected (how it was
+written, prerequisites, test-harness reliance on non-public internals, no licence yet). Seven of its new tests fail on
+the old code. Its history was backed up and rewritten before publication (author e-mail replaced by a no-reply address,
+a local path removed); the published commits are new SHAs, so earlier Graph Engineering commits named in this
+document (`7caf8ae`, `af53c10`, `09b137e`) are of the local history kept in a backup bundle.
+
+**Left as stated limits.** The oracle's scope check takes a credential's classes from adds answered `201`: a lost add
+answer repeated with `200` leaves that credential's scope unchecked (silently). The reviewer's point that the
+`uninstalling` crash case cannot fail holds against `2b86971`; it fails on `a0700f5`, the commit with the defect.
+
+**Still not verified.** Multi-Engine conditions (C-09, docs after the merge). The real model was last run on SEL
+`8627cea`. The scope check in the oracle reads typed-state data only.
 
 ## Pre-merge review fixes (2026-12-22 and 2026-12-23)
 
