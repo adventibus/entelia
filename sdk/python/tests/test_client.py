@@ -3,12 +3,14 @@ after the API codes; every response checked against the API document (conftest).
 
 from __future__ import annotations
 
+import contextlib
+import hashlib
 import signal
 
 import httpx
 import pytest
 
-from entelia import errors
+from entelia import codec, errors
 from entelia.client import EngineClient
 from entelia.execution import Execution
 from entelia.wire import Comp, Init, Payload, Write, minus, plus
@@ -146,7 +148,6 @@ def test_admin_operations(start_server):
 def test_worker_credentials_through_the_admin_client(start_server):
     """E-10 (engine.md §18): a credential added, used, disabled with its right revoked, and refused;
     the recorded history, disable included, is checked by the oracle when the test ends."""
-    import hashlib
 
     server = start_server(ring(3))
     admin = server.admin()
@@ -171,6 +172,23 @@ def test_worker_credentials_through_the_admin_client(start_server):
         admin.add_worker_credential("b", digest)
     assert e.value.status == 409
     assert admin.disable_all_worker_credentials() == {"disabled": [], "revoked": []}
+
+
+def test_the_oracle_checks_a_credentials_scope(start_server):
+    """A credential with classes asks for an executor of another class by name, then for offers. Nothing here
+    asserts the answers: the oracle checks the recorded history, and fails it if any executor outside the
+    credential's classes was given (engine.md §18). scripts/engine_mutations.py runs this test against servers
+    that give one (its scope mutants) and requires that failure; the Engine's own tests assert the answers."""
+    tool, agent = (next(iter(dict(codec.typed(t, 0).items()))) for t in ("a.tool", "b.agent"))
+    server = start_server(ring(3, data=[agent, tool, agent]))
+    server.admin().add_worker_credential("tools", hashlib.sha256(b"tools-token").hexdigest(), classes=["a.tool"])
+    engine = EngineClient(server.url, "tools-token", hooks=server.hooks)
+    server.clients.append(engine)
+    with contextlib.suppress(errors.EnteliaError):
+        engine.acquire("tools/1", executor="gen:0", lease_ms=60_000)       # b.agent, by name
+    for k in range(3):                                                    # offers: gen:1 is its only a.tool
+        with contextlib.suppress(errors.EnteliaError):
+            engine.acquire(f"tools/{k + 2}", lease_ms=60_000)
 
 
 def test_admin_exposure_and_snapshot_at_a_prefix(start_server):

@@ -57,6 +57,7 @@ impl History {
             lease_ms: lease_expires.map(|end| (end - send) as u64),
             answer: Answer::Known(answer),
             credential: vec![None],
+            outside: None,
         });
         x
     }
@@ -385,6 +386,7 @@ fn a_lease_shorter_than_asked_fails() {
             lease_expires: Some(send + 1.0),
         }),
         credential: vec![None],
+        outside: None,
     });
     h.commit_answered("gen:0", "w", x, 0, send_a(), stale());
     let why = fails(h.check());
@@ -637,6 +639,7 @@ impl History {
             lease_ms: None,
             answer: Answer::Known(answer),
             credential: vec![Some(credential.into())],
+            outside: None,
         });
         x
     }
@@ -893,4 +896,48 @@ fn recorded_journal_reads_are_read_and_checked() {
     let ops = read(json!({"from": "2"}), 422, refused);
     assert!(matches!(&ops[0].kind, Kind::Journal { from: 2, answer: Err(4) }));
     fails(Checker::new(ops).run(Oracle::new(&m0())));
+}
+
+/// A recorded acquire under a credential with classes (engine.md §18): an executor of another class
+/// fails the history, one of its classes passes; without a classifier the scope is not checked.
+#[test]
+fn a_scoped_credential_acquires_only_its_classes() {
+    // gen:0's data: one message, {"type": "a.tool", "state": 0} in deterministic CBOR, as base64
+    let msg = "omR0eXBlZmEudG9vbGVzdGF0ZQA=";
+    let m0 = json!({
+        "executors": [{"cre": "gen:0", "data": [{"msg": msg, "count": 1}]}, {"cre": "gen:1", "data": []}],
+        "channels": [{"name": {"init": 0}, "plus": {"owner": "gen:0", "payload": []}, "minus": {"owner": "gen:1", "payload": []}}],
+    });
+    let view = json!({"data": [{"msg": msg, "count": 1}], "endpoints": [{"ep": {"chan": {"init": 0}, "sign": "+"}, "incoming": []}]});
+    let line = |id: u64, t: f64, send: Value| json!({"id": id, "t": t, "send": send}).to_string();
+    let answer = |id: u64, t: f64, status: u64, answer: Value| {
+        json!({"id": id, "t": t, "status": status, "answer": answer}).to_string()
+    };
+    let history = |classes: Value| {
+        let add = json!({"method": "POST", "path": "/v1/admin/worker-credentials", "query": {},
+                         "body": {"name": "a", "token_sha256": "00", "classes": classes}});
+        let acquire = json!({"method": "POST", "path": "/v1/engine/acquire", "query": {}, "body": {"worker": "a/1", "executor": "gen:0"}});
+        [
+            line(0, 1.0, add),
+            answer(0, 2.0, 201, json!({"name": "a"})),
+            line(1, 10.0, acquire),
+            answer(1, 11.0, 200, json!({"executor": "gen:0", "right": 0, "n": 0, "view": view, "observed_at": 0, "credential": "a"})),
+        ]
+        .join("\n")
+    };
+    let facts = json!({"classifier": "typed-state"});
+    let check = |log: &str, facts: &Value| {
+        let (ops, problems) = entelia_test_oracle::check::read_history(log, facts);
+        assert!(problems.is_empty(), "{problems:?}");
+        Checker::new(ops).run(Oracle::new(&m0))
+    };
+    passes(check(&history(json!(["a.tool"])), &facts));
+    passes(check(&history(Value::Null), &facts)); // a credential without classes: any class
+    let why = fails(check(&history(json!(["b.agent"])), &facts));
+    assert!(why.contains("of classes [\"b.agent\"], but its class is Some(\"a.tool\")"), "{why}");
+    // the initial set's classes come from the facts
+    let initial = json!({"classifier": "typed-state", "credential_classes": {"a": ["b.agent"]}});
+    let log = history(json!(["b.agent"])).lines().skip(2).collect::<Vec<_>>().join("\n");
+    fails(check(&log, &initial));
+    passes(check(&history(json!(["b.agent"])), &json!({}))); // no classifier: not checked
 }

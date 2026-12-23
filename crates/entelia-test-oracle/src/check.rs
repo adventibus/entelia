@@ -35,7 +35,12 @@
 //! applies under a credential disabled at its point; and a refusal as `disabled` must come after
 //! the disable. The credential of a right is the acquire answer's `credential` (absent: the
 //! unrestricted token); a lost acquire is tried under each credential whose Workers its Worker
-//! name could be, and under the unrestricted token.
+//! name could be, and under the unrestricted token. A credential's **scope** is checked too: an
+//! answered acquire under a credential with classes gives an executor of one of them. Its class is
+//! the facts' `classifier` applied to the answer's view (which the model checks against its own
+//! state); a credential's classes are those of its add (`201`) in the log, or of the facts'
+//! `credential_classes` for the initial set. Without a `classifier`, or for a credential whose
+//! classes are not known, the scope is not checked.
 //!
 //! **Operations whose answer was lost** (a 5xx, or no answer before the server died):
 //! - settled by a server fact when there is one (a commit by its outcome);
@@ -85,6 +90,9 @@ pub enum Kind {
         /// The Worker credentials it may have been under (`None`: the unrestricted token): one,
         /// from the answer; for a lost answer, every one its Worker name allows.
         credential: Vec<Option<String>>,
+        /// For an answered acquire: why its executor is outside its credential's classes (engine.md
+        /// §18), read from the answer's view; `None` if it is not, or that is not known.
+        outside: Option<String>,
     },
     AcquireRefused {
         worker: String,
@@ -453,10 +461,12 @@ impl Checker {
         let mut s = state;
         s.now = now;
         let result = match &op.kind {
-            Kind::Acquire { worker, requested, lease_ms, answer, credential } => match answer {
+            Kind::Acquire { worker, requested, lease_ms, answer, credential, outside } => match answer {
                 Answer::Known(a) => {
                     let credential = credential.first().cloned().flatten();
-                    if credential.as_deref().is_some_and(|c| s.credentials.is_disabled(c)) {
+                    if let Some(why) = outside {
+                        Err(why.clone())
+                    } else if credential.as_deref().is_some_and(|c| s.credentials.is_disabled(c)) {
                         Err(format!("right {} acquired under the disabled credential {credential:?}", a.x))
                     } else {
                         self.acquire_known(s, op, worker, requested, lease_ms, a).map(|mut s| {
@@ -1236,6 +1246,7 @@ pub fn read_history_lines(
             names.insert(name.to_string());
         }
     }
+    let scope = Scope::read(facts, &sent, &ended, names);
     let revoke_unleased = facts["unleased_on_start"].as_str() != Some("keep");
     let mut ops = vec![];
     let mut next_id = sent.keys().max().map_or(0, |m| m + 1);
@@ -1277,7 +1288,7 @@ pub fn read_history_lines(
         };
         fences.observe(&request, answer.as_ref());
         let steps = request["body"]["steps"].take(); // moved, never copied: the commit's data
-        let kind = classify(&request, steps, answer, facts, &names, &mut problems, id);
+        let kind = classify(&request, steps, answer, facts, &scope, &mut problems, id);
         ops.push(Op { id, send: t_send, recv, kind });
     }
     problems.extend(fences.problems());
@@ -1346,7 +1357,7 @@ fn classify(
     steps: Value,
     answer: Option<Value>,
     facts: &Value,
-    names: &BTreeSet<String>,
+    scope: &Scope,
     problems: &mut Vec<String>,
     id: u64,
 ) -> Kind {
@@ -1376,7 +1387,8 @@ fn classify(
                     // a credential acts only as Workers named after it, or `name/…`
                     let mut credential = vec![None];
                     credential.extend(
-                        names
+                        scope
+                            .names
                             .iter()
                             .filter(|n| {
                                 worker == **n
@@ -1384,9 +1396,17 @@ fn classify(
                             })
                             .map(|n| Some(n.clone())),
                     );
-                    Kind::Acquire { worker, requested, lease_ms, answer: Answer::Unknown, credential }
+                    Kind::Acquire {
+                        worker,
+                        requested,
+                        lease_ms,
+                        answer: Answer::Unknown,
+                        credential,
+                        outside: None,
+                    }
                 }
                 (_, Some(200), Some(r)) => Kind::Acquire {
+                    outside: scope.outside(r),
                     credential: vec![r["credential"].as_str().map(str::to_string)],
                     worker,
                     requested,
@@ -1674,4 +1694,82 @@ pub fn oracle_m0(m0: &Value) -> Value {
         })
         .collect();
     json!({"executors": executors, "channels": channels})
+}
+
+/// What the checker knows of the credentials (engine.md §18): their names (the Worker names a lost
+/// acquire may have used), the classifier, and the classes of each credential whose classes are
+/// known (`None`: it has none, so any class).
+struct Scope {
+    names: BTreeSet<String>,
+    classifier: Option<String>,
+    classes: BTreeMap<String, Option<Vec<String>>>,
+}
+
+impl Scope {
+    fn read(
+        facts: &Value,
+        sent: &BTreeMap<u64, (f64, Value)>,
+        ended: &BTreeMap<u64, (f64, Value)>,
+        names: BTreeSet<String>,
+    ) -> Self {
+        let list = |v: &Value| {
+            v.as_array().map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect())
+        };
+        let mut classes: BTreeMap<String, Option<Vec<String>>> = facts["credential_classes"]
+            .as_object()
+            .into_iter()
+            .flatten()
+            .map(|(name, c)| (name.clone(), list(c)))
+            .collect();
+        for (id, (_, request)) in sent {
+            let added = ended.get(id).is_some_and(|(_, e)| e["status"] == 201);
+            if added && request["method"] == "POST" && request["path"] == "/v1/admin/worker-credentials" {
+                if let Some(name) = request["body"]["name"].as_str() {
+                    classes.insert(name.to_string(), list(&request["body"]["classes"]));
+                }
+            }
+        }
+        Scope { names, classifier: facts["classifier"].as_str().map(str::to_string), classes }
+    }
+
+    /// For an acquire's answer: why its executor is outside its credential's classes, if it is.
+    fn outside(&self, answer: &Value) -> Option<String> {
+        let classifier = self.classifier.as_deref()?;
+        let credential = answer["credential"].as_str()?;
+        let classes = self.classes.get(credential)?.as_ref()?;
+        let class = match classifier {
+            "typed-state" => typed_state(&answer["view"]["data"]),
+            _ => None,
+        };
+        if class.as_ref().is_some_and(|c| classes.contains(c)) {
+            return None;
+        }
+        Some(format!(
+            "right {} of {} acquired under the credential {credential:?} of classes {classes:?}, but its class is {class:?}",
+            answer["right"], answer["executor"]
+        ))
+    }
+}
+
+/// The class of typed-state data (the server's `typed-state` classifier, written again here): data
+/// holding one message once, the deterministic-CBOR map `{"type": τ, …}` with `"type"` first; τ.
+fn typed_state(data: &Value) -> Option<String> {
+    let [item] = data.as_array()?.as_slice() else { return None };
+    if item["count"].as_u64()? != 1 {
+        return None;
+    }
+    let message = crate::base64::decode(item["msg"].as_str()?)?;
+    let rest = message.strip_prefix(&[0xa2, 0x64, b't', b'y', b'p', b'e'])?;
+    let (&first, rest) = rest.split_first()?;
+    if first >> 5 != 3 {
+        return None;
+    }
+    let (len, rest) = match first & 0x1f {
+        n @ 0..=23 => (usize::from(n), rest),
+        24 => (usize::from(*rest.first()?), rest.get(1..)?),
+        25 => (usize::from(u16::from_be_bytes(rest.get(..2)?.try_into().ok()?)), rest.get(2..)?),
+        26 => (usize::try_from(u32::from_be_bytes(rest.get(..4)?.try_into().ok()?)).ok()?, rest.get(4..)?),
+        _ => return None,
+    };
+    String::from_utf8(rest.get(..len)?.to_vec()).ok()
 }

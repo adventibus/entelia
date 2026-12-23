@@ -199,6 +199,9 @@ class Server:
     recorder_control: int = 0
     recorder_process: subprocess.Popen[bytes] | None = None
     unleased_on_start: str = "revoke"
+    # For the oracle's scope check (engine.md §18): the offer classifier, and the initial credentials' classes.
+    classifier: str = "typed-state"
+    credentials_file: Path | None = None
     # More servers over the same store (engine.md §10), each from its own ``server-<k>.toml``; the
     # recorder sends requests to all of them in turn.
     peer_ports: list[int] = field(default_factory=list)
@@ -361,6 +364,9 @@ def start_server(server_bin: Path, oracle_bin: Path, tmp_path: Path, request: py
                        cwd=d, check=True, capture_output=True)
         server = Server(server_bin, d, port, m0=m0, recorder=Recorded(d / "recorded.jsonl") if oracle else None,
                         unleased_on_start=str(sections.get("lease", {}).get("unleased_on_start", "revoke")),
+                        classifier=str(sections.get("acquire", {}).get("classifier", "typed-state")),
+                        credentials_file=(d / str(sections["server"]["worker_credentials_file"])
+                                          if "worker_credentials_file" in sections["server"] else None),
                         peer_ports=peer_ports)
         servers.append(server)
         if oracle:
@@ -473,7 +479,11 @@ def check_history(server: Server, oracle_bin: Path, max_history_mb: int = ORACLE
     except (EnteliaError, httpx.HTTPError) as e:
         return [f"{name}: oracle: the final state could not be read: {e}"]
     server.stop_recorder()  # the log is complete: nothing is in flight or written any more
-    (server.dir / "facts.json").write_text(json.dumps({"outcomes": outcomes, "unleased_on_start": server.unleased_on_start}))
+    initial = json.loads(server.credentials_file.read_text())["credentials"] if server.credentials_file else []
+    (server.dir / "facts.json").write_text(json.dumps({
+        "outcomes": outcomes, "unleased_on_start": server.unleased_on_start, "classifier": server.classifier,
+        "credentials": [c["name"] for c in initial],
+        "credential_classes": {c["name"]: c.get("classes") for c in initial}}))
     (server.dir / "m0.check.json").write_text(json.dumps(server.m0))
     size_mb = Path(server.recorder.path).stat().st_size / 2**20
     if size_mb > max_history_mb:

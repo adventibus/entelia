@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """Plants one defect at a time in a copy of the Engine and requires the replay of Formal's
-reference runs to fail (C-05; docs/spec/verification.md §3a).
+reference runs to fail (C-05; docs/spec/verification.md §3a). The credential scope (engine.md
+§18) is access control outside Formal: its mutants require the oracle to fail the recorded
+history of `test_client.py::test_the_oracle_checks_a_credentials_scope` instead.
 
     scripts/engine_mutations.py [--out DIR] [--only NAME]
 
@@ -23,6 +25,8 @@ DISPATCH = "crates/entelia-engine/src/kernel/dispatch.rs"
 COMMIT = "crates/entelia-engine/src/kernel/commit.rs"
 HISTORY = "crates/entelia-engine/src/kernel/history.rs"
 REALIZE = "crates/entelia-engine/src/execution/realization.rs"
+CREDENTIALS = "crates/entelia-engine/src/workers/credentials.rs"
+HTTP = "crates/entelia-server/src/http.rs"
 
 # name → (file, text, replacement)
 MUTANTS = {
@@ -76,6 +80,23 @@ MUTANTS = {
 }
 
 
+# The scope is defended twice: the server's quick check and the Engine's own in the acquire's
+# transaction. Each mutant removes both for one kind of acquire, so that an out-of-scope executor is
+# given and only the oracle can tell. name → [(file, text, replacement), …]
+SCOPE_MUTANTS = {
+    "scope: a named acquire of another class is given": [
+        (HTTP, "if !class.is_some_and(|c| allowed.contains(&c)) {", "if false && !class.is_some_and(|c| allowed.contains(&c)) {"),
+        (CREDENTIALS, "Some(classes) if !class.is_some_and(", "Some(classes) if false && !class.is_some_and("),
+    ],
+    "scope: an offer is not narrowed to the credential's classes": [
+        (HTTP, "(None, Some(a)) => Some(a.clone()),", "(None, Some(_)) => None,"),
+        (CREDENTIALS, "(Some(scope), None) => Some(scope),", "(Some(_), None) => None,"),
+        (CREDENTIALS, "Some(classes) if !class.is_some_and(", "Some(classes) if false && !class.is_some_and("),
+    ],
+}
+SCOPE_TEST = "tests/test_client.py::test_the_oracle_checks_a_credentials_scope"
+
+
 def fail(why: str) -> None:
     sys.exit(f"engine mutations: FAILED: {why}")
 
@@ -97,7 +118,7 @@ def main() -> None:
     subprocess.run(["cargo", "build", "-q", "--locked", "--release", "-p", "entelia-test-oracle", "--bin", "oracle-check"],
                    cwd=tree, env=env, check=True)
 
-    def replay(name: str) -> tuple[int, str]:
+    def replay(name: str, tests: list[str] | None = None) -> tuple[int, str]:
         built = subprocess.run(["cargo", "build", "-q", "--locked", "-p", "entelia-server"], cwd=tree, env=env,
                                capture_output=True, text=True)
         if built.returncode:
@@ -105,7 +126,7 @@ def main() -> None:
         sdk = tree / "sdk" / "python"
         done = subprocess.run(
             [sys.executable, "-m", "pytest", "-q", "--tb=line", "-p", "no:cacheprovider", f"--basetemp={out / 'tmp'}",
-             str(sdk / "tests" / "test_formal_vectors.py"), "-k", "test_the_engine_does_what_formal_computes"],
+             *(tests or [str(sdk / "tests" / "test_formal_vectors.py"), "-k", "test_the_engine_does_what_formal_computes"])],
             cwd=sdk, capture_output=True, text=True,
             env={**env, "PYTHONPATH": str(sdk / "src"), "ENTELIA_SERVER_BIN": str(out / "target/debug/entelia-server"),
                  "ENTELIA_ORACLE_BIN": str(out / "target/release/oracle-check")})
@@ -114,8 +135,32 @@ def main() -> None:
     code, text = replay("unchanged")
     if code:
         fail(f"the unchanged Engine does not pass\n{text[-3000:]}")
+    code, text = replay("unchanged", [SCOPE_TEST])
+    if code:
+        fail(f"the unchanged Engine does not pass the scope test\n{text[-3000:]}")
     print("unchanged: passes", flush=True)
     missed = []
+    for name, edits in SCOPE_MUTANTS.items():
+        if a.only and a.only != name:
+            continue
+        sources = {}
+        for file, old, new in edits:
+            path = tree / file
+            sources.setdefault(path, path.read_text())
+            source = path.read_text()
+            if source.count(old) != 1:
+                fail(f"{name}: its text occurs {source.count(old)} times in {file}")
+            path.write_text(source.replace(old, new))
+        try:
+            code, text = replay(name, [SCOPE_TEST])
+        finally:
+            for path, source in sources.items():
+                path.write_text(source)
+        caught = code != 0 and "acquired under the credential" in text
+        print(f"{'caught' if caught else 'MISSED'}: {name}: {'the oracle fails the history' if caught else 'no oracle failure'}", flush=True)
+        if not caught:
+            missed.append(name)
+            (out / f"missed-{len(missed)}.log").write_text(text)
     for name, (file, old, new) in MUTANTS.items():
         if a.only and a.only != name:
             continue
