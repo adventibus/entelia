@@ -268,8 +268,9 @@ class Host:
         self._reconciled = True
 
     def _fenced(self) -> None:
-        """Before this host first runs, retires or makes a credential (``start``, ``supervise``, ``update``,
-        ``uninstall``, whichever comes first): everything an earlier host left is fenced off (``_reconcile``)."""
+        """At this host's first ``supervise`` (even with no package running), or before it first runs, retires or
+        makes a credential (``start``, ``update``, ``uninstall``), whichever comes first: everything an earlier host
+        left is fenced off (``_reconcile``)."""
         if not self._reconciled:
             self._reconcile()
 
@@ -322,7 +323,10 @@ class Host:
         return list(self._procs.get(name, []))
 
     def supervise(self) -> dict[str, int]:
-        """Starts again every Worker of a running package that has exited; how many, by package."""
+        """Starts again every Worker of a running package that has exited; how many, by package. Whether or not any
+        package is running, everything an earlier host left is fenced off first (a host that died uninstalling its
+        last package left a credential no running package would fence)."""
+        self._fenced()
         restarted: dict[str, int] = {}
         c = self.catalog()
         for name, p in c.items():

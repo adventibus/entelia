@@ -324,8 +324,9 @@ run.
 
 **A host that dies.** One host per `home`: it holds `host.lock` while it lives (a second host is refused; a dead
 one's lock is free at once). Its Workers run in sessions of their own and may outlive it, so a new host never adopts
-them: before it first runs, retires or makes a credential (its first `start`, `supervise`, `update` or
-`uninstall`), it disables every credential an earlier host made, whether `host.json` records it (a
+them: at its first `supervise` (even with no package running: a host that died uninstalling its last package left a
+credential behind), or before it first runs, retires or makes a credential (its first `start`, `update` or
+`uninstall`), whichever comes first, it disables every credential an earlier host made, whether `host.json` records it (a
 package of any status) or only its token file is there (made, then the host died before recording it), and runs
 the packages under new ones. Disabling revokes the rights held under the old credentials, and a Worker refused for a
 disabled credential gives up (worker.md §4.4), so the old Workers can neither hold nor get an executor and exit by

@@ -275,18 +275,20 @@ def alive(pid: int) -> bool:
     return Path(f"/proc/{pid}/stat").exists() and Path(f"/proc/{pid}/stat").read_text().split()[2] != "Z"
 
 
-@pytest.mark.parametrize("first", ["supervise", "start"])
+@pytest.mark.parametrize("first", ["supervise", "start", "uninstalling"])
 def test_a_host_that_dies_leaves_no_worker_running_beside_the_next(start_server, wheels, tmp_path, first):
     """The host process is killed (SIGKILL); its Workers, in sessions of their own, live on. A new host on the same
     home fences them off (their credential disabled, their rights revoked) before its own start, and they exit by
     themselves; the work goes on from the committed state, nothing lost or counted twice. A credential the dead host
     made but had not recorded (only its token file is there) is disabled too. Whichever call of the new host comes
-    first (``first``), everything is fenced off before it runs a Worker."""
+    first (``first``), everything is fenced off before it runs a Worker. ``uninstalling``: the host died uninstalling
+    its last package (the status recorded, the credential not yet disabled), so no package is running; the new host's
+    ``supervise`` fences it all the same, and starts nothing."""
     server = start_server(m0())
     server.external("tally")
     client = Tally(server.url, "tally-token", hooks=server.hooks)
     home = tmp_path / "host"
-    first = subprocess.Popen([sys.executable, "-c", HOST_PROCESS, str(home), server.url, server.token("admin.token"),
+    dead = subprocess.Popen([sys.executable, "-c", HOST_PROCESS, str(home), server.url, server.token("admin.token"),
                               str(wheels.sdk), str(wheels.v1)])
     expected: dict[str, int] = {}
     asked: list[str] = []
@@ -302,7 +304,7 @@ def test_a_host_that_dies_leaves_no_worker_running_beside_the_next(start_server,
 
     deadline = time.monotonic() + 180
     while not (home / "pids.json").exists():
-        assert first.poll() is None and time.monotonic() < deadline, "the first host did not start its Workers"
+        assert dead.poll() is None and time.monotonic() < deadline, "the first host did not start its Workers"
         time.sleep(0.2)
     orphans = json.loads((home / "pids.json").read_text())
     for k in range(6):
@@ -311,8 +313,8 @@ def test_a_host_that_dies_leaves_no_worker_running_beside_the_next(start_server,
         assert time.monotonic() < deadline, "the first host's Workers did not answer"
         time.sleep(0.2)
 
-    first.kill()                                             # the host dies; its Workers do not
-    first.wait()
+    dead.kill()                                              # the host dies; its Workers do not
+    dead.wait()
     assert all(alive(p) for p in orphans)
     old = json.loads((home / "host.json").read_text())[NAME]["credential"]
     # a credential the dead host had made, with its token file, but not yet recorded when it died
@@ -323,6 +325,10 @@ def test_a_host_that_dies_leaves_no_worker_running_beside_the_next(start_server,
     for k in range(6, 12):
         add(f"a{k}", ["red", "blue"][k % 2], k)
 
+    if first == "uninstalling":                             # uninstall's first step, then the host died
+        record = json.loads((home / "host.json").read_text())
+        record[NAME]["status"] = "uninstalled"
+        (home / "host.json").write_text(json.dumps(record))
     host = Host(home, server.url, server.token("admin.token"), sdk=wheels.sdk)
     try:
         if first == "start":
@@ -331,6 +337,11 @@ def test_a_host_that_dies_leaves_no_worker_running_beside_the_next(start_server,
             host.supervise()
         states = {c["name"]: c["state"] for c in host.admin.worker_credentials()["credentials"]}
         assert states[old] == states[stray] == "disabled"     # fenced by the first call, before anything else
+        if first == "uninstalling":
+            assert host.processes(NAME) == []
+            until("the old Workers exited", lambda: not any(alive(p) for p in orphans), host)
+            assert not (home / "tokens" / f"{stray}.token").exists() and not (home / "tokens" / f"{old}.token").exists()
+            return
         until("answers under the new host", answered, host)
         new = host.catalog()[NAME]["credential"]
         assert new != old
